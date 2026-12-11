@@ -115,6 +115,13 @@ pub(crate) enum ConstraintKind {
     /// bound (`Constraints.bf:33`, `Interfaces.bf:265`). Generic interfaces are
     /// not monomorphized, so this is deferred. Carries the last segment's name.
     GenericBound(String),
+    /// `where T : IFaceD<int16>` — a single-segment path with generic args whose
+    /// `(name, arity)` resolves to an in-program **generic interface** (GI-T5).
+    /// Enforced at ARITY level: the arg must implement *some* instantiation of
+    /// the interface (`resolve_base` ignores type args — an `IFaceD<int32>`
+    /// implementer satisfies `IFaceD<int16>`: a known false negative, deferred).
+    /// Carries the simple name and the arity.
+    GenericInterface(String, u32),
     /// `where T : float` / (post-`const`-strip) `where C : const int` — a
     /// single-segment path whose name is a **primitive** type. Primitive-name
     /// bound (`Constraints.bf:16`). Carries the primitive name.
@@ -155,6 +162,7 @@ impl ConstraintKind {
                 | ConstraintKind::New
                 | ConstraintKind::Interface(_)
                 | ConstraintKind::BaseClass(_)
+                | ConstraintKind::GenericInterface(..)
         )
     }
 }
@@ -905,6 +913,35 @@ impl InstCx<'_> {
                     Decision::Skip => None,
                 }
             }
+            // `where T : IFaceD<int16>` (GI-T5) — like `Interface`, but the
+            // target is looked up at its ARITY (`lookup_arity0` would miss the
+            // arity-1 entry and silently skip). Arity-level only (R5).
+            ConstraintKind::GenericInterface(iface, arity) => {
+                let Some(target) = self.index.lookup(iface, *arity) else {
+                    return None;
+                };
+                if arg_is_primitive {
+                    return Some(violation_msg(
+                        pname,
+                        arg_name,
+                        iface,
+                        "a primitive that implements no in-program interface",
+                    ));
+                }
+                let Some(start) = arg_id else {
+                    return None;
+                };
+                match self.transitive_reaches(start, target) {
+                    Decision::Satisfied => None,
+                    Decision::Violated => Some(violation_msg(
+                        pname,
+                        arg_name,
+                        iface,
+                        "it does not implement that generic interface",
+                    )),
+                    Decision::Skip => None,
+                }
+            }
             // `where T : Base` — the arg's class base chain must reach `Base`.
             ConstraintKind::BaseClass(base) => {
                 let Some(target) = self.index.lookup_arity0(base) else {
@@ -1088,7 +1125,20 @@ fn classify_constraint(
                 return ConstraintKind::Other;
             };
             if segments.len() > 1 || !last.args.is_empty() {
-                return ConstraintKind::GenericBound(last.name.text(src).to_string());
+                let name = last.name.text(src);
+                let arity = last.args.len() as u32;
+                // GI-T5: a single-segment generic path whose (name, arity) is an
+                // in-program generic INTERFACE is enforced; everything else
+                // (qualified paths, generic base classes, unresolved) stays the
+                // deferred `GenericBound`. Arity-keyed: `IFaceD<T>` (arity 1) and
+                // a non-generic `IFaceD` (arity 0) may coexist.
+                if segments.len() == 1
+                    && let Some(id) = index.lookup(name, arity)
+                    && index.kind_by_name_arity_of(id) == Some(TypeKindD::Interface)
+                {
+                    return ConstraintKind::GenericInterface(name.to_string(), arity);
+                }
+                return ConstraintKind::GenericBound(name.to_string());
             }
             // Single-segment, no-args path. Read the segment text once.
             let name = last.name.text(src);

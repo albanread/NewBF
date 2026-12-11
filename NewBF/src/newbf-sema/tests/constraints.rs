@@ -247,6 +247,20 @@ fn violate_iface_diagnoses_once() {
     );
 }
 
+/// GI-T5: `Use<Plain>(…)` against `where T : IFaceD<int16>` (a generic-interface
+/// bound, looked up at arity 1 beside a coexisting arity-0 `IFaceD`) → EXACTLY
+/// ONE diagnostic; the conforming `Use<ClassD>` beside it → none.
+#[test]
+fn violate_generic_iface_diagnoses_once() {
+    let diags = local_constraint_diags("violate_generic_iface.bf");
+    assert_eq!(
+        diags.len(),
+        1,
+        "violate_generic_iface.bf must emit exactly one constraint diagnostic, got: {diags:?}"
+    );
+    assert!(format!("{:?}", diags[0]).contains("Plain"), "the diagnostic names the violating arg: {diags:?}");
+}
+
 /// A value **struct** arg to a `where T : class` constraint is provably not a
 /// reference type → EXACTLY ONE diagnostic.
 #[test]
