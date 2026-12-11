@@ -11592,6 +11592,21 @@ impl<'a> Lowerer<'a> {
         match ty_expr {
             Expr::Ident(s) => self.structs.by_name.get(s.text(src)).copied(),
             Expr::Paren { inner, .. } => self.type_id_of(inner, src),
+            // GI-T4 (Seam F'): a generic RHS (`obj is IFaceD<int16>`) names a
+            // monomorph: lower the args through the current env, mangle, and
+            // look the mono up (`None` when never instantiated — then no object
+            // can be of that type and the test is `false`/`null`).
+            Expr::Generic { base, args, .. } => {
+                let Expr::Ident(name) = base.as_ref() else {
+                    return None;
+                };
+                let argtys: Vec<IrType> = args
+                    .iter()
+                    .map(|a| lower_ty_env(a, src, self.structs, self.env))
+                    .collect();
+                let mangled = mangle_generic(name.text(src), &argtys);
+                self.structs.by_name.get(&mangled).copied()
+            }
             _ => None,
         }
     }
