@@ -5639,7 +5639,7 @@ fn collect_file_generator_edits(items: &[Item], src: &str, cx: &mut GenCx, edits
 /// Per-file state of the generator rewrite: the file index (for unique
 /// enumerator names), a counter, and the synthesized enumerator declarations
 /// to append at end of file (IL-T2a edit iii).
-const LAZY_STAGE: u32 = 1;
+const LAZY_STAGE: u32 = 2;
 
 struct GenCx {
     file: usize,
