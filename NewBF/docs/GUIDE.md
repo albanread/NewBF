@@ -393,6 +393,12 @@ Rect r = .(3, 4);
 if (Total(r) != 132) { bad |= 1; }
 ```
 
+**Events** (N23, `event_add_invoker.bf`): `e.Add(f)` and `e.Remove(f)` are
+`e += f` and `e -= f`. `=> obj`, with `obj` an object whose class has an
+`Invoke()` method, binds a delegate to `obj.Invoke`. Not yet: an event passed
+as a delegate (`DoIt(=> mEvt)`), and a delegate-typed *field* (`Action
+mAct;`) cannot be called or given a lambda that captures `this`; use a local.
+
 ## Not yet (write it another way, or expect a diagnostic)
 
 - **Keywords cannot be names.** Beef reserves every keyword, so `bool

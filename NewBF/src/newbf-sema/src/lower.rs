@@ -10957,6 +10957,7 @@ impl<'a> Lowerer<'a> {
             None => false,
         };
         let mut cur = self.cur_type;
+
         while let Some(id) = cur {
             let i = id.0 as usize;
             if this_ok && self.structs.defs[i].fields.iter().any(|f| f.name == name) {
@@ -11430,6 +11431,16 @@ impl<'a> Lowerer<'a> {
         {
             let (slot, _) = self.lvalue(base, src)?;
             self.fb.call("Multicast.Dispose", vec![slot], IrType::Void);
+            return Some((Value::Const(Const::Undef(IrType::Void)), IrType::Void));
+        }
+        // N23: `e.Add(f)` / `e.Remove(f)` are `e += f` / `e -= f`.
+        if let Expr::Member { base, name, .. } = callee
+            && matches!(name.text(src), "Add" | "Remove")
+            && args.len() == 1
+            && let Some(sig) = self.event_sig(base, src)
+        {
+            let op = if name.text(src) == "Add" { AssignOp::Add } else { AssignOp::Sub };
+            self.lower_event_subscribe(op, base, &args[0], sig, src);
             return Some((Value::Const(Const::Undef(IrType::Void)), IrType::Void));
         }
         let (place, (ret, ptys)) = match callee {
@@ -13532,11 +13543,31 @@ impl<'a> Lowerer<'a> {
                 has(self.expr_struct_id(strip_ref_paren(base).0, src), name.text(src))
             }
             _ => false,
-        };
+        } || self.invoker_object(expr, src).is_some();
         if ok && let Some(n) = self.structs.lambda_names.get(&operand.span()) {
             self.structs.method_ref_lambdas.borrow_mut().insert(n.clone());
         }
         ok.then_some(expr)
+    }
+
+    /// N23: `=> obj` where `obj` is a local or field of a class with an
+    /// instance `Invoke` method means `=> obj.Invoke` (upstream binds a
+    /// delegate to an invocable object). Its class id.
+    fn invoker_object(&self, e: &Expr, src: &str) -> Option<StructId> {
+        let named = match e {
+            Expr::Ident(n) => {
+                self.lookup(n.text(src)).is_some() || matches!(self.bare_member(n.text(src)), Some(BareName::Field))
+            }
+            Expr::Member { conditional: false, .. } => true,
+            _ => false,
+        };
+        if !named {
+            return None;
+        }
+        let id = self.expr_struct_id(e, src)?;
+        (matches!(self.structs.kinds[id.0 as usize], StructKind::Ref)
+            && self.method_in_chain(id, "Invoke").is_some())
+        .then_some(id)
     }
 
     /// N14: a `scope` lambda's env (or N18: a struct bound by copy) is freed
@@ -13588,6 +13619,11 @@ impl<'a> Lowerer<'a> {
         }
         if let Some(inner) = self.alloc_method_ref(e, src) {
             self.last_closure_env = None;
+            if self.invoker_object(inner, src).is_some()
+                && let Some(r) = self.try_bound_method_ref(inner, "Invoke", src)
+            {
+                return r;
+            }
             let r = self.expr(inner, src);
             self.scope_free_closure_env(e);
             return r;
@@ -15529,6 +15565,11 @@ impl<'a> Lowerer<'a> {
     ) -> Option<(Value, IrType)> {
         if let Some(inner) = self.alloc_method_ref(e, src) {
             self.last_closure_env = None;
+            if self.invoker_object(inner, src).is_some()
+                && let Some(r) = self.try_bound_method_ref(inner, "Invoke", src)
+            {
+                return Some(r);
+            }
             let r = self.lower_arg_targeted(target, inner, src).or_else(|| Some(self.expr(inner, src)));
             self.scope_free_closure_env(e);
             return r;
