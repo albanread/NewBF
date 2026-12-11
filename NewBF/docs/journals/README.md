@@ -19,3 +19,5 @@ that's expensive to re-derive and invisible in a diff.
 
 - [2026-05-31](2026-05-31.md) — Control-flow completion; the no-GC data-type
   model + GC escape-hatch direction; the value-struct layout sprint.
+- [2026-12-11](2026-12-11.md) — N1: NewBF on POSIX (macOS arm64 first): mmap JIT
+  + JITLink, POSIX stomp guard + signal crash dumps naming UAF sites, cc/zig AOT.
