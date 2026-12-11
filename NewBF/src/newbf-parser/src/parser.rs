@@ -3381,10 +3381,11 @@ impl<'a> Parser<'a> {
             // Suppress trailing-`{` initializer parsing so the chain doesn't
             // swallow the constructor body `{ … }` (it's still allowed inside
             // the chain's argument parens).
+            let mut chain = None;
             if self.eat(TokenKind::Colon) {
                 let prev = self.suppress_init;
                 self.suppress_init = true;
-                let _ = self.expr();
+                chain = Some(Box::new(self.expr()));
                 self.suppress_init = prev;
             }
             // Optional `where` constraints on a generic constructor.
@@ -3397,6 +3398,7 @@ impl<'a> Parser<'a> {
                 generic_params,
                 params,
                 constraints,
+                chain,
                 body,
             };
         }
@@ -4649,6 +4651,7 @@ fn primary_ctor_members(params: Vec<Param>, at: Span) -> Vec<Member> {
         generic_params: Vec::new(),
         params,
         constraints: Vec::new(),
+        chain: None,
         body: MethodBody::Block(Stmt::Block { span, stmts }),
     });
     out

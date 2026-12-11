@@ -906,6 +906,8 @@ pub enum Member {
         generic_params: Vec<GenericParam>,
         params: Vec<Param>,
         constraints: Vec<WhereClause>,
+        /// N20: the constructor chain, `: this(args)` / `: base(args)`.
+        chain: Option<Box<Expr>>,
         body: MethodBody,
     },
     /// `~this() { body }` (destructor).

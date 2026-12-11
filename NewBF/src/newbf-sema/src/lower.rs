@@ -192,6 +192,10 @@ struct StructTable {
     /// a re-registered declaration is not added twice and its definition
     /// lowers under the symbol its callers use.
     ctor_decls: HashMap<(StructId, u32, u32), String>,
+    /// N20: constructors with an explicit chain (`: base(…)`/`: this(…)`).
+    /// Such a constructor runs its bases' constructors itself, so `new` does
+    /// not chain the parameterless ones before it.
+    ctor_chained: HashSet<String>,
     dtors: Vec<Option<String>>,
     /// Per-id method table (name → signature, this-aware), for resolving
     /// `obj.Method()` and same-type bare calls. First declaration wins.
@@ -1557,12 +1561,14 @@ fn compose_inheritance(id: StructId, t: &mut StructTable, composed: &mut [bool])
     // fields, then this type's own fields — so a derived pointer is
     // prefix-compatible with the base (a base method reads inherited fields at
     // the same offsets).
-    let base_fields: Vec<FieldDef> = t.defs[b].fields.iter().skip(1).cloned().collect();
-    let base_elems: Vec<Option<IrType>> = t.field_elems[b].iter().skip(1).cloned().collect();
-    let own_fields = t.defs[i].fields.split_off(1);
+    // N20: a value struct has no `$header`: the base's fields come first.
+    let hdr = usize::from(matches!(t.kinds[i], StructKind::Ref));
+    let base_fields: Vec<FieldDef> = t.defs[b].fields.iter().skip(hdr).cloned().collect();
+    let base_elems: Vec<Option<IrType>> = t.field_elems[b].iter().skip(hdr).cloned().collect();
+    let own_fields = t.defs[i].fields.split_off(hdr);
     t.defs[i].fields.extend(base_fields);
     t.defs[i].fields.extend(own_fields);
-    let own_elems = t.field_elems[i].split_off(1);
+    let own_elems = t.field_elems[i].split_off(hdr);
     t.field_elems[i].extend(base_elems);
     t.field_elems[i].extend(own_elems);
     // Inherit methods (name-level) the derived doesn't override; an inherited
@@ -4362,6 +4368,20 @@ fn fill_members_at(
                 }
             }
         }
+        // N20: `struct B : A` — a value struct over another value struct
+        // inherits its fields (first, as upstream lays them out) and methods.
+        if matches!(kind, StructKind::Value) {
+            for b in &td.bases {
+                if let IrType::Struct(bid) = lower_ty_env(b, src, t, env)
+                    && bid != id
+                    && matches!(t.kinds[bid.0 as usize], StructKind::Value)
+                    && !t.prim_backed.contains_key(&id)
+                {
+                    t.bases[id.0 as usize] = Some(bid);
+                    break;
+                }
+            }
+        }
     }
 
     // Constructors (one per distinct arity → `$ctorN`), a destructor, and the
@@ -4371,7 +4391,7 @@ fn fill_members_at(
     for m in &td.members {
         match m {
             Member::Constructor { span, .. } if is_init_block(*span, src) => {}
-            Member::Constructor { params, span, .. } => {
+            Member::Constructor { params, span, chain, .. } => {
                 let arity = params.len();
                 let mut ps = vec![IrType::Ref(id)];
                 for p in params {
@@ -4391,6 +4411,9 @@ fn fill_members_at(
                         format!("{}$ctor{arity}_{k}", t.prefixes[id.0 as usize])
                     };
                     t.ctor_decls.insert(key, full_name.clone());
+                    if chain.is_some() {
+                        t.ctor_chained.insert(full_name.clone());
+                    }
                     t.ctors[id.0 as usize].push(MethodSig {
                         full_name,
                         ret: IrType::Void,
@@ -4589,6 +4612,26 @@ fn fill_members_at(
                 let is_instance = !modifiers
                     .iter()
                     .any(|(mo, _)| matches!(mo, Modifier::Static));
+                // N20: a `virtual`/`override` property's accessors occupy
+                // vtable slots, as a virtual method does.
+                if is_instance
+                    && matches!(kind, StructKind::Ref)
+                    && modifiers.iter().any(|(mo, _)| matches!(mo, Modifier::Virtual | Modifier::Override | Modifier::Abstract))
+                {
+                    let pfx = &t.prefixes[id.0 as usize];
+                    let mut seen = HashSet::new();
+                    for acc in accessors {
+                        let k = match acc.kind {
+                            AccessorKind::Get => "get",
+                            AccessorKind::Set => "set",
+                        };
+                        let acc_name = if index_params.is_empty() { format!("{k}_{nm}") } else { format!("{k}_this") };
+                        if seen.insert(acc_name.clone()) {
+                            let full = format!("{pfx}{acc_name}");
+                            t.virtuals[id.0 as usize].push((acc_name, full));
+                        }
+                    }
+                }
                 let pty = lower_ty_env(ty, src, t, env);
                 let idx_tys: Vec<IrType> = index_params
                     .iter()
@@ -7981,6 +8024,8 @@ thread_local! {
     /// N12: set just before `lower_method` lowers a destructor or a field
     /// destructor, taken by it: the calls (on `this`) to run at every exit
     /// of the body, and the field `_` names (index in the layout).
+    /// N20: the constructor chain of the constructor `lower_method` lowers next.
+    static CTOR_CHAIN: std::cell::RefCell<Option<Expr>> = const { std::cell::RefCell::new(None) };
     static DTOR_SETUP: std::cell::RefCell<Option<(Vec<String>, Option<u32>)>> = const { std::cell::RefCell::new(None) };
 }
 
@@ -9221,8 +9266,9 @@ fn lower_type_at(
             // leading `this` (a reference to the body); `new`/`delete` call
             // them by the `$ctor`/`$dtor` mangled names recorded in the table.
             Member::Constructor { span, .. } if is_init_block(*span, src) => {}
-            Member::Constructor { params, body, span, .. } => {
+            Member::Constructor { params, body, span, chain, .. } => {
                 if let Some(id) = owner_id {
+                    CTOR_CHAIN.with(|c| *c.borrow_mut() = chain.as_deref().cloned());
                     // N9: the symbol registered for this declaration.
                     // (Only its `$ctor…` suffix: a nested type of a generic
                     // lowers once per instantiation, under that prefix.)
@@ -9651,6 +9697,9 @@ fn lower_method(
         lw.fb
             .store(slot.clone(), Value::Param((base + params.len() + j) as u32));
         lw.bind(name, slot, *ty, None);
+    }
+    if let Some(chain) = CTOR_CHAIN.with(|c| c.borrow_mut().take()) {
+        lw.ctor_chain(&chain, src);
     }
 
     match body_stmt {
@@ -11047,8 +11096,13 @@ impl<'a> Lowerer<'a> {
                             _ => None,
                         };
                         let saved_arr = std::mem::replace(&mut self.arr_target, arr_el);
-                        let (v, t) = declared
-                            .and_then(|target| self.lower_arg_targeted(target, e, src))
+                        let ptr_el = match ty {
+                            Some(t @ AstType::Pointer { .. }) => pointer_elem_env(t, src, self.structs, self.env),
+                            _ => None,
+                        };
+                        let (v, t) = self
+                            .value_struct_alloc_dot(ptr_el, e, src)
+                            .or_else(|| declared.and_then(|target| self.lower_arg_targeted(target, e, src)))
                             .unwrap_or_else(|| self.expr_enum_hinted(e, hint.as_deref(), src));
                         self.arr_target = saved_arr;
                         (Some(v), Some(t))
@@ -11075,7 +11129,13 @@ impl<'a> Lowerer<'a> {
                 // resolving `T` through the monomorph env.
                 let elem = ty
                     .as_ref()
-                    .and_then(|t| pointer_elem_env(t, src, self.structs, self.env))
+                    .and_then(|t| match t {
+                        // N20: `S*[N] a`: the elements point at `S` (`a[i].P`).
+                        AstType::Sized { inner, .. } if matches!(&**inner, AstType::Pointer { .. }) => {
+                            pointer_elem_env(inner, src, self.structs, self.env)
+                        }
+                        _ => pointer_elem_env(t, src, self.structs, self.env),
+                    })
                     .or_else(|| match init {
                         Some(Expr::Unary { op: UnOp::AddrOf, .. }) if ty.as_ref().is_none_or(|t| matches!(t, AstType::Var(_))) => {
                             self.last_addr_elem.take()
@@ -15865,6 +15925,93 @@ impl<'a> Lowerer<'a> {
     /// Uses `struct_base` for the receiver (a *pointer* to the body) — exactly
     /// as `lower_method_call` does — so value-struct receivers pass an address,
     /// not an aggregate value.
+    /// N20: call a property accessor; a virtual one through the receiver's
+    /// vtable (not for `base.P`, which names the base's own accessor).
+    fn accessor_call(&mut self, base: &Expr, owner: StructId, acc: &str, sig: MethodSig, args: Vec<Value>) -> Value {
+        if sig.is_instance
+            && !matches!(strip_parens(base), Expr::Base(_))
+            && let Some(&slot) = self.structs.vslots[owner.0 as usize].get(acc)
+        {
+            let vtbl = self.load_vtable_base(args[0].clone());
+            let slotp = self.fb.elem_addr(vtbl, IrType::Ptr, Value::int(slot as i128, IrType::I64));
+            let fnptr = self.fb.load(slotp, IrType::Ptr);
+            return self.fb.call_indirect(fnptr, args, sig.ret);
+        }
+        self.fb.call(sig.full_name, args, sig.ret)
+    }
+
+    /// N20: run the parameterless constructors of `id`'s bases, root first.
+    fn default_base_chain(&mut self, this: Value, id: StructId) {
+        let mut chain: Vec<StructId> = Vec::new();
+        let mut bid = self.structs.bases[id.0 as usize];
+        while let Some(b) = bid {
+            chain.push(b);
+            bid = self.structs.bases[b.0 as usize];
+        }
+        for &b in chain.iter().rev() {
+            if let Some(ctor) = self.structs.ctor_for(b, 0) {
+                self.fb.call(ctor.full_name, vec![this.clone()], IrType::Void);
+            }
+        }
+    }
+
+    /// N20: a constructor's chain, `: base(args)` or `: this(args)`, runs
+    /// first. A chained-to constructor that has no chain of its own gets the
+    /// parameterless constructors of the bases above it first.
+    fn ctor_chain(&mut self, chain: &Expr, src: &str) {
+        let Some((this_slot, this_ty)) = self.this_slot.clone() else { return };
+        let Some(own) = self.cur_type else { return };
+        let empty = Vec::new();
+        let (target, args) = match chain {
+            Expr::Call { callee, args, .. } => match strip_parens(callee) {
+                Expr::Base(_) => (self.structs.bases[own.0 as usize], args),
+                Expr::This(_) => (Some(own), args),
+                _ => (None, args),
+            },
+            _ => (None, &empty),
+        };
+        let Some(target) = target else {
+            self.diag_at(
+                chain.span(),
+                src,
+                "this constructor chain is not supported (only `: base(…)` and `: this(…)`)",
+            );
+            return;
+        };
+        let arg_vals: Vec<(Value, IrType)> = args.iter().map(|a| self.expr(a, src)).collect();
+        let arg_tys: Vec<IrType> = arg_vals.iter().map(|(_, t)| *t).collect();
+        let this = self.fb.load(this_slot, this_ty);
+        let Some(ctor) = pick_overload(&self.structs.ctors[target.0 as usize], &arg_tys, true).cloned() else {
+            if args.is_empty() && target != own {
+                // `: base()` on a base that declares no constructor.
+                self.default_base_chain(this, own);
+                return;
+            }
+            self.diag_at(chain.span(), src, "no constructor matches this constructor chain");
+            return;
+        };
+        if !self.structs.ctor_chained.contains(&ctor.full_name) {
+            self.default_base_chain(this.clone(), target);
+        }
+        let mut call_args = vec![this];
+        for (i, (v, t)) in arg_vals.into_iter().enumerate() {
+            let pt = ctor.params.get(i + 1).copied().unwrap_or(t);
+            call_args.push(self.coerce(v, t, pt));
+        }
+        self.fb.call(ctor.full_name, call_args, IrType::Void);
+    }
+
+    /// `struct_base`, or N20: a `T*` to a struct, auto-dereferenced (`p.P`).
+    fn struct_base_deref(&mut self, base: &Expr, src: &str) -> Option<(Value, StructId)> {
+        if let Some(r) = self.struct_base(base, src) {
+            return Some(r);
+        }
+        match self.ptr_elem_of(base, src)? {
+            IrType::Struct(id) => Some((self.expr(base, src).0, id)),
+            _ => None,
+        }
+    }
+
     fn try_property_get(&mut self, base: &Expr, name: &str, src: &str) -> Option<(Value, IrType)> {
         // N19: `Type.X` on a static property: `Type.get_X()`.
         if self.names_type_path(base, src)
@@ -15876,7 +16023,7 @@ impl<'a> Lowerer<'a> {
         {
             return Some((self.fb.call(getter.full_name, Vec::new(), getter.ret), getter.ret));
         }
-        let (body_ptr, owner) = self.struct_base(base, src)?;
+        let (body_ptr, owner) = self.struct_base_deref(base, src)?;
         let getter = self.structs.methods[owner.0 as usize]
             .get(&format!("get_{name}"))
             .and_then(|c| pick_overload(c, &[], true))?
@@ -15885,10 +16032,8 @@ impl<'a> Lowerer<'a> {
         if getter.is_instance {
             call_args.push(body_ptr);
         }
-        Some((
-            self.fb.call(getter.full_name, call_args, getter.ret),
-            getter.ret,
-        ))
+        let ret = getter.ret;
+        Some((self.accessor_call(base, owner, &format!("get_{name}"), getter, call_args), ret))
     }
 
     /// `obj[i]` for a user type with an indexer → call its `get_this(this,
@@ -16037,6 +16182,15 @@ impl<'a> Lowerer<'a> {
                     BareName::Property => None,
                 }
             }),
+            // N20: `a[i]` of a local `S*[N]`: an `S*`.
+            Expr::Index { base, args, .. }
+                if args.len() == 1
+                    && let Expr::Ident(s) = strip_parens(base)
+                    && let Some((_, IrType::Struct(id))) = self.lookup(s.text(src))
+                    && matches!(self.structs.sized_info.get(&id), Some((IrType::Ptr, _))) =>
+            {
+                self.lookup_elem(s.text(src))
+            }
             // A pointer *field*: `obj.buf[i]` / `this.buf[i]`.
             Expr::Member { base, name, .. } => {
                 // N9: `Type.sArr` — a static's element type.
@@ -16927,6 +17081,30 @@ impl<'a> Lowerer<'a> {
         let sty = IrType::Struct(id);
         let (v, t) = self.expr(operand, src);
         let v = self.coerce(v, t, sty);
+        Some(self.value_struct_place(id, v, scope, operand, src))
+    }
+
+    /// N20: `S* p = scope .(…)` / `new .(…)`: the value struct `S` taken from
+    /// the declared pointer type. `None` unless `e` has that shape.
+    fn value_struct_alloc_dot(&mut self, elem: Option<IrType>, e: &Expr, src: &str) -> Option<(Value, IrType)> {
+        let Some(IrType::Struct(id)) = elem else { return None };
+        let Expr::Prefix { kw: kw @ (PrefixKw::New | PrefixKw::Scope), operand, .. } = strip_parens(e) else {
+            return None;
+        };
+        if !matches!(self.structs.kinds[id.0 as usize], StructKind::Value)
+            || self.structs.sized_info.contains_key(&id)
+            || !matches!(&**operand, Expr::Call { callee, .. } if matches!(&**callee, Expr::DotIdent { name, .. } if name.text(src) == "."))
+        {
+            return None;
+        }
+        let sty = IrType::Struct(id);
+        let (v, t) = self.lower_arg_targeted(sty, operand, src)?;
+        let v = self.coerce(v, t, sty);
+        Some(self.value_struct_place(id, v, matches!(kw, PrefixKw::Scope), operand, src))
+    }
+
+    fn value_struct_place(&mut self, id: StructId, v: Value, scope: bool, operand: &Expr, src: &str) -> (Value, IrType) {
+        let sty = IrType::Struct(id);
         let p = if scope {
             self.fb.alloca(sty)
         } else {
@@ -16942,7 +17120,7 @@ impl<'a> Lowerer<'a> {
             frame.push(ScopeAlloc::StructDtor { addr: p.clone(), id });
         }
         self.last_addr_elem = Some(sty);
-        Some((p, IrType::Ptr))
+        (p, IrType::Ptr)
     }
 
     fn lower_new(&mut self, operand: &Expr, src: &str) -> (Value, IrType) {
@@ -17042,16 +17220,15 @@ impl<'a> Lowerer<'a> {
             // inherited fields are initialized before this class's own ctor runs.
             // (Explicit `: base(args)` chaining isn't parsed yet, so every ctor is
             // implicit — this is the whole chain.)
-            let mut chain: Vec<StructId> = Vec::new();
-            let mut bid = self.structs.bases[id.0 as usize];
-            while let Some(b) = bid {
-                chain.push(b);
-                bid = self.structs.bases[b.0 as usize];
-            }
-            for &b in chain.iter().rev() {
-                if let Some(ctor) = self.structs.ctor_for(b, 0) {
-                    self.fb.call(ctor.full_name, vec![p.clone()], IrType::Void);
-                }
+            // N20: unless the constructor `new` runs has an explicit chain
+            // (`: base(…)`), which runs them itself.
+            let n_args = ctor_args(operand).len();
+            let same_arity: Vec<&MethodSig> =
+                self.structs.ctors[id.0 as usize].iter().filter(|c| c.params.len() == n_args + 1).collect();
+            let chained =
+                !same_arity.is_empty() && same_arity.iter().all(|c| self.structs.ctor_chained.contains(&c.full_name));
+            if !chained {
+                self.default_base_chain(p.clone(), id);
             }
             // Run the constructor matching the args; coercion makes each arg its
             // declared param type. TA-5 fork (§3.7, mirrors the TA-3
@@ -19266,7 +19443,7 @@ impl<'a> Lowerer<'a> {
         // assignments (`+=` etc.) don't take this path (no read-back yet).
         if matches!(op, AssignOp::Assign)
             && let Expr::Member { base, name, .. } = target
-            && let Some((body_ptr, owner)) = self.struct_base(base, src)
+            && let Some((body_ptr, owner)) = self.struct_base_deref(base, src)
             && let Some(setter) = self.structs.methods[owner.0 as usize]
                 .get(&format!("set_{}", name.text(src)))
                 .and_then(|cands| pick_overload(cands, &[rhs_ty], true))
@@ -19274,8 +19451,7 @@ impl<'a> Lowerer<'a> {
         {
             let pty = *setter.params.last().unwrap();
             let val = self.coerce(rhs, rhs_ty, pty);
-            self.fb
-                .call(setter.full_name, vec![body_ptr, val.clone()], IrType::Void);
+            self.accessor_call(base, owner, &format!("set_{}", name.text(src)), setter, vec![body_ptr, val.clone()]);
             return (val, pty);
         }
         // N19: `Type.X = v` on a static property: `Type.set_X(v)`.
@@ -19471,6 +19647,19 @@ impl<'a> Lowerer<'a> {
         if let Some(inner) = nullable_inner(self.structs, from) {
             let (_, val) = self.nullable_parts(v, from);
             return self.coerce(val, inner, to);
+        }
+        // N20: a derived value struct converts to its base: the base's
+        // fields are its prefix.
+        if let (IrType::Struct(a), IrType::Struct(b)) = (from, to) {
+            let mut cur = self.structs.bases[a.0 as usize];
+            while let Some(c) = cur {
+                if c == b {
+                    let slot = self.fb.alloca(from);
+                    self.fb.store(slot.clone(), v);
+                    return self.fb.load(slot, to);
+                }
+                cur = self.structs.bases[c.0 as usize];
+            }
         }
         // N11: a primitive-backed struct (`struct X : int32`) converts to and
         // from numbers through its `$value`.

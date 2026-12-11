@@ -1,4 +1,4 @@
-**Totals: 19/78 files compiled; 15/15 `[Test]` methods passed** (the total counts only files that compiled).
+**Totals: 20/78 files compiled; 15/16 `[Test]` methods passed** (the total counts only files that compiled).
 
 | file | compiled? | passed / total | first diagnostic |
 |---|---|---|---|
@@ -56,7 +56,7 @@
 | Params.bf | no | 0 / 0 | Params.bf:20: error: no method 'GetGenericArgType' matching these arguments on 'methodInfo' (in 'Params.StringFormatAttribute.OnMethodInit') |
 | Precedence.bf | yes | 1 / 1 |  |
 | Program.bf | yes | 0 / 0 |  |
-| Properties.bf | no | 0 / 0 | Properties.bf:201: error: undefined value reaches code: stored value is undef:ptr (in 'Properties.TestBasics') |
+| Properties.bf | yes | 0 / 1 |  |
 | Reflection.bf | no | 0 / 0 | Reflection.bf:270: error: no method 'GetType' matching these arguments on 'mDefaultValue' (in 'Reflection.OptionAttribute.OnFieldInit') |
 | Reflection2.bf | no | 0 / 0 | Reflection2.bf:14: error: undefined value reaches code: cmp ne is undef:i64 (in 'Reflection2.RemovePtr') |
 | ReflectionInvoke.bf | no | 0 / 0 | ReflectionInvoke.bf:81: error: no method 'GetMethods' matching these arguments on 'type' (in 'ReflectionInvoke.Method') |
@@ -74,8 +74,8 @@
 | Tuples.bf | no | 0 / 0 | Tuples.bf:93: parse error: expected ':' in conditional expression |
 | TypeLookup.bf | yes | 0 / 0 |  |
 | TypeNames.bf | no | 0 / 0 | TypeNames.bf:32: error: undefined value reaches code: cmp eq is undef:i64 (in 'TypeNames.TestNames') |
-| TypedAllocatorMixins.bf | no | 0 / 0 | TypedAllocatorMixins.bf:110: error: this pointer allocation is not supported (only 'new T[n]*') (in 'TypedAllocatorMixins.TestLifetime') |
-| Unions.bf | no | 0 / 0 | Unions.bf:64: error: cannot assign to 'ud.mInt32': not a storable place (in 'Unions.TestBasics') |
+| TypedAllocatorMixins.bf | no | 0 / 0 | TypedAllocatorMixins.bf:13: error: no constructor matches this constructor chain (in 'TypedAllocatorMixins.TrackedList.$ctor1') |
+| Unions.bf | no | 0 / 0 | Unions.bf:67: error: the name 'alignof' does not exist in the current context (in 'Unions.TestBasics') |
 | UsingField.bf | no | 0 / 0 | UsingField.bf:58: error: the name 'mX' does not exist in the current context (in 'UsingField.Vector2.$ctor2') |
 | UsingStatic.bf | yes | 0 / 0 |  |
 | VarArgs.bf | no | 0 / 0 | VarArgs.bf:27: error: no method 'Start' matching these arguments on 'vaArgs' (in 'VarArgsTests.MethodA') |

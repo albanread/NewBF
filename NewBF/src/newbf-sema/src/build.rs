@@ -347,6 +347,7 @@ impl Builder {
                     params,
                     constraints,
                     body,
+                    ..
                 } => {
                     let attrs = self.lower_attrs(attributes, f);
                     let gps = self.lower_generic_params(generic_params, f);
