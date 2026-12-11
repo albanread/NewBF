@@ -303,6 +303,12 @@ struct StructTable {
     /// mutability, and read back when the lambda body is emitted. Empty (or
     /// absent) ⇒ a non-capturing lambda (a bare function pointer).
     lambda_captures: RefCell<HashMap<String, Vec<(String, IrType)>>>,
+    /// N13: lambdas written `[&] …`: their env holds each capture's address,
+    /// so the body reads and writes the enclosing local itself.
+    lambda_by_ref: RefCell<HashSet<String>>,
+    /// N13: per lambda, the element type of each `ref`/`out` parameter (from
+    /// the delegate type it was assigned to); such a param is the address.
+    lambda_ref_params: RefCell<HashMap<String, Vec<Option<IrType>>>>,
     /// N7: the type whose method body holds each `$lambdaN`, so the lambda's
     /// body resolves that type's bare statics (`(v) => { sSeen += v; }`).
     lambda_owner: HashMap<String, String>,
@@ -4630,6 +4636,8 @@ fn collect_lambdas_stmt<'a>(
         // `Stmt::LocalFunction`, which this walker also never descended into
         // (it fell to the wildcard). Intentional no-op for behavior preservation.
         Stmt::MixinDecl { .. } => {}
+        // N13: a lambda inside a local function body.
+        Stmt::LocalFunction { body, .. } => collect_lambdas_stmt(body, src, structs, emits, inline),
         _ => {}
     }
     // FV-T6a: after the statement's own (local-init) lambda handling and nested
@@ -4839,7 +4847,7 @@ fn collect_lambdas_expr<'a>(
 
 /// A local (nested) function queued for emission as a free function:
 /// `(symbol, return type, params, body, src)`.
-type LocalFnEmit<'a> = (String, IrType, &'a [AstParam], &'a Stmt, &'a str);
+type LocalFnEmit<'a> = (String, IrType, &'a [AstParam], &'a Stmt, &'a str, Option<(IrType, Vec<IrType>)>);
 
 /// Collect non-generic local functions across all method bodies, assigning each
 /// a unique `$localfn{N}` symbol (recorded by name span so the call site and the
@@ -4903,9 +4911,11 @@ fn collect_local_fns_stmt<'a>(
             ..
         } if generic_params.is_empty() => {
             let sym = format!("$localfn{}", structs.local_fn_syms.len());
-            let ret = lower_ty_env(return_ty, src, structs, &[]);
+            // N13: a delegate/`function` return is the `$Func` value.
+            let ret = lower_value_ty(return_ty, src, structs, &[]);
+            let rsig = ret_fn_sig_of_ty(return_ty, src, structs, &[]);
             structs.local_fn_syms.insert(*name, sym.clone());
-            emits.push((sym, ret, params, &**body, src));
+            emits.push((sym, ret, params, &**body, src, rsig));
             // A local function's own body may contain nested locals.
             collect_local_fns_stmt(body, src, structs, emits);
         }
@@ -6802,7 +6812,7 @@ pub fn lower_program(files: &[SourceFile<'_>], _program: &Program) -> Module {
     // Emit each local (nested) function as a plain free function under its
     // `$localfn{N}` symbol. Non-capturing: the body lowers like a static method
     // with its own params (no access to the enclosing method's locals).
-    for (sym, ret, params, body, lsrc) in &local_fn_emits {
+    for (sym, ret, params, body, lsrc, rsig) in &local_fn_emits {
         let mb = MethodBody::Block((*body).clone());
         let empty: HashMap<String, Vec<MethodSig>> = HashMap::new();
         if let Some(func) = lower_method(
@@ -6817,7 +6827,7 @@ pub fn lower_program(files: &[SourceFile<'_>], _program: &Program) -> Module {
             &[],
             &[],
             None,
-            None,
+            rsig.clone(),
             None, // N8: the declared return type (an int-backed enum target-types `.Case`)
             None, // CB-T3: not an emit generator (generic-method monomorph).
             "",   // MS-T7: local fns are collected across files; name unknown.
@@ -7023,6 +7033,48 @@ fn dtor_exit_calls(structs: &StructTable, id: StructId, fdtors: &[String]) -> Ve
         v.push(bd);
     }
     v
+}
+
+/// N13: whether a parameter type of a `function`/`delegate` type was written
+/// `ref T` / `out T`. The parser keeps only the type, so read the source.
+fn is_ref_fn_param(t: &AstType, src: &str) -> bool {
+    let Some(before) = src.get(..t.span().lo as usize) else { return false };
+    let b = before.trim_end();
+    (b.ends_with("ref") || b.ends_with("out"))
+        && !b[..b.len() - 3].ends_with(|c: char| c.is_alphanumeric() || c == '_')
+}
+
+/// N13: a `function`/`delegate` parameter's IR type: the address for a
+/// `ref`/`out` param, else its value type.
+fn fn_param_ty(t: &AstType, src: &str, structs: &StructTable, env: TyEnv) -> IrType {
+    if is_ref_fn_param(t, src) { IrType::Ptr } else { lower_value_ty(t, src, structs, env) }
+}
+
+/// N13: whether the lambda at `span` has a capture clause with `&`
+/// (`[&] (a) => …`). The parser drops the clause, so read it from the source.
+fn lambda_captures_by_ref(span: Span, src: &str) -> bool {
+    let Some(before) = src.get(..span.lo as usize) else { return false };
+    let before = before.trim_end();
+    if !before.ends_with(']') {
+        return false;
+    }
+    let Some(open) = before.rfind('[') else { return false };
+    before[open..].contains('&')
+}
+
+/// N13: the lambda under parentheses and a `new`/`scope` allocation.
+fn lambda_core(mut e: &Expr) -> &Expr {
+    loop {
+        match e {
+            Expr::Paren { inner, .. } => e = inner,
+            Expr::Prefix {
+                kw: PrefixKw::New | PrefixKw::Scope,
+                operand,
+                ..
+            } => e = operand,
+            _ => return e,
+        }
+    }
 }
 
 /// N12: the diagnostic for a bare call `name(…)` that resolves to nothing.
@@ -8554,14 +8606,14 @@ fn lower_method(
             if let AstType::Function {
                 return_ty,
                 params: fps,
-                is_delegate: false,
+                is_delegate: _,
                 ..
             } = &p.ty
             {
                 let fret = lower_value_ty(return_ty, src, structs, env);
                 let fptys: Vec<IrType> = fps
                     .iter()
-                    .map(|t| lower_value_ty(t, src, structs, env))
+                    .map(|t| fn_param_ty(t, src, structs, env))
                     .collect();
                 lw.fn_sigs.insert(nm.text(src).to_string(), (fret, fptys));
             } else if let Some(sig) = delegate_sig_of(&p.ty, src, structs, env) {
@@ -8652,16 +8704,25 @@ fn emit_closure(
     // producer, FV-T3). A non-capturing lambda has an empty `caps`, so this loop
     // is a no-op and `$self` (a `null` target) is never dereferenced.
     let self_env = Value::Param(0);
+    let by_ref = structs.lambda_by_ref.borrow().contains(name);
     for (i, (n, t)) in caps.iter().enumerate() {
         let addr = lw.fb.elem_addr(
             self_env.clone(),
             IrType::Ptr,
             Value::int(i as i128, IrType::I64),
         );
+        // N13: a `[&]` env slot holds the enclosing local's address.
+        let addr = if by_ref { lw.fb.load(addr, IrType::Ptr) } else { addr };
         lw.bind(n, addr, *t, None);
     }
     // The lambda's params follow `$self` (param indices offset by 1).
+    let ref_elems = structs.lambda_ref_params.borrow().get(name).cloned().unwrap_or_default();
     for (i, (n, t)) in params.iter().enumerate() {
+        // N13: a `ref` param is the caller's address: bind it as the slot.
+        if let Some(Some(et)) = ref_elems.get(i) {
+            lw.bind(n, Value::Param((i + 1) as u32), *et, None);
+            continue;
+        }
         let slot = lw.fb.alloca(*t);
         lw.fb.store(slot.clone(), Value::Param((i + 1) as u32));
         lw.bind(n, slot, *t, None);
@@ -8764,6 +8825,9 @@ struct Lowerer<'a> {
     /// In-scope local (nested) functions: name → (emitted symbol, return type,
     /// parameter types). A bare call to one lowers to a direct call to its symbol.
     local_fns: HashMap<String, (String, IrType, Vec<IrType>)>,
+    /// N13: a local function's delegate/`function` return signature, so a
+    /// `var` initialized by calling it is callable by name.
+    local_fn_ret_sigs: HashMap<String, (IrType, Vec<IrType>)>,
     /// Per-block stacks of `scope`-allocated class instances: each frame is
     /// `(entry block, [ScopeAlloc, …])`. Heap allocations with the lifetime of
     /// the enclosing block. Parallel to `defers`; each block frees its own
@@ -8868,6 +8932,7 @@ impl<'a> Lowerer<'a> {
             array_locals: std::collections::HashSet::new(),
             defers: vec![Vec::new()],
             local_fns: HashMap::new(),
+            local_fn_ret_sigs: HashMap::new(),
             scope_allocs: vec![(BlockId(0), Vec::new())],
             enum_locals: HashMap::new(),
             enum_arg_locals: HashMap::new(),
@@ -9753,19 +9818,46 @@ impl<'a> Lowerer<'a> {
                 if let Some(AstType::Function {
                     return_ty,
                     params,
-                    is_delegate: false,
+                    is_delegate: _,
                     ..
                 }) = ty
                 {
                     let ret = lower_value_ty(return_ty, src, self.structs, self.env);
                     let ptys: Vec<IrType> = params
                         .iter()
-                        .map(|p| lower_value_ty(p, src, self.structs, self.env))
+                        .map(|p| fn_param_ty(p, src, self.structs, self.env))
                         .collect();
                     self.fn_sigs.insert(name.text(src).to_string(), (ret, ptys));
+                    // N13: a lambda behind it binds its `ref` params by address.
+                    if params.iter().any(|p| is_ref_fn_param(p, src))
+                        && let Some(Expr::Lambda { span, .. }) = init.as_ref().map(lambda_core)
+                        && let Some(sym) = self.structs.lambda_names.get(span)
+                    {
+                        let elems: Vec<Option<IrType>> = params
+                            .iter()
+                            .map(|p| is_ref_fn_param(p, src).then(|| lower_value_ty(p, src, self.structs, self.env)))
+                            .collect();
+                        self.structs.lambda_ref_params.borrow_mut().insert(sym.clone(), elems);
+                    }
                 } else if let Some(sig) = ty.as_ref().and_then(|t| delegate_sig_of(t, src, self.structs, self.env)) {
                     // N4/DE-T1: a named-delegate local is callable like `function`.
                     self.fn_sigs.insert(name.text(src).to_string(), sig);
+                } else if ty.is_none()
+                    && let Some(Expr::Call { callee, .. }) = init.as_ref()
+                    && let Expr::Ident(cs) = &**callee
+                    && let Some(sig) = self.local_fn_ret_sigs.get(cs.text(src)).cloned()
+                {
+                    // N13: `var act = Outer();` where the local function
+                    // `Outer` returns a delegate or `function`: `act()` calls it.
+                    self.fn_sigs.insert(name.text(src).to_string(), sig);
+                }
+                // N13: a lambda behind `scope`/`new` (`delegate int(int a) d =
+                // scope [&] (a) => …;`) takes its param types from the local.
+                if let Some(e) = init.as_ref()
+                    && !matches!(e, Expr::Lambda { .. })
+                    && let Some(sig) = self.fn_sigs.get(name.text(src)).cloned()
+                {
+                    self.record_inline_lambda_sigs(&[Some(sig)], std::slice::from_ref(e));
                 }
             }
             Stmt::Return { value, .. } => {
@@ -10515,11 +10607,14 @@ impl<'a> Lowerer<'a> {
                 ..
             } if generic_params.is_empty() => {
                 if let Some(sym) = self.structs.local_fn_syms.get(name).cloned() {
-                    let ret = lower_ty_env(return_ty, src, self.structs, self.env);
+                    let ret = lower_value_ty(return_ty, src, self.structs, self.env);
                     let ptys: Vec<IrType> = params
                         .iter()
                         .map(|p| param_ir_ty(p, src, self.structs, self.env))
                         .collect();
+                    if let Some(sig) = ret_fn_sig_of_ty(return_ty, src, self.structs, self.env) {
+                        self.local_fn_ret_sigs.insert(name.text(src).to_string(), sig);
+                    }
                     self.local_fns
                         .insert(name.text(src).to_string(), (sym, ret, ptys));
                 }
@@ -10808,6 +10903,10 @@ impl<'a> Lowerer<'a> {
                     return (undef(IrType::I64), IrType::I64);
                 };
                 let caps = self.detect_captures(body, params, src);
+                let by_ref = lambda_captures_by_ref(*span, src);
+                if by_ref {
+                    self.structs.lambda_by_ref.borrow_mut().insert(name.clone());
+                }
                 self.structs.lambda_captures.borrow_mut().insert(
                     name.clone(),
                     caps.iter().map(|(n, _, t)| (n.clone(), *t)).collect(),
@@ -10839,7 +10938,8 @@ impl<'a> Lowerer<'a> {
                         IrType::Ptr,
                         Value::int(i as i128, IrType::I64),
                     );
-                    let val = self.fb.load(slot.clone(), *ty);
+                    // N13: `[&]` stores the local's address, not its value.
+                    let val = if by_ref { slot.clone() } else { self.fb.load(slot.clone(), *ty) };
                     self.fb.store(dst, val);
                 }
                 // `Func$ {code = global_addr($lambdaN), target = env}`, built in a
@@ -10963,6 +11063,19 @@ impl<'a> Lowerer<'a> {
                     }
                     let r = self.fb.call_indirect(fp, call_args, ret);
                     return (r, ret);
+                }
+                // N13: `uint8(x)` — a primitive type called like a function is
+                // a cast, as upstream (`uint8((v & 0xFF000000) >> 24)`).
+                if let Expr::Ident(s) = &**callee
+                    && let n = s.text(src)
+                    && args.len() == 1
+                    && (prim_struct_name(n).is_some() || matches!(n, "char8" | "char16" | "char32"))
+                    && self.lookup(n).is_none()
+                    && !self.methods.contains_key(n)
+                {
+                    let (v, t) = self.expr(&args[0], src);
+                    let to = primitive(n);
+                    return (self.coerce(v, t, to), to);
                 }
                 // N8: `Pt(1, 2)` — calling a value-struct type by name constructs
                 // it (as upstream; the same as `Pt p = .(1, 2)`). A class called
@@ -11222,6 +11335,13 @@ impl<'a> Lowerer<'a> {
                 };
                 self.expr(&synthetic, src)
             }
+            // N13: `new`/`scope` of a lambda (`scope [&] (a) => …`) is the
+            // lambda itself: its closure env is the allocation.
+            Expr::Prefix {
+                kw: PrefixKw::New | PrefixKw::Scope,
+                operand,
+                ..
+            } if matches!(lambda_core(operand), Expr::Lambda { .. }) => self.expr(operand, src),
             // Heap allocation / free.
             Expr::Prefix {
                 kw: PrefixKw::New,
@@ -14678,6 +14798,13 @@ impl<'a> Lowerer<'a> {
             return (Value::Const(Const::Undef(IrType::Void)), IrType::Void);
         }
         let (v, t) = self.expr(operand, src);
+        // N13: `delete act` of a delegate value. Its `target` is either a
+        // closure env or the object of a bound method reference, which the
+        // delegate does not own; the two cannot be told apart at run time
+        // yet, so nothing is freed (a closure env leaks).
+        if t == IrType::Struct(self.structs.func_struct) {
+            return (Value::Const(Const::Undef(IrType::Void)), IrType::Void);
+        }
         if let IrType::Ref(id) = t {
             // MS-T4: an interface-typed `Ref` has no statically-known concrete
             // class, so its dtor chain can't be walked (`emit_destroy` indexes
@@ -15256,12 +15383,9 @@ impl<'a> Lowerer<'a> {
             return;
         }
         for (i, a) in args.iter().enumerate() {
-            // Look through a parenthesized lambda (`(x => …)`), the only wrapper a
-            // lambda arg realistically carries.
-            let mut e = a;
-            while let Expr::Paren { inner, .. } = e {
-                e = inner;
-            }
+            // Look through `(x => …)` and an allocated lambda
+            // (`scope [&] (x) => …`, `new () => …`).
+            let e = lambda_core(a);
             if let Expr::Lambda { span, .. } = e
                 && let Some(sym) = self.structs.lambda_names.get(span)
                 && let Some(Some((ret, ptys))) = param_fn_sigs.get(i)
@@ -15286,12 +15410,8 @@ impl<'a> Lowerer<'a> {
         let Some((ret, ptys)) = self.ret_fn_sig.clone() else {
             return;
         };
-        // Look through a parenthesized lambda (`(x => …)`).
-        let mut e = e;
-        while let Expr::Paren { inner, .. } = e {
-            e = inner;
-        }
-        if let Expr::Lambda { span, .. } = e
+        // Look through `(x => …)` and `new`/`scope` of a lambda.
+        if let Expr::Lambda { span, .. } = lambda_core(e)
             && let Some(sym) = self.structs.lambda_names.get(span)
         {
             self.structs
@@ -17365,13 +17485,13 @@ fn param_fn_sig(
         AstType::Function {
             return_ty,
             params: fps,
-            is_delegate: false,
+            is_delegate: _,
             ..
         } => {
             let ret = lower_value_ty(return_ty, src, structs, env);
             let ptys: Vec<IrType> = fps
                 .iter()
-                .map(|t| lower_value_ty(t, src, structs, env))
+                .map(|t| fn_param_ty(t, src, structs, env))
                 .collect();
             Some((ret, ptys))
         }
@@ -17394,13 +17514,13 @@ fn ret_fn_sig_of_ty(ty: &AstType, src: &str, structs: &StructTable, env: TyEnv) 
         AstType::Function {
             return_ty,
             params: fps,
-            is_delegate: false,
+            is_delegate: _,
             ..
         } => {
             let ret = lower_value_ty(return_ty, src, structs, env);
             let ptys: Vec<IrType> = fps
                 .iter()
-                .map(|t| lower_value_ty(t, src, structs, env))
+                .map(|t| fn_param_ty(t, src, structs, env))
                 .collect();
             Some((ret, ptys))
         }
@@ -17466,7 +17586,7 @@ fn generic_callee_name<'b>(base: &'b Expr, src: &'b str) -> Option<&'b str> {
 /// widening them would change layout and break the verify corpus.
 fn lower_value_ty(ty: &AstType, src: &str, structs: &StructTable, env: TyEnv) -> IrType {
     if let AstType::Function {
-        is_delegate: false, ..
+        is_delegate: _, ..
     } = ty
     {
         return IrType::Struct(structs.func_struct);
