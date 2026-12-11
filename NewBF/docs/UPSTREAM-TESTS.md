@@ -14,7 +14,7 @@
 | ConstEval.bf | no | 0 / 0 | ConstEval.bf:190: error: no method 'Assert' matching these arguments on 'Compiler' (in 'ConstEval.TestBasics') |
 | ConstExprs.bf | no | 0 / 0 | ConstExprs.bf:120: error: no enum has a case named '.CONST' (in 'ConstExprs.TestBasics') |
 | ConstraintReification.bf | no | 0 / 0 | ConstraintReification.bf:39: error: undefined value reaches code: cmp sge is undef:i64 (in 'ConstraintReification.GetRuntimeType') |
-| Constraints.bf | no | 0 / 0 | Constraints.bf:45: error: cannot infer the type arguments of generic method 'Method1' from these arguments; write them explicitly ('Method1<…>(…)') (in 'Constra |
+| Constraints.bf | no | 0 / 0 | Constraints.bf:46: error: undefined value reaches code: argument 0 of 'Constraints.Method1$p' is undef:&s58 (in 'Constraints.Method3$i64f32') |
 | CrashCatcher.bf | yes | 0 / 0 |  |
 | CustomObjectAlloc.bf | yes | 1 / 1 |  |
 | Defaults.bf | no | 0 / 0 | Defaults.bf:43: error: undefined value reaches code: sitofp is undef:i64 (in 'Defaults.CheckBasics') |
@@ -61,7 +61,7 @@
 | Reflection2.bf | no | 0 / 0 | Reflection2.bf:14: error: undefined value reaches code: cmp ne is undef:i64 (in 'Reflection2.RemovePtr') |
 | ReflectionInvoke.bf | no | 0 / 0 | ReflectionInvoke.bf:81: error: no method 'GetMethods' matching these arguments on 'type' (in 'ReflectionInvoke.Method') |
 | ScopeStackMark.bf | no | 0 / 0 | ScopeStackMark.bf:17: error: the name 'GC' does not exist in the current context (in 'ScopeStackMark.Item.$dtor') |
-| Scopes.bf | no | 0 / 0 | Scopes.bf:61: error: undefined value reaches code: returned value is undef:%s72 (in 'Scopes.GetDisposable') |
+| Scopes.bf | no | 0 / 0 | Scopes.bf:61: error: undefined value reaches code: returned value is undef:%s74 (in 'Scopes.GetDisposable') |
 | ShortCircuit.bf | yes | 1 / 1 |  |
 | SizedArrays.bf | no | 0 / 0 | SizedArrays.bf:106: error: cannot infer the type arguments of generic method 'SumAll' from these arguments; write them explicitly ('SumAll<…>(…)') (in 'SizedArr |
 | Spaceship.bf | yes | 1 / 1 |  |

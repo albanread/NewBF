@@ -163,6 +163,12 @@ struct EnumMethod {
 
 #[derive(Default)]
 struct StructTable {
+    /// N23: per value struct, the interfaces it lists (transitively
+    /// flattened); filled with the classes' `iface_bases`.
+    struct_ifaces: HashMap<StructId, Vec<StructId>>,
+    /// N23: value struct id -> its box class `S$box` (`$header`, `$value`),
+    /// which implements the struct's interfaces through `$boxthunk`s.
+    boxes: HashMap<StructId, StructId>,
     /// N19: the static-member prefixes `using static X;` brings into scope
     /// (`"Tests.Outer"` → `"Tests.Outer."` and `"Outer."`). Program-wide: a
     /// bare name falls back to them only when nothing else resolves it.
@@ -743,6 +749,10 @@ impl StructTable {
         //     below) and emission can re-find it. Must follow step 4 (monos
         //     filled) and precede the second collection pass that records them.
         index_gmethods_on_monos(&t.monos, &generics, &mut gmethods);
+        // N23: a first look at each type's interfaces, so this pass can infer
+        // `M<T>(IEnumerator<T> e)` from a struct or class implementing
+        // `IEnumerator<int>`. Step 4e recomputes them over every mono.
+        collect_iface_bases(files, &monos, &mut t);
         // 4d. Second generic-instantiation pass, now that fields are filled
         //     (GM-A3a). A *field-receiver* instance generic call `this.f.M<T>(…)`
         //     needs `f`'s declared type, which `instance_recv_owner` reads from
@@ -796,6 +806,7 @@ impl StructTable {
         //     `Member::Method` arm during the member fill above.
         fill_iface_members(files, &monos, &mut t);
         collect_iface_bases(files, &monos, &mut t);
+        mint_struct_boxes(&mut t);
         for f in files {
             collect_namespaces(&f.unit.items, f.src, &mut t.namespaces);
         }
@@ -1046,6 +1057,11 @@ struct GenShape {
     /// type naming it as a parameter type (`delegate void(T v) dlg`):
     /// `(parameter index, position in the function type's parameters)`.
     fn_from: Vec<Option<(usize, usize)>>,
+    /// N23: per type parameter named by no value parameter, a `where` clause
+    /// on another type parameter naming it as a type argument (`where TLeft :
+    /// IEnumerable<TSource>`): `(that type parameter's index, generic type
+    /// name, argument position)`. Read from that parameter's inferred type.
+    where_from: Vec<Option<(usize, String, usize)>>,
     /// N17: the type parameters' names, and per parameter of a `function`/
     /// `delegate` type its parameter type texts and whether it is a delegate
     /// (so `=> M` passed there is decided by that type).
@@ -1060,7 +1076,7 @@ fn gen_shapes_of(gmethods: &GenMethodDecls) -> HashMap<String, Vec<GenShape>> {
             continue; // every decl is also in its `(None, name)` bucket
         }
         for (m, src) in decls {
-            let Member::Method { generic_params, params, .. } = m else {
+            let Member::Method { generic_params, params, constraints, .. } = m else {
                 continue;
             };
             let from = generic_params
@@ -1118,11 +1134,30 @@ fn gen_shapes_of(gmethods: &GenMethodDecls) -> HashMap<String, Vec<GenShape>> {
                     _ => None,
                 })
                 .collect();
+            let where_from = generic_params
+                .iter()
+                .map(|gp| {
+                    let g = gp.name.text(src);
+                    constraints.iter().find_map(|wc| {
+                        let owner = generic_params.iter().position(|o| o.name.text(src) == wc.name.text(src))?;
+                        wc.constraints.iter().find_map(|c| {
+                            let AstType::Path { segments, .. } = c else { return None };
+                            let last = segments.last()?;
+                            let pos = last.args.iter().position(|a| {
+                                matches!(a, AstType::Path { segments: s2, .. }
+                                    if s2.len() == 1 && s2[0].args.is_empty() && s2[0].name.text(src) == g)
+                            })?;
+                            Some((owner, last.name.text(src).to_string(), pos))
+                        })
+                    })
+                })
+                .collect();
             out.entry(name.clone()).or_default().push(GenShape {
                 arity: params.len(),
                 from,
                 nested,
                 fn_from,
+                where_from,
                 gnames,
                 fn_params,
             });
@@ -1193,7 +1228,7 @@ fn infer_targs(
     lookup: &dyn Fn(&str) -> Option<IrType>,
 ) -> Option<Vec<IrType>> {
     t.gen_shapes.get(name)?.iter().filter(|g| g.arity == args.len()).find_map(|g| {
-        g.from
+        let tys = g.from
             .iter()
             .enumerate()
             .map(|(gi, ix)| match ix {
@@ -1214,23 +1249,50 @@ fn infer_targs(
                 }
                 None => {
                     let (pi, gname, pos) = g.nested.get(gi)?.as_ref()?;
-                    let mut cur = match infer_arg_ty(&args[*pi], src, t, env, lookup)? {
-                        IrType::Ref(id) | IrType::Struct(id) => Some(id),
-                        _ => None,
-                    };
-                    while let Some(id) = cur {
-                        if let Some((_, _, menv)) =
-                            t.monos.iter().find(|(mid, mname, menv)| *mid == id && mname == gname && *pos < menv.len())
-                        {
-                            return Some(menv[*pos].1);
-                        }
-                        cur = t.bases[id.0 as usize];
-                    }
-                    None
+                    iface_targ(t, infer_arg_ty(&args[*pi], src, t, env, lookup)?, gname, *pos)
                 }
+            })
+            .collect::<Vec<Option<IrType>>>();
+        // N23: a type parameter only a `where` clause names, from the
+        // interfaces of the type inferred for the parameter it constrains.
+        let done = tys.clone();
+        tys.iter()
+            .enumerate()
+            .map(|(gi, ty)| {
+                ty.or_else(|| {
+                    let (owner, gname, pos) = g.where_from.get(gi)?.as_ref()?;
+                    iface_targ(t, done.get(*owner).copied().flatten()?, gname, *pos)
+                })
             })
             .collect::<Option<Vec<IrType>>>()
     })
+}
+
+/// N21/N23: type argument `pos` of generic type `gname` as `ty` instantiates
+/// it: `ty` itself, a base class, or an interface `ty` (or a base)
+/// implements (`List<int32>` for `IEnumerable<T>`'s T: `int32`).
+fn iface_targ(t: &StructTable, ty: IrType, gname: &str, pos: usize) -> Option<IrType> {
+    let mut cur = match ty {
+        IrType::Ref(id) | IrType::Struct(id) => Some(id),
+        _ => None,
+    };
+    let from_mono = |id: StructId| {
+        t.monos
+            .iter()
+            .find(|(mid, mname, menv)| *mid == id && mname == gname && pos < menv.len())
+            .map(|(_, _, menv)| menv[pos].1)
+    };
+    while let Some(id) = cur {
+        if let Some(ty) = from_mono(id) {
+            return Some(ty);
+        }
+        let ifaces = t.struct_ifaces.get(&id).unwrap_or(&t.iface_bases[id.0 as usize]);
+        if let Some(ty) = ifaces.iter().find_map(|i| from_mono(*i)) {
+            return Some(ty);
+        }
+        cur = t.bases[id.0 as usize];
+    }
+    None
 }
 
 /// Index generic methods (those with type parameters) keyed by `(owner, name)`,
@@ -2116,19 +2178,24 @@ fn resolve_itable_impl(
 /// (a sema/typing inconsistency) is logged loud in debug and rejected so the slot
 /// falls back to the null placeholder instead of a wrong-typed `call_indirect`.
 fn itable_abi_matches(sig: &MethodSig, isig: &MethodSig) -> bool {
-    let ok = sig.params.len() == isig.params.len()
-        && abi_compatible(sig.ret, isig.ret)
-        && sig
-            .params
-            .iter()
-            .zip(&isig.params)
-            .all(|(&a, &b)| abi_compatible(a, b));
+    let ok = abi_sig_matches(sig, isig);
     debug_assert!(
         ok,
         "itable ABI mismatch: impl {} {:?}->{:?} vs slot {:?}->{:?}",
         sig.full_name, sig.params, sig.ret, isig.params, isig.ret
     );
     ok
+}
+
+/// `itable_abi_matches` without the debug assertion.
+fn abi_sig_matches(sig: &MethodSig, isig: &MethodSig) -> bool {
+    sig.params.len() == isig.params.len()
+        && abi_compatible(sig.ret, isig.ret)
+        && sig
+            .params
+            .iter()
+            .zip(&isig.params)
+            .all(|(&a, &b)| abi_compatible(a, b))
 }
 
 // --- itables: interface members & bases (itables.md §5 T2) ---------------------
@@ -2429,6 +2496,99 @@ fn collect_iface_bases(files: &[SourceFile<'_>], monos: &MonoList<'_>, t: &mut S
         if decl.kind == TypeKind::Class {
             let flat = class_iface_flat(decl, *id, decl_src, t, env, &iface_links);
             t.iface_bases[id.0 as usize] = flat;
+        } else if decl.kind == TypeKind::Struct && matches!(t.kinds[id.0 as usize], StructKind::Value) {
+            let flat = class_iface_flat(decl, *id, decl_src, t, env, &iface_links);
+            if !flat.is_empty() {
+                t.struct_ifaces.insert(*id, flat);
+            }
+        }
+    }
+}
+
+/// N23: boxing. Each value struct `S` that lists interfaces gets a class
+/// `S$box` = `{ $header, $value: S }` implementing them. Its methods are
+/// `$boxthunk`s of `S`'s instance methods that those interfaces name: each
+/// forwards to `S`'s method with `this` = the address of `$value`
+/// (`emit_box_thunks`). A struct coerced to one of its interfaces is copied
+/// into a stack box (`coerce`), as upstream boxes implicitly on the stack.
+fn mint_struct_boxes(t: &mut StructTable) {
+    let mut sids: Vec<StructId> = t.struct_ifaces.keys().copied().collect();
+    sids.sort_by_key(|s| s.0);
+    for sid in sids {
+        // Only the interfaces the struct implements slot for slot with the
+        // same ABI: a struct `GetEnumerator()` returning a struct enumerator
+        // for `IEnumerable`'s `IEnumerator` slot would need the result boxed
+        // too (not yet), so such a struct does not box to that interface.
+        let implements = |i: &StructId| {
+            t.imethods[i.0 as usize].iter().enumerate().all(|(k, (n, isig))| {
+                let formals = if isig.params.is_empty() { &[][..] } else { &isig.params[1..] };
+                t.methods[sid.0 as usize]
+                    .get(n)
+                    .and_then(|c| pick_overload(c, formals, true))
+                    .is_some_and(|m| m.is_instance && abi_sig_matches(m, isig))
+                    || t.idefaults[i.0 as usize].get(k).is_some_and(|d| d.is_some())
+            })
+        };
+        let ifaces: Vec<StructId> = t.struct_ifaces[&sid].iter().copied().filter(implements).collect();
+        if ifaces.is_empty() {
+            continue;
+        }
+        let wanted: HashSet<String> = ifaces
+            .iter()
+            .flat_map(|i| t.imethods[i.0 as usize].iter().map(|(n, _)| n.clone()))
+            .collect();
+        let name = format!("{}$box", t.defs[sid.0 as usize].name);
+        let bid = register_mono(t, &name, StructKind::Ref);
+        t.defs[bid.0 as usize].fields = vec![
+            FieldDef { name: "$header".into(), ty: IrType::Ptr },
+            FieldDef { name: "$value".into(), ty: IrType::Struct(sid) },
+        ];
+        t.field_elems[bid.0 as usize] = vec![None, None];
+        t.iface_bases[bid.0 as usize] = ifaces;
+        let mut ms: HashMap<String, Vec<MethodSig>> = HashMap::new();
+        for (n, cands) in &t.methods[sid.0 as usize] {
+            if !wanted.contains(n) {
+                continue;
+            }
+            let v: Vec<MethodSig> = cands
+                .iter()
+                .filter(|m| m.is_instance && !m.params.is_empty())
+                .map(|m| {
+                    let mut m = m.clone();
+                    m.full_name = format!("{}$boxthunk", m.full_name);
+                    m.params[0] = IrType::Ref(bid);
+                    m
+                })
+                .collect();
+            if !v.is_empty() {
+                ms.insert(n.clone(), v);
+            }
+        }
+        t.methods[bid.0 as usize] = ms;
+        t.boxes.insert(sid, bid);
+    }
+}
+
+/// N23: the `$boxthunk`s `mint_struct_boxes` named: each calls the struct's
+/// method with `this` = `&box.$value` and the same arguments.
+fn emit_box_thunks(structs: &StructTable, m: &mut Module) {
+    let mut boxes: Vec<StructId> = structs.boxes.values().copied().collect();
+    boxes.sort_by_key(|b| b.0);
+    for bid in boxes {
+        let mut names: Vec<&String> = structs.methods[bid.0 as usize].keys().collect();
+        names.sort();
+        for n in names {
+            for sig in &structs.methods[bid.0 as usize][n] {
+                let Some(orig) = sig.full_name.strip_suffix("$boxthunk") else { continue };
+                let params = sig.params.iter().map(|t| IrParam { name: None, ty: *t }).collect();
+                let mut fb = FunctionBuilder::new(sig.full_name.clone(), params, sig.ret);
+                let p = fb.field_addr(Value::Param(0), bid, 1);
+                let mut args = vec![p];
+                args.extend((1..sig.params.len()).map(|i| Value::Param(i as u32)));
+                let r = fb.call(orig.to_string(), args, sig.ret);
+                fb.ret(if sig.ret == IrType::Void { None } else { Some(r) });
+                m.add_function(fb.finish());
+            }
         }
     }
 }
@@ -2517,6 +2677,17 @@ fn collect_iface_bases_type(td: &TypeDecl, src: &str, t: &mut StructTable, links
         && let Some(&id) = t.by_name.raw(&crate::scope::reg_name(td, src))
     {
         t.iface_bases[id.0 as usize] = class_iface_flat(td, id, src, t, &[], links);
+    }
+    // N23: a value struct's interfaces are its box's.
+    if td.kind == TypeKind::Struct
+        && td.generic_params.is_empty()
+        && let Some(&id) = t.by_name.raw(&crate::scope::reg_name(td, src))
+        && matches!(t.kinds[id.0 as usize], StructKind::Value)
+    {
+        let flat = class_iface_flat(td, id, src, t, &[], links);
+        if !flat.is_empty() {
+            t.struct_ifaces.insert(id, flat);
+        }
     }
     let _sg = crate::scope::enter_decl(td);
     for m in &td.members {
@@ -2635,6 +2806,12 @@ fn record_inst<'a>(
     // Resolve the type args through the *caller's* env, so a nested `List<T>`
     // inside a `Stack<int32>` body resolves `T → int32` (→ `List$i32`), not the
     // `Ptr` fallback. This is what makes transitive monomorphization correct.
+    // N23: register a generic type argument's own monomorph first, so
+    // `IEnumerator<KeyValuePair<K, V>>` mangles with `KeyValuePair$i64f32`
+    // rather than the `Ptr` fallback it would lower to before that exists.
+    for a in args {
+        use_in_type(a, src, generics, gmethods, t, seen, monos, env);
+    }
     let argtys: Vec<IrType> = args.iter().map(|a| lower_ty_env(a, src, t, env)).collect();
     let mangled = mangle_generic(name, &argtys);
     if !seen.iter().any(|s| s == &mangled) {
@@ -2658,9 +2835,6 @@ fn record_inst<'a>(
             decl, decl_src, generics, gmethods, t, seen, monos, &inst_env, None,
         );
         monos.push((id, decl, decl_src, inst_env));
-    }
-    for a in args {
-        use_in_type(a, src, generics, gmethods, t, seen, monos, env);
     }
 }
 
@@ -8227,6 +8401,8 @@ pub fn lower_program(files: &[SourceFile<'_>], _program: &Program) -> Module {
     emit_destroy_thunks(&structs, &mut m);
     // N4/DE-T0: the hand-emitted `Multicast` verbs (16-byte `$Func` stride).
     emit_multicast_fns(&structs, &mut m);
+    // N23: the struct boxes' interface thunks.
+    emit_box_thunks(&structs, &mut m);
     // N4: move the lowering diagnostics (unresolved bare names) into the module.
     m.diagnostics = LOWER_DIAGS.with(|d| std::mem::take(&mut *d.borrow_mut()));
     m.diagnostics.dedup();
@@ -20763,6 +20939,24 @@ impl<'a> Lowerer<'a> {
             && rid == sid
         {
             return self.fb.load(v, to);
+        }
+        // N23: a value struct where one of its interfaces is expected is
+        // boxed: copied into a stack `S$box` whose header is the box class's
+        // ClassVData, so interface dispatch finds its thunks.
+        if let IrType::Ref(iid) = to
+            && is_interface(self.structs, iid)
+            && let (IrType::Struct(sid) | IrType::Ref(sid)) = from
+            && let Some(&bid) = self.structs.boxes.get(&sid)
+            && self.structs.iface_bases[bid.0 as usize].contains(&iid)
+        {
+            let val = if matches!(from, IrType::Ref(_)) { self.fb.load(v, IrType::Struct(sid)) } else { v };
+            let b = self.fb.alloca(IrType::Struct(bid));
+            let hdr = self.fb.field_addr(b.clone(), bid, 0);
+            let vd = self.fb.global_addr(classvdata_name(&self.structs.prefixes[bid.0 as usize]));
+            self.fb.store(hdr, vd);
+            let vp = self.fb.field_addr(b.clone(), bid, 1);
+            self.fb.store(vp, val);
+            return b;
         }
         match (from, to) {
             // Same-width integers share one LLVM type (signedness isn't in the

@@ -4,9 +4,9 @@
 // Copyright (c) 2019 BeefyTech LLC (MIT License; see beef-tests/UPSTREAM-LICENSE.txt).
 //
 // Shapes follow upstream, with two documented NewBF divergences (N3):
-//   - `GetNext` carries no `mut`: a NewBF interface is implemented by heap
-//     CLASSES only (boxing a value struct to an interface is out of scope), so
-//     the receiver is always a reference and `mut` would be a no-op.
+//   - `GetNext` carries no `mut`: through an interface the receiver is a
+//     class or (N23) a struct's box, always a reference, so `mut` would be a
+//     no-op.
 //   - `IEnumerable<T>.GetEnumerator` returns `IEnumerator<T>` (upstream:
 //     `concrete IEnumerator<T>`). NewBF has no `concrete` return; an
 //     `IEnumerable<T>`-typed value therefore hands back a HEAP enumerator through

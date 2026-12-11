@@ -183,7 +183,9 @@ struct KeyValuePair<K, V> {
 }
 
 // Top-level (nested generic types are not monomorphized), like ListEnumerator.
-struct DictionaryEnumerator<K, V> {
+// N23: it is an `IEnumerator<KeyValuePair<K, V>>` too (boxed when passed as
+// one), through `GetNext`.
+struct DictionaryEnumerator<K, V> : IEnumerator<KeyValuePair<K, V>> {
 	K* mKeys;
 	V* mValues;
 	int32* mState;
@@ -204,6 +206,10 @@ struct DictionaryEnumerator<K, V> {
 			kv.value = this.mValues[this.mIndex];
 			return kv;
 		}
+	}
+	public Result<KeyValuePair<K, V>> GetNext() {
+		if (!MoveNext()) { return .Err; }
+		return .Ok(Current);
 	}
 	public void Dispose() { }
 }

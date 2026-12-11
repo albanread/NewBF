@@ -378,6 +378,21 @@ LABEL` and `continue LABEL` target the loop or switch written after
 (`labeled_break_defer.bf`). `int[?] a = .(1, 2, 3)` (a field, static or
 not, or a local) takes its length from the initializer.
 
+**Boxing a struct to an interface** (N23, `struct_iface_box.bf`). A value
+struct passed or assigned where one of its interfaces is expected is copied
+into a box on the stack, as upstream boxes implicitly, and calls through the
+interface reach the struct's methods. The box is a copy: changing the
+struct later does not change it. A struct whose method returns a struct
+where the interface returns an interface (`GetEnumerator()` returning a
+struct enumerator for `IEnumerable<T>`) does not box to that interface yet.
+Dictionary's enumerator is an `IEnumerator<KeyValuePair<K, V>>`.
+
+```beef
+static int Total(IShape s) { return s.Area() + s.Scale(10); }
+Rect r = .(3, 4);
+if (Total(r) != 132) { bad |= 1; }
+```
+
 ## Not yet (write it another way, or expect a diagnostic)
 
 - **Keywords cannot be names.** Beef reserves every keyword, so `bool
@@ -389,10 +404,12 @@ not, or a local) takes its length from the initializer.
   a parameter's generic type (`Dictionary<K, V> d`), a lambda for a bare
   `F` with `where F : delegate void()` (N22), and `T` of `delegate void(T
   v) dlg` from a delegate local's declared type (N22,
-  `generic_infer_delegate.bf`). Not through an argument's interfaces (a
-  struct enumerator for `IEnumerator<T>` would need boxing), from `params
-  T[C]`, or for an extension's `this TLeft`. For those, write
-  `M<int32>(…)`. A type argument that appears in no parameter (`R Make<R>()`)
+  `generic_infer_delegate.bf`), `T` of `IGet<T> g` from the interfaces an
+  argument's class or struct implements, and a type parameter that only a
+  `where TL : ISrc<TSource>` clause names, from `TL`'s (N23,
+  `struct_iface_box.bf`). Not from `params T[C]`, nor for a generic
+  extension method called on its receiver (`list.SequenceEquals(span)`).
+  For those, write `M<int32>(…)` or call it as `Ext.M(list, span)`. A type argument that appears in no parameter (`R Make<R>()`)
   must always be written out.
 - **A bare `.Case`** whose enum cannot be told from the source (no declared
   type, return type, other `==` operand or `Result<T, E>` argument), and
