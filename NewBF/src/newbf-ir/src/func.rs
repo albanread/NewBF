@@ -152,8 +152,12 @@ impl FunctionBuilder {
     }
 
     /// Allocates a stack slot for `elem`; result is a `ptr`.
+    /// N14: every stack slot is allocated in the entry block, so it dominates
+    /// every use (a slot made in a short-circuit operand's block is still
+    /// valid after the join) and a slot made inside a loop is not re-made
+    /// on each iteration.
     pub fn alloca(&mut self, elem: IrType) -> Value {
-        self.emit(InstKind::Alloca { elem }, IrType::Ptr, None)
+        self.emit_in_entry(InstKind::Alloca { elem }, IrType::Ptr)
     }
 
     /// Emit an instruction into the **entry block** (block 0), regardless of the

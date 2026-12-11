@@ -3943,7 +3943,7 @@ fn fill_fields_at(
                 // global) and leaves the prior (unsupported) behavior intact.
                 if modifiers
                     .iter()
-                    .any(|(mo, _)| matches!(mo, Modifier::Static))
+                    .any(|(mo, _)| matches!(mo, Modifier::Static | Modifier::Const))
                 {
                     let fty = lower_ty_env(ty, src, t, env);
                     if matches!(
@@ -6645,8 +6645,7 @@ fn collect_static_init_edit(td: &TypeDecl, owner: &str, src: &str, cx: &mut GenC
     let mut body = String::new();
     for m in &td.members {
         if let Member::Field { modifiers, name, init: Some(e), is_event: false, .. } = m
-            && modifiers.iter().any(|(mo, _)| *mo == Modifier::Static)
-            && !modifiers.iter().any(|(mo, _)| *mo == Modifier::Const)
+            && modifiers.iter().any(|(mo, _)| matches!(mo, Modifier::Static | Modifier::Const))
             && !is_literal_init(e)
         {
             let sp = e.span();
@@ -12180,6 +12179,28 @@ impl<'a> Lowerer<'a> {
     }
 
     fn binary(&mut self, op: AstBin, lhs: &Expr, rhs: &Expr, src: &str) -> (Value, IrType) {
+        // N14: `a && b` / `a || b` short-circuit: `b` runs only when `a` does
+        // not decide the result (it used to run both sides).
+        if matches!(op, AstBin::And | AstBin::Or) {
+            let (l, lt) = self.expr(lhs, src);
+            let l = self.coerce_bool(l, lt);
+            let slot = self.fb.alloca(IrType::Bool);
+            self.fb.store(slot.clone(), l.clone());
+            let rhs_b = self.fb.create_block(if op == AstBin::And { "and.rhs" } else { "or.rhs" });
+            let join_b = self.fb.create_block("logic.join");
+            if op == AstBin::And {
+                self.fb.cond_br(l, rhs_b, join_b);
+            } else {
+                self.fb.cond_br(l, join_b, rhs_b);
+            }
+            self.fb.switch_to(rhs_b);
+            let (r, rt) = self.expr(rhs, src);
+            let r = self.coerce_bool(r, rt);
+            self.fb.store(slot.clone(), r);
+            self.fb.br(join_b);
+            self.fb.switch_to(join_b);
+            return (self.fb.load(slot, IrType::Bool), IrType::Bool);
+        }
         // N8: a bare `.Case` operand resolves against the other operand's
         // int-backed enum (`e == .NotFound`), before the unique-name search.
         let is_dot = |e: &Expr| matches!(strip_parens(e), Expr::DotIdent { .. });

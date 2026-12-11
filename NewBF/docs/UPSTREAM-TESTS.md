@@ -5,18 +5,18 @@
 | Aliases.bf | no | 0 / 0 | Aliases.bf:95: parse error: expected an expression |
 | Anonymous.bf | no | 0 / 0 | Anonymous.bf:14: error: cannot assign to 'retVals.mA': not a storable place (in 'Anonymous.StructA.GetVals') |
 | Append.bf | no | 0 / 0 | Append.bf:92: error: the name 'Self' does not exist in the current context (in 'Append.ClassG.get_sValue') |
-| AppendDebugInfo.bf | no | 0 / 0 | AppendDebugInfo.bf:22: error: the name 'GuardSize' does not exist in the current context (in 'AppendDebugInfo.GuardAlloc.Alloc') |
+| AppendDebugInfo.bf | no | 0 / 0 | AppendDebugInfo.bf:22: error: no method 'StdMalloc' matching these arguments on 'Internal' (in 'AppendDebugInfo.GuardAlloc.Alloc') |
 | Arrays.bf | yes | 1 / 1 |  |
 | Bitfields.bf | no | 0 / 0 | Bitfields.bf:33: error: cannot assign to 'sa.A': not a storable place (in 'Bitfields.TestBasics') |
 | Boxing.bf | no | 0 / 0 | Boxing.bf:75: error: no method 'GetBoxed' matching these arguments on 'saVariant' (in 'Boxing.TestBasics') |
 | Cascades.bf | no | 0 / 0 | Cascades.bf:53: error: the name 'b' does not exist in the current context (in 'Cascades.TestBasics') |
 | Comptime.bf | no | 0 / 0 | Comptime.bf:48: error: no method 'EmitTypeBody' matching these arguments on 'Compiler' (in 'Comptime.IFaceAAttribute.ApplyToType') |
-| ConstEval.bf | no | 0 / 0 | ConstEval.bf:115: error: the name 'Add10' does not exist in the current context (an outside symbol needs an 'extern' with '[LinkName]') (in 'ConstEval.MethodA') |
+| ConstEval.bf | no | 0 / 0 | ConstEval.bf:39: error: the name 'ConstValue' does not exist in the current context (in 'ConstEval.ZeroStruct.__newbf_sinit_00026_00002') |
 | ConstExprs.bf | no | 0 / 0 | ConstExprs.bf:120: error: no enum has a case named '.CONST' (in 'ConstExprs.TestBasics') |
 | ConstraintReification.bf | no | 0 / 0 | ConstraintReification.bf:39: error: undefined value reaches code: cmp sge is undef:i64 (in 'ConstraintReification.GetRuntimeType') |
 | Constraints.bf | no | 0 / 0 | Constraints.bf:178: error: cannot infer the type arguments of generic method 'Method3' from these arguments; write them explicitly ('Method3<…>(…)') (in 'Constr |
 | CrashCatcher.bf | yes | 0 / 0 |  |
-| CustomObjectAlloc.bf | no | 0 / 0 | CustomObjectAlloc.bf:23: error: the name 'GuardSize' does not exist in the current context (in 'CustomObjectAlloc.ObjAllocator.AllocObject') |
+| CustomObjectAlloc.bf | no | 0 / 0 | CustomObjectAlloc.bf:23: error: no method 'StdMalloc' matching these arguments on 'Internal' (in 'CustomObjectAlloc.ObjAllocator.AllocObject') |
 | Defaults.bf | no | 0 / 0 | Defaults.bf:43: error: undefined value reaches code: sitofp is undef:i64 (in 'Defaults.CheckBasics') |
 | Delegates.bf | no | 0 / 0 | Delegates.bf:181: error: no method 'Dispose' matching these arguments on 'e' (in 'Delegates.TestBasics') |
 | EmittedInterfaces.bf | no | 0 / 0 | EmittedInterfaces.bf:17: error: no method 'EmitAddInterface' matching these arguments on 'Compiler' (in 'EmittedInterfaces.WidgetAttribute.ApplyToType') |
@@ -27,7 +27,7 @@
 | FileHandles.bf | yes | 0 / 0 |  |
 | Floats.bf | no | 0 / 0 | Floats.bf:117: error: no method 'ToString' matching these arguments on 'value' (in 'Floats.RoundTripTest') |
 | FuncRefs.bf | no | 0 / 0 | FuncRefs.bf:85: error: no method 'Dispose' matching these arguments on '_' (in 'FuncRefs.TestA.$fdtormEvt') |
-| Functions.bf | no | 0 / 0 | Functions.bf:46: error: cannot infer the type arguments of generic method 'CallBound' from these arguments; write them explicitly ('CallBound<…>(…)') (in 'Funct |
+| Functions.bf | no | 0 / 0 | Functions.bf:46: error: the name 'GetA' does not exist in the current context (in 'Functions.ClassC.BindInherited') |
 | Generics.bf | no | 0 / 0 | Generics.bf:129: error: cannot infer the type arguments of generic method 'CallGenericDelegate' from these arguments; write them explicitly ('CallGenericDelegat |
 | Generics2.bf | no | 0 / 0 | Generics2.bf:235: error: cannot infer the type arguments of generic method 'SequenceEquals' from these arguments; write them explicitly ('SequenceEquals<…>(…)') |
 | Globals.bf | no | 0 / 0 | Globals.bf:19: error: no method 'EmitTypeBody' matching these arguments on 'Compiler' (in '{.Generate') |
@@ -52,7 +52,7 @@
 | Numerics.bf | no | 0 / 0 | Numerics.bf:18: error: the name 'bool4' does not exist in the current context (in 'Numerics.TestNativeVectors') |
 | Objects.bf | yes | 2 / 2 |  |
 | Opaques.bf | yes | 1 / 1 |  |
-| Operators.bf | no | 0 / 0 | Operators.bf:60: error: the name 'ZERO_FLAG_BYTE_POSITION' does not exist in the current context (in 'Operators.FlagsRegister.operator uint8') |
+| Operators.bf | no | 0 / 0 | Operators.bf:216: error: cannot assign to 'lhs.a': not a storable place (in 'Operators.StructG.operator+') |
 | Params.bf | no | 0 / 0 | Params.bf:20: error: no method 'GetGenericArgType' matching these arguments on 'methodInfo' (in 'Params.StringFormatAttribute.OnMethodInit') |
 | Precedence.bf | yes | 1 / 1 |  |
 | Program.bf | yes | 0 / 0 |  |
@@ -62,7 +62,7 @@
 | ReflectionInvoke.bf | no | 0 / 0 | ReflectionInvoke.bf:81: error: no method 'GetMethods' matching these arguments on 'type' (in 'ReflectionInvoke.Method') |
 | ScopeStackMark.bf | no | 0 / 0 | ScopeStackMark.bf:17: error: the name 'GC' does not exist in the current context (in 'ScopeStackMark.Item.$dtor') |
 | Scopes.bf | no | 0 / 0 | Scopes.bf:61: error: undefined value reaches code: returned value is undef:%s69 (in 'Scopes.GetDisposable') |
-| ShortCircuit.bf | no | 0 / 0 | ShortCircuit.bf:34: error: the name 'cOff' does not exist in the current context (in 'ShortCircuit.TestConstFalseAndCase') |
+| ShortCircuit.bf | no | 0 / 0 | LLVM verify: Instruction does not dominate all uses! |
 | SizedArrays.bf | no | 0 / 0 | SizedArrays.bf:65: error: the name 'iArr' does not exist in the current context (in 'SizedArrays.TestStatic') |
 | Spaceship.bf | yes | 1 / 1 |  |
 | Strings.bf | no | 0 / 0 | Strings.bf:26: error: no method 'ToConstNativeW' matching these arguments on '"Test"' (in 'Strings.TestBasics') |
