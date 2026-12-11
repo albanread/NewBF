@@ -319,6 +319,8 @@ pub enum Expr {
     SizeOf {
         span: Span,
         ty: Type,
+        /// N20: `Sizeof`, `Alignof` or `Strideof`.
+        kw: PrefixKw,
     },
     /// `typeof(Type)` — the runtime `Type` metadata for a type. The parsed
     /// type is retained (unlike `alignof`/`strideof`, which still discard it)

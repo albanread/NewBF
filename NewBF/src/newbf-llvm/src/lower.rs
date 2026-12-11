@@ -72,6 +72,7 @@ pub fn emit_module<'ctx>(ctx: &'ctx Context, ir: &IrModule) -> LlvmModule<'ctx> 
         module: &module,
         builder: &builder,
         struct_types: Vec::new(),
+        explicit: ir.explicit_layouts.clone(),
         classvdata_ty,
         target_data,
     };
@@ -115,6 +116,7 @@ pub fn emit_module_aot<'ctx>(ctx: &'ctx Context, ir: &IrModule) -> LlvmModule<'c
         module: &module,
         builder: &builder,
         struct_types: Vec::new(),
+        explicit: ir.explicit_layouts.clone(),
         classvdata_ty: module
             .get_struct_type("ClassVData")
             .unwrap_or_else(|| ctx.opaque_struct_type("ClassVData")),
@@ -188,6 +190,8 @@ struct Codegen<'ctx, 'a> {
     /// LLVM struct types indexed by `StructId.0`, built up front so any field
     /// can reference any struct (incl. forward/self refs).
     struct_types: Vec<StructType<'ctx>>,
+    /// N20: sema-placed layouts (`[Union]`), by struct index.
+    explicit: std::collections::HashMap<u32, newbf_ir::ExplicitLayout>,
     /// RF-T2: the canonical `%ClassVData = { i32 mType, [0 x ptr] }` struct
     /// type used to GEP an object's `$header`. The `[0 x ptr]` array makes
     /// field 1 (the vtable base) sit at offset 8 (i32 + 4 pad → 8-aligned
@@ -215,6 +219,19 @@ impl<'ctx> Codegen<'ctx, '_> {
         }
         for (i, s) in ir.structs.iter().enumerate() {
             let st = self.struct_types[i];
+            // N20: opaque storage, `align`-sized words up to the stride.
+            if let Some(l) = self.explicit.get(&(i as u32)) {
+                let a = l.align.clamp(1, 8);
+                let words = l.size.div_ceil(a);
+                let word = match a {
+                    1 => self.ctx.i8_type(),
+                    2 => self.ctx.i16_type(),
+                    4 => self.ctx.i32_type(),
+                    _ => self.ctx.i64_type(),
+                };
+                st.set_body(&[word.array_type(words as u32).into()], false);
+                continue;
+            }
             let fields: Vec<BasicTypeEnum<'ctx>> =
                 s.fields.iter().map(|f| self.basic_type_of(f.ty)).collect();
             st.set_body(&fields, false);
@@ -1231,6 +1248,15 @@ impl<'ctx> Codegen<'ctx, '_> {
                 field,
             } => {
                 let p = self.as_ptr(self.value_of(base, results, llvm_fn)?);
+                // N20: a sema-placed field is a byte offset.
+                if let Some(l) = self.explicit.get(&struct_id.0) {
+                    let off = *l.offsets.get(*field as usize)?;
+                    let i8t = self.ctx.i8_type();
+                    let idx = self.ctx.i64_type().const_int(off, false);
+                    return unsafe { self.builder.build_in_bounds_gep(i8t, p, &[idx], "field") }
+                        .ok()
+                        .map(Into::into);
+                }
                 let sty = self.struct_types[struct_id.0 as usize];
                 // Degrade to a skipped value on a bad index rather than panic.
                 self.builder

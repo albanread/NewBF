@@ -143,7 +143,7 @@ mod tests {
             Expr::Cast { ty, operand, .. } => {
                 format!("(cast {} {})", sxt(src, ty), sx(src, operand))
             }
-            Expr::SizeOf { ty, .. } => format!("(sizeof {})", sxt(src, ty)),
+            Expr::SizeOf { ty, kw, .. } => format!("({} {})", kw.as_str(), sxt(src, ty)),
             Expr::TypeOf { ty, .. } => format!("(typeof {})", sxt(src, ty)),
             Expr::DotIdent { name, .. } => format!(".{}", name.text(src)),
             Expr::Tuple { elems, .. } => {
@@ -541,8 +541,8 @@ mod tests {
         // (placeholder primary).
         assert_eq!(ok("sizeof(int)"), "(sizeof int)");
         assert_eq!(ok("typeof(T)"), "(typeof T)");
-        assert_eq!(ok("alignof(T)"), "alignof");
-        assert_eq!(ok("strideof(T)"), "strideof");
+        assert_eq!(ok("alignof(T)"), "(alignof T)");
+        assert_eq!(ok("strideof(T)"), "(strideof T)");
         assert_eq!(ok("sizeof(char8*)"), "(sizeof (* char8))");
         // default/nameof still parse their `(…)` as a call (expression arg)
         assert_eq!(ok("default(T)"), "(call default T)");

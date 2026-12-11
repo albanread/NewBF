@@ -196,6 +196,8 @@ struct StructTable {
     /// Such a constructor runs its bases' constructors itself, so `new` does
     /// not chain the parameterless ones before it.
     ctor_chained: HashSet<String>,
+    /// N20: `[Union]` value structs: their own fields share one offset.
+    unions: HashSet<StructId>,
     dtors: Vec<Option<String>>,
     /// Per-id method table (name → signature, this-aware), for resolving
     /// `obj.Method()` and same-type bare calls. First declaration wins.
@@ -1539,6 +1541,88 @@ fn register_tuple_type(ty: &AstType, src: &str, t: &mut StructTable) {
 /// the base's fields (right after its own `$header`), the matching field-element
 /// types, and any base methods/destructor it doesn't itself declare. Recursive +
 /// memoized, so a chain (`Cat : Dog : Animal`) composes base-first.
+/// N20: whether `id` is a `[Union]` or a value struct over one: its layout is
+/// placed by [`struct_layout`], not by LLVM.
+fn needs_explicit_layout(t: &StructTable, id: StructId) -> bool {
+    let mut cur = Some(id);
+    while let Some(c) = cur {
+        if !matches!(t.kinds[c.0 as usize], StructKind::Value) {
+            return false;
+        }
+        if t.unions.contains(&c) {
+            return true;
+        }
+        cur = t.bases[c.0 as usize];
+    }
+    false
+}
+
+/// N20: (size without tail padding, alignment) of an IR type, as upstream
+/// measures it (`sizeof`/`alignof`); the stride rounds the size up.
+fn ty_layout(t: &StructTable, ty: IrType) -> (u64, u64) {
+    match ty {
+        IrType::Void => (0, 1),
+        IrType::Bool => (1, 1),
+        IrType::Int { bits, .. } | IrType::Float { bits } => {
+            let b = (bits as u64).div_ceil(8).max(1);
+            (b, b.min(16))
+        }
+        IrType::Ptr | IrType::Ref(_) => (8, 8),
+        IrType::Struct(id) => {
+            let l = struct_layout(t, id);
+            (l.size, l.align)
+        }
+    }
+}
+
+fn round_up(n: u64, a: u64) -> u64 {
+    n.div_ceil(a.max(1)) * a.max(1)
+}
+
+/// N20: field offsets, size (no tail padding) and alignment of a value
+/// struct. Fields are laid out in order, each at its alignment, advancing by
+/// its stride (LLVM's rule, so a natural struct gets LLVM's offsets). A
+/// derived struct starts its own fields at the base's size; a `[Union]`'s own
+/// fields all share one offset.
+fn struct_layout(t: &StructTable, id: StructId) -> newbf_ir::ExplicitLayout {
+    let fields = &t.defs[id.0 as usize].fields;
+    let base = match t.kinds[id.0 as usize] {
+        StructKind::Value => t.bases[id.0 as usize],
+        _ => None,
+    };
+    let (mut offsets, start, mut align, nb) = match base {
+        Some(b) if needs_explicit_layout(t, id) => {
+            let bl = struct_layout(t, b);
+            let nb = t.defs[b.0 as usize].fields.len().min(fields.len());
+            (bl.offsets, bl.size, bl.align, nb)
+        }
+        _ => (Vec::new(), 0, 1, 0),
+    };
+    let own = &fields[nb..];
+    let mut size = start;
+    if t.unions.contains(&id) {
+        let a = own.iter().map(|f| ty_layout(t, f.ty).1).max().unwrap_or(1);
+        let off = round_up(start, a);
+        for f in own {
+            let (fs, fa) = ty_layout(t, f.ty);
+            offsets.push(off);
+            size = size.max(off + fs);
+            align = align.max(fa);
+        }
+    } else {
+        let mut off = start;
+        for f in own {
+            let (fs, fa) = ty_layout(t, f.ty);
+            off = round_up(off, fa);
+            offsets.push(off);
+            size = size.max(off + fs);
+            off += round_up(fs, fa);
+            align = align.max(fa);
+        }
+    }
+    newbf_ir::ExplicitLayout { offsets, size, align }
+}
+
 fn apply_inheritance(t: &mut StructTable) {
     let mut composed = vec![false; t.defs.len()];
     for i in 0..t.defs.len() {
@@ -4367,6 +4451,15 @@ fn fill_members_at(
                     break;
                 }
             }
+        }
+        if matches!(kind, StructKind::Value)
+            && td.attributes.iter().any(|a| {
+                let n = a.name.span().text(src);
+                let n = n.rsplit('.').next().unwrap_or(n);
+                n == "Union" || n == "UnionAttribute"
+            })
+        {
+            t.unions.insert(id);
         }
         // N20: `struct B : A` — a value struct over another value struct
         // inherits its fields (first, as upstream lays them out) and methods.
@@ -7415,6 +7508,12 @@ pub fn lower_program(files: &[SourceFile<'_>], _program: &Program) -> Module {
         );
     }
     m.structs = structs.defs.clone();
+    for i in 0..structs.defs.len() {
+        let id = StructId(i as u32);
+        if needs_explicit_layout(&structs, id) {
+            m.explicit_layouts.insert(i as u32, struct_layout(&structs, id));
+        }
+    }
     // RF-T3: assign each reflectable type a dense, **name-sorted** runtime
     // type-id, then register its ClassVData (with the real id) and record its
     // reflection metadata. Reflectable = every `StructKind::Ref` id (the set that
@@ -12861,6 +12960,12 @@ impl<'a> Lowerer<'a> {
         }
         match e {
             Expr::Int(s) => (Value::int(parse_int(s.text(src)), IrType::I64), IrType::I64),
+            // N20: an `f`-suffixed literal is a `float` (it was a `double`, so
+            // `f == 1.2f` compared 1.2f widened against 1.2).
+            Expr::Float(s) if s.text(src).ends_with(['f', 'F']) => {
+                let v = parse_float(s.text(src)) as f32 as f64;
+                (Value::float(v, IrType::F32), IrType::F32)
+            }
             Expr::Float(s) => (
                 Value::float(parse_float(s.text(src)), IrType::F64),
                 IrType::F64,
@@ -12879,9 +12984,19 @@ impl<'a> Lowerer<'a> {
             // defers to the IR `SizeOf` (LLVM's DataLayout — the same size `new`
             // allocates); scalars and references are constant-sized (a class
             // reference is pointer-sized).
-            Expr::SizeOf { ty, .. } => {
+            // N20: upstream's `sizeof` leaves out tail padding (`strideof`
+            // keeps it); `alignof` is the alignment.
+            Expr::SizeOf { ty, kw, .. } => {
                 let it = lower_ty_env(ty, src, self.structs, self.env);
-                (self.size_of_ty(it), IrType::I64)
+                let sized = matches!(it, IrType::Struct(id) if self.structs.sized_info.contains_key(&id));
+                let (size, align) = ty_layout(self.structs, it);
+                let n = match kw {
+                    PrefixKw::Alignof => align,
+                    PrefixKw::Strideof => round_up(size, align),
+                    _ if sized || !matches!(it, IrType::Struct(_)) => return (self.size_of_ty(it), IrType::I64),
+                    _ => size,
+                };
+                (Value::int(n as i128, IrType::I64), IrType::I64)
             }
             // `typeof(T)` (RF-T4) → the address of T's per-type `%struct.Type`
             // constant (`type_global_name(prefix)`), typed `Ref(Type)` so the

@@ -1206,7 +1206,7 @@ impl<'a> Parser<'a> {
                 if self.eat(TokenKind::LParen) {
                     let ty = self.ty();
                     self.expect(TokenKind::RParen, "`)` after type argument");
-                    Expr::SizeOf { span, ty }
+                    Expr::SizeOf { span, ty, kw: PrefixKw::Sizeof }
                 } else {
                     Expr::Ident(span)
                 }
@@ -1222,12 +1222,15 @@ impl<'a> Parser<'a> {
                 }
             }
             Keyword::AlignOf | Keyword::StrideOf => {
+                let kw = if self.at(TokenKind::Keyword(Keyword::AlignOf)) { PrefixKw::Alignof } else { PrefixKw::Strideof };
                 self.bump();
                 if self.eat(TokenKind::LParen) {
-                    let _ty = self.ty();
+                    let ty = self.ty();
                     self.expect(TokenKind::RParen, "`)` after type argument");
+                    Expr::SizeOf { span, ty, kw }
+                } else {
+                    Expr::Ident(span)
                 }
-                Expr::Ident(span)
             }
             // These take an *expression* (or optional) argument, so the
             // postfix `(…)` Call handles them: `nameof(x)`, `default(T)`,
@@ -4339,16 +4342,15 @@ mod tests {
         }
     }
 
-    /// `alignof`/`strideof` still DROP their type (out of RF-T0 scope) — they
-    /// must remain bare-`Ident` placeholders, unchanged by the typeof re-point.
+    /// N20: `alignof`/`strideof` keep their type, as `sizeof` does.
     #[test]
-    fn alignof_strideof_still_discard_their_type() {
-        for src in ["alignof(Dog)", "strideof(Dog)"] {
+    fn alignof_strideof_keep_their_type() {
+        for (src, want) in [("alignof(Dog)", PrefixKw::Alignof), ("strideof(Dog)", PrefixKw::Strideof)] {
             let (e, diags) = parse_expr(src, FileId(0));
             assert!(diags.is_empty(), "unexpected diagnostics: {diags:?}");
             assert!(
-                matches!(e, Expr::Ident(_)),
-                "{src} should stay a bare Ident placeholder, got {e:?}"
+                matches!(e, Expr::SizeOf { kw, .. } if kw == want),
+                "{src} should be a SizeOf of its kind, got {e:?}"
             );
         }
     }

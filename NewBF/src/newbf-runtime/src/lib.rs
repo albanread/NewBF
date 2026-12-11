@@ -281,7 +281,7 @@ unsafe fn libc_errno() -> *mut i32 {
 // one place. Integer formatting is plain Beef in the corlib.
 
 /// Render `v` into `buf` (capacity `cap`): `prec < 0` is the shortest text
-/// that round-trips (`1`, `0.1`, `1e+300` as `1e300`), `prec >= 0` is fixed
+/// that round-trips (`1`, `0.1`, `1e+300` as `1e300`; `-2`: as an f32), `prec >= 0` is fixed
 /// with `prec` decimals. Returns the byte length written (truncated to `cap`).
 ///
 /// # Safety
@@ -297,6 +297,15 @@ pub unsafe extern "C" fn newbf_f64_format(v: f64, prec: i32, buf: *mut u8, cap: 
         if v > 0.0 { "Infinity".to_string() } else { "-Infinity".to_string() }
     } else if prec >= 0 {
         format!("{:.*}", prec as usize, v)
+    } else if prec == -2 {
+        // N20: a `float`: the shortest text that round-trips as an f32
+        // (`0.1f` is `0.1`, not its widened `0.10000000149011612`).
+        let f = v as f32;
+        if f != 0.0 && (f.abs() >= 1e16 || f.abs() < 1e-5) {
+            format!("{f:e}").replace("e", "E")
+        } else {
+            format!("{f}")
+        }
     } else if v != 0.0 && (v.abs() >= 1e16 || v.abs() < 1e-5) {
         format!("{v:e}").replace("e", "E")
     } else {

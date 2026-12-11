@@ -225,6 +225,11 @@ pub struct AllocSite {
 pub struct Module {
     pub name: String,
     pub structs: Vec<StructDef>,
+    /// N20: structs whose fields sema placed itself (a `[Union]`, or a struct
+    /// over one), by struct index. The backend lays such a struct out as
+    /// opaque storage of `size` bytes aligned to `align` and addresses field
+    /// `i` at byte `offsets[i]`. Default empty.
+    pub explicit_layouts: std::collections::HashMap<u32, ExplicitLayout>,
     pub funcs: Vec<Function>,
     pub vtables: Vec<VtableDef>,
     pub globals: Vec<GlobalDef>,
@@ -262,11 +267,21 @@ pub struct Module {
     pub diagnostics: Vec<String>,
 }
 
+/// N20: a struct layout computed by sema (see [`Module::explicit_layouts`]).
+/// `size` excludes tail padding (upstream's `sizeof`).
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct ExplicitLayout {
+    pub offsets: Vec<u64>,
+    pub size: u64,
+    pub align: u64,
+}
+
 impl Module {
     pub fn new(name: impl Into<String>) -> Self {
         Self {
             name: name.into(),
             structs: Vec::new(),
+            explicit_layouts: std::collections::HashMap::new(),
             funcs: Vec::new(),
             vtables: Vec::new(),
             globals: Vec::new(),

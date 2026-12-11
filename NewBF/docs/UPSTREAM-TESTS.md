@@ -1,4 +1,4 @@
-**Totals: 20/78 files compiled; 15/16 `[Test]` methods passed** (the total counts only files that compiled).
+**Totals: 21/78 files compiled; 16/17 `[Test]` methods passed** (the total counts only files that compiled).
 
 | file | compiled? | passed / total | first diagnostic |
 |---|---|---|---|
@@ -75,7 +75,7 @@
 | TypeLookup.bf | yes | 0 / 0 |  |
 | TypeNames.bf | no | 0 / 0 | TypeNames.bf:32: error: undefined value reaches code: cmp eq is undef:i64 (in 'TypeNames.TestNames') |
 | TypedAllocatorMixins.bf | no | 0 / 0 | TypedAllocatorMixins.bf:13: error: no constructor matches this constructor chain (in 'TypedAllocatorMixins.TrackedList.$ctor1') |
-| Unions.bf | no | 0 / 0 | Unions.bf:67: error: the name 'alignof' does not exist in the current context (in 'Unions.TestBasics') |
+| Unions.bf | yes | 1 / 1 |  |
 | UsingField.bf | no | 0 / 0 | UsingField.bf:58: error: the name 'mX' does not exist in the current context (in 'UsingField.Vector2.$ctor2') |
 | UsingStatic.bf | yes | 0 / 0 |  |
 | VarArgs.bf | no | 0 / 0 | VarArgs.bf:27: error: no method 'Start' matching these arguments on 'vaArgs' (in 'VarArgsTests.MethodA') |
