@@ -133,6 +133,15 @@ Since N11: extension methods (`static int Sum(this Pt p)`, `this ref Pt`;
 (`property_incdec_base.bf`), `a + (.)x` and `arr[(.)k]`
 (`infer_cast_context.bf`), and `Math.Sqrt`/`Internal.MemSet`.
 
+Since N12: field destructors (`int mA = 0 ~ Log(5);`, `~ delete _`,
+`~ { … }`), which run after the destructor body, in reverse order, then the
+base destructor (`field_dtor.bf`). Multi-dimensional arrays (`int32[,] g =
+new int32[2, 3]; g[1, 2] = 7; g.GetLength(1)`, `new .[,]((0, 1), (2, 3))`;
+`multi_dim_array.bf`). Methods on plain enums, including `mut` ones that
+assign `this = (.)v` (`enum_methods.bf`). Initializer blocks `this { … }`
+(`init_block.bf`). `new S()` / `scope S()` of a value struct give an `S*`,
+and `S { mA = 2 }` works (`struct_new_ptr.bf`).
+
 **Control flow**: `switch` with `case .X(let v) when …`, `if (x case
 .Some(let v))`, `foreach` over arrays, ranges, `List` and your own
 enumerators, `yield` iterators (`lazy_*`, `yield_*`), local functions.
@@ -202,9 +211,11 @@ the ROSLIN table.
 - **Default parameter values** (`F(int a, int b = 5)`, then `F(1)`) work for
   methods and constructors. The default is re-read from its source text at
   each call, so it should be a constant or a static name.
-- **Field destructors** (`int mA = 0 ~ Log(5);`, `~ delete _`) are parsed
-  and dropped: they do not run yet. Multi-dimensional arrays (`T[,]`) and
-  struct inheritance are not supported.
+- **Struct inheritance** is not supported, and `T?` is plain `T`
+  (there is no has-value flag yet).
+- **A call to an unknown name is an error**, also on Windows. Declare a C
+  function with `[LinkName("sym")] static extern …` (see "C symbols the
+  corlib links").
 - **Targets**: macOS arm64 (the JIT and AOT) and Windows x64. Static Linux
   musl binaries for ROSLIN are the goal. See `PLAN.md` and the journals in
   `docs/journals/` for the current state.
