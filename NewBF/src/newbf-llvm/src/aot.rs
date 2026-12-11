@@ -248,7 +248,8 @@ pub fn link_executable(
     if apple {
         cmd.args(["-liconv", "-lm"]);
     } else if musl {
-        cmd.args(["-lc"]);
+        // Rust std's panic machinery needs the unwinder; zig cc ships one.
+        cmd.args(["-lunwind", "-lc"]);
     } else {
         cmd.args(["-lpthread", "-ldl", "-lm", "-lc"]);
     }
