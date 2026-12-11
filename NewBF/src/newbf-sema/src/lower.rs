@@ -198,6 +198,9 @@ struct StructTable {
     ctor_chained: HashSet<String>,
     /// N20: `[Union]` value structs: their own fields share one offset.
     unions: HashSet<StructId>,
+    /// N20: every namespace segment declared (`namespace Tools.Sub` →
+    /// `Tools`, `Sub`), so `Tools.Counter.sCount` drops its namespace.
+    namespaces: HashSet<String>,
     dtors: Vec<Option<String>>,
     /// Per-id method table (name → signature, this-aware), for resolving
     /// `obj.Method()` and same-type bare calls. First declaration wins.
@@ -790,6 +793,9 @@ impl StructTable {
         //     `Member::Method` arm during the member fill above.
         fill_iface_members(files, &monos, &mut t);
         collect_iface_bases(files, &monos, &mut t);
+        for f in files {
+            collect_namespaces(&f.unit.items, f.src, &mut t.namespaces);
+        }
         // 5. Compose single inheritance once every type's own layout is filled,
         //    then lay out vtables (which inherit/override across that hierarchy).
         apply_inheritance(&mut t);
@@ -1563,6 +1569,20 @@ fn indexer_suffix(index_params: &[AstParam], src: &str) -> String {
         out.push('$');
     }
     out
+}
+
+/// N20: the segments of every declared namespace.
+fn collect_namespaces(items: &[Item], src: &str, out: &mut HashSet<String>) {
+    for it in items {
+        if let Item::Namespace { path, body, .. } = it {
+            for seg in path.span().text(src).split('.') {
+                out.insert(seg.trim().to_string());
+            }
+            if let Some(b) = body {
+                collect_namespaces(b, src, out);
+            }
+        }
+    }
 }
 
 /// N20: whether `id` is a `[Union]` or a value struct over one: its layout is
@@ -12971,6 +12991,11 @@ impl<'a> Lowerer<'a> {
     }
 
     fn expr(&mut self, e: &Expr, src: &str) -> (Value, IrType) {
+        if matches!(e, Expr::Member { .. } | Expr::Call { .. })
+            && let Some(s) = self.strip_namespace(e, src)
+        {
+            return self.expr(&s, src);
+        }
         if let Some(inner) = self.alloc_method_ref(e, src) {
             self.last_closure_env = None;
             let r = self.expr(inner, src);
@@ -14330,6 +14355,11 @@ impl<'a> Lowerer<'a> {
     /// stack slot, or a struct field address via `fieldaddr`. `None` for
     /// anything not (yet) a storable place — callers degrade.
     fn lvalue(&mut self, e: &Expr, src: &str) -> Option<(Value, IrType)> {
+        if let Expr::Member { .. } = e
+            && let Some(s) = self.strip_namespace(e, src)
+        {
+            return self.lvalue(&s, src);
+        }
         // N13: `(&x).f` is `x.f` (a member through the address of a place).
         if let Expr::Member { span, base, name, conditional: false } = e
             && let Expr::Unary { op: UnOp::AddrOf, operand, .. } = strip_parens(base)
@@ -16083,6 +16113,36 @@ impl<'a> Lowerer<'a> {
             return self.fb.call_indirect(fnptr, args, sig.ret);
         }
         self.fb.call(sig.full_name, args, sig.ret)
+    }
+
+    /// N20: `Ns.Type.member` / `Ns.Sub.Type.M(…)`: the expression without its
+    /// leading namespace segments (namespaces are not modelled: types are
+    /// known by their own names). `None` when `e` does not start with a
+    /// namespace name that nothing in scope shadows.
+    fn strip_namespace(&self, e: &Expr, src: &str) -> Option<Expr> {
+        match e {
+            Expr::Member { base, name, conditional: false, span } => {
+                if let Expr::Ident(n) = &**base {
+                    let t = n.text(src);
+                    if self.structs.namespaces.contains(t)
+                        && self.lookup(t).is_none()
+                        && self.bare_member(t).is_none()
+                        && !self.names_a_type(t)
+                    {
+                        return Some(Expr::Ident(*name));
+                    }
+                    return None;
+                }
+                let b = self.strip_namespace(base, src)?;
+                let out = Expr::Member { base: Box::new(b), name: *name, conditional: false, span: *span };
+                Some(self.strip_namespace(&out, src).unwrap_or(out))
+            }
+            Expr::Call { callee, args, span } => {
+                let c = self.strip_namespace(callee, src)?;
+                Some(Expr::Call { callee: Box::new(c), args: args.clone(), span: *span })
+            }
+            _ => None,
+        }
     }
 
     /// N20: run the parameterless constructors of `id`'s bases, root first.
@@ -19481,6 +19541,11 @@ impl<'a> Lowerer<'a> {
     }
 
     fn assign(&mut self, op: AssignOp, target: &Expr, value: &Expr, src: &str) -> (Value, IrType) {
+        if let Expr::Member { .. } = target
+            && let Some(s) = self.strip_namespace(target, src)
+        {
+            return self.assign(op, &s, value, src);
+        }
         // N13: `a?.F = v` does nothing (the value is not evaluated) when `a`
         // is null. The base is read twice, so only a plain name or field path.
         if let Expr::Member { span, base, name, conditional: true } = target
