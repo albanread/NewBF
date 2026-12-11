@@ -36,3 +36,7 @@ that's expensive to re-derive and invisible in a diff.
   yields, instance and generic generators; multi-declarator fields, static
   initializers before Main; generic delegates (`Action<T>`, `Func<…>`,
   `Predicate<T>`); `event == null`; corlib `Dictionary<K, V>`.
+- [2026-12-11-7](2026-12-11-7.md) — N7: N6's open edges (generic static
+  initializers, `Inner.sX`, statics in lambdas, `List<struct>`);
+  GetHashCode/Equals, hashed Dictionary, HashSet; composite formatting,
+  ToString/Parse, ReadLine; System.IO through the runtime seam.
