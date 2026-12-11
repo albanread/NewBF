@@ -1,34 +1,32 @@
 // expect: 0
-// N18: `=> M` passed to a non-generic method is targeted by that method's
-// parameter: a `function R(T this, …)` parameter takes the instance method
-// unbound, a same-arity `delegate` binds it to `this`.
-class B {
-	public int mV = 5;
-	public int GetB(float f) => mV + (int)f;
-	public static int Use(function int(B this, float f) fn, B b) => fn(b, 2.0f);
-	public int Bound(delegate int(float f) d) => d(3.0f);
-	public int Test() {
-		int bad = 0;
-		if (Use(=> GetB, this) != 7) { bad += 1; }
-		if (Bound(scope => GetB) != 8) { bad += 2; }
-		if (B.Use(=> GetB, this) != 7) { bad += 4; }
-		return bad;
-	}
+// N17: `=> M` passed as an argument is decided by the callee's parameter
+// type, with the inferred type arguments bound (Functions.bf:46): a
+// `function int(T this, float)` is the method unbound, a `delegate` of the
+// method's arity is bound to `this`.
+using System;
+class A {
+	public int mA = 123;
+	public int GetA(float f) { return mA + (int)f; }
 }
-struct P {
-	public int mA = 3;
-	public int Add(int x) => mA + x;
-	public static int Apply(function int(P this, int x) f, P p) => f(p, 10);
-	public static int Run() {
-		P p = .();
-		return Apply(=> Add, p);
+class B : A {
+	public int GetC(float f) => mA + (int)f + 3000;
+	public int BindInherited() => CallBound(this, => GetA);
+	public int BindOwn() => CallBound(this, => GetC);
+	public int BindDelegate() => CallDlg(this, => GetA);
+	static int CallBound<T>(T target, function int(T this, float f) method) where T : class {
+		return method(target, 100.0f);
+	}
+	static int CallDlg<T>(T target, delegate int(float f) method) where T : class {
+		return method(5.0f);
 	}
 }
 class Program {
 	public static int32 Main() {
+		int32 bad = 0;
 		B b = scope .();
-		int bad = b.Test();
-		if (P.Run() != 13) { bad += 8; }
-		return (int32)bad;
+		if (b.BindInherited() != 223) { bad |= 1; }
+		if (b.BindOwn() != 3223) { bad |= 2; }
+		if (b.BindDelegate() != 128) { bad |= 4; }
+		return bad;
 	}
 }
