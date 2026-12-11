@@ -2111,6 +2111,12 @@ fn use_in_type<'a>(
     if let AstType::Pointer { inner, .. } | AstType::Nullable { inner, .. } = ty {
         use_in_type(inner, src, generics, gmethods, t, seen, monos, env);
     }
+    // N13: `T?` of a value type demands `Nullable<T>`.
+    if let AstType::Nullable { inner, .. } = ty
+        && nullable_wraps(lower_ty_env(inner, src, t, env))
+    {
+        record_inst("Nullable", std::slice::from_ref(&**inner), src, generics, gmethods, t, seen, monos, env);
+    }
 }
 
 /// Register the monomorph a `Name<Args>` reference demands (`Box<int>` →
@@ -7050,6 +7056,30 @@ fn fn_param_ty(t: &AstType, src: &str, structs: &StructTable, env: TyEnv) -> IrT
     if is_ref_fn_param(t, src) { IrType::Ptr } else { lower_value_ty(t, src, structs, env) }
 }
 
+/// N13: whether `T?` of this IR type is a `Nullable<T>` (a value type).
+fn nullable_wraps(t: IrType) -> bool {
+    !matches!(t, IrType::Ptr | IrType::Ref(_) | IrType::Void)
+}
+
+/// N13: the `Nullable<T>` monomorph for `T`, when one was collected.
+fn nullable_struct(structs: &StructTable, t: IrType) -> Option<StructId> {
+    if !nullable_wraps(t) {
+        return None;
+    }
+    structs.by_name.get(&mangle_generic("Nullable", &[t])).copied()
+}
+
+/// N13: `T` when `t` is a `Nullable<T>` value.
+fn nullable_inner(structs: &StructTable, t: IrType) -> Option<IrType> {
+    let IrType::Struct(id) = t else { return None };
+    let def = &structs.defs[id.0 as usize];
+    if def.name.starts_with("Nullable$") && def.fields.len() == 2 {
+        Some(def.fields[0].ty)
+    } else {
+        None
+    }
+}
+
 /// N13: whether the lambda at `span` has a capture clause with `&`
 /// (`[&] (a) => …`). The parser drops the clause, so read it from the source.
 fn lambda_captures_by_ref(span: Span, src: &str) -> bool {
@@ -11598,6 +11628,29 @@ impl<'a> Lowerer<'a> {
     /// evaluated once; both arms coerce to the common type and join via a phi.
     fn null_coalesce(&mut self, lhs: &Expr, rhs: &Expr, src: &str) -> (Value, IrType) {
         let (lv, lt) = self.expr(lhs, src);
+        // N13: `n ?? d` on a `Nullable<T>` is its value when it has one, else
+        // `d` (a `T`, or a `T?` when `d` is nullable too).
+        if let Some(inner) = nullable_inner(self.structs, lt) {
+            let (has, val) = self.nullable_parts(lv.clone(), lt);
+            let lhs_b = self.fb.create_block("nc.lhs");
+            let rhs_b = self.fb.create_block("nc.rhs");
+            let join_b = self.fb.create_block("nc.join");
+            self.fb.cond_br(has, lhs_b, rhs_b);
+            self.switch(rhs_b);
+            let (rv, rt) = self
+                .lower_arg_targeted(inner, rhs, src)
+                .unwrap_or_else(|| self.expr(rhs, src));
+            let ty = if nullable_inner(self.structs, rt).is_some() { lt } else { inner };
+            let r2 = self.coerce(rv, rt, ty);
+            let rhs_end = self.fb.current_block();
+            self.fb.br(join_b);
+            self.fb.switch_to(lhs_b);
+            let l2 = if ty == lt { lv } else { val };
+            self.fb.br(join_b);
+            self.switch(join_b);
+            let r = self.fb.phi(vec![(lhs_b, l2), (rhs_end, r2)], ty);
+            return (r, ty);
+        }
         let lhs_b = self.fb.create_block("nc.lhs");
         let rhs_b = self.fb.create_block("nc.rhs");
         let join_b = self.fb.create_block("nc.join");
@@ -11621,6 +11674,110 @@ impl<'a> Lowerer<'a> {
         self.switch(join_b);
         let r = self.fb.phi(vec![(lhs_b, l2), (rhs_end, r2)], ty);
         (r, ty)
+    }
+
+    /// N13: `(has_value, value)` of a `Nullable<T>` value of type `t`.
+    fn nullable_parts(&mut self, v: Value, t: IrType) -> (Value, Value) {
+        let IrType::Struct(id) = t else { unreachable!() };
+        let inner = self.structs.defs[id.0 as usize].fields[0].ty;
+        let slot = self.fb.alloca(t);
+        self.fb.store(slot.clone(), v);
+        let va = self.fb.field_addr(slot.clone(), id, 0);
+        let val = self.fb.load(va, inner);
+        let ha = self.fb.field_addr(slot, id, 1);
+        let has = self.fb.load(ha, IrType::Bool);
+        (has, val)
+    }
+
+    /// N13: a `Nullable<T>` value of type `t` from its parts.
+    fn nullable_make(&mut self, t: IrType, val: Value, has: Value) -> Value {
+        let IrType::Struct(id) = t else { unreachable!() };
+        let slot = self.fb.alloca(t);
+        self.fb.store(slot.clone(), zero_of(t));
+        let va = self.fb.field_addr(slot.clone(), id, 0);
+        self.fb.store(va, val);
+        let ha = self.fb.field_addr(slot.clone(), id, 1);
+        self.fb.store(ha, has);
+        self.fb.load(slot, t)
+    }
+
+    /// N13: a binary operator with a `Nullable<T>` operand, lifted as
+    /// upstream: `== null` tests the flag; `==` is true when both are empty
+    /// or both hold equal values; an ordering is false when either is empty;
+    /// `+ - * & | ^` give an empty result when either is empty.
+    #[allow(clippy::too_many_arguments)]
+    fn nullable_binary(
+        &mut self,
+        op: AstBin,
+        (l, lt): (Value, IrType),
+        (r, rt): (Value, IrType),
+        lhs: &Expr,
+        rhs: &Expr,
+        src: &str,
+    ) -> Option<(Value, IrType)> {
+        let ln = nullable_inner(self.structs, lt);
+        let rn = nullable_inner(self.structs, rt);
+        let is_null = |e: &Expr| matches!(strip_parens(e), Expr::Null(_));
+        if matches!(op, AstBin::Eq | AstBin::Ne) && (is_null(lhs) || is_null(rhs)) {
+            let (v, t) = if is_null(rhs) { (l, lt) } else { (r, rt) };
+            nullable_inner(self.structs, t)?;
+            let (has, _) = self.nullable_parts(v, t);
+            let want = Value::bool(matches!(op, AstBin::Ne));
+            return Some((self.fb.cmp(CmpPred::Eq, has, want), IrType::Bool));
+        }
+        let (lh, lv, lvt) = match ln {
+            Some(i) => {
+                let (h, v) = self.nullable_parts(l, lt);
+                (h, v, i)
+            }
+            None => (Value::bool(true), l, lt),
+        };
+        let (rh, rv, rvt) = match rn {
+            Some(i) => {
+                let (h, v) = self.nullable_parts(r, rt);
+                (h, v, i)
+            }
+            None => (Value::bool(true), r, rt),
+        };
+        if !(lvt.is_int() || lvt.is_float() || lvt == IrType::Bool)
+            || !(rvt.is_int() || rvt.is_float() || rvt == IrType::Bool)
+        {
+            return None;
+        }
+        let ct = if lvt == IrType::Bool && rvt == IrType::Bool { IrType::Bool } else { common_type(lvt, rvt) };
+        let lv = self.coerce(lv, lvt, ct);
+        let rv = self.coerce(rv, rvt, ct);
+        let both = self.fb.bin(IrBin::And, lh.clone(), rh.clone(), IrType::Bool);
+        match op {
+            AstBin::Eq | AstBin::Ne => {
+                // (lh == rh) && (!lh || lv == rv)
+                let same = self.fb.cmp(CmpPred::Eq, lh.clone(), rh);
+                let veq = self.fb.cmp(cmp_pred(AstBin::Eq, ct), lv, rv);
+                let empty = self.fb.cmp(CmpPred::Eq, lh, Value::bool(false));
+                let ok = self.fb.bin(IrBin::Or, empty, veq, IrType::Bool);
+                let eq = self.fb.bin(IrBin::And, same, ok, IrType::Bool);
+                let res = if matches!(op, AstBin::Ne) { self.fb.cmp(CmpPred::Eq, eq, Value::bool(false)) } else { eq };
+                Some((res, IrType::Bool))
+            }
+            AstBin::Lt | AstBin::Le | AstBin::Gt | AstBin::Ge => {
+                let c = self.fb.cmp(cmp_pred(op, ct), lv, rv);
+                Some((self.fb.bin(IrBin::And, both, c, IrType::Bool), IrType::Bool))
+            }
+            AstBin::Add | AstBin::Sub | AstBin::Mul | AstBin::BitAnd | AstBin::BitOr | AstBin::BitXor => {
+                let Some(id) = nullable_struct(self.structs, ct) else {
+                    self.diag_at(
+                        lhs.span(),
+                        src,
+                        &format!("`{}` of nullable values: no nullable of its result type ({ct:?}) is declared in the program", op.as_str()),
+                    );
+                    return Some((undef(lt), lt));
+                };
+                let v = self.arith(op, lv, rv, ct);
+                let t = IrType::Struct(id);
+                Some((self.nullable_make(t, v, both), t))
+            }
+            _ => None,
+        }
     }
 
     /// N10: memberwise equality of two `Struct(sid)` values (an `i1`).
@@ -11685,6 +11842,12 @@ impl<'a> Lowerer<'a> {
             lt = u64t;
         } else if lt == u64t && rt == IrType::I64 && is_lit(rhs) {
             rt = u64t;
+        }
+        // N13: lifted operators on `Nullable<T>`.
+        if (nullable_inner(self.structs, lt).is_some() || nullable_inner(self.structs, rt).is_some())
+            && let Some(res) = self.nullable_binary(op, (l.clone(), lt), (r.clone(), rt), lhs, rhs, src)
+        {
+            return res;
         }
         // Operator overloading: when an operand is a user type (`struct`/`class`)
         // and it (or the other operand's type) defines a static `operator <sym>`
@@ -16657,7 +16820,13 @@ impl<'a> Lowerer<'a> {
             // compound forms.) Only the local/field slot path is handled here.
             if matches!(op, AssignOp::NullCoalesce) {
                 let cur = self.fb.load(slot.clone(), ty);
-                let is_null = self.fb.cmp(CmpPred::Eq, cur.clone(), zero_of(ty));
+                // N13: an empty `Nullable<T>` is "null".
+                let is_null = if nullable_inner(self.structs, ty).is_some() {
+                    let (has, _) = self.nullable_parts(cur.clone(), ty);
+                    self.fb.cmp(CmpPred::Eq, has, Value::bool(false))
+                } else {
+                    self.fb.cmp(CmpPred::Eq, cur.clone(), zero_of(ty))
+                };
                 let from = self.fb.current_block();
                 let assign_b = self.fb.create_block("nca.assign");
                 let join_b = self.fb.create_block("nca.join");
@@ -16879,6 +17048,25 @@ impl<'a> Lowerer<'a> {
     fn coerce(&mut self, v: Value, from: IrType, to: IrType) -> Value {
         if from == to {
             return v;
+        }
+        // N13: into a `Nullable<T>`: `null` is the empty value, a `U?` is
+        // converted member by member, anything else is wrapped as present.
+        if let Some(inner) = nullable_inner(self.structs, to) {
+            if matches!(v, Value::Const(Const::Null)) {
+                return zero_of(to);
+            }
+            let (has, val) = if let Some(fi) = nullable_inner(self.structs, from) {
+                let (h, x) = self.nullable_parts(v, from);
+                (h, self.coerce(x, fi, inner))
+            } else {
+                (Value::bool(true), self.coerce(v, from, inner))
+            };
+            return self.nullable_make(to, val, has);
+        }
+        // N13: out of a `Nullable<T>` (a cast `(int)n`): its value.
+        if let Some(inner) = nullable_inner(self.structs, from) {
+            let (_, val) = self.nullable_parts(v, from);
+            return self.coerce(val, inner, to);
         }
         // N11: a primitive-backed struct (`struct X : int32`) converts to and
         // from numbers through its `$value`.
@@ -17652,7 +17840,12 @@ fn lower_ty_env(ty: &AstType, src: &str, structs: &StructTable, env: TyEnv) -> I
         }
         // A heap array `T[]` is a pointer to its elements (length-prefixed block).
         AstType::Array { .. } => IrType::Ptr,
-        AstType::Nullable { inner, .. } => lower_ty_env(inner, src, structs, env),
+        // N13: `T?` of a value type is `Nullable<T>` (value + has-value flag)
+        // when that monomorph was collected; a class `T?` is just `T`.
+        AstType::Nullable { inner, .. } => {
+            let it = lower_ty_env(inner, src, structs, env);
+            nullable_struct(structs, it).map_or(it, IrType::Struct)
+        }
         // A tuple resolves to its synthetic value struct (registered by the
         // pre-pass under the element `type_codes`). Unregistered ⇒ a pointer-
         // sized fallback (only reached for tuples in positions the pass skips).

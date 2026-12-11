@@ -72,6 +72,7 @@ pub fn prelude() -> &'static [(&'static str, &'static str)] {
         ("Func.bf", include_str!("../bf/Func.bf")),
         ("Probe.bf", include_str!("../bf/Probe.bf")),
         ("Option.bf", include_str!("../bf/Option.bf")),
+        ("Nullable.bf", include_str!("../bf/Nullable.bf")),
         // System.Result<T,E> / Result<T> — the canonical Result ADT (MX-T5,
         // mixins.md §3.7). A generic layoutable payload enum with `Unwrap`/`Value`
         // (`.Err → default`, NO FatalError in v1). Monomorph keys are by simple
