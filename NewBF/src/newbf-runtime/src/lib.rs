@@ -351,5 +351,231 @@ pub fn corlib_seam_symbols() -> Vec<(&'static str, usize)> {
         ("newbf_f64_format", newbf_f64_format as *const () as usize),
         ("newbf_f64_parse", newbf_f64_parse as *const () as usize),
         ("newbf_console_read_byte", newbf_console_read_byte as *const () as usize),
+        ("newbf_file_open", newbf_file_open as *const () as usize),
+        ("newbf_file_read", newbf_file_read as *const () as usize),
+        ("newbf_file_write", newbf_file_write as *const () as usize),
+        ("newbf_file_close", newbf_file_close as *const () as usize),
+        ("newbf_path_kind", newbf_path_kind as *const () as usize),
+        ("newbf_path_delete", newbf_path_delete as *const () as usize),
+        ("newbf_dir_create", newbf_dir_create as *const () as usize),
+        ("newbf_dir_open", newbf_dir_open as *const () as usize),
+        ("newbf_dir_next", newbf_dir_next as *const () as usize),
+        ("newbf_dir_close", newbf_dir_close as *const () as usize),
+        ("newbf_temp_dir", newbf_temp_dir as *const () as usize),
+        ("newbf_process_id", newbf_process_id as *const () as usize),
     ]
+}
+
+// ──────────────────────────────────────────────────────────────────── //
+// N7: files and directories — the corlib's System.IO seam             //
+// ──────────────────────────────────────────────────────────────────── //
+//
+// Through Rust std::fs, which is CreateFileW/ReadFile/FindFirstFileW on
+// Windows and open(2)/read(2)/opendir(3) on POSIX: one seam, every OS call
+// inside newbf-runtime (the corlib never names a libc function). Paths are
+// (pointer, byte length) UTF-8; handles are opaque non-zero i64 (a leaked
+// Box), 0 on failure. Errors map to small codes: -1 not found, -2 access
+// denied, -3 other.
+
+fn path_of(p: *const u8, len: i32) -> Option<std::path::PathBuf> {
+    if p.is_null() || len < 0 {
+        return None;
+    }
+    let bytes = unsafe { core::slice::from_raw_parts(p, len as usize) };
+    core::str::from_utf8(bytes).ok().map(std::path::PathBuf::from)
+}
+
+fn io_code(e: &std::io::Error) -> i64 {
+    match e.kind() {
+        std::io::ErrorKind::NotFound => -1,
+        std::io::ErrorKind::PermissionDenied => -2,
+        _ => -3,
+    }
+}
+
+/// Open a file: `mode` 0 read, 1 write (create/truncate), 2 append (create).
+/// Returns a handle (> 0) or an error code (< 0).
+///
+/// # Safety
+/// `p` must point to `len` readable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn newbf_file_open(p: *const u8, len: i32, mode: i32) -> i64 {
+    let Some(path) = path_of(p, len) else { return -3 };
+    let mut o = std::fs::OpenOptions::new();
+    match mode {
+        0 => o.read(true),
+        1 => o.write(true).create(true).truncate(true),
+        _ => o.append(true).create(true),
+    };
+    match o.open(path) {
+        Ok(f) => Box::into_raw(Box::new(f)) as i64,
+        Err(e) => io_code(&e),
+    }
+}
+
+/// Read up to `cap` bytes: the count read, 0 at end of file, < 0 on error.
+///
+/// # Safety
+/// `h` must come from `newbf_file_open`; `buf` must hold `cap` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn newbf_file_read(h: i64, buf: *mut u8, cap: i32) -> i64 {
+    use std::io::Read;
+    if h <= 0 || buf.is_null() || cap <= 0 {
+        return -3;
+    }
+    let f = unsafe { &mut *(h as *mut std::fs::File) };
+    let dst = unsafe { core::slice::from_raw_parts_mut(buf, cap as usize) };
+    loop {
+        match f.read(dst) {
+            Ok(n) => return n as i64,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return io_code(&e),
+        }
+    }
+}
+
+/// Write all `len` bytes: `len`, or < 0 on error.
+///
+/// # Safety
+/// `h` must come from `newbf_file_open`; `buf` must hold `len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn newbf_file_write(h: i64, buf: *const u8, len: i32) -> i64 {
+    use std::io::Write;
+    if h <= 0 || len < 0 || (buf.is_null() && len > 0) {
+        return -3;
+    }
+    let f = unsafe { &mut *(h as *mut std::fs::File) };
+    let src = unsafe { core::slice::from_raw_parts(buf, len as usize) };
+    match f.write_all(src) {
+        Ok(()) => len as i64,
+        Err(e) => io_code(&e),
+    }
+}
+
+/// Close a file handle (flushes). Idempotent on 0.
+///
+/// # Safety
+/// `h` must come from `newbf_file_open` and not be used again.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn newbf_file_close(h: i64) {
+    if h > 0 {
+        drop(unsafe { Box::from_raw(h as *mut std::fs::File) });
+    }
+}
+
+/// 0 nothing there, 1 a file, 2 a directory.
+///
+/// # Safety
+/// `p` must point to `len` readable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn newbf_path_kind(p: *const u8, len: i32) -> i32 {
+    match path_of(p, len).and_then(|pb| std::fs::metadata(pb).ok()) {
+        Some(m) if m.is_dir() => 2,
+        Some(_) => 1,
+        None => 0,
+    }
+}
+
+/// Delete a file (`dir == 0`) or an empty directory: 0, or an error code.
+///
+/// # Safety
+/// `p` must point to `len` readable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn newbf_path_delete(p: *const u8, len: i32, dir: i32) -> i64 {
+    let Some(path) = path_of(p, len) else { return -3 };
+    let r = if dir != 0 { std::fs::remove_dir(path) } else { std::fs::remove_file(path) };
+    match r {
+        Ok(()) => 0,
+        Err(e) => io_code(&e),
+    }
+}
+
+/// Create a directory and any missing parents: 0, or an error code.
+///
+/// # Safety
+/// `p` must point to `len` readable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn newbf_dir_create(p: *const u8, len: i32) -> i64 {
+    let Some(path) = path_of(p, len) else { return -3 };
+    match std::fs::create_dir_all(path) {
+        Ok(()) => 0,
+        Err(e) => io_code(&e),
+    }
+}
+
+/// Start listing a directory: a handle (> 0) or an error code (< 0).
+///
+/// # Safety
+/// `p` must point to `len` readable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn newbf_dir_open(p: *const u8, len: i32) -> i64 {
+    let Some(path) = path_of(p, len) else { return -3 };
+    match std::fs::read_dir(path) {
+        Ok(rd) => Box::into_raw(Box::new(rd)) as i64,
+        Err(e) => io_code(&e),
+    }
+}
+
+/// The next entry's file name into `buf`: its byte length, or -1 when done.
+/// `*is_dir` is set to 1 for a directory. A name longer than `cap` is
+/// truncated (the caller passes a generous buffer).
+///
+/// # Safety
+/// `h` must come from `newbf_dir_open`; `buf` must hold `cap` bytes and
+/// `is_dir` must be writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn newbf_dir_next(h: i64, buf: *mut u8, cap: i32, is_dir: *mut i32) -> i32 {
+    if h <= 0 || buf.is_null() || cap <= 0 {
+        return -1;
+    }
+    let rd = unsafe { &mut *(h as *mut std::fs::ReadDir) };
+    for ent in rd.by_ref() {
+        let Ok(ent) = ent else { continue };
+        let name = ent.file_name();
+        let name = name.to_string_lossy();
+        let n = name.len().min(cap as usize);
+        unsafe { core::ptr::copy_nonoverlapping(name.as_ptr(), buf, n) };
+        if !is_dir.is_null() {
+            let d = ent.file_type().map(|t| t.is_dir()).unwrap_or(false);
+            unsafe { *is_dir = d as i32 };
+        }
+        return n as i32;
+    }
+    -1
+}
+
+/// End a directory listing. Idempotent on 0.
+///
+/// # Safety
+/// `h` must come from `newbf_dir_open` and not be used again.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn newbf_dir_close(h: i64) {
+    if h > 0 {
+        drop(unsafe { Box::from_raw(h as *mut std::fs::ReadDir) });
+    }
+}
+
+/// The OS temp directory (`$TMPDIR` or `/tmp`; `GetTempPathW` on Windows)
+/// into `buf`, with a trailing separator; returns its byte length.
+///
+/// # Safety
+/// `buf` must hold `cap` writable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn newbf_temp_dir(buf: *mut u8, cap: i32) -> i32 {
+    if buf.is_null() || cap <= 0 {
+        return 0;
+    }
+    let mut s = std::env::temp_dir().to_string_lossy().into_owned();
+    if !s.ends_with('/') && !s.ends_with('\\') {
+        s.push(std::path::MAIN_SEPARATOR);
+    }
+    let n = s.len().min(cap as usize);
+    unsafe { core::ptr::copy_nonoverlapping(s.as_ptr(), buf, n) };
+    n as i32
+}
+
+/// The current process id.
+#[unsafe(no_mangle)]
+pub extern "C" fn newbf_process_id() -> i32 {
+    std::process::id() as i32
 }
