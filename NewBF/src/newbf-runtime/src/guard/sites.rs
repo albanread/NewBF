@@ -158,9 +158,21 @@ unsafe fn cstr_to_string(ptr: *const u8) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    // The site table is one process-global (`TABLE` + `COUNT`); cargo runs
+    // tests on parallel threads, so every test that registers a table holds
+    // this lock for its whole body. Without it one test's clear (or its
+    // table) was seen by the other mid-assert — the N15 flake.
+    static SITES_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn lock() -> std::sync::MutexGuard<'static, ()> {
+        SITES_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
 
     #[test]
     fn resolves_a_registered_site_to_function_file_line() {
+        let _g = lock();
         // Build a one-entry table with static NUL-terminated strings.
         let func = b"Program.Main\0";
         let file = b"uaf_after_delete.bf\0";
@@ -185,6 +197,7 @@ mod tests {
 
     #[test]
     fn empty_file_falls_back_to_function_and_line() {
+        let _g = lock();
         let func = b"$lambda0\0";
         let file = b"\0";
         let table = [AllocSiteRaw {
