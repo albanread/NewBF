@@ -31,5 +31,10 @@ newbf-winapi.workspace = true
 name = "guard_runner"
 path = "src/bin/guard_runner.rs"
 
+# N9: measure NewBF against upstream's IDEHelper/Tests (docs/UPSTREAM-TESTS.md).
+[[bin]]
+name = "upstream_tests"
+path = "src/bin/upstream_tests.rs"
+
 [lints]
 workspace = true
