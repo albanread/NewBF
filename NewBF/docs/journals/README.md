@@ -23,3 +23,6 @@ that's expensive to re-derive and invisible in a diff.
   + JITLink, POSIX stomp guard + signal crash dumps naming UAF sites, cc/zig AOT.
 - [2026-12-11-2](2026-12-11-2.md) — N2: Wave 4 generic interfaces GI-T1…T5: Seam B,
   the mono `imethods` fill + dual link routing, mono dispatch, `is`/`as`, constraints.
+- [2026-12-11-3](2026-12-11-3.md) — N3: generic classes on generic interfaces,
+  arg-level generic-interface constraints, corlib `IEnumerator<T>`/`IEnumerable<T>`
+  + `List<T> : IEnumerable<T>` + `foreach` through the interface.
