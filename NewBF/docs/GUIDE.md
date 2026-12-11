@@ -205,6 +205,31 @@ local function (`local_fn_ref.bf`); `dlg.GetHashCode()` is its code address
 instance method unbound, `delegate int(float) d = => GetA;` bound to `this`
 (`method_ref_unbound.bf`).
 
+Since N17: an enum is stored as its declared underlying type, and a plain
+enum as upstream stores it: the smallest of `int8`, `uint8`, `int16`,
+`uint16`, `int32`, `uint32`, `int64` that holds every case (`[CRepr]` is
+`int32`). Wide values survive casts, `switch`, `HasFlag` and `Underlying`; a
+payload enum's tag is an `int8` (`enum_underlying.bf`):
+
+```beef
+enum Small { A, B }                       // 1 byte
+enum Wide : uint64 { Lo = 1, Hi = 0x1234567800000000 }
+enum Flags64 : int64 { None = 0, Low = 1, Bit40 = 1L << 40 }
+if ((int64)w != 0x1234567800000000) { bad |= 4; }
+```
+
+Local functions may be declared inside lambda bodies, a lambda may be
+declared inside a local function and call its frame's local functions
+(`local_fn_in_lambda.bf`), and local functions in generic types and generic
+methods see the bound type parameters (`local_fn_generic_type.bf`). A local
+function may be called before its declaration when its body names no other
+local of its block (a block's `const` locals are hoisted). `scope Outer.C()`
+and `new Outer.S(3)` name nested types (`new_dotted_type.bf`). `=> M` passed
+to a generic method takes the parameter's `function`/`delegate` type
+(`method_ref_arg.bf`), and a reference to a virtual method dispatches
+(`method_ref_virtual.bf`). A lambda captures the locals named in a `$"…"`
+hole and in lambdas nested in its body (`lambda_nested_capture.bf`).
+
 **Control flow**: `switch` with `case .X(let v) when …`, `if (x case
 .Some(let v))`, `foreach` over arrays, ranges, `List` and your own
 enumerators, `yield` iterators (`lazy_*`, `yield_*`), local functions.
@@ -276,16 +301,19 @@ the ROSLIN table.
   each call, so it should be a constant or a static name.
 - **Struct inheritance** is not supported. `T?` of a class is plain `T`.
   Lifted `/` and `%` on nullables are not supported.
-- **Local functions** that capture locals must be declared before the
-  first call reaches them (directly or through a sibling): otherwise their
-  captures would not exist yet, and NewBF reports an error. Local functions
-  inside a lambda are not collected yet. A local function cannot be taken as
-  a value when its name is overloaded.
-- **`=> M` of an instance method** is decided only for a local's
-  initializer, not yet for an argument; a virtual method cannot be
-  referenced that way yet (an error).
-- **Enums** are stored as `int32` whatever their declared underlying type
-  (`enum E : uint8` is 4 bytes, and so is `typeof(E).Size`).
+- **Local functions** whose body names a local of their own block must be
+  declared before the first call reaches them (directly or through a
+  sibling): otherwise that local would not exist yet, and NewBF reports an
+  error. A local function cannot be taken as a value when its name is
+  overloaded.
+- **`=> M` of an instance method** is decided for a local's initializer and
+  for an argument of a *generic* method; an argument of a non-generic method
+  is not target-typed yet (an error), nor is `=> M` of a struct method.
+- **Enums**: a payload enum keeps its tag first (`{tag, payload…}`), so its
+  size can differ from upstream's (an enum with `case Two(int a, int b)`
+  is 24 bytes; upstream's is 17).
+  The element of an enum array (`arr[i] = .B`) does not target-type a bare
+  `.Case` yet: write `Small.B`.
 - **A call to an unknown name is an error**, also on Windows. Declare a C
   function with `[LinkName("sym")] static extern …` (see "C symbols the
   corlib links").
