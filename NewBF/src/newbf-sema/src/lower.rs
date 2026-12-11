@@ -583,8 +583,8 @@ impl StructTable {
         //     interface bases into `iface_bases` (transitively flattened, value
         //     structs and interfaces skipped). `explicit_impls` was filled by the
         //     `Member::Method` arm during the member fill above.
-        fill_iface_members(files, &mut t);
-        collect_iface_bases(files, &mut t);
+        fill_iface_members(files, &monos, &mut t);
+        collect_iface_bases(files, &monos, &mut t);
         // 5. Compose single inheritance once every type's own layout is filled,
         //    then lay out vtables (which inherit/override across that hierarchy).
         apply_inheritance(&mut t);
@@ -1265,15 +1265,21 @@ fn apply_itables(t: &mut StructTable) {
         }
         // Clone the per-class iface list so the loop body can borrow `t` mutably.
         let ifaces = t.iface_bases[i].clone();
+        // The class block's length BEFORE any interface block is composed: an
+        // earlier-composed block may sit at a HIGHER base than a later one (the
+        // `iface_bases` order is base-first, slot bases are StructId order — a
+        // mono `IB$i16` is minted before the `IA$i16` its template drags in), so
+        // the keystone compares against the class block, not the grown vec.
+        let class_len = t.vimpls[i].len();
         for iface in ifaces {
             let slot_base = t.iface_slot_base[&iface];
             // Bounds keystone (itables.md §4): the interface block starts at or
             // beyond this class's class block, so no interface slot overwrites a
-            // class virtual slot (or another interface's block).
+            // class virtual slot. Distinct interfaces never share slots (disjoint
+            // global ranges).
             debug_assert!(
-                slot_base >= t.vimpls[i].len(),
-                "iface block (base {slot_base}) overlaps class block (len {}) for class {i}",
-                t.vimpls[i].len()
+                slot_base >= class_len,
+                "iface block (base {slot_base}) overlaps class block (len {class_len}) for class {i}"
             );
             let slots = t.imethods[iface.0 as usize].clone();
             for (k, (name, isig)) in slots.iter().enumerate() {
@@ -1407,13 +1413,24 @@ fn is_interface(t: &StructTable, id: StructId) -> bool {
 /// Defaults are deliberately NOT added to `methods[iface]` (itables.md §5 T2):
 /// a class calling a default it overrides would otherwise resolve to a wrong
 /// direct call. Defaults reach a class only through the itable slot (IT-T3/T6).
-fn fill_iface_members(files: &[SourceFile<'_>], t: &mut StructTable) {
+fn fill_iface_members(files: &[SourceFile<'_>], monos: &MonoList<'_>, t: &mut StructTable) {
     // Collect each interface's own (non-flattened) method slots + its base
     // interface ids first, reading the AST. Keyed by interface id.
     let mut own: IfaceOwn = HashMap::new();
     let mut bases: IfaceLinks = HashMap::new();
     for f in files {
         collect_iface_own(&f.unit.items, f.src, t, &mut own, &mut bases);
+    }
+    // GI-T2 (Seam C): each generic-interface monomorph has no AST decl of its
+    // own; fill its slots from the TEMPLATE decl at the minted mono id, with the
+    // mono env, into the same maps so the flatten below composes it (and its
+    // mono bases, `IB$i16 : IA$i16`) exactly like a non-generic interface.
+    for (id, decl, decl_src, env) in monos {
+        if decl.kind == TypeKind::Interface {
+            let (bvec, slots) = iface_own_slots(decl, *id, decl_src, t, env);
+            bases.insert(*id, bvec);
+            own.insert(*id, slots);
+        }
     }
     // Flatten transitively (base-interface methods first), memoized by id.
     let ids: Vec<StructId> = own.keys().copied().collect();
@@ -1458,77 +1475,8 @@ fn collect_iface_own_type(
         && td.generic_params.is_empty()
         && let Some(&id) = t.by_name.get(td.name.text(src))
     {
-        // Base interfaces (`interface IB : IA`): only interface-kind bases.
-        let mut bvec = Vec::new();
-        for b in &td.bases {
-            if let IrType::Ref(bid) = lower_ty_env(b, src, t, &[])
-                && bid != id
-                && is_interface(t, bid)
-                && !bvec.contains(&bid)
-            {
-                bvec.push(bid);
-            }
-        }
+        let (bvec, slots) = iface_own_slots(td, id, src, t, &[]);
         bases.insert(id, bvec);
-
-        let mut slots: Vec<(String, MethodSig, Option<String>)> = Vec::new();
-        for m in &td.members {
-            if let Member::Method {
-                return_ty,
-                name,
-                params,
-                body,
-                modifiers,
-                generic_params,
-                ..
-            } = m
-            {
-                // Filter OUT static and generic interface methods: they stay on
-                // the static/constraint path and must NOT consume slot indices.
-                let is_static = modifiers
-                    .iter()
-                    .any(|(mo, _)| matches!(mo, Modifier::Static));
-                if is_static || !generic_params.is_empty() {
-                    continue;
-                }
-                let nm = name.text(src).to_string();
-                // Full this-leading MethodSig: `this : Ref(iface_id)`, then the
-                // explicit params; ret/params via lower_ty_env (Func$-widened in
-                // value positions, matching the class-method path).
-                let mut ps = vec![IrType::Ref(id)];
-                for p in params {
-                    ps.push(param_ir_ty(p, src, t, &[]));
-                }
-                let variadic = params
-                    .last()
-                    .filter(|p| matches!(p.modifier, Some((ParamModifier::Params, _))))
-                    .and_then(|p| pointer_elem_env(&p.ty, src, t, &[]));
-                // A default (bodied) interface method carries a symbol so the
-                // itable slot can resolve to it; an abstract (body-less) one has
-                // no emitted symbol and dispatches only through the slot.
-                let default_sym = if matches!(body, MethodBody::None) {
-                    None
-                } else {
-                    Some(format!("{}{}", t.prefixes[id.0 as usize], nm))
-                };
-                let sig = MethodSig {
-                    // An abstract interface method's `full_name` is never emitted
-                    // (it dispatches only via the slot); a default's matches the
-                    // symbol IT-T6 will emit.
-                    full_name: default_sym
-                        .clone()
-                        .unwrap_or_else(|| format!("{}{}", t.prefixes[id.0 as usize], nm)),
-                    ret: lower_value_ty(return_ty, src, t, &[]),
-                    params: ps,
-                    is_instance: true,
-                    variadic,
-                    // Interface slot methods are non-generic and dispatched via
-                    // the vtable, not target-typed for inline-lambda args.
-                    param_fn_sigs: Vec::new(),
-                };
-                slots.push((nm, sig, default_sym));
-            }
-        }
         own.insert(id, slots);
     }
     for m in &td.members {
@@ -1536,6 +1484,107 @@ fn collect_iface_own_type(
             collect_iface_own_type(n, src, t, own, bases);
         }
     }
+}
+
+/// An interface's direct interface-kind base ids, resolved through `env`.
+/// Shared by the non-generic path (`env = []`) and the GI-T2 mono path, where
+/// `env` is the mono's (`T → i16`) so `IB<T> : IA<T>` links `IB$i16 → IA$i16`.
+fn iface_base_ids(
+    td: &TypeDecl,
+    id: StructId,
+    src: &str,
+    t: &StructTable,
+    env: &[(String, IrType)],
+) -> Vec<StructId> {
+    let mut bvec = Vec::new();
+    for b in &td.bases {
+        if let IrType::Ref(bid) = lower_ty_env(b, src, t, env)
+            && bid != id
+            && is_interface(t, bid)
+            && !bvec.contains(&bid)
+        {
+            bvec.push(bid);
+        }
+    }
+    bvec
+}
+
+/// The per-interface slot body (GI-T2, Seam C): interface `td` registered at
+/// `id`, its signatures resolved through `env`. For a non-generic interface
+/// `id = by_name[name]` and `env = []`; for a generic-interface monomorph `id`
+/// is the MINTED mono id and `env` the mono's, so `T GetVal()` becomes
+/// `ret = i16` and the leading `this` is `Ref(mono_id)` (R1: a `Ref(template)`
+/// or unresolved `T` here desyncs `itable_abi_matches`). Returns the direct
+/// interface-base ids and the own slots `(name, sig, default symbol)`.
+#[allow(clippy::type_complexity)]
+fn iface_own_slots(
+    td: &TypeDecl,
+    id: StructId,
+    src: &str,
+    t: &StructTable,
+    env: &[(String, IrType)],
+) -> (Vec<StructId>, Vec<(String, MethodSig, Option<String>)>) {
+    // Base interfaces (`interface IB : IA`): only interface-kind bases.
+    let bvec = iface_base_ids(td, id, src, t, env);
+    let mut slots: Vec<(String, MethodSig, Option<String>)> = Vec::new();
+    for m in &td.members {
+        if let Member::Method {
+            return_ty,
+            name,
+            params,
+            body,
+            modifiers,
+            generic_params,
+            ..
+        } = m
+        {
+            // Filter OUT static and generic interface methods: they stay on
+            // the static/constraint path and must NOT consume slot indices.
+            let is_static = modifiers
+                .iter()
+                .any(|(mo, _)| matches!(mo, Modifier::Static));
+            if is_static || !generic_params.is_empty() {
+                continue;
+            }
+            let nm = name.text(src).to_string();
+            // Full this-leading MethodSig: `this : Ref(iface_id)`, then the
+            // explicit params; ret/params via lower_ty_env (Func$-widened in
+            // value positions, matching the class-method path).
+            let mut ps = vec![IrType::Ref(id)];
+            for p in params {
+                ps.push(param_ir_ty(p, src, t, env));
+            }
+            let variadic = params
+                .last()
+                .filter(|p| matches!(p.modifier, Some((ParamModifier::Params, _))))
+                .and_then(|p| pointer_elem_env(&p.ty, src, t, env));
+            // A default (bodied) interface method carries a symbol so the
+            // itable slot can resolve to it; an abstract (body-less) one has
+            // no emitted symbol and dispatches only through the slot.
+            let default_sym = if matches!(body, MethodBody::None) {
+                None
+            } else {
+                Some(format!("{}{}", t.prefixes[id.0 as usize], nm))
+            };
+            let sig = MethodSig {
+                // An abstract interface method's `full_name` is never emitted
+                // (it dispatches only via the slot); a default's matches the
+                // symbol IT-T6 will emit.
+                full_name: default_sym
+                    .clone()
+                    .unwrap_or_else(|| format!("{}{}", t.prefixes[id.0 as usize], nm)),
+                ret: lower_value_ty(return_ty, src, t, env),
+                params: ps,
+                is_instance: true,
+                variadic,
+                // Interface slot methods are non-generic and dispatched via
+                // the vtable, not target-typed for inline-lambda args.
+                param_fn_sigs: Vec::new(),
+            };
+            slots.push((nm, sig, default_sym));
+        }
+    }
+    (bvec, slots)
 }
 
 /// Transitively compose an interface's flattened method slots: base-interface
@@ -1590,12 +1639,22 @@ fn compose_iface_members(id: StructId, own: &IfaceOwn, bases: &IfaceLinks, out: 
 /// Interface→interface base links (`interface IB : IA`) are needed for the
 /// transitive flatten; they are derived from the AST here (`iface_links`),
 /// keyed by interface id, so no extra `StructTable` field is required.
-fn collect_iface_bases(files: &[SourceFile<'_>], t: &mut StructTable) {
+fn collect_iface_bases(files: &[SourceFile<'_>], monos: &MonoList<'_>, t: &mut StructTable) {
     // Per interface id: its direct interface-kind bases (from the AST), so a
     // class implementing `IB` drags in `IA` (`IB : IA`) transitively.
     let mut iface_links: IfaceLinks = HashMap::new();
     for f in files {
         collect_iface_links(&f.unit.items, f.src, t, &mut iface_links);
+    }
+    // GI-T2 (Seam C'): the class-side routing map needs the mono links too
+    // (`IB$i16 → [IA$i16]`, template bases through the mono env), so a class
+    // implementing `IB<int16>` also enumerates `IA$i16` in its `iface_bases`.
+    // This map is distinct from the `imethods`-flatten one in
+    // `fill_iface_members`; both are required.
+    for (id, decl, decl_src, env) in monos {
+        if decl.kind == TypeKind::Interface {
+            iface_links.insert(*id, iface_base_ids(decl, *id, decl_src, t, env));
+        }
     }
     for f in files {
         collect_iface_bases_items(&f.unit.items, f.src, t, &iface_links);
@@ -13435,6 +13494,53 @@ mod tests {
     /// walk, GI-T1, deliberately absent here). So no class base requests the mono;
     /// only the field's type position does. Behavior-neutral by GI-PRE's
     /// standalone-isolation property.
+    /// GI-T2 R1 pin (the keystone gate): on a CLEAN inline fixture the minted
+    /// mono `IFaceX$i16` carries `imethods == [("GetVal", sig)]` with `T`
+    /// resolved through the mono env (`ret == i16`) and `this == Ref(mono_id)`;
+    /// the implementing class routes it into `iface_bases` and its vtable holds
+    /// `ClassD.GetVal` at the mono's slot base. Seam C': for `IB<T> : IA<T>`, a
+    /// class implementing `IB<int16>` also lists `IA$i16`.
+    #[test]
+    fn gi_t2_mono_interface_imethods_fill_and_links() {
+        let src = r#"
+            interface IFaceX<T> { T GetVal(); }
+            class ClassD : IFaceX<int16> { public int16 GetVal() { return 123; } }
+            interface IA<T> { T GetA(); }
+            interface IB<T> : IA<T> { T GetB(); }
+            class C : IB<int16> {
+                public int16 GetA() { return 2; }
+                public int16 GetB() { return 3; }
+            }
+        "#;
+        let unit = parse_file(src, FileId(0)).0;
+        let files = [SourceFile {
+            file: FileId(0),
+            src,
+            unit: &unit,
+            name: "",
+        }];
+        let t = StructTable::build(&files);
+        let x = t.by_name["IFaceX$i16"];
+        let im = &t.imethods[x.0 as usize];
+        assert_eq!(im.len(), 1, "IFaceX$i16 must have exactly one slot");
+        assert_eq!(im[0].0, "GetVal");
+        assert_eq!(im[0].1.ret, IrType::I16, "T must resolve through the mono env");
+        assert_eq!(im[0].1.params, vec![IrType::Ref(x)], "this must be Ref(mono_id)");
+
+        let d = t.by_name["ClassD"];
+        assert!(t.iface_bases[d.0 as usize].contains(&x));
+        let slot = t.iface_slot_base[&x];
+        assert_eq!(t.vimpls[d.0 as usize][slot], t.methods[d.0 as usize]["GetVal"][0].full_name);
+
+        let (a, b, c) = (t.by_name["IA$i16"], t.by_name["IB$i16"], t.by_name["C"]);
+        let names: Vec<&str> = t.imethods[b.0 as usize].iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["GetA", "GetB"], "IB$i16 flattens IA$i16's slot first");
+        assert!(t.iface_bases[c.0 as usize].contains(&b));
+        assert!(t.iface_bases[c.0 as usize].contains(&a), "Seam C': IA$i16 reaches C");
+        let sa = t.iface_slot_base[&a];
+        assert!(t.vimpls[c.0 as usize][sa].ends_with("GetA"));
+    }
+
     /// GI-T1 (Seam B): a class whose only use of `IFaceD<int16>` is its BASE
     /// list requests the `IFaceD$i16` mono in pass 1 (the `td.bases` walk in
     /// `collect_insts_type`). Before GI-T1 nothing walked `td.bases`, so the mono
@@ -13505,9 +13611,12 @@ mod tests {
         // GI-T0 is registration-only: the mono's itable is empty-but-present
         // (the `imethods` fill is Seam C / GI-T2). Confirm no slots yet — this is
         // the "inert until GI-T2" invariant, NOT a dispatch capability.
-        assert!(
-            t.imethods[mono_id.0 as usize].is_empty(),
-            "GI-T0: the mono interface must have EMPTY imethods (the fill is GI-T2)"
+        // (As of GI-T2 the mono's slots ARE filled from the template at the
+        // minted id — `[("GetVal", ..)]`; see `gi_t2_mono_interface_imethods_fill_and_links`.)
+        assert_eq!(
+            t.imethods[mono_id.0 as usize].len(),
+            1,
+            "GI-T2: the mono interface's imethods are filled from the template"
         );
 
         // The generic TEMPLATE `IFaceX<T>` itself gets NO `by_name` id
