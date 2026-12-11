@@ -26,3 +26,6 @@ that's expensive to re-derive and invisible in a diff.
 - [2026-12-11-3](2026-12-11-3.md) — N3: generic classes on generic interfaces,
   arg-level generic-interface constraints, corlib `IEnumerator<T>`/`IEnumerable<T>`
   + `List<T> : IEnumerable<T>` + `foreach` through the interface.
+- [2026-12-11-4](2026-12-11-4.md) — N4: bare field names + an unresolved-name
+  diagnostic, destructors through interfaces (ClassVData `mDestroy`), named
+  delegates + `event` (`+=`, invoke-all, `-=`), value-struct field destructors.
