@@ -333,6 +333,11 @@ struct StructTable {
     /// its `$localfn{N}` symbol. Its hidden first param `$env` points at an
     /// array holding each capture's address, in this order.
     local_fn_caps: RefCell<HashMap<String, Vec<(String, IrType)>>>,
+    /// N17: a local function declared under a type-parameter env: its
+    /// per-env symbol → (its `$localfn{N}`, the env, the declaring type).
+    lf_variants: RefCell<HashMap<String, (String, Vec<(String, IrType)>, Option<StructId>)>>,
+    /// N17: each non-generic local function's declared return type.
+    local_fn_ret_asts: HashMap<String, AstType>,
     /// N16: each local function's `(return, params)` by its `$localfn{N}`
     /// symbol, so a sibling's body can call it through a captured env slot.
     local_fn_sigs: RefCell<HashMap<String, (IrType, Vec<IrType>)>>,
@@ -3173,6 +3178,9 @@ fn instance_recv_owner(
                     return id_of(ty);
                 }
             }
+            if let Some(ty) = ctor_class_path_ty(operand, src, t) {
+                return id_of(ty);
+            }
             let name = ctor_class_name(operand, src)?;
             id_of(t.ty_of(name)?)
         }
@@ -5230,9 +5238,9 @@ fn collect_local_fns_type<'a>(
 ) {
     let _sg = crate::scope::enter_decl(td);
     for m in &td.members {
-        if let Member::Nested(n) = m
-            && n.generic_params.is_empty()
-        {
+        // N17: generic nested types too (their local functions are
+        // emitted per monomorph, see `lf_variants`).
+        if let Member::Nested(n) = m {
             collect_local_fns_type(n, src, structs, emits);
         }
     }
@@ -5260,6 +5268,8 @@ fn collect_local_fns_type<'a>(
         let e0 = emits.len();
         if let Some(s) = body {
             collect_local_fns_stmt(s, src, structs, emits);
+            // N17: and those declared inside lambda bodies.
+            collect_local_fns_in_lambdas(s, src, structs, emits);
         }
         // N16: a local function lowers in its method's type (its
         // fields through a captured `this`, its methods by name).
@@ -5268,6 +5278,66 @@ fn collect_local_fns_type<'a>(
         for n in syms {
             structs.lambda_owner.insert(n, owner.clone());
         }
+    }
+}
+
+/// N17: the local functions declared in the bodies of the lambdas `stmt`
+/// holds (also in its local functions' bodies, and in lambdas nested in those).
+fn collect_local_fns_in_lambdas<'a>(
+    stmt: &'a Stmt,
+    src: &'a str,
+    structs: &mut StructTable,
+    emits: &mut Vec<LocalFnEmit<'a>>,
+) {
+    let mut bodies: Vec<&'a Stmt> = Vec::new();
+    for_each_stmt_expr_deep(stmt, &mut |e| lambda_bodies_in(e, &mut bodies));
+    for b in bodies {
+        collect_local_fns_stmt(b, src, structs, emits);
+        collect_local_fns_in_lambdas(b, src, structs, emits);
+    }
+}
+
+/// N17: the bodies of the lambdas in `e` (not descending into them).
+fn lambda_bodies_in<'a>(e: &'a Expr, out: &mut Vec<&'a Stmt>) {
+    match e {
+        Expr::Lambda { body, .. } => out.push(body),
+        Expr::Paren { inner: x, .. }
+        | Expr::Unary { operand: x, .. }
+        | Expr::PostInc { operand: x, .. }
+        | Expr::PostDec { operand: x, .. }
+        | Expr::Member { base: x, .. }
+        | Expr::Prefix { operand: x, .. }
+        | Expr::Generic { base: x, .. }
+        | Expr::Cast { operand: x, .. }
+        | Expr::Named { value: x, .. } => lambda_bodies_in(x, out),
+        Expr::Binary { lhs, rhs, .. } => {
+            lambda_bodies_in(lhs, out);
+            lambda_bodies_in(rhs, out);
+        }
+        Expr::Assign { target, value, .. } => {
+            lambda_bodies_in(target, out);
+            lambda_bodies_in(value, out);
+        }
+        Expr::Ternary { cond, then, els, .. } => {
+            lambda_bodies_in(cond, out);
+            lambda_bodies_in(then, out);
+            lambda_bodies_in(els, out);
+        }
+        Expr::Call { callee: b, args, .. }
+        | Expr::MixinCall { callee: b, args, .. }
+        | Expr::Index { base: b, args, .. }
+        | Expr::Initializer { base: b, entries: args, .. } => {
+            lambda_bodies_in(b, out);
+            for a in args {
+                lambda_bodies_in(a, out);
+            }
+        }
+        Expr::Tuple { elems, .. } => {
+            for a in elems {
+                lambda_bodies_in(a, out);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -5313,6 +5383,7 @@ fn collect_local_fns_stmt<'a>(
             let ret = lower_value_ty(return_ty, src, structs, &[]);
             let rsig = ret_fn_sig_of_ty(return_ty, src, structs, &[]);
             structs.local_fn_syms.insert(*name, sym.clone());
+            structs.local_fn_ret_asts.insert(sym.clone(), return_ty.clone());
             emits.push((sym, ret, params, &**body, src, rsig));
             // A local function's own body may contain nested locals.
             collect_local_fns_stmt(body, src, structs, emits);
@@ -7161,181 +7232,6 @@ pub fn lower_program(files: &[SourceFile<'_>], _program: &Program) -> Module {
             tm.methods.retain(|mm| !ct.contains(&mm.symbol));
         }
     }
-    // Emit each collected lambda as a free function `$lambdaN() -> R { body }`.
-    // An expression body (`=> e`) returns `e`; a block body lowers as-is.
-    for (name, ret, params, body, lsrc) in &lambda_emits {
-        let mb = match *body {
-            Stmt::Expr { expr, .. } => MethodBody::Expr(expr.clone()),
-            other => MethodBody::Block(other.clone()),
-        };
-        let caps = structs
-            .lambda_captures
-            .borrow()
-            .get(name)
-            .cloned()
-            .unwrap_or_default();
-        // FV-T2: route *every* lambda through `emit_closure` so each `$lambdaN`
-        // is uniformly `$self`-leading (param 0 = `$self: Ptr`). A non-capturing
-        // body gets an empty `caps` list and simply ignores `$self` (the uniform
-        // call passes a `null` target). This is the one callee ABI behind the
-        // single uniform calling convention (`code(target, args…)`).
-        if let Some(func) =
-            emit_closure(name, *ret, params, &caps, &mb, lsrc, &structs, &mut m.alloc_sites)
-        {
-            m.add_function(func);
-        }
-    }
-    // FV-T6b: emit each INLINE-arg lambda. Its `(ret, ptys)` were recorded by the
-    // call site into `inline_lambda_sigs` when the callee param was resolved; zip
-    // those param types with the lambda's param NAME spans to build the `(name,
-    // ty)` pairs, then emit through the SAME `emit_closure` path as a declared
-    // lambda (so captures and the `$self`-leading ABI are identical). An inline
-    // lambda that was never reached as a typed call arg has no recorded sig — it
-    // emits paramless (a degenerate but well-typed body; it is never called).
-    let inline_sigs = structs.inline_lambda_sigs.borrow().clone();
-    for (name, pspans, body, lsrc) in &inline_lambda_emits {
-        let mb = match *body {
-            Stmt::Expr { expr, .. } => MethodBody::Expr(expr.clone()),
-            other => MethodBody::Block(other.clone()),
-        };
-        let (ret, ptys) = inline_sigs.get(name).cloned().unwrap_or((IrType::Void, vec![]));
-        // Pair each lambda param name with the resolved callee param type. If the
-        // arity disagrees (a malformed call), zip stops at the shorter — the call
-        // site won't have produced a usable value either way.
-        let param_pairs: Vec<(String, IrType)> = pspans
-            .iter()
-            .zip(ptys.iter())
-            .map(|(nspan, t)| (nspan.text(lsrc).to_string(), *t))
-            .collect();
-        let caps = structs
-            .lambda_captures
-            .borrow()
-            .get(name)
-            .cloned()
-            .unwrap_or_default();
-        if structs.method_ref_lambdas.borrow().contains(name.as_str()) {
-            continue;
-        }
-        if let Some(func) = emit_closure(
-            name,
-            ret,
-            &param_pairs,
-            &caps,
-            &mb,
-            lsrc,
-            &structs,
-            &mut m.alloc_sites,
-        ) {
-            m.add_function(func);
-        }
-    }
-    // Emit each local (nested) function as a plain free function under its
-    // `$localfn{N}` symbol. Non-capturing: the body lowers like a static method
-    // with its own params (no access to the enclosing method's locals).
-    // N16: one worklist for local functions and generic instances. A local
-    // function is emitted once its declaration has been lowered (its captures
-    // are then known): one nested in a generic local function is declared
-    // only when an instance's body lowers, so the passes repeat until neither
-    // finds anything new. One never declared (in an unlowered body) is never
-    // called, and is not emitted.
-    let mut lf_done: HashSet<String> = HashSet::new();
-    let mut inst_done = 0usize;
-    loop {
-    let mut progress = false;
-    for (sym, ret, params, body, lsrc, rsig) in &local_fn_emits {
-        if structs.gen_local_fns.contains_key(sym)
-            || lf_done.contains(sym)
-            || !structs.local_fn_caps.borrow().contains_key(sym)
-        {
-            continue;
-        }
-        lf_done.insert(sym.clone());
-        progress = true;
-        let mb = MethodBody::Block((*body).clone());
-        let empty: HashMap<String, Vec<MethodSig>> = HashMap::new();
-        let caps = structs.local_fn_caps.borrow().get(sym).cloned().unwrap_or_default();
-        let lname = structs
-            .local_fn_syms
-            .iter()
-            .find(|(_, v)| *v == sym)
-            .map(|(k, _)| k.text(lsrc).to_string())
-            .unwrap_or_default();
-        let ptys: Vec<IrType> = params.iter().map(|p| param_ir_ty(p, lsrc, &structs, &[])).collect();
-        LOCALFN_SETUP.with(|c| *c.borrow_mut() = Some((lname, sym.clone(), *ret, ptys, caps)));
-        let owner = structs.lambda_owner.get(sym).and_then(|o| structs.by_name.get(o)).copied();
-        if let Some(func) = lower_method(
-            sym.clone(),
-            *ret,
-            params,
-            &mb,
-            lsrc,
-            &empty,
-            &structs,
-            None,
-            &[],
-            &[],
-            owner,
-            rsig.clone(),
-            None, // N8: the declared return type (an int-backed enum target-types `.Case`)
-            None, // CB-T3: not an emit generator (generic-method monomorph).
-            "",   // MS-T7: local fns are collected across files; name unknown.
-            &mut m.alloc_sites,
-        ) {
-            m.add_function(func);
-        }
-    }
-    // N16: each generic local function instance a call asked for, with its
-    // type parameters bound (a body may ask for more: a worklist).
-    loop {
-        let next = structs.local_fn_insts.borrow().get(inst_done).cloned();
-        let Some((base, isym, targs)) = next else { break };
-        inst_done += 1;
-        progress = true;
-        let Some((_, _, params, body, lsrc, _)) = local_fn_emits.iter().find(|e| e.0 == base) else { continue };
-        let Some((gnames, ret_ast, _)) = structs.gen_local_fns.get(&base).cloned() else { continue };
-        let env: Vec<(String, IrType)> = gnames.iter().cloned().zip(targs.iter().copied()).collect();
-        let ret = lower_value_ty(&ret_ast, lsrc, &structs, &env);
-        let rsig = ret_fn_sig_of_ty(&ret_ast, lsrc, &structs, &env);
-        let ptys: Vec<IrType> = params.iter().map(|p| param_ir_ty(p, lsrc, &structs, &env)).collect();
-        let caps = structs.local_fn_caps.borrow().get(&base).cloned().unwrap_or_default();
-        let lname = structs
-            .local_fn_syms
-            .iter()
-            .find(|(_, v)| **v == base)
-            .map(|(k, _)| k.text(lsrc).to_string())
-            .unwrap_or_default();
-        // A recursive call inside an instance names the generic function;
-        // only the instance's own symbol is bound as `lname` when the type
-        // arguments are the same, which the call path decides.
-        LOCALFN_SETUP.with(|c| *c.borrow_mut() = Some((format!("$gen:{lname}"), isym.clone(), ret, ptys, caps)));
-        let owner = structs.lambda_owner.get(&base).and_then(|o| structs.by_name.get(o)).copied();
-        let mb = MethodBody::Block((*body).clone());
-        let empty: HashMap<String, Vec<MethodSig>> = HashMap::new();
-        if let Some(func) = lower_method(
-            isym.clone(),
-            ret,
-            params,
-            &mb,
-            lsrc,
-            &empty,
-            &structs,
-            None,
-            &env,
-            &[],
-            owner,
-            rsig,
-            None,
-            None,
-            "",
-            &mut m.alloc_sites,
-        ) {
-            m.add_function(func);
-        }
-    }
-    if !progress {
-        break;
-    }
-    }
     // Lower each monomorphized instantiation's methods/ctors at its mono id and
     // mangled prefix, with its type-parameter env (so a `T` resolves concretely).
     let mut generics: GenericDecls = HashMap::new();
@@ -7444,6 +7340,261 @@ pub fn lower_program(files: &[SourceFile<'_>], _program: &Program) -> Module {
                 m.add_function(func);
             }
         }
+    }
+    // N17: after the monomorphs, so their local functions are emitted too.
+    // N17: lambdas and local functions are emitted from one worklist: a
+    // lambda once the site that builds it has lowered (its captures are then
+    // known), so a lambda inside a local function and a local function inside
+    // a lambda both see their enclosing captures. A lambda whose site never
+    // lowered is emitted on a final pass with no captures, as before.
+    let mut lam_done: HashSet<String> = HashSet::new();
+    let mut final_pass = false;
+    // Emit each local (nested) function as a plain free function under its
+    // `$localfn{N}` symbol. Non-capturing: the body lowers like a static method
+    // with its own params (no access to the enclosing method's locals).
+    // N16: one worklist for local functions and generic instances. A local
+    // function is emitted once its declaration has been lowered (its captures
+    // are then known): one nested in a generic local function is declared
+    // only when an instance's body lowers, so the passes repeat until neither
+    // finds anything new. One never declared (in an unlowered body) is never
+    // called, and is not emitted.
+    let mut lf_done: HashSet<String> = HashSet::new();
+    let mut inst_done = 0usize;
+    loop {
+    let mut progress = false;
+    // Emit each collected lambda as a free function `$lambdaN() -> R { body }`.
+    // An expression body (`=> e`) returns `e`; a block body lowers as-is.
+    for (name, ret, params, body, lsrc) in &lambda_emits {
+        if lam_done.contains(name) || !(final_pass || structs.lambda_captures.borrow().contains_key(name)) {
+            continue;
+        }
+        lam_done.insert(name.clone());
+        progress = true;
+        let mb = match *body {
+            Stmt::Expr { expr, .. } => MethodBody::Expr(expr.clone()),
+            other => MethodBody::Block(other.clone()),
+        };
+        let caps = structs
+            .lambda_captures
+            .borrow()
+            .get(name)
+            .cloned()
+            .unwrap_or_default();
+        // FV-T2: route *every* lambda through `emit_closure` so each `$lambdaN`
+        // is uniformly `$self`-leading (param 0 = `$self: Ptr`). A non-capturing
+        // body gets an empty `caps` list and simply ignores `$self` (the uniform
+        // call passes a `null` target). This is the one callee ABI behind the
+        // single uniform calling convention (`code(target, args…)`).
+        if let Some(func) =
+            emit_closure(name, *ret, params, &caps, &mb, lsrc, &structs, &mut m.alloc_sites)
+        {
+            m.add_function(func);
+        }
+    }
+    // FV-T6b: emit each INLINE-arg lambda. Its `(ret, ptys)` were recorded by the
+    // call site into `inline_lambda_sigs` when the callee param was resolved; zip
+    // those param types with the lambda's param NAME spans to build the `(name,
+    // ty)` pairs, then emit through the SAME `emit_closure` path as a declared
+    // lambda (so captures and the `$self`-leading ABI are identical). An inline
+    // lambda that was never reached as a typed call arg has no recorded sig — it
+    // emits paramless (a degenerate but well-typed body; it is never called).
+    let inline_sigs = structs.inline_lambda_sigs.borrow().clone();
+    for (name, pspans, body, lsrc) in &inline_lambda_emits {
+        if lam_done.contains(name) || !(final_pass || structs.lambda_captures.borrow().contains_key(name)) {
+            continue;
+        }
+        lam_done.insert(name.clone());
+        progress = true;
+        let mb = match *body {
+            Stmt::Expr { expr, .. } => MethodBody::Expr(expr.clone()),
+            other => MethodBody::Block(other.clone()),
+        };
+        let (ret, ptys) = inline_sigs.get(name).cloned().unwrap_or((IrType::Void, vec![]));
+        // Pair each lambda param name with the resolved callee param type. If the
+        // arity disagrees (a malformed call), zip stops at the shorter — the call
+        // site won't have produced a usable value either way.
+        let param_pairs: Vec<(String, IrType)> = pspans
+            .iter()
+            .zip(ptys.iter())
+            .map(|(nspan, t)| (nspan.text(lsrc).to_string(), *t))
+            .collect();
+        let caps = structs
+            .lambda_captures
+            .borrow()
+            .get(name)
+            .cloned()
+            .unwrap_or_default();
+        if structs.method_ref_lambdas.borrow().contains(name.as_str()) {
+            continue;
+        }
+        if let Some(func) = emit_closure(
+            name,
+            ret,
+            &param_pairs,
+            &caps,
+            &mb,
+            lsrc,
+            &structs,
+            &mut m.alloc_sites,
+        ) {
+            m.add_function(func);
+        }
+    }
+    for (sym, ret, params, body, lsrc, rsig) in &local_fn_emits {
+        if structs.gen_local_fns.contains_key(sym)
+            || lf_done.contains(sym)
+            || !structs.local_fn_caps.borrow().contains_key(sym)
+        {
+            continue;
+        }
+        lf_done.insert(sym.clone());
+        progress = true;
+        let mb = MethodBody::Block((*body).clone());
+        let empty: HashMap<String, Vec<MethodSig>> = HashMap::new();
+        let caps = structs.local_fn_caps.borrow().get(sym).cloned().unwrap_or_default();
+        let lname = structs
+            .local_fn_syms
+            .iter()
+            .find(|(_, v)| *v == sym)
+            .map(|(k, _)| k.text(lsrc).to_string())
+            .unwrap_or_default();
+        let ptys: Vec<IrType> = params.iter().map(|p| param_ir_ty(p, lsrc, &structs, &[])).collect();
+        LOCALFN_SETUP.with(|c| *c.borrow_mut() = Some((lname, sym.clone(), *ret, ptys, caps)));
+        let owner = structs.lambda_owner.get(sym).and_then(|o| structs.by_name.get(o)).copied();
+        if let Some(func) = lower_method(
+            sym.clone(),
+            *ret,
+            params,
+            &mb,
+            lsrc,
+            &empty,
+            &structs,
+            None,
+            &[],
+            &[],
+            owner,
+            rsig.clone(),
+            None, // N8: the declared return type (an int-backed enum target-types `.Case`)
+            None, // CB-T3: not an emit generator (generic-method monomorph).
+            "",   // MS-T7: local fns are collected across files; name unknown.
+            &mut m.alloc_sites,
+        ) {
+            m.add_function(func);
+        }
+    }
+    // N16: each generic local function instance a call asked for, with its
+    // type parameters bound (a body may ask for more: a worklist).
+    loop {
+        let next = structs.local_fn_insts.borrow().get(inst_done).cloned();
+        let Some((base, isym, targs)) = next else { break };
+        inst_done += 1;
+        progress = true;
+        // N17: an instance of a local function declared under an env.
+        let lsym = base.clone();
+        let (base, mut env, vowner) = match structs.lf_variants.borrow().get(&base) {
+            Some((b, e, o)) => (b.clone(), e.clone(), Some(*o)),
+            None => (base, Vec::new(), None),
+        };
+        let Some((_, _, params, body, lsrc, _)) = local_fn_emits.iter().find(|e| e.0 == base) else { continue };
+        let Some((gnames, ret_ast, _)) = structs.gen_local_fns.get(&base).cloned() else { continue };
+        env.extend(gnames.iter().cloned().zip(targs.iter().copied()));
+        let ret = lower_value_ty(&ret_ast, lsrc, &structs, &env);
+        let rsig = ret_fn_sig_of_ty(&ret_ast, lsrc, &structs, &env);
+        let ptys: Vec<IrType> = params.iter().map(|p| param_ir_ty(p, lsrc, &structs, &env)).collect();
+        let caps = structs.local_fn_caps.borrow().get(&lsym).cloned().unwrap_or_default();
+        let lname = structs
+            .local_fn_syms
+            .iter()
+            .find(|(_, v)| **v == base)
+            .map(|(k, _)| k.text(lsrc).to_string())
+            .unwrap_or_default();
+        // A recursive call inside an instance names the generic function;
+        // only the instance's own symbol is bound as `lname` when the type
+        // arguments are the same, which the call path decides.
+        LOCALFN_SETUP.with(|c| *c.borrow_mut() = Some((format!("$gen:{lname}"), isym.clone(), ret, ptys, caps)));
+        let owner = match vowner {
+            Some(o) => o,
+            None => structs.lambda_owner.get(&base).and_then(|o| structs.by_name.get(o)).copied(),
+        };
+        let mb = MethodBody::Block((*body).clone());
+        let empty: HashMap<String, Vec<MethodSig>> = HashMap::new();
+        if let Some(func) = lower_method(
+            isym.clone(),
+            ret,
+            params,
+            &mb,
+            lsrc,
+            &empty,
+            &structs,
+            None,
+            &env,
+            &[],
+            owner,
+            rsig,
+            None,
+            None,
+            "",
+            &mut m.alloc_sites,
+        ) {
+            m.add_function(func);
+        }
+    }
+    // N17: a local function declared where type parameters are bound (in a
+    // generic type's or a generic method's monomorph) is emitted per
+    // binding, with that env and the declaring type.
+    let variants: Vec<(String, (String, Vec<(String, IrType)>, Option<StructId>))> =
+        structs.lf_variants.borrow().iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+    for (vsym, (base, venv, vowner)) in variants {
+        if structs.gen_local_fns.contains_key(&base)
+            || lf_done.contains(&vsym)
+            || !structs.local_fn_caps.borrow().contains_key(&vsym)
+        {
+            continue;
+        }
+        let Some((_, _, params, body, lsrc, _)) = local_fn_emits.iter().find(|e| e.0 == base) else { continue };
+        let Some(ret_ast) = structs.local_fn_ret_asts.get(&base).cloned() else { continue };
+        lf_done.insert(vsym.clone());
+        progress = true;
+        let ret = lower_value_ty(&ret_ast, lsrc, &structs, &venv);
+        let rsig = ret_fn_sig_of_ty(&ret_ast, lsrc, &structs, &venv);
+        let ptys: Vec<IrType> = params.iter().map(|p| param_ir_ty(p, lsrc, &structs, &venv)).collect();
+        let caps = structs.local_fn_caps.borrow().get(&vsym).cloned().unwrap_or_default();
+        let lname = structs
+            .local_fn_syms
+            .iter()
+            .find(|(_, v)| **v == base)
+            .map(|(k, _)| k.text(lsrc).to_string())
+            .unwrap_or_default();
+        LOCALFN_SETUP.with(|c| *c.borrow_mut() = Some((lname, vsym.clone(), ret, ptys, caps)));
+        let mb = MethodBody::Block((*body).clone());
+        let empty: HashMap<String, Vec<MethodSig>> = HashMap::new();
+        if let Some(func) = lower_method(
+            vsym.clone(),
+            ret,
+            params,
+            &mb,
+            lsrc,
+            &empty,
+            &structs,
+            None,
+            &venv,
+            &[],
+            vowner,
+            rsig,
+            None,
+            None,
+            "",
+            &mut m.alloc_sites,
+        ) {
+            m.add_function(func);
+        }
+    }
+    if !progress {
+        if final_pass {
+            break;
+        }
+        final_pass = true;
+    }
     }
     // FV-T4: emit each collected static method-ref thunk once. This runs LAST so
     // every reference site (regular method bodies, lambda/local-fn bodies, and
@@ -9363,6 +9514,24 @@ fn emit_closure(
         );
         // N13: a `[&]` env slot holds the enclosing local's address.
         let addr = if by_ref { lw.fb.load(addr, IrType::Ptr) } else { addr };
+        // N17: a local function of the enclosing frame the body calls: the
+        // capture is (the address of) a word holding its env.
+        if let Some(rest) = n.strip_prefix("$lf:")
+            && let Some((ssym, sname)) = rest.split_once(':')
+        {
+            if let Some((sret, sptys)) = structs.local_fn_sigs.borrow().get(ssym).cloned() {
+                let entry = (ssym.to_string(), sret, sptys, addr);
+                lw.lf_by_name.entry(sname.to_string()).or_default().push(entry.clone());
+                lw.local_fns.insert(sname.to_string(), entry);
+            }
+            continue;
+        }
+        if let Some(rest) = n.strip_prefix("$lfg:")
+            && let Some((ssym, sname)) = rest.split_once(':')
+        {
+            lw.gen_local_fns.insert(sname.to_string(), (ssym.to_string(), addr));
+            continue;
+        }
         // N15: a captured `this` (the body names `this` or a member).
         if n == "this" {
             lw.this_slot = Some((addr, *t));
@@ -10403,7 +10572,49 @@ impl<'a> Lowerer<'a> {
                         }
                     }
                 }
+                // N17: a block's `const` locals are hoisted to its start, and so
+                // is each local function whose body names no other local of
+                // the block: its env (the addresses of what it captures) can
+                // be built at once, so a call before its declaration works.
+                let mut hoisted: HashSet<Span> = HashSet::new();
+                let mut block_locals: HashSet<&str> = HashSet::new();
+                {
+                    for st in stmts {
+                        if let Stmt::Locals { decls, .. } = st {
+                            for d in decls {
+                                if let Stmt::Local { name, .. } = d {
+                                    block_locals.insert(name.text(src));
+                                }
+                            }
+                        }
+                    }
+                    for d in stmts {
+                        if let Stmt::Local { span, name, .. } = d {
+                            if span.text(src).trim_start().starts_with("const ") {
+                                self.stmt(d, src);
+                                hoisted.insert(*span);
+                            } else {
+                                block_locals.insert(name.text(src));
+                            }
+                        }
+                    }
+                }
+                for st in stmts {
+                    if let Stmt::LocalFunction { span, body, .. } = st
+                        && !body
+                            .span()
+                            .text(src)
+                            .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                            .any(|w| block_locals.contains(w))
+                    {
+                        self.stmt(st, src);
+                        hoisted.insert(*span);
+                    }
+                }
                 for (k, st) in stmts.iter().enumerate() {
+                    if hoisted.contains(&st.span()) {
+                        continue;
+                    }
                     self.stmt(st, src);
                     if self.terminated {
                         // N16: a local function declared after the block's
@@ -10411,7 +10622,7 @@ impl<'a> Lowerer<'a> {
                         // call it): record its captures; it has no env.
                         for rest in &stmts[k + 1..] {
                             if let Stmt::LocalFunction { name, params, body, .. } = rest
-                                && let Some(sym) = self.structs.local_fn_syms.get(name).cloned()
+                                && let Some(sym) = self.lf_sym(name)
                             {
                                 let pnames: Vec<Span> = params.iter().filter_map(|p| p.name).collect();
                                 let caps = self.detect_captures(body, &pnames, src);
@@ -11439,7 +11650,7 @@ impl<'a> Lowerer<'a> {
                 body,
                 ..
             } if !generic_params.is_empty() => {
-                if let Some(sym) = self.structs.local_fn_syms.get(name).cloned() {
+                if let Some(sym) = self.lf_sym(name) {
                     let lname = name.text(src).to_string();
                     let slot = match self.gen_local_fns.get(&lname) {
                         Some((s2, slot)) if *s2 == sym => slot.clone(),
@@ -11481,7 +11692,7 @@ impl<'a> Lowerer<'a> {
                 body,
                 ..
             } if generic_params.is_empty() => {
-                if let Some(sym) = self.structs.local_fn_syms.get(name).cloned() {
+                if let Some(sym) = self.lf_sym(name) {
                     let lname = name.text(src).to_string();
                     // N16: the block's entry registered it (with its env slot)
                     // so an earlier sibling could call it; a nested block that
@@ -11605,7 +11816,7 @@ impl<'a> Lowerer<'a> {
     /// runs: its signature, and an entry slot that will hold its env (null
     /// until the declaration builds it). Returns the slot.
     fn preregister_local_fn(&mut self, name: Span, return_ty: &AstType, params: &[AstParam], src: &str) -> Value {
-        let Some(sym) = self.structs.local_fn_syms.get(&name).cloned() else {
+        let Some(sym) = self.lf_sym(&name) else {
             return Value::Const(Const::Null);
         };
         let ret = lower_value_ty(return_ty, src, self.structs, self.env);
@@ -11653,9 +11864,34 @@ impl<'a> Lowerer<'a> {
         Some(ar.into_iter().next().unwrap_or(base))
     }
 
+    /// N17: the symbol of the local function declared at `name`: its
+    /// `$localfn{N}`, or under a type-parameter env one variant per env.
+    fn lf_sym(&self, name: &Span) -> Option<String> {
+        let base = self.structs.local_fn_syms.get(name).cloned()?;
+        if self.env.is_empty() {
+            return Some(base);
+        }
+        let tys: Vec<String> = self.env.iter().map(|(n, t)| format!("{n}={t:?}")).collect();
+        let vsym = format!("{base}{{{}}}", tys.join(","));
+        self.structs
+            .lf_variants
+            .borrow_mut()
+            .entry(vsym.clone())
+            .or_insert_with(|| (base, self.env.to_vec(), self.cur_type));
+        Some(vsym)
+    }
+
+    /// N17: a local function symbol's `$localfn{N}` and its outer env.
+    fn lf_base(&self, sym: &str) -> (String, Vec<(String, IrType)>) {
+        match self.structs.lf_variants.borrow().get(sym) {
+            Some((b, e, _)) => (b.clone(), e.clone()),
+            None => (sym.to_string(), Vec::new()),
+        }
+    }
+
     /// N16: bring a generic local function's name into scope (its env slot).
     fn preregister_gen_local_fn(&mut self, name: Span, src: &str) -> Value {
-        let Some(sym) = self.structs.local_fn_syms.get(&name).cloned() else {
+        let Some(sym) = self.lf_sym(&name) else {
             return Value::Const(Const::Null);
         };
         let slot = self.fb.entry_null_slot();
@@ -11688,7 +11924,8 @@ impl<'a> Lowerer<'a> {
             return None;
         }
         let (sym, slot) = self.gen_local_fns.get(name).cloned()?;
-        let (gnames, ret_ast, params) = self.structs.gen_local_fns.get(&sym)?.clone();
+        let (gbase, outer_env) = self.lf_base(&sym);
+        let (gnames, ret_ast, params) = self.structs.gen_local_fns.get(&gbase)?.clone();
         if params.len() != args.len() {
             return None;
         }
@@ -11722,7 +11959,8 @@ impl<'a> Lowerer<'a> {
                 out
             }
         };
-        let env: Vec<(String, IrType)> = gnames.iter().cloned().zip(targs.iter().copied()).collect();
+        let mut env: Vec<(String, IrType)> = outer_env;
+        env.extend(gnames.iter().cloned().zip(targs.iter().copied()));
         let ret = lower_value_ty(&ret_ast, src, self.structs, &env);
         let ptys: Vec<IrType> = params.iter().map(|p| param_ir_ty(p, src, self.structs, &env)).collect();
         let isym = format!("{sym}<{}>", targs.iter().map(|t| format!("{t:?}")).collect::<Vec<_>>().join(","));
@@ -12084,6 +12322,27 @@ impl<'a> Lowerer<'a> {
                     self.caps_expr(a, src, bound, seen, caps);
                 }
             }
+            // N17: a nested lambda's body names enclosing locals too (its own
+            // env is built from this function's bindings).
+            Expr::Lambda { params, body, .. } => {
+                let mut inner = bound.clone();
+                for p in params {
+                    inner.insert(p.text(src).to_string());
+                }
+                self.caps_stmt(body, src, &mut inner, seen, caps);
+            }
+            Expr::Named { value, .. } => self.caps_expr(value, src, bound, seen, caps),
+            Expr::Tuple { elems, .. } => {
+                for a in elems {
+                    self.caps_expr(a, src, bound, seen, caps);
+                }
+            }
+            Expr::Initializer { base, entries, .. } => {
+                self.caps_expr(base, src, bound, seen, caps);
+                for a in entries {
+                    self.caps_expr(a, src, bound, seen, caps);
+                }
+            }
             _ => {}
         }
     }
@@ -12418,6 +12677,13 @@ impl<'a> Lowerer<'a> {
                     let (v, t) = self.expr(&args[0], src);
                     let to = primitive(n);
                     return (self.coerce(v, t, to), to);
+                }
+                // N17: `Outer.S(1)` — a dotted value-struct type, likewise.
+                if matches!(&**callee, Expr::Member { .. })
+                    && let Some(IrType::Struct(id)) = ctor_class_path_ty(callee, src, self.structs)
+                    && !matches!(self.structs.kinds[id.0 as usize], StructKind::Ref)
+                {
+                    return self.construct_value_struct(id, args, src);
                 }
                 // N8: `Pt(1, 2)` — calling a value-struct type by name constructs
                 // it (as upstream; the same as `Pt p = .(1, 2)`). A class called
@@ -15401,6 +15667,9 @@ impl<'a> Lowerer<'a> {
                 return Some(id);
             }
         }
+        if let Some(IrType::Ref(id)) = ctor_class_path_ty(operand, src, self.structs) {
+            return Some(id);
+        }
         let name = ctor_class_name(operand, src)?;
         match self.structs.ty_of(name) {
             Some(IrType::Ref(id)) => Some(id),
@@ -16129,11 +16398,18 @@ impl<'a> Lowerer<'a> {
         if !matches!(operand, Expr::Call { .. }) || generic_new_parts(operand, src).is_some() {
             return None;
         }
-        let name = ctor_class_name(operand, src)?;
-        if self.lookup(name).is_some() {
-            return None;
-        }
-        let Some(IrType::Struct(id)) = self.structs.ty_of(name) else { return None };
+        let pty = ctor_class_path_ty(operand, src, self.structs);
+        let sty0 = match pty {
+            Some(t) => Some(t),
+            None => {
+                let name = ctor_class_name(operand, src)?;
+                if self.lookup(name).is_some() {
+                    return None;
+                }
+                self.structs.ty_of(name)
+            }
+        };
+        let Some(IrType::Struct(id)) = sty0 else { return None };
         if id == self.structs.func_struct
             || self.structs.sized_info.contains_key(&id)
             || !matches!(self.structs.kinds[id.0 as usize], StructKind::Value)
@@ -18964,6 +19240,41 @@ fn is_dot_new_operand(e: &Expr, src: &str) -> bool {
         Expr::Initializer { base, .. } => is_dot_new_operand(base, src),
         _ => false,
     }
+}
+
+/// N17: the type a dotted `new`/`scope` operand names (`Outer.C()`,
+/// `Outer.Inner.S(1)`), resolved from the current scope like a dotted type.
+fn ctor_class_path_ty(e: &Expr, src: &str, t: &StructTable) -> Option<IrType> {
+    fn segs(e: &Expr, src: &str, out: &mut Vec<String>) -> bool {
+        match e {
+            Expr::Ident(s) => {
+                out.push(s.text(src).to_string());
+                true
+            }
+            Expr::Member { base, name, conditional: false, .. } => {
+                segs(base, src, out) && {
+                    out.push(name.text(src).to_string());
+                    true
+                }
+            }
+            _ => false,
+        }
+    }
+    let callee = match e {
+        Expr::Paren { inner, .. } => return ctor_class_path_ty(inner, src, t),
+        Expr::Call { callee, .. } => &**callee,
+        other => other,
+    };
+    let mut names = Vec::new();
+    if !matches!(callee, Expr::Member { .. }) || !segs(callee, src, &mut names) {
+        return None;
+    }
+    let reg = crate::scope::rn_path(&names)?;
+    let id = *t.by_name.raw(&reg)?;
+    Some(match t.kinds[id.0 as usize] {
+        StructKind::Value => IrType::Struct(id),
+        StructKind::Ref | StructKind::Interface => IrType::Ref(id),
+    })
 }
 
 fn ctor_class_name<'s>(e: &Expr, src: &'s str) -> Option<&'s str> {
