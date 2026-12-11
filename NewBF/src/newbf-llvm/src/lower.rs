@@ -925,7 +925,15 @@ impl<'ctx> Codegen<'ctx, '_> {
             }
             let ty = self.basic_type_of(g.ty);
             let global = self.module.add_global(ty, None, &g.name);
-            global.set_initializer(&ty.const_zero());
+            // N4: a static field's constant initializer, when its constant has
+            // the global's own type; else zero.
+            let init = g
+                .init
+                .as_ref()
+                .map(|c| self.const_value(c))
+                .filter(|v| v.get_type() == ty)
+                .unwrap_or_else(|| ty.const_zero());
+            global.set_initializer(&init);
         }
     }
 

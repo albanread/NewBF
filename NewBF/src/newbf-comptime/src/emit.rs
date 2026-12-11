@@ -978,7 +978,7 @@ mod tests {
 
         // A host-visible global the wrapper writes the reflected `mName` into, so
         // the test reads the result back out of the JIT'd module.
-        m.add_global(newbf_ir::GlobalDef { name: "g_name".into(), ty: IrType::Ptr });
+        m.add_global(newbf_ir::GlobalDef { name: "g_name".into(), ty: IrType::Ptr, init: None });
 
         // `FieldInfo get_field0(i32 id)`: the value-struct reflection return.
         // t = __newbf_type_by_id(id); fields = t.mFields; return fields[0]; (by value)

@@ -230,6 +230,8 @@ struct StructTable {
     /// N4/DE-T1: named concrete (arity-0) delegate types → `(ret, params)`. A
     /// delegate-typed param/local/return lowers to `$Func` and is callable.
     delegate_sigs: HashMap<String, (IrType, Vec<IrType>)>,
+    /// N4: `static` field symbol → its constant initializer (the global's).
+    static_inits: HashMap<String, Const>,
     /// N4/DE-T2: `event` members: (declaring type, name) → the delegate's
     /// `(ret, params)`. The backing field has the corlib `Multicast` type.
     events: HashMap<(StructId, String), (IrType, Vec<IrType>)>,
@@ -3251,6 +3253,12 @@ fn fill_fields_at(
                             | IrType::Ref(_)
                     ) {
                         let sym = format!("{}{}", t.prefixes[id.0 as usize], name.text(src));
+                        // N4: a constant initializer becomes the global's.
+                        if let Some(e) = init
+                            && let Some(c) = const_field_init(e, fty, src)
+                        {
+                            t.static_inits.insert(sym.clone(), c);
+                        }
                         t.statics.insert(sym, fty);
                     }
                 }
@@ -3676,6 +3684,12 @@ fn append_extension_fields(
                             | IrType::Ref(_)
                     ) {
                         let sym = format!("{}{}", t.prefixes[id.0 as usize], name.text(src));
+                        // N4: a constant initializer becomes the global's.
+                        if let Some(e) = init
+                            && let Some(c) = const_field_init(e, fty, src)
+                        {
+                            t.static_inits.insert(sym.clone(), c);
+                        }
                         t.statics.insert(sym, fty);
                     }
                 }
@@ -5773,6 +5787,7 @@ pub fn lower_program(files: &[SourceFile<'_>], _program: &Program) -> Module {
         m.add_global(GlobalDef {
             name: sym.clone(),
             ty: *ty,
+            init: structs.static_inits.get(sym).cloned(),
         });
     }
     for f in &all {

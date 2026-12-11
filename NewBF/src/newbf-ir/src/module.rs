@@ -171,11 +171,15 @@ impl TypeMeta {
     }
 }
 
-/// A mutable module global (a `static` field). Emitted zero-initialized.
+/// A mutable module global (a `static` field). Emitted zero-initialized
+/// unless it carries a constant initializer.
 #[derive(Clone, PartialEq, Debug)]
 pub struct GlobalDef {
     pub name: String,
     pub ty: IrType,
+    /// N4: the field's constant initializer (`static int32 s = 30;`), already
+    /// typed for `ty`; `None` = zero.
+    pub init: Option<Const>,
 }
 
 /// A comptime member-emitting generator recorded by sema (comptime-breadth §4.1).

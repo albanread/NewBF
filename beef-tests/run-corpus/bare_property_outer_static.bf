@@ -13,7 +13,7 @@ class Gauge {
 	}
 }
 class Outer {
-	public static int32 sBase;     // (static initializers are not applied yet)
+	static int32 sBase = 30;
 	public struct Inner {
 		public int32 mAdd;
 		public int32 Total() { return sBase + mAdd; }
@@ -29,7 +29,6 @@ class Program {
 		Gauge g = new Gauge();
 		g.Level = 2;                // mRaw 4
 		int32 r = g.Bump();         // 7
-		Outer.sBase = 30;
 		r += Outer.Run();           // 7 + 35 = 42
 		delete g;
 		return r;
