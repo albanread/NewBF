@@ -29,3 +29,5 @@ that's expensive to re-derive and invisible in a diff.
 - [2026-12-11-4](2026-12-11-4.md) — N4: bare field names + an unresolved-name
   diagnostic, destructors through interfaces (ClassVData `mDestroy`), named
   delegates + `event` (`+=`, invoke-all, `-=`), value-struct field destructors.
+- [2026-12-11-5](2026-12-11-5.md) — N5: value-struct locals' destructors at
+  scope exit, lazy `[Coroutine]` generators (IL-T0…T3).

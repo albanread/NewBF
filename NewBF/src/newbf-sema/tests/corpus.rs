@@ -426,3 +426,54 @@ class Program {
     verify_src(src)
         .expect("MX-T5: the prelude Result<T> (single param) `.Err` arm lowers verifier-clean");
 }
+
+/// IL-T3 verify pin (iterators-lazy §8): a range-loop `[Coroutine]` generator
+/// (the `lazy_loop.bf` shape) lowers to a synthesized value-struct enumerator
+/// `__Gen<file>_0` with a `MoveNext` resume dispatcher, the generator itself now
+/// returns that struct by value (not a `List<int32>` ref, so `foreach` takes
+/// the GetEnumerator branch), and the module verifies clean.
+#[test]
+fn il_t3_coroutine_enumerator_shape_verifies() {
+    let src = "\
+class Program {
+	[Coroutine]
+	public static List<int32> Upto(int32 n) {
+		for (var i in 1...n)
+			yield return i;
+	}
+	public static int32 Main() {
+		int32 sum = 0;
+		for (var x in Upto(3)) { sum += x; }
+		return sum;
+	}
+}
+";
+    let (unit, _pdiags) = parse_file(src, FileId(0));
+    let srcs = [SourceFile {
+        file: FileId(0),
+        src,
+        unit: &unit,
+        name: "",
+    }];
+    let program = analyze(&srcs);
+    let module = lower_program(&srcs, &program);
+    let names: Vec<&str> = module.funcs.iter().map(|f| f.name.as_str()).collect();
+    let mn = names
+        .iter()
+        .find(|n| n.starts_with("__Gen") && n.ends_with(".MoveNext"))
+        .unwrap_or_else(|| panic!("no synthesized MoveNext in {names:?}"));
+    let movenext = module.funcs.iter().find(|f| f.name == *mn).unwrap();
+    // The dispatcher: one block per state test plus the loop, so well over one.
+    assert!(movenext.blocks.len() > 4, "MoveNext has {} blocks", movenext.blocks.len());
+    let gen_fn = module
+        .funcs
+        .iter()
+        .find(|f| f.name.ends_with("Upto"))
+        .expect("the generator function");
+    assert!(
+        matches!(gen_fn.ret, newbf_ir::IrType::Struct(_)),
+        "the generator must return the enumerator by value, got {:?}",
+        gen_fn.ret
+    );
+    newbf_llvm::verify_module(&module).expect("IL-T3: the lazy enumerator module verifies clean");
+}

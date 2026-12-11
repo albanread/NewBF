@@ -1,6 +1,10 @@
 # Lazy Coroutine `yield` (state machine) + interface-typed `IEnumerator<T>` — Design
 
-> **Status: DESIGNED (wave 4), NOT landed.** Builds directly on the wave-3 eager-`yield`
+> **Status: LANDED (N5, docs/journals/2026-12-11-5.md §2).** The landing differs from
+> this design in places (resume shape, non-generic enumerator, spill rule) — the journal
+> lists each; the tree wins.
+>
+> *Original status:* DESIGNED (wave 4), NOT landed. Builds directly on the wave-3 eager-`yield`
 > + 5th-`foreach`-branch substrate (`docs/design/iterators.md`, LANDED). v1 here is the
 > **lazy / coroutine state-machine** `yield` — a compiler-synthesized *resumable* concrete
 > enumerator (state field + `MoveNext` resume switch + cross-yield local spill) that the
