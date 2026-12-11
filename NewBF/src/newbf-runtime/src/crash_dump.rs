@@ -827,8 +827,6 @@ fn write_backtrace_to_stderr() {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
     #[test]
     fn quarantine_ring_finds_the_freed_range_and_its_site() {
         // Fake, never-dereferenced addresses far from any real mapping.
