@@ -21,6 +21,12 @@ class List<T> : IEnumerable<T> {
 		this.mItems = Internal.Malloc(this.mCap * sizeof(T));
 		this.mCount = 0;
 	}
+	// N21: upstream's `List(int capacity)`: room for `capacity` items up front.
+	public this(int capacity) {
+		this.mCap = capacity < 1 ? 1 : capacity;
+		this.mItems = Internal.Malloc(this.mCap * sizeof(T));
+		this.mCount = 0;
+	}
 	public ~this() { Internal.Free(this.mItems); }
 
 	public int Count() { return this.mCount; }

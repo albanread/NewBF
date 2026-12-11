@@ -4,6 +4,9 @@
 class Internal {
 	[LinkName("malloc")] public static extern void* Malloc(int size);
 	[LinkName("free")] public static extern void Free(void* ptr);
+	// N21: upstream's names for the C allocator.
+	[LinkName("malloc")] public static extern void* StdMalloc(int size);
+	[LinkName("free")] public static extern void StdFree(void* ptr);
 	[LinkName("memcpy")] public static extern void* MemCpy(void* dest, void* src, int n);
 	[LinkName("memmove")] public static extern void* MemMove(void* dest, void* src, int n);
 	[LinkName("memset")] static extern void* c_memset(void* dest, int32 val, int n);

@@ -5,7 +5,7 @@
 | Aliases.bf | no | 0 / 0 | Aliases.bf:95: parse error: expected an expression |
 | Anonymous.bf | no | 0 / 0 | Anonymous.bf:14: error: cannot assign to 'retVals.mA': not a storable place (in 'Anonymous.StructA.GetVals') |
 | Append.bf | no | 0 / 0 | Append.bf:92: error: the name 'Self' does not exist in the current context (in 'Append.ClassG.get_sValue') |
-| AppendDebugInfo.bf | no | 0 / 0 | AppendDebugInfo.bf:22: error: no method 'StdMalloc' matching these arguments on 'Internal' (in 'AppendDebugInfo.GuardAlloc.Alloc') |
+| AppendDebugInfo.bf | no | 0 / 0 | AppendDebugInfo.bf:79: error: no method 'GuardIntact' matching these arguments on 'alloc' (in 'AppendDebugInfo.TestAllocObject') |
 | Arrays.bf | yes | 1 / 1 |  |
 | Bitfields.bf | yes | 1 / 1 |  |
 | Boxing.bf | no | 0 / 0 | Boxing.bf:75: error: no method 'GetBoxed' matching these arguments on 'saVariant' (in 'Boxing.TestBasics') |
@@ -16,7 +16,7 @@
 | ConstraintReification.bf | no | 0 / 0 | ConstraintReification.bf:39: error: undefined value reaches code: cmp sge is undef:i64 (in 'ConstraintReification.GetRuntimeType') |
 | Constraints.bf | no | 0 / 0 | Constraints.bf:178: error: cannot infer the type arguments of generic method 'Method3' from these arguments; write them explicitly ('Method3<…>(…)') (in 'Constr |
 | CrashCatcher.bf | yes | 0 / 0 |  |
-| CustomObjectAlloc.bf | no | 0 / 0 | CustomObjectAlloc.bf:23: error: no method 'StdMalloc' matching these arguments on 'Internal' (in 'CustomObjectAlloc.ObjAllocator.AllocObject') |
+| CustomObjectAlloc.bf | no | 0 / 0 | CustomObjectAlloc.bf:26: error: undefined value reaches code: argument 2 of 'Internal.MemSet' is undef:i64 (in 'CustomObjectAlloc.ObjAllocator.AllocObject') |
 | Defaults.bf | no | 0 / 0 | Defaults.bf:43: error: undefined value reaches code: sitofp is undef:i64 (in 'Defaults.CheckBasics') |
 | Delegates.bf | no | 0 / 0 | Delegates.bf:278: error: undefined value reaches code: stored value is undef:ptr (in 'Delegates.TestCasting') |
 | EmittedInterfaces.bf | no | 0 / 0 | EmittedInterfaces.bf:17: error: no method 'EmitAddInterface' matching these arguments on 'Compiler' (in 'EmittedInterfaces.WidgetAttribute.ApplyToType') |
@@ -74,7 +74,7 @@
 | Tuples.bf | no | 0 / 0 | Tuples.bf:93: parse error: expected ':' in conditional expression |
 | TypeLookup.bf | yes | 0 / 0 |  |
 | TypeNames.bf | no | 0 / 0 | TypeNames.bf:32: error: undefined value reaches code: cmp eq is undef:i64 (in 'TypeNames.TestNames') |
-| TypedAllocatorMixins.bf | no | 0 / 0 | TypedAllocatorMixins.bf:13: error: no constructor matches this constructor chain (in 'TypedAllocatorMixins.TrackedList.$ctor1') |
+| TypedAllocatorMixins.bf | no | 0 / 0 | TypedAllocatorMixins.bf:110: error: this pointer allocation is not supported (only 'new T[n]*') (in 'TypedAllocatorMixins.TestLifetime') |
 | Unions.bf | yes | 1 / 1 |  |
 | UsingField.bf | no | 0 / 0 | UsingField.bf:58: error: the name 'mX' does not exist in the current context (in 'UsingField.Vector2.$ctor2') |
 | UsingStatic.bf | yes | 0 / 0 |  |
