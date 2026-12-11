@@ -6,7 +6,7 @@
 | Anonymous.bf | no | 0 / 0 | Anonymous.bf:14: error: cannot assign to 'retVals.mA': not a storable place (in 'Anonymous.StructA.GetVals') |
 | Append.bf | no | 0 / 0 | Append.bf:92: error: the name 'Self' does not exist in the current context (in 'Append.ClassG.get_sValue') |
 | AppendDebugInfo.bf | no | 0 / 0 | AppendDebugInfo.bf:22: error: the name 'GuardSize' does not exist in the current context (in 'AppendDebugInfo.GuardAlloc.Alloc') |
-| Arrays.bf | no | 0 / 0 | Arrays.bf:20: error: undefined value reaches code: stored value is undef:%s36 (in 'Arrays.TestPacking') |
+| Arrays.bf | no | 0 / 0 | Arrays.bf:22: error: undefined value reaches code: stored value is undef:%s36 (in 'Arrays.TestPacking') |
 | Bitfields.bf | no | 0 / 0 | Bitfields.bf:33: error: cannot assign to 'sa.A': not a storable place (in 'Bitfields.TestBasics') |
 | Boxing.bf | no | 0 / 0 | Boxing.bf:75: error: no method 'GetBoxed' matching these arguments on 'saVariant' (in 'Boxing.TestBasics') |
 | Cascades.bf | no | 0 / 0 | Cascades.bf:53: error: the name 'b' does not exist in the current context (in 'Cascades.TestBasics') |
@@ -67,7 +67,7 @@
 | Spaceship.bf | yes | 1 / 1 |  |
 | Strings.bf | no | 0 / 0 | Strings.bf:26: error: no method 'ToConstNativeW' matching these arguments on '"Test"' (in 'Strings.TestBasics') |
 | StructInit.bf | yes | 0 / 0 |  |
-| Structs.bf | no | 0 / 0 | Structs.bf:201: error: no method 'this' matching these arguments on 'sb2' (in 'Structs.TestBasics') |
+| Structs.bf | no | 0 / 0 | Structs.bf:211: error: cannot assign to 'sm.a': not a storable place (in 'Structs.TestBasics') |
 | Switches.bf | no | 0 / 0 | Switches.bf:200: error: the name 'fallthrough' does not exist in the current context (in 'Switches.NestedBreakAssign') |
 | Threads.bf | no | 0 / 0 | Threads.bf:13: error: no method 'Start' matching these arguments on 'thread' (in 'Threads.TestJoinAfterJoined') |
 | TrackedAlloc.bf | yes | 0 / 0 |  |

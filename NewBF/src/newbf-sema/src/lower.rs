@@ -11225,6 +11225,17 @@ impl<'a> Lowerer<'a> {
                     if let Some(r) = self.try_enum_construct(base, name.text(src), args, src) {
                         return r;
                     }
+                    // N13: `s.this(args)` runs a value struct's constructor on
+                    // `s` in place (`s = S(args)`).
+                    if name.text(src) == "this"
+                        && let Some((addr, IrType::Struct(id))) = self.lvalue(base, src)
+                        && matches!(self.structs.kinds[id.0 as usize], StructKind::Value)
+                    {
+                        let (v, t) = self.construct_value_struct(id, args, src);
+                        let v = self.coerce(v, t, IrType::Struct(id));
+                        self.fb.store(addr, v);
+                        return (Value::Const(Const::Undef(IrType::Void)), IrType::Void);
+                    }
                     return self.lower_method_call(base, name.text(src), args, src);
                 }
                 // Target-typed `.Case(payload)` — a payload-enum case shorthand.
@@ -14457,7 +14468,8 @@ impl<'a> Lowerer<'a> {
             .map(|sp| (sp, src));
         let elems = self.alloc_array(count, elem, site);
         for (i, val) in values.iter().enumerate() {
-            let (v, vt) = self.expr(val, src);
+            // N13: an element is target-typed by the element type (`.()`).
+            let (v, vt) = self.lower_arg_targeted(elem, val, src).unwrap_or_else(|| self.expr(val, src));
             let cv = self.coerce(v, vt, elem);
             let ep = self
                 .fb
@@ -14790,6 +14802,13 @@ impl<'a> Lowerer<'a> {
             self.heap_alloc(size, AllocKind::Raw, IrType::Ptr, Some((operand.span(), src)))
         };
         self.fb.store(p.clone(), v);
+        // N13: `scope S()` runs S's destructor when its scope ends.
+        if scope
+            && self.value_struct_needs_dtor(id)
+            && let Some((_, frame)) = self.scope_allocs.last_mut()
+        {
+            frame.push(ScopeAlloc::StructDtor { addr: p.clone(), id });
+        }
         self.last_addr_elem = Some(sty);
         Some((p, IrType::Ptr))
     }
