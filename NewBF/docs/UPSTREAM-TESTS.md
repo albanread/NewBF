@@ -1,4 +1,4 @@
-**Totals: 15/78 files compiled; 13/13 `[Test]` methods passed** (the total counts only files that compiled).
+**Totals: 16/78 files compiled; 14/14 `[Test]` methods passed** (the total counts only files that compiled).
 
 | file | compiled? | passed / total | first diagnostic |
 |---|---|---|---|
@@ -62,7 +62,7 @@
 | ReflectionInvoke.bf | no | 0 / 0 | ReflectionInvoke.bf:81: error: no method 'GetMethods' matching these arguments on 'type' (in 'ReflectionInvoke.Method') |
 | ScopeStackMark.bf | no | 0 / 0 | ScopeStackMark.bf:17: error: the name 'GC' does not exist in the current context (in 'ScopeStackMark.Item.$dtor') |
 | Scopes.bf | no | 0 / 0 | Scopes.bf:61: error: undefined value reaches code: returned value is undef:%s69 (in 'Scopes.GetDisposable') |
-| ShortCircuit.bf | no | 0 / 0 | LLVM verify: Instruction does not dominate all uses! |
+| ShortCircuit.bf | yes | 1 / 1 |  |
 | SizedArrays.bf | no | 0 / 0 | SizedArrays.bf:65: error: the name 'iArr' does not exist in the current context (in 'SizedArrays.TestStatic') |
 | Spaceship.bf | yes | 1 / 1 |  |
 | Strings.bf | no | 0 / 0 | Strings.bf:26: error: no method 'ToConstNativeW' matching these arguments on '"Test"' (in 'Strings.TestBasics') |

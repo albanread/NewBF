@@ -13853,8 +13853,14 @@ impl<'a> Lowerer<'a> {
         let cands = self.arg_enums_of_expr(lhs, src);
         for (j, bspan) in binds.iter().enumerate() {
             if let Some(&fty) = ptys.get(j) {
+                // N14: copied into an entry-block slot, so the binding
+                // dominates its uses also when the test ran on the right
+                // side of a short-circuit `&&`.
                 let fa = self.fb.field_addr(addr.clone(), id, (1 + j) as u32);
-                self.bind(bspan.text(src), fa, fty, None);
+                let fv = self.fb.load(fa, fty);
+                let slot = self.fb.alloca(fty);
+                self.fb.store(slot.clone(), fv);
+                self.bind(bspan.text(src), slot, fty, None);
                 self.note_payload_cands(bspan.text(src), cands.clone());
                 // N13: a payload declared as an int-backed enum keeps it.
                 let declared = self
