@@ -252,6 +252,10 @@ pub struct Module {
     /// when present. Mirrors [`Module::comptime`] / [`Module::emit_jobs`] (owned
     /// data, no lifetimes, so [`IrType`] stays `Copy`). Release omits the table.
     pub alloc_sites: Vec<AllocSite>,
+    /// Lowering-time diagnostics (N4: an unresolved bare name in a body). A
+    /// non-empty list means the program is in error; `run_emission` surfaces
+    /// these with its own diagnostics. **Default empty.**
+    pub diagnostics: Vec<String>,
 }
 
 impl Module {
@@ -266,6 +270,7 @@ impl Module {
             type_meta: Vec::new(),
             emit_jobs: Vec::new(),
             alloc_sites: Vec::new(),
+            diagnostics: Vec::new(),
         }
     }
 

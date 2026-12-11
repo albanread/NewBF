@@ -302,7 +302,11 @@ pub fn run_emission_with(
     base: &[SourceFile<'_>],
     config: &EmitConfig,
 ) -> Result<(IrModule, EmitOutcome), String> {
-    run_emission_inner(base, config, run_generators)
+    let (mut module, mut outcome) = run_emission_inner(base, config, run_generators)?;
+    // N4: lowering diagnostics (an unresolved bare name) join the stream the
+    // driver and the harnesses already report and fail on.
+    outcome.diagnostics.append(&mut module.diagnostics);
+    Ok((module, outcome))
 }
 
 /// The shared fixpoint loop, parameterized by the generator-runner so tests can

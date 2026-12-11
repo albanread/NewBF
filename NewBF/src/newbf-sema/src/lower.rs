@@ -5584,6 +5584,7 @@ fn rewrite_generators(inputs: &[(&str, &CompUnit)]) -> Vec<(usize, String, CompU
 }
 
 pub fn lower_program(files: &[SourceFile<'_>], _program: &Program) -> Module {
+    LOWER_DIAGS.with(|d| d.borrow_mut().clear());
     // Prepend the corlib prelude as source — parsed, then composed at the AST
     // and lowered once with the user program (STDLIB.md). The prelude units are
     // owned here for the duration of lowering.
@@ -5913,6 +5914,9 @@ pub fn lower_program(files: &[SourceFile<'_>], _program: &Program) -> Module {
     for thunk in &thunks {
         m.add_function(emit_method_ref_thunk(thunk));
     }
+    // N4: move the lowering diagnostics (unresolved bare names) into the module.
+    m.diagnostics = LOWER_DIAGS.with(|d| std::mem::take(&mut *d.borrow_mut()));
+    m.diagnostics.dedup();
     m
 }
 
@@ -6136,6 +6140,34 @@ fn pending_shape_compatible(kind: PendingKind, f: IrType, structs: &StructTable)
 /// `Type.M` call) has no receiver to pass. Among arity-matching candidates the
 /// one with the most exact type matches wins; ties keep the first registered (a
 /// coercion bridges any non-exact arg, so arity alone resolves a lone overload).
+/// N4: what a bare (non-local) name resolves to inside a type's body.
+enum BareName {
+    /// An instance field: lowered as `this.name`.
+    Field,
+    /// An instance property (a `get_`/`set_` accessor): lowered as `this.name`.
+    Property,
+    /// A static field: the global symbol and its type.
+    Static(String, IrType),
+}
+
+/// `this.name` synthesized for a bare field / instance-method name (N4).
+fn implicit_this_member(s: Span) -> Expr {
+    Expr::Member {
+        span: s,
+        base: Box::new(Expr::This(s)),
+        name: s,
+        conditional: false,
+    }
+}
+
+thread_local! {
+    /// N4: lowering-time diagnostics (an unresolved bare name). The lowerer has
+    /// no diagnostic sink of its own; `lower_program` clears this on entry and
+    /// moves it into `Module::diagnostics` on exit. Thread-local, so parallel
+    /// test threads never mix their messages.
+    static LOWER_DIAGS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 fn pick_overload<'s>(
     cands: &'s [MethodSig],
     arg_tys: &[IrType],
@@ -7218,6 +7250,126 @@ impl<'a> Lowerer<'a> {
             .rev()
             .find_map(|s| s.get(name))
             .map(|(slot, ty, _)| (slot.clone(), *ty))
+    }
+
+    /// N4 — Beef's bare-name rule for a name that is not a local or param:
+    /// an instance field of `this` (the enclosing type's flattened field list
+    /// already carries every base-class field), then a `static` field of the
+    /// enclosing type or one of its bases. Locals/params always win (the caller
+    /// asks only after `lookup` failed; re-checked here for the other callers).
+    fn bare_member(&self, name: &str) -> Option<BareName> {
+        if self.lookup(name).is_some() {
+            return None;
+        }
+        let this_ok = match &self.this_slot {
+            Some((_, IrType::Ref(id))) => !matches!(self.structs.kinds[id.0 as usize], StructKind::Interface),
+            Some(_) => true,
+            None => false,
+        };
+        let mut cur = self.cur_type;
+        while let Some(id) = cur {
+            let i = id.0 as usize;
+            if this_ok && self.structs.defs[i].fields.iter().any(|f| f.name == name) {
+                return Some(BareName::Field);
+            }
+            if this_ok
+                && [format!("get_{name}"), format!("set_{name}")].iter().any(|acc| {
+                    self.structs.methods[i]
+                        .get(acc)
+                        .is_some_and(|c| c.iter().any(|m| m.is_instance))
+                })
+            {
+                return Some(BareName::Property);
+            }
+            let sym = format!("{}{}", self.structs.prefixes[i], name);
+            if let Some(&ty) = self.structs.statics.get(&sym) {
+                return Some(BareName::Static(sym, ty));
+            }
+            cur = self.structs.bases[i];
+        }
+        // Then a static of an enclosing (outer) type: `Outer.Inner.` → `Outer.`.
+        if let Some(id) = self.cur_type {
+            let mut prefix = self.structs.prefixes[id.0 as usize].as_str();
+            while let Some(cut) = prefix.trim_end_matches('.').rfind('.') {
+                prefix = &prefix[..=cut];
+                let sym = format!("{prefix}{name}");
+                if let Some(&ty) = self.structs.statics.get(&sym) {
+                    return Some(BareName::Static(sym, ty));
+                }
+            }
+        }
+        None
+    }
+
+    /// N4: whether a bare call `name(..)` names an instance method of the
+    /// enclosing class (or a base) and has no `this`-less same-type candidate —
+    /// i.e. it means `this.name(..)`.
+    fn bare_instance_method(&self, name: &str) -> bool {
+        if self.lookup(name).is_some() || self.local_fns.contains_key(name) {
+            return false;
+        }
+        let Some((_, IrType::Ref(_) | IrType::Struct(_) | IrType::Ptr)) = &self.this_slot else {
+            return false;
+        };
+        if let Some((_, IrType::Ref(id))) = &self.this_slot
+            && matches!(self.structs.kinds[id.0 as usize], StructKind::Interface)
+        {
+            return false;
+        }
+        if self
+            .methods
+            .get(name)
+            .is_some_and(|c| c.iter().any(|m| !m.is_instance))
+        {
+            return false;
+        }
+        let mut cur = self.cur_type;
+        while let Some(id) = cur {
+            let i = id.0 as usize;
+            if self.structs.methods[i]
+                .get(name)
+                .is_some_and(|c| c.iter().any(|m| m.is_instance))
+            {
+                return true;
+            }
+            cur = self.structs.bases[i];
+        }
+        false
+    }
+
+    /// N4: a bare value name that resolves to nothing is a compile-time
+    /// diagnostic (it used to lower silently to `undef`). `default` (a prefix
+    /// keyword parsed as an identifier) and `?` (the uninitialized-value
+    /// marker, `T x = ?;`) are exempt.
+    fn unresolved_name(&mut self, s: Span, src: &str) {
+        let name = s.text(src);
+        if matches!(name, "default" | "?") || self.names_a_type(name) {
+            return;
+        }
+        let line = src.get(..s.lo as usize).map_or(0, |p| p.matches('\n').count() + 1);
+        let msg = format!(
+            "{}:{line}: error: the name `{name}` does not exist in the current context (in `{}`)",
+            self.file_name,
+            self.fb.name()
+        );
+        LOWER_DIAGS.with(|d| d.borrow_mut().push(msg));
+    }
+
+    /// Whether a bare name names a type (registered, a generic template via its
+    /// monos, an enum, a generic param in scope) rather than a value — such a
+    /// name reaching a value position is a type-qualified form some branch did
+    /// not claim (`Type.Method` as a method reference, …), not an unknown name.
+    fn names_a_type(&self, name: &str) -> bool {
+        self.structs.by_name.contains_key(name)
+            || self.structs.enums.contains_key(name)
+            || self.structs.payload_enums.contains_key(name)
+            || self.structs.mixins.contains_key(name)
+            || self.env.iter().any(|(n, _)| n.as_str() == name)
+            || self.structs.by_name.keys().any(|k| {
+                k.strip_prefix(name)
+                    .is_some_and(|r| r.starts_with('$') || r.starts_with('.'))
+            })
+            || matches!(name, "void" | "bool" | "int" | "int64" | "intptr" | "int8" | "int16" | "int32" | "uint" | "uint64" | "uintptr" | "uint8" | "char8" | "uint16" | "char16" | "uint32" | "char32" | "float" | "double" | "String" | "Object")
     }
 
     /// The element type recorded for a pointer local/param — for `p[i]`.
@@ -8475,7 +8627,20 @@ impl<'a> Lowerer<'a> {
             Expr::Initializer { base, entries, .. } => self.lower_initializer(base, entries, None, src),
             Expr::Ident(s) => match self.lookup(s.text(src)) {
                 Some((slot, ty)) => (self.fb.load(slot, ty), ty),
-                None => (undef(IrType::I64), IrType::I64),
+                None => match self.bare_member(s.text(src)) {
+                    // N4: a bare field name means `this.name` (Beef's rule).
+                    Some(BareName::Field | BareName::Property) => {
+                        self.expr(&implicit_this_member(*s), src)
+                    }
+                    Some(BareName::Static(sym, ty)) => {
+                        let a = self.fb.global_addr(sym);
+                        (self.fb.load(a, ty), ty)
+                    }
+                    None => {
+                        self.unresolved_name(*s, src);
+                        (undef(IrType::I64), IrType::I64)
+                    }
+                },
             },
             Expr::This(_) => match self.this_slot.clone() {
                 Some((slot, ty)) => (self.fb.load(slot, ty), ty),
@@ -8517,7 +8682,19 @@ impl<'a> Lowerer<'a> {
             Expr::Assign {
                 op, target, value, ..
             } => self.assign(*op, target, value, src),
-            Expr::Call { callee, args, .. } => {
+            Expr::Call { span, callee, args } => {
+                // N4: a bare call of an instance method of the enclosing class
+                // (or a base) means `this.Name(args)`.
+                if let Expr::Ident(s) = &**callee
+                    && self.bare_instance_method(s.text(src))
+                {
+                    let call = Expr::Call {
+                        span: *span,
+                        callee: Box::new(implicit_this_member(*s)),
+                        args: args.clone(),
+                    };
+                    return self.expr(&call, src);
+                }
                 // Generic-method call `Name<Args>(args)`: resolve to the mangled
                 // monomorph emitted during lowering and call it directly.
                 if let Expr::Generic {
@@ -9117,7 +9294,16 @@ impl<'a> Lowerer<'a> {
     fn lvalue(&mut self, e: &Expr, src: &str) -> Option<(Value, IrType)> {
         match e {
             Expr::Paren { inner, .. } => self.lvalue(inner, src),
-            Expr::Ident(s) => self.lookup(s.text(src)),
+            Expr::Ident(s) => self.lookup(s.text(src)).or_else(|| {
+                // N4: a bare field / static name of the enclosing type (or a base).
+                match self.bare_member(s.text(src))? {
+                    BareName::Field => self.lvalue(&implicit_this_member(*s), src),
+                    // A property is not a place; `assign` rewrites it to
+                    // `this.name = v` (the setter path) before asking.
+                    BareName::Property => None,
+                    BareName::Static(sym, ty) => Some((self.fb.global_addr(sym), ty)),
+                }
+            }),
             Expr::This(_) => self.this_slot.clone(),
             Expr::Member { base, name, .. } => {
                 // A `static` field is a mutable global addressed as `Type.Field`.
@@ -12665,6 +12851,12 @@ impl<'a> Lowerer<'a> {
     }
 
     fn assign(&mut self, op: AssignOp, target: &Expr, value: &Expr, src: &str) -> (Value, IrType) {
+        // N4: `Prop = v` by bare name inside the type means `this.Prop = v`.
+        if let Expr::Ident(s) = target
+            && matches!(self.bare_member(s.text(src)), Some(BareName::Property))
+        {
+            return self.assign(op, &implicit_this_member(*s), value, src);
+        }
         // Plain `=` to a known place: resolve the place first so the RHS can be
         // target-typed against it (`.(args)`/`.Case`/`.{ }`/tuple construct
         // against the field/local type, exactly as a typed local-init does).

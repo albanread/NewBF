@@ -128,3 +128,32 @@ fn run_corpus_programs_produce_expected_values() {
         paths.len()
     );
 }
+
+/// N4: a bare name that is neither a local/param, a field/property of `this`
+/// (or a base), nor a static of the type, its bases or its enclosing types is a
+/// compile-time diagnostic naming it — never a silent `undef`. A field of the
+/// SAME name in an unrelated class does not make it resolve.
+#[test]
+fn unresolved_bare_name_is_a_diagnostic() {
+    let src = "class Other { int32 mMissing; }\n\
+               class C {\n\
+               \tint32 mVal;\n\
+               \tpublic int32 Get() { return mVal + mMissing; }\n\
+               }\n\
+               class Program { public static int32 Main() { return 0; } }\n";
+    let (unit, pdiags) = parse_file(src, FileId(0));
+    assert!(pdiags.is_empty(), "parse diagnostics: {pdiags:?}");
+    let files = [SourceFile {
+        file: FileId(0),
+        src,
+        unit: &unit,
+        name: "unresolved.bf",
+    }];
+    let (_module, emit) = newbf_comptime::run_emission(&files).expect("emission returns Ok");
+    assert_eq!(emit.diagnostics.len(), 1, "{:?}", emit.diagnostics);
+    let d = &emit.diagnostics[0];
+    assert!(
+        d.contains("`mMissing`") && d.contains("unresolved.bf:4") && d.contains("C.Get"),
+        "{d}"
+    );
+}
