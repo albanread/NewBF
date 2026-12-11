@@ -252,6 +252,7 @@ impl Builder {
                     name,
                     init,
                     is_using,
+                    ..
                 } => {
                     let ty = self.lower_type(ty, f);
                     let attrs = self.lower_attrs(attributes, f);

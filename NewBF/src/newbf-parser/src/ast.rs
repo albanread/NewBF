@@ -873,6 +873,10 @@ pub enum Member {
         /// `true` for a `using` field (member forwarding):
         /// `using public ClassA mInst;`.
         is_using: bool,
+        /// N4/DE-T2: `event DelegateType Name;` — a multicast event member. Kept
+        /// a `Field` (its backing store IS a field, of the corlib `Multicast`
+        /// type) so every field walk sees it; `ty` is the delegate type.
+        is_event: bool,
     },
     /// `Type name<G…>(params) where … { body }` — block or expression body.
     Method {

@@ -512,14 +512,16 @@ impl Printer<'_> {
                 ty,
                 name,
                 init,
+                is_event,
                 ..
             } => {
                 self.attrs(attributes, d);
                 let mods = mods_string(modifiers);
+                let kind = if *is_event { "Event" } else { "Field" };
                 let head = if mods.is_empty() {
-                    format!("Field {}", self.txt(*name))
+                    format!("{kind} {}", self.txt(*name))
                 } else {
-                    format!("Field [{mods}] {}", self.txt(*name))
+                    format!("{kind} [{mods}] {}", self.txt(*name))
                 };
                 self.line(d, &head);
                 self.line(d + 1, "ty:");

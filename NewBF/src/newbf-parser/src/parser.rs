@@ -3284,6 +3284,31 @@ impl<'a> Parser<'a> {
             };
         }
 
+        // N4/DE-T2: `event DelegateType Name;` — `event` is a CONTEXTUAL
+        // keyword (it stays an identifier everywhere else: corlib-slice uses it
+        // as a parameter name), recognized only at member position and only in
+        // the exact `event T N;` shape.
+        if self.at_ident_text("event")
+            && self.nth_kind(1) == TokenKind::Ident
+            && self.nth_kind(2) == TokenKind::Ident
+            && self.nth_kind(3) == TokenKind::Semicolon
+        {
+            self.bump(); // event
+            let ty = self.ty();
+            let name = self.bump().span;
+            self.expect(TokenKind::Semicolon, "`;` after event");
+            return Member::Field {
+                span: self.finish(lo),
+                attributes,
+                modifiers,
+                ty,
+                name,
+                init: None,
+                is_using,
+                is_event: true,
+            };
+        }
+
         // Otherwise: `Type Name …` — a field / method / property /
         // operator. After the return type we may instead see `operator`
         // (operator method) — the "name" then spans the operator symbol(s).
@@ -3302,6 +3327,7 @@ impl<'a> Parser<'a> {
                 name,
                 init: None,
                 is_using,
+                is_event: false,
             };
         }
 
@@ -3562,6 +3588,7 @@ impl<'a> Parser<'a> {
                     name,
                     init,
                     is_using,
+                    is_event: false,
                 }
             }
         }
