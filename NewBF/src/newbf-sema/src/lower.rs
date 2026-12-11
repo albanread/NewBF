@@ -228,6 +228,10 @@ struct StructTable {
     /// type names, across every user type; `None` when same-named members
     /// disagree (the name then gives no hint).
     member_enums: HashMap<String, Option<String>>,
+    /// N9: the same keys → the int-backed enums named among the generic
+    /// arguments of the member's type (`Result<int32, MyErr> Get()` →
+    /// `[MyErr]`), so a payload binding `case .Err(let e)` can resolve `.Case`.
+    member_arg_enums: HashMap<String, Option<Vec<String>>>,
     /// N8: per generic-method name, each declaration's inference shape (see
     /// [`GenShape`]) — so `Max(a, b)` infers `T` from its arguments.
     gen_shapes: HashMap<String, Vec<GenShape>>,
@@ -3165,6 +3169,26 @@ fn register_field_fn_sigs(items: &[Item], src: &str, t: &mut StructTable) {
 /// N8: record, per member name, the int-backed enum its declared type names
 /// (see `StructTable::member_enums`). A same-named member of another type
 /// conflicts the entry to `None`.
+/// N9: the int-backed enums named among `ty`'s generic arguments.
+fn ty_arg_enums(ty: &AstType, src: &str, t: &StructTable) -> Vec<String> {
+    let mut out = Vec::new();
+    if let AstType::Path { segments, .. } = ty
+        && let Some(seg) = segments.last()
+    {
+        for a in &seg.args {
+            if let AstType::Path { segments: s2, .. } = a
+                && let Some(l) = s2.last()
+                && l.args.is_empty()
+                && t.enums.contains_key(l.name.text(src))
+                && !out.iter().any(|o: &String| o == l.name.text(src))
+            {
+                out.push(l.name.text(src).to_string());
+            }
+        }
+    }
+    out
+}
+
 fn register_member_enums(items: &[Item], src: &str, t: &mut StructTable) {
     fn ty_enum(ty: &AstType, src: &str, t: &StructTable) -> Option<String> {
         if let AstType::Path { segments, .. } = ty
@@ -3190,6 +3214,20 @@ fn register_member_enums(items: &[Item], src: &str, t: &mut StructTable) {
             let en = ty_enum(ty, src, t);
             let bare = name.text(src).to_string();
             let qual = format!("{}.{bare}", td.name.text(src));
+            let args = ty_arg_enums(ty, src, t);
+            if !args.is_empty() {
+                for key in [bare.clone(), qual.clone()] {
+                    match t.member_arg_enums.get(&key) {
+                        None => {
+                            t.member_arg_enums.insert(key, Some(args.clone()));
+                        }
+                        Some(prev) if prev.as_ref() != Some(&args) => {
+                            t.member_arg_enums.insert(key, None);
+                        }
+                        _ => {}
+                    }
+                }
+            }
             for key in [bare, qual] {
                 match t.member_enums.get(&key) {
                     None => {
@@ -8010,6 +8048,7 @@ fn lower_method(
     );
     lw.ret_fn_sig = ret_fn_sig;
     lw.ret_enum = ret_ast.and_then(|t| lw.enum_name_of_ty(t, src));
+    lw.ret_arg_enums = ret_ast.map(|t| ty_arg_enums(t, src, structs)).unwrap_or_default();
     lw.emit_owner = emit_owner;
 
     // Spill `this` into a slot at entry, recorded for `Expr::This`.
@@ -8259,9 +8298,24 @@ struct Lowerer<'a> {
     /// recovers it — letting a bare `.Case` pattern in `switch (x)` resolve
     /// against `x`'s enum (the scrutinee determines the enum, as Beef requires).
     enum_locals: HashMap<String, String>,
+    /// N9: locals whose type names int-backed enums among its generic
+    /// arguments (`Result<int32, MyErr> r`) → those enums.
+    enum_arg_locals: HashMap<String, Vec<String>>,
+    /// N9: payload bindings (`case .Err(let e)`) → the candidate enums of the
+    /// scrutinee's generic arguments; a bare `.Case` compared with `e`
+    /// resolves when exactly one candidate has that case.
+    payload_cands: HashMap<String, Vec<String>>,
+    /// N9: the candidates of the `switch` scrutinee being lowered.
+    scrut_cands: Vec<String>,
     /// N8: the int-backed enum the method returns (`None` otherwise), so a bare
     /// `return .Case;` resolves against it rather than by unique case name.
     ret_enum: Option<String>,
+    /// N9: the int-backed enums among the return type's generic arguments
+    /// (`Result<bool, FileError>` → `[FileError]`).
+    ret_arg_enums: Vec<String>,
+    /// N9: set while lowering a `return` value: the enums a bare `.Case`
+    /// payload argument (`return .Err(.Unknown)`) may name.
+    payload_hint_cands: Vec<String>,
     /// FV-T7: the *inner* `(ret, ptys)` of the method's `function R(P)` return
     /// type, `None` for a non-function return. `ret_ty` only carries the erased
     /// `$Func` value-struct; this preserves the signature so a lambda written
@@ -8325,7 +8379,12 @@ impl<'a> Lowerer<'a> {
             local_fns: HashMap::new(),
             scope_allocs: vec![(BlockId(0), Vec::new())],
             enum_locals: HashMap::new(),
+            enum_arg_locals: HashMap::new(),
+            payload_cands: HashMap::new(),
+            scrut_cands: Vec::new(),
             ret_enum: None,
+            ret_arg_enums: Vec::new(),
+            payload_hint_cands: Vec::new(),
             ret_fn_sig: None,
             emit_owner: None,
             // MX-T3: no splice is active at method entry — each `Name!(…)`
@@ -8442,6 +8501,65 @@ impl<'a> Lowerer<'a> {
                 self.enum_locals.insert(name.to_string(), en.to_string());
             }
         }
+        let args = ty_arg_enums(ty, src, self.structs);
+        if args.is_empty() {
+            self.enum_arg_locals.remove(name);
+        } else {
+            self.enum_arg_locals.insert(name.to_string(), args);
+        }
+    }
+
+    /// N9: the int-backed enums among the generic arguments of `e`'s type,
+    /// where the source says so: a local declared (or `var`-initialized) with
+    /// such a type, or a call to a method declared to return one.
+    fn arg_enums_of_expr(&self, e: &Expr, src: &str) -> Vec<String> {
+        let get = |k: &str| self.structs.member_arg_enums.get(k).cloned().flatten();
+        match strip_parens(e) {
+            Expr::Ident(s) => {
+                let n = s.text(src);
+                if self.lookup(n).is_some() {
+                    self.enum_arg_locals.get(n).cloned().unwrap_or_default()
+                } else {
+                    get(n).unwrap_or_default()
+                }
+            }
+            Expr::Call { callee, .. } => match strip_parens(callee) {
+                Expr::Ident(n) => self
+                    .cur_type_simple_name()
+                    .and_then(|o| get(&format!("{o}.{}", n.text(src))))
+                    .or_else(|| get(n.text(src)))
+                    .unwrap_or_default(),
+                Expr::Member { base, name: n, .. } => {
+                    let owner = match strip_parens(base) {
+                        Expr::Ident(b) if self.lookup(b.text(src)).is_none() => Some(b.text(src).to_string()),
+                        _ => None,
+                    };
+                    owner
+                        .and_then(|o| get(&format!("{o}.{}", n.text(src))))
+                        .or_else(|| get(n.text(src)))
+                        .unwrap_or_default()
+                }
+                _ => Vec::new(),
+            },
+            _ => Vec::new(),
+        }
+    }
+
+    /// N9: the enum a bare `.Case` (`dot`) means when compared with `other`:
+    /// `other`'s own enum, else the unique payload-binding candidate that has
+    /// the case.
+    fn enum_hint_for(&self, other: &Expr, dot: &Expr, src: &str) -> Option<String> {
+        if let Some(e) = self.enum_of_expr(other, src) {
+            return Some(e);
+        }
+        let Expr::DotIdent { name, .. } = strip_parens(dot) else { return None };
+        let Expr::Ident(o) = strip_parens(other) else { return None };
+        let cands = self.payload_cands.get(o.text(src))?;
+        let mut it = cands
+            .iter()
+            .filter(|c| self.structs.enums.get(*c).is_some_and(|m| m.contains_key(name.text(src))));
+        let first = it.next()?;
+        if it.next().is_some() { None } else { Some(first.clone()) }
     }
 
     fn lookup(&self, name: &str) -> Option<(Value, IrType)> {
@@ -9090,6 +9208,14 @@ impl<'a> Lowerer<'a> {
                 }
                 if let Some(t) = ty {
                     self.note_enum_local(name.text(src), t, src);
+                } else if let Some(e) = init {
+                    // N9: `var r = Get();` keeps `Get`'s generic-arg enums.
+                    let args = self.arg_enums_of_expr(e, src);
+                    if args.is_empty() {
+                        self.enum_arg_locals.remove(name.text(src));
+                    } else {
+                        self.enum_arg_locals.insert(name.text(src).to_string(), args);
+                    }
                 }
                 // A heap-array local (`T[] a`): remember it's an array so `a.Count`
                 // reads the length header and `delete a` frees the real block base.
@@ -9140,9 +9266,10 @@ impl<'a> Lowerer<'a> {
                         // back to a plain eval — via the one canonical try-order.
                         let ret_ty = self.ret_ty;
                         let hint = self.ret_enum.clone();
-                        let (v, t) = self
-                            .lower_arg_targeted(ret_ty, e, src)
-                            .unwrap_or_else(|| self.expr_enum_hinted(e, hint.as_deref(), src));
+                        self.payload_hint_cands = self.ret_arg_enums.clone();
+                        let r = self.lower_arg_targeted(ret_ty, e, src);
+                        self.payload_hint_cands.clear();
+                        let (v, t) = r.unwrap_or_else(|| self.expr_enum_hinted(e, hint.as_deref(), src));
                         self.coerce(v, t, ret_ty)
                     })
                 };
@@ -9731,7 +9858,10 @@ impl<'a> Lowerer<'a> {
                 if let IrType::Struct(eid) | IrType::Ref(eid) = st
                     && self.structs.enum_cases.contains_key(&eid)
                 {
+                    let cands = self.arg_enums_of_expr(scrutinee, src);
+                    let saved = std::mem::replace(&mut self.scrut_cands, cands);
                     self.lower_enum_match(sv, st, eid, arms, src);
+                    self.scrut_cands = saved;
                     return;
                 }
                 let exit = self.fb.create_block("switch.exit");
@@ -10770,8 +10900,8 @@ impl<'a> Lowerer<'a> {
         // N8: a bare `.Case` operand resolves against the other operand's
         // int-backed enum (`e == .NotFound`), before the unique-name search.
         let is_dot = |e: &Expr| matches!(strip_parens(e), Expr::DotIdent { .. });
-        let lhint = if is_dot(lhs) { self.enum_of_expr(rhs, src) } else { None };
-        let rhint = if is_dot(rhs) { self.enum_of_expr(lhs, src) } else { None };
+        let lhint = if is_dot(lhs) { self.enum_hint_for(rhs, lhs, src) } else { None };
+        let rhint = if is_dot(rhs) { self.enum_hint_for(lhs, rhs, src) } else { None };
         let (l, mut lt) = self.expr_enum_hinted(lhs, lhint.as_deref(), src);
         let (r, mut rt) = self.expr_enum_hinted(rhs, rhint.as_deref(), src);
         // N7: an integer literal takes a 64-bit unsigned operand's type
@@ -11150,6 +11280,7 @@ impl<'a> Lowerer<'a> {
                 },
             ),
         );
+        let hint_cands = std::mem::take(&mut self.payload_hint_cands);
         for (i, a) in args.iter().enumerate() {
             let want = ptys.get(i).copied();
             // TA-8 (§3.8 #6): back-fill a PENDING payload arg against the case's
@@ -11159,12 +11290,20 @@ impl<'a> Lowerer<'a> {
             // concrete payload arg, or a pending one with no declared payload slot,
             // takes the eager `self.expr` path verbatim — byte-identical to pre-TA-8.
             let (v, t) = match want {
-                Some(pty) if arg_is_pending(a, src) => self
-                    .lower_arg_targeted(pty, a, src)
-                    // A pending payload that can't target-type to its declared
-                    // payload type recovers with `undef(pty)` (the payload type,
-                    // not a silent `undef(I64)` mis-coerced into the field), §3.4.
-                    .unwrap_or_else(|| (undef(pty), pty)),
+                Some(pty) if arg_is_pending(a, src) => match self.lower_arg_targeted(pty, a, src) {
+                    Some(r) => r,
+                    // N9: a bare `.Case` of an int-backed enum (erased to `int32`
+                    // in the payload slot) resolves by unique case name, or is
+                    // an "ambiguous" diagnostic — it used to store `undef`.
+                    None if matches!(strip_parens(a), Expr::DotIdent { .. }) => {
+                        let hint = self.unique_enum_with_case(&hint_cands, a, src);
+                        self.expr_enum_hinted(a, hint.as_deref(), src)
+                    }
+                    None => {
+                        self.diag_at(a.span(), src, "this enum payload argument cannot be typed against the case's payload type");
+                        (undef(pty), pty)
+                    }
+                },
                 _ => self.expr(a, src),
             };
             let want = want.unwrap_or(t);
@@ -12031,7 +12170,26 @@ impl<'a> Lowerer<'a> {
             if let Some(&fty) = ptys.get(j) {
                 let fa = self.fb.field_addr(slot.clone(), id, (1 + j) as u32);
                 self.bind(bspan.text(src), fa, fty, None);
+                self.note_payload_cands(bspan.text(src), self.scrut_cands.clone());
             }
+        }
+    }
+
+    /// N9: the one enum among `cands` that has the bare case `dot` names.
+    fn unique_enum_with_case(&self, cands: &[String], dot: &Expr, src: &str) -> Option<String> {
+        let Expr::DotIdent { name, .. } = strip_parens(dot) else { return None };
+        let mut it = cands
+            .iter()
+            .filter(|c| self.structs.enums.get(*c).is_some_and(|m| m.contains_key(name.text(src))));
+        let first = it.next()?;
+        if it.next().is_some() { None } else { Some(first.clone()) }
+    }
+
+    fn note_payload_cands(&mut self, name: &str, cands: Vec<String>) {
+        if cands.is_empty() {
+            self.payload_cands.remove(name);
+        } else {
+            self.payload_cands.insert(name.to_string(), cands);
         }
     }
 
@@ -12084,10 +12242,12 @@ impl<'a> Lowerer<'a> {
         // Bind each payload field to its `let`-name. The address is a stable slot,
         // so the binding is valid even when the case doesn't match — reading it is
         // only meaningful in the matched branch (Beef's contract).
+        let cands = self.arg_enums_of_expr(lhs, src);
         for (j, bspan) in binds.iter().enumerate() {
             if let Some(&fty) = ptys.get(j) {
                 let fa = self.fb.field_addr(addr.clone(), id, (1 + j) as u32);
                 self.bind(bspan.text(src), fa, fty, None);
+                self.note_payload_cands(bspan.text(src), cands.clone());
             }
         }
         (eq, IrType::Bool)
