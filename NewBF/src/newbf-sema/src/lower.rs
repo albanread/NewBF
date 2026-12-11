@@ -5639,8 +5639,6 @@ fn collect_file_generator_edits(items: &[Item], src: &str, cx: &mut GenCx, edits
 /// Per-file state of the generator rewrite: the file index (for unique
 /// enumerator names), a counter, and the synthesized enumerator declarations
 /// to append at end of file (IL-T2a edit iii).
-const LAZY_STAGE: u32 = 2;
-
 struct GenCx {
     file: usize,
     next: usize,
@@ -5676,14 +5674,7 @@ fn collect_type_generator_edits(td: &TypeDecl, owner: &str, src: &str, cx: &mut 
                             AstType::Path { segments, .. } => segments.last().map(|s| s.args[0].span().text(src)),
                             _ => None,
                         };
-                        let shape = crate::coroutine::classify_generator_shape(b);
-                        let res = if let crate::coroutine::Shape::Unsupported(why) = shape {
-                            Err(why)
-                        } else if LAZY_STAGE < 2 || (LAZY_STAGE < 3 && shape != crate::coroutine::Shape::StraightLine) {
-                            // Staged landing: this shape's synthesis is not enabled yet.
-                            collect_generator_edits(body, list_ty, src, edits);
-                            continue;
-                        } else if !generic_params.is_empty() || !td.generic_params.is_empty() {
+                        let res = if !generic_params.is_empty() || !td.generic_params.is_empty() {
                             Err("a generic generator or owner type (v1 enumerators are non-generic)".to_string())
                         } else {
                             let sname = format!("__Gen{}_{}", cx.file, cx.next);
