@@ -313,6 +313,10 @@ struct StructTable {
     /// that construction calls after the constant defaults (they used to be
     /// silently dropped, leaving the field zero/null).
     field_init_dyn: HashMap<StructId, Vec<String>>,
+    /// N9: the same for each `extension` of a type: (symbol suffix keyed by the
+    /// extension's name span, field names). Each extension lowers its own
+    /// `{prefix}{suffix}(this)`, called after the primary `$finit`.
+    field_init_ext: HashMap<StructId, Vec<(String, Vec<String>)>>,
     /// MX-T2: mixin definitions, keyed by mixin NAME → its overloads (by arity in
     /// v1) (mixins.md §3.2). A `Member::Mixin` records `owner = Some(id)`; a
     /// `Stmt::MixinDecl` (local mixin) records `owner = None`. Generic mixins are
@@ -4126,6 +4130,18 @@ fn append_extension_fields(
                     .or_default()
                     .push((name.text(src).to_string(), c));
             }
+            // N9: any other initializer runs in this extension's `$finit$x…`.
+            else if let Some(e) = init
+                && !is_default_expr(e, src)
+                && !matches!(e, Expr::Ident(q) if q.text(src) == "?")
+            {
+                let suffix = ext_finit_suffix(td);
+                let list = t.field_init_ext.entry(id).or_default();
+                match list.iter_mut().find(|(s, _)| *s == suffix) {
+                    Some((_, names)) => names.push(name.text(src).to_string()),
+                    None => list.push((suffix, vec![name.text(src).to_string()])),
+                }
+            }
         }
     }
     // Auto-property (a body-less accessor) backing field `{Name}$prop`, same rule
@@ -7480,8 +7496,21 @@ fn lower_type_at(
     };
     // N8: the non-constant instance field initializers, as one
     // `{prefix}$finit(this)` method of `this.f = <init>;` statements.
+    let finit = owner_id.and_then(|id| {
+        if td.kind == TypeKind::Extension {
+            let suffix = ext_finit_suffix(td);
+            structs
+                .field_init_ext
+                .get(&id)?
+                .iter()
+                .find(|(s, _)| *s == suffix)
+                .map(|(s, n)| (s.clone(), n))
+        } else {
+            structs.field_init_dyn.get(&id).map(|n| ("$finit".to_string(), n))
+        }
+    });
     if let Some(id) = owner_id
-        && let Some(names) = structs.field_init_dyn.get(&id)
+        && let Some((finit_suffix, names)) = finit
     {
         let stmts: Vec<Stmt> = td
             .members
@@ -7509,7 +7538,7 @@ fn lower_type_at(
         if !stmts.is_empty() {
             let body = MethodBody::Block(Stmt::Block { span: td.name, stmts });
             if let Some(func) = lower_method(
-                format!("{new_prefix}$finit"),
+                format!("{new_prefix}{finit_suffix}"),
                 IrType::Void,
                 &[],
                 &body,
@@ -12956,11 +12985,17 @@ impl<'a> Lowerer<'a> {
                     },
                     _ => None,
                 };
-                owner.is_some_and(|id| {
+                // N9: an inherited `T[]` field counts too (walk the bases).
+                let mut cur = owner;
+                while let Some(id) = cur {
                     let n = &self.structs.defs[id.0 as usize].name;
                     let simple = n.rsplit('.').next().unwrap_or(n);
-                    self.structs.array_fields.get(&format!("{simple}.{}", name.text(src))) == Some(&true)
-                })
+                    match self.structs.array_fields.get(&format!("{simple}.{}", name.text(src))) {
+                        Some(v) => return *v,
+                        None => cur = self.structs.bases[id.0 as usize],
+                    }
+                }
+                false
             }
             _ => false,
         }
@@ -13674,6 +13709,12 @@ impl<'a> Lowerer<'a> {
                 if let Some(sig) = pick_overload(cands, &[vt], true).cloned() {
                     let arg = self.coerce(v, vt, sig.params[1]);
                     self.fb.call(sig.full_name, vec![obj.clone(), arg], sig.ret);
+                }
+            }
+            if let Some(exts) = self.structs.field_init_ext.get(&cid) {
+                for (suffix, _) in exts {
+                    let sym = format!("{}{}", self.structs.prefixes[cid.0 as usize], suffix);
+                    self.fb.call(sym, vec![obj.clone()], IrType::Void);
                 }
             }
         }
@@ -15812,6 +15853,12 @@ fn primitive(name: &str) -> IrType {
         // A named non-primitive type is a reference (class) — a pointer.
         _ => IrType::Ptr,
     }
+}
+
+/// N9: the symbol suffix of an extension's field-initializer method, unique per
+/// extension declaration (its name's file and offset).
+fn ext_finit_suffix(td: &TypeDecl) -> String {
+    format!("$finit$x{}_{}", td.name.file.0, td.name.lo)
 }
 
 /// Evaluate a *constant* field default initializer (`int32 v = 9;`) to an IR
