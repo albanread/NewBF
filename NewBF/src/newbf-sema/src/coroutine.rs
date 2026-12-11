@@ -15,10 +15,12 @@
 //! (captured args `mA_*`, loop induction `mL_*`/`mR_hi*`, cross-yield locals
 //! `mL_*`), so no SSA value crosses a resume.
 //!
-//! Supported shapes: straight-line bodies and a single loop (range `for (var i
-//! in a...b)` / `a..<b`, `while`, C-style `for`) whose body has its `yield
-//! return`s at its top level. `yield break` may appear anywhere outside a
-//! nested loop. Everything else falls back to the eager path with a stderr
+//! Supported shapes: any nesting of blocks, `if`/`else` and loops (range `for
+//! (var i in a...b)` / `a..<b`, `while`, C-style `for`) down to the `yield
+//! return`s (N6: an `if` with a yield below becomes branch states that rejoin;
+//! a nested yielding loop gets its own head/update/exit states, so the resume
+//! state is every enclosing loop's counter, spilled). `yield break` may appear
+//! anywhere. Everything else falls back to the eager path with a stderr
 //! note. The enumerator is a non-generic struct, so generic generators and
 //! generic owner types fall back as well (v1).
 
@@ -42,6 +44,9 @@ pub(crate) enum LoopForm {
 pub(crate) enum Shape {
     StraightLine,
     SingleLoop(LoopForm),
+    /// Yields under an `if`, in nested loops, or in more than one loop: the
+    /// general structured lowering (each `if`/loop becomes states that rejoin).
+    Structured,
     Unsupported(String),
 }
 
@@ -106,49 +111,56 @@ fn body_stmts(s: &Stmt) -> Vec<&Stmt> {
     }
 }
 
-/// Classify a generator body (the method's `{ … }` block).
-pub(crate) fn classify_generator_shape(body: &Stmt) -> Shape {
-    let top = body_stmts(body);
-    let mut form = None;
-    for s in &top {
-        if is_yield_loop(s) {
-            if form.is_some() {
-                return Shape::Unsupported("more than one loop contains a `yield return`".into());
+/// Check one statement that contains a `yield return` (recursively): only
+/// blocks, `if`s and the supported loop forms may carry yields down to the
+/// `yield return` itself. `in_loop`: inside a yielding loop (a `switch` there
+/// would hide `continue`s the transform must rewrite).
+fn check_yielding(s: &Stmt, in_loop: bool) -> Result<(), String> {
+    let loop_body = match s {
+        Stmt::YieldReturn { .. } => return Ok(()),
+        Stmt::Block { stmts, .. } => {
+            for st in stmts {
+                check_child(st, in_loop)?;
             }
-            let f = match s {
-                Stmt::While { .. } => LoopForm::While,
-                Stmt::For { .. } => LoopForm::CFor,
-                Stmt::ForEach {
-                    iter: Expr::Binary { op: BinOp::Range | BinOp::ClosedRange, .. },
-                    ..
-                } => LoopForm::Range,
-                Stmt::ForEach { .. } => return Shape::Unsupported("`foreach` over a collection contains a yield".into()),
-                _ => return Shape::Unsupported("a `do`-`while` loop contains a yield".into()),
-            };
-            let lbody = match s {
-                Stmt::While { body, .. } | Stmt::For { body, .. } | Stmt::ForEach { body, .. } => body,
-                _ => unreachable!(),
-            };
-            for st in body_stmts(lbody) {
-                if !matches!(st, Stmt::YieldReturn { .. }) && contains_yield_return(st) {
-                    return Shape::Unsupported("a `yield return` nested below the loop body's top level".into());
-                }
-                let mut bad = None;
-                walk_stmts(st, &mut |x| {
-                    if matches!(x, Stmt::Switch { .. }) {
-                        bad = Some("a `switch` inside the yielding loop");
-                    }
-                });
-                if let Some(b) = bad {
-                    return Shape::Unsupported(b.into());
-                }
+            return Ok(());
+        }
+        Stmt::If { then, els, .. } => {
+            check_child(then, in_loop)?;
+            if let Some(e) = els {
+                check_child(e, in_loop)?;
             }
-            form = Some(f);
-        } else if !matches!(s, Stmt::YieldReturn { .. }) && contains_yield_return(s) {
-            return Shape::Unsupported("a `yield return` nested in a non-loop statement".into());
+            return Ok(());
+        }
+        Stmt::While { body, .. } | Stmt::For { body, .. } => body,
+        Stmt::ForEach { iter: Expr::Binary { op: BinOp::Range | BinOp::ClosedRange, .. }, body, .. } => body,
+        Stmt::ForEach { .. } => return Err("`foreach` over a collection contains a yield".into()),
+        Stmt::DoWhile { .. } => return Err("a `do`-`while` loop contains a yield".into()),
+        Stmt::Switch { .. } => return Err("a `yield return` inside a `switch`".into()),
+        _ => return Err("a `yield return` nested in an unsupported statement".into()),
+    };
+    check_child(loop_body, true)
+}
+
+fn check_child(s: &Stmt, in_loop: bool) -> Result<(), String> {
+    if contains_yield_return(s) {
+        return check_yielding(s, in_loop);
+    }
+    if in_loop {
+        let mut bad = false;
+        walk_stmts(s, &mut |x| bad |= matches!(x, Stmt::Switch { .. }));
+        if bad {
+            return Err("a `switch` inside the yielding loop".into());
         }
     }
-    // Statement kinds the v1 transform does not rewrite.
+    Ok(())
+}
+
+/// Classify a generator body (the method's `{ … }` block).
+pub(crate) fn classify_generator_shape(body: &Stmt) -> Shape {
+    if let Err(why) = check_child(body, false) {
+        return Shape::Unsupported(why);
+    }
+    // Statement kinds the transform does not rewrite.
     let mut bad = None;
     walk_stmts(body, &mut |x| match x {
         Stmt::Return { .. } => bad = Some("a `return` statement"),
@@ -161,10 +173,27 @@ pub(crate) fn classify_generator_shape(body: &Stmt) -> Shape {
     if let Some(b) = bad {
         return Shape::Unsupported(b.into());
     }
-    match form {
-        None => Shape::StraightLine,
-        Some(f) => Shape::SingleLoop(f),
+    let top = body_stmts(body);
+    let structured = top
+        .iter()
+        .any(|s| !matches!(s, Stmt::YieldReturn { .. }) && !is_yield_loop(s) && contains_yield_return(s));
+    let loops: Vec<&&Stmt> = top.iter().filter(|s| is_yield_loop(s)).collect();
+    if structured || loops.len() > 1 {
+        return Shape::Structured;
     }
+    let Some(s) = loops.first() else {
+        return Shape::StraightLine;
+    };
+    let (f, lbody) = match s {
+        Stmt::While { body, .. } => (LoopForm::While, body),
+        Stmt::For { body, .. } => (LoopForm::CFor, body),
+        Stmt::ForEach { body, .. } => (LoopForm::Range, body),
+        _ => unreachable!(),
+    };
+    if body_stmts(lbody).iter().any(|st| !matches!(st, Stmt::YieldReturn { .. }) && contains_yield_return(st)) {
+        return Shape::Structured;
+    }
+    Shape::SingleLoop(f)
 }
 
 /// The synthesized enumerator for one generator.
@@ -439,6 +468,31 @@ impl<'a> Synth<'a> {
                     self.cur = next;
                 }
                 s if is_yield_loop(s) => self.lp(s),
+                Stmt::Block { stmts, .. } if contains_yield_return(s) => {
+                    let v: Vec<&Stmt> = stmts.iter().collect();
+                    self.seq(&v, lp)
+                }
+                Stmt::If { cond, then, els, .. } if contains_yield_return(s) => {
+                    // `if (c) A else B` with a yield below: A and B become
+                    // their own states that rejoin at `join`.
+                    let c = self.expr_text(cond);
+                    let t = self.new_state();
+                    let e = els.as_ref().map(|_| self.new_state());
+                    let join = self.new_state();
+                    self.emit(&format!(
+                        "if ({c}) {{ this.mState = {t}; continue; }} this.mState = {}; continue;",
+                        e.unwrap_or(join)
+                    ));
+                    self.cur = t;
+                    self.seq(&body_stmts(then), lp);
+                    self.goto(join);
+                    if let (Some(e), Some(eb)) = (e, els) {
+                        self.cur = e;
+                        self.seq(&body_stmts(eb), lp);
+                        self.goto(join);
+                    }
+                    self.cur = join;
+                }
                 s => self.plain(s, lp),
             }
         }
@@ -794,10 +848,26 @@ mod tests {
     }
 
     #[test]
-    fn nested_yield_loops_are_unsupported() {
+    fn nested_yield_loops_spill_both_counters() {
         let (s, l) = plan(
             "class P { static List<int32> G() { for (int32 a = 0; a < 2; a++) { for (int32 b = 0; b < 2; b++) { yield return b; } } } }",
         );
+        assert_eq!(s, Shape::Structured);
+        assert_eq!(l.unwrap().partition.locals, vec!["a", "b"]);
+    }
+
+    #[test]
+    fn yield_under_if_is_structured() {
+        let (s, l) = plan(
+            "class P { static List<int32> G() { int32 i = 0; while (true) { i++; if (i % 2 == 0) yield return i; } } }",
+        );
+        assert_eq!(s, Shape::Structured);
+        assert_eq!(l.unwrap().partition.locals, vec!["i"]);
+    }
+
+    #[test]
+    fn yield_in_do_while_is_unsupported() {
+        let (s, l) = plan("class P { static List<int32> G() { int32 i = 0; do { yield return i; } while (i < 3); } }");
         assert!(matches!(s, Shape::Unsupported(_)));
         assert!(l.is_err());
     }
