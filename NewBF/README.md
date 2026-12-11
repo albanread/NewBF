@@ -27,6 +27,13 @@ reflection, and the phase-report convention.
 the dispatch frontier. 245-program JIT-run corpus clean under Stomp guard;
 verify 160/160; 371 commits.
 
+**POSIX (N1, 2026-12-11)** — builds, JITs, guards and AOT-links on macOS arm64:
+`cargo test --workspace` 324/324; run corpus 264/264 (JIT, Stomp guard);
+verify 162/162; guard corpus 5/5; every run-corpus program AOT-built with
+JIT-identical output. Linux musl static is a `NEWBF_CC="zig cc -target …"`
+cross-link away (links; not yet run). See
+[`docs/journals/2026-12-11.md`](docs/journals/2026-12-11.md).
+
 *Pipeline:* lexer → parser → sema → typed SSA IR → LLVM 22 → **ORC JIT**
 *and* **AOT `.exe`**.
 
