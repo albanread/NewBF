@@ -306,6 +306,10 @@ struct StructTable {
     /// everywhere is one struct, fields named "0", "1", …). A pre-pass over
     /// type positions registers them; `lower_ty_env` resolves a `Tuple` here.
     tuples: HashMap<String, StructId>,
+    /// N11: fixed-size arrays `T[N]`: (element type codes, N) → a synthesized
+    /// value struct of N fields of `T`, and back (element type, N).
+    sized: HashMap<(String, u64), StructId>,
+    sized_info: HashMap<StructId, (IrType, u64)>,
     /// Local (nested) functions: the declaration's name span → its emitted free-
     /// function symbol. A pre-pass assigns each `$localfn{N}`; the body lowers it
     /// and a same-method call resolves the name to a direct call.
@@ -1259,6 +1263,33 @@ fn register_tuples_in_stmt(stmt: &Stmt, src: &str, t: &mut StructTable) {
 /// Register the tuple shapes inside `ty` (inner tuples first, so an outer
 /// tuple's element type resolves to a concrete `Struct(id)`). A non-tuple
 /// composite (`(int,int)*`, `(int,int)[]`) is followed to its element.
+/// N11: `int[3][2]` is three `int[2]`s: the first written length is the
+/// outer one, but the parser nests the last one outermost. Returns the
+/// element type and the lengths in source order.
+fn sized_shape<'a>(ty: &'a AstType, src: &str) -> Option<(&'a AstType, Vec<u64>)> {
+    let mut dims = Vec::new();
+    let mut cur = ty;
+    while let AstType::Sized { inner, size, .. } = cur {
+        dims.push(sized_len(size, src)?);
+        cur = inner;
+    }
+    dims.reverse();
+    Some((cur, dims))
+}
+
+/// N11: the length of a fixed-size array `T[N]`: an integer literal.
+fn sized_len(size: &Expr, src: &str) -> Option<u64> {
+    let Expr::Int(sp) = size else { return None };
+    let txt: String = sp.text(src).chars().filter(|c| *c != '_').collect();
+    let txt = txt.trim_end_matches(|c: char| matches!(c, 'u' | 'U' | 'l' | 'L'));
+    let n = if let Some(h) = txt.strip_prefix("0x").or_else(|| txt.strip_prefix("0X")) {
+        u64::from_str_radix(h, 16).ok()?
+    } else {
+        txt.parse().ok()?
+    };
+    (n > 0 && n <= 1 << 20).then_some(n)
+}
+
 fn register_tuple_type(ty: &AstType, src: &str, t: &mut StructTable) {
     match ty {
         AstType::Tuple { elems, .. } => {
@@ -1280,10 +1311,34 @@ fn register_tuple_type(ty: &AstType, src: &str, t: &mut StructTable) {
             }
             t.tuples.insert(key, id);
         }
+        AstType::Sized { .. } => {
+            let Some((base, dims)) = sized_shape(ty, src) else { return };
+            register_tuple_type(base, src, t);
+            let mut ety = lower_ty_env(base, src, t, &[]);
+            if matches!(ety, IrType::Void) {
+                return;
+            }
+            for &n in dims.iter().rev() {
+                let key = (type_codes(&[ety]), n);
+                let id = match t.sized.get(&key) {
+                    Some(&id) => id,
+                    None => {
+                        let id = register_mono(t, &format!("$sized${}${n}", key.0), StructKind::Value);
+                        for i in 0..n {
+                            t.defs[id.0 as usize].fields.push(FieldDef { name: i.to_string(), ty: ety });
+                            t.field_elems[id.0 as usize].push(None);
+                        }
+                        t.sized.insert(key, id);
+                        t.sized_info.insert(id, (ety, n));
+                        id
+                    }
+                };
+                ety = IrType::Struct(id);
+            }
+        }
         AstType::Pointer { inner, .. }
         | AstType::Nullable { inner, .. }
-        | AstType::Array { inner, .. }
-        | AstType::Sized { inner, .. } => register_tuple_type(inner, src, t),
+        | AstType::Array { inner, .. } => register_tuple_type(inner, src, t),
         // MX-T5: recurse into a path's generic args so a tuple nested in a generic
         // arg (`Result<(StringView, int64)>`, `List<(int, int)>`) is registered,
         // not just a tuple in a bare/composite position.
@@ -9615,16 +9670,34 @@ impl<'a> Lowerer<'a> {
                 // `lo..<hi` / `lo...hi`, or a List-like receiver with
                 // `Count() -> int` + `Get(int) -> T`. Anything else degrades to a
                 // skipped body.
-                if let Expr::Binary {
-                    op: rop @ (AstBin::Range | AstBin::ClosedRange),
-                    lhs,
-                    rhs,
-                    ..
-                } = iter
-                {
+                // N11: the count loop `for (int i < n)` (the parser keeps `n`
+                // as the iterable; the `<` follows the name) is `0..<n`. It
+                // used to fall to the skipped-body case below.
+                let count_loop = src
+                    .get(name.hi as usize..)
+                    .is_some_and(|t| t.trim_start().starts_with('<'));
+                let range = match iter {
+                    Expr::Binary {
+                        op: rop @ (AstBin::Range | AstBin::ClosedRange),
+                        lhs,
+                        rhs,
+                        ..
+                    } if !count_loop => Some((*rop, Some(&**lhs), &**rhs)),
+                    _ if count_loop => Some((AstBin::Range, None, iter)),
+                    _ => None,
+                };
+                if let Some((rop, lhs, rhs)) = range {
                     // `for (var i in lo..<hi)` → `for (i = lo; i </<= hi; i += 1)`.
-                    let (lo, lot) = self.expr(lhs, src);
-                    let (hi, hit) = self.expr(rhs, src);
+                    let ((lo, lot), (hi, hit)) = match lhs {
+                        Some(l) => {
+                            let lo = self.expr(l, src);
+                            (lo, self.expr(rhs, src))
+                        }
+                        None => {
+                            let (hi, hit) = self.expr(rhs, src);
+                            ((Value::int(0, hit), hit), (hi, hit))
+                        }
+                    };
                     let ity = common_type(lot, hit);
                     let lo = self.coerce(lo, lot, ity);
                     let hi = self.coerce(hi, hit, ity);
@@ -11527,6 +11600,28 @@ impl<'a> Lowerer<'a> {
                 Some((self.fb.field_addr(body_ptr, id, idx), fty))
             }
             // `p[i]` over a typed pointer: address = base + index·sizeof(elem).
+            Expr::Index { base, args, .. }
+                if args.len() == 1
+                    && self
+                        .expr_struct_id(base, src)
+                        .is_some_and(|id| self.structs.sized_info.contains_key(&id)) =>
+            {
+                // N11: `a[i]` on a fixed-size array: the element in place.
+                let id = self.expr_struct_id(base, src)?;
+                let (elem, _) = self.structs.sized_info[&id];
+                let addr = match self.lvalue(base, src) {
+                    Some((a, _)) => a,
+                    None => {
+                        let (v, t) = self.expr(base, src);
+                        let slot = self.fb.alloca(t);
+                        self.fb.store(slot.clone(), v);
+                        slot
+                    }
+                };
+                let (iv, it) = self.expr(&args[0], src);
+                let iv = self.coerce(iv, it, IrType::I64);
+                Some((self.fb.elem_addr(addr, elem, iv), elem))
+            }
             Expr::Index { base, args, .. } => {
                 let elem = self.ptr_elem_of(base, src)?;
                 let idx_expr = args.first()?;
@@ -11835,6 +11930,15 @@ impl<'a> Lowerer<'a> {
         // `Expr::Ident("default")` → `undef(I64)` (garbage when coerced).
         if is_default_expr(e, src) {
             return Some((zero_of(target), target));
+        }
+        // N11: `.(a, b, …)` for a fixed-size array `T[N]`: the elements in
+        // order (each target-typed to `T`), the rest zero.
+        if let IrType::Struct(id) = target
+            && self.structs.sized_info.contains_key(&id)
+            && let Expr::Call { callee, args, .. } = strip_parens(e)
+            && matches!(&**callee, Expr::DotIdent { name, .. } if name.text(src) == ".")
+        {
+            return Some(self.lower_sized_init(target, args, e, src));
         }
         // N11: `new .(…)` / `scope .(…)` / `new .() { … }` construct the target
         // class.
@@ -12739,6 +12843,32 @@ impl<'a> Lowerer<'a> {
         None
     }
 
+    /// N11: a fixed-size array value from its elements (`.(1, 2)`); a tuple
+    /// element `(1, 2)` initializes a nested array.
+    fn lower_sized_init(&mut self, target: IrType, args: &[Expr], at: &Expr, src: &str) -> (Value, IrType) {
+        let IrType::Struct(id) = target else { return (zero_of(target), target) };
+        let (elem, n) = self.structs.sized_info[&id];
+        if args.len() as u64 > n {
+            self.diag_at(at.span(), src, "too many elements for this fixed-size array");
+        }
+        let slot = self.fb.alloca(target);
+        self.fb.store(slot.clone(), zero_of(target));
+        for (i, a) in args.iter().enumerate().take(n as usize) {
+            let (v, t) = if let Expr::Tuple { elems, .. } = strip_parens(a)
+                && matches!(elem, IrType::Struct(eid) if self.structs.sized_info.contains_key(&eid))
+            {
+                self.lower_sized_init(elem, elems, a, src)
+            } else {
+                self.lower_arg_targeted(elem, a, src)
+                    .unwrap_or_else(|| self.expr(a, src))
+            };
+            let v = self.coerce(v, t, elem);
+            let ea = self.fb.elem_addr(slot.clone(), elem, Value::int(i as i128, IrType::I64));
+            self.fb.store(ea, v);
+        }
+        (self.fb.load(slot, target), target)
+    }
+
     /// N11: a bare call `Log(5)` inside a nested type (or its bases) to a
     /// static method of an enclosing type.
     fn outer_static_sig(&self, name: &str, arg_tys: &[IrType]) -> Option<MethodSig> {
@@ -13081,6 +13211,11 @@ impl<'a> Lowerer<'a> {
             Expr::Paren { inner, .. } => return self.expr_struct_id(inner, src),
             Expr::This(_) => self.this_slot.as_ref().map(|(_, t)| *t)?,
             Expr::Ident(s) => match self.lookup(s.text(src)) {
+                // N11: a `T*` local reaches `T`'s members (`p.mData[0]`).
+                Some((_, IrType::Ptr)) => match self.lookup_elem(s.text(src)) {
+                    Some(t @ IrType::Struct(_)) => t,
+                    _ => return None,
+                },
                 Some((_, t)) => t,
                 // N4: a bare field of `this`.
                 None if matches!(self.bare_member(s.text(src)), Some(BareName::Field)) => {
@@ -13096,6 +13231,11 @@ impl<'a> Lowerer<'a> {
                     .iter()
                     .position(|f| f.name == fname)?;
                 self.structs.defs[owner.0 as usize].fields[fidx].ty
+            }
+            // N11: an element of a fixed-size array.
+            Expr::Index { base, args, .. } if args.len() == 1 => {
+                let id = self.expr_struct_id(base, src)?;
+                self.structs.sized_info.get(&id)?.0
             }
             _ => return None,
         };
@@ -13724,6 +13864,12 @@ impl<'a> Lowerer<'a> {
     fn try_array_count(&mut self, base: &Expr, name: &str, src: &str) -> Option<(Value, IrType)> {
         if !matches!(name, "Count" | "Length") {
             return None;
+        }
+        // N11: a fixed-size array's length is its `N`.
+        if let Some(id) = self.expr_struct_id(base, src)
+            && let Some(&(_, n)) = self.structs.sized_info.get(&id)
+        {
+            return Some((Value::int(n as i128, IrType::I64), IrType::I64));
         }
         if !self.is_array_expr(base, src) {
             return None;
@@ -16725,6 +16871,18 @@ fn lower_ty_env(ty: &AstType, src: &str, structs: &StructTable, env: TyEnv) -> I
             structs.ty_of(&mangled).unwrap_or(IrType::Ptr)
         }
         AstType::Pointer { .. } => IrType::Ptr,
+        // N11: a fixed-size array `T[N]` is its synthesized value struct.
+        AstType::Sized { .. } => {
+            let Some((base, dims)) = sized_shape(ty, src) else { return IrType::Ptr };
+            let mut ety = lower_ty_env(base, src, structs, env);
+            for &n in dims.iter().rev() {
+                match structs.sized.get(&(type_codes(&[ety]), n)) {
+                    Some(&id) => ety = IrType::Struct(id),
+                    None => return IrType::Ptr,
+                }
+            }
+            ety
+        }
         // A heap array `T[]` is a pointer to its elements (length-prefixed block).
         AstType::Array { .. } => IrType::Ptr,
         AstType::Nullable { inner, .. } => lower_ty_env(inner, src, structs, env),
