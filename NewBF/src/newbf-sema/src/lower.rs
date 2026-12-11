@@ -1012,6 +1012,8 @@ fn infer_arg_ty(
         Expr::Bool(_) => Some(IrType::Bool),
         Expr::Char(_) => Some(IrType::U8),
         Expr::Ident(s) => lookup(s.text(src)),
+        // N14: `this` of a class is `Ref(class)` (both lookups answer it).
+        Expr::This(_) => lookup("this"),
         Expr::Prefix {
             kw: PrefixKw::Ref | PrefixKw::Out | PrefixKw::Mut,
             operand,
@@ -2563,6 +2565,13 @@ fn collect_insts_type<'a>(
                     collect_insts_stmt(
                         s, src, generics, gmethods, t, seen, monos, env, cur_owner, &mut locals,
                     );
+                } else if let MethodBody::Expr(e) = body {
+                    // N14: an `=> expr` body demands instantiations too.
+                    let mut locals = param_locals(params, src, t, env);
+                    let s = Stmt::Expr { span: e.span(), expr: e.clone() };
+                    collect_insts_stmt(
+                        &s, src, generics, gmethods, t, seen, monos, env, cur_owner, &mut locals,
+                    );
                 }
             }
             Member::Constructor { params, body, .. } => {
@@ -2953,7 +2962,15 @@ fn collect_insts_expr<'a>(
                 && let Some(name) = generic_callee_name(callee, src)
                 && t.gen_shapes.contains_key(name)
             {
-                let lookup = |n: &str| locals.iter().rev().find(|(ln, _)| ln == n).map(|(_, ty)| *ty);
+                let this_ty = cur_owner
+                    .filter(|id| matches!(t.kinds[id.0 as usize], StructKind::Ref))
+                    .map(IrType::Ref);
+                let lookup = |n: &str| {
+                    if n == "this" {
+                        return this_ty;
+                    }
+                    locals.iter().rev().find(|(ln, _)| ln == n).map(|(_, ty)| *ty)
+                };
                 if let Some(tys) = infer_targs(name, args, src, t, env, &lookup) {
                     match &**callee {
                         Expr::Ident(_) => {
@@ -9543,7 +9560,13 @@ impl<'a> Lowerer<'a> {
             _ => return None,
         }
         let inferred = {
-            let lookup = |n: &str| self.lookup(n).map(|(_, ty)| ty);
+            let this_ty = self.this_slot.as_ref().map(|(_, t)| *t).filter(|t| matches!(t, IrType::Ref(_)));
+            let lookup = |n: &str| {
+                if n == "this" {
+                    return this_ty;
+                }
+                self.lookup(n).map(|(_, ty)| ty)
+            };
             infer_targs(name, args, src, self.structs, self.env, &lookup)
         };
         if let Some(tys) = inferred
