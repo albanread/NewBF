@@ -231,6 +231,13 @@ struct StructTable {
     /// N8: per generic-method name, each declaration's inference shape (see
     /// [`GenShape`]) — so `Max(a, b)` infers `T` from its arguments.
     gen_shapes: HashMap<String, Vec<GenShape>>,
+    /// N8: field name → the `(ret, params)` of its `function R(P)` type, for
+    /// every user field (instance or static) of function type; `None` when
+    /// same-named function fields disagree. Lets `o.mOp(a, b)` call through it.
+    field_fn_sigs: HashMap<String, Option<(IrType, Vec<IrType>)>>,
+    /// N8: `Type.field` → whether that field is a `T[]` array (so `delete
+    /// obj.mItems` frees the block from its length header).
+    array_fields: HashMap<String, bool>,
     /// Payload (tagged-union) enums — `enum Opt { Some(int32), None }`: the enum
     /// name -> the value-struct id backing it (`{$disc:i32, $p0, $p1, …}`). The
     /// enum type lowers to `Struct(id)`; a case constructs/matches that struct.
@@ -301,6 +308,11 @@ struct StructTable {
     /// inheritance's field reindexing. Non-constant inits (calls/`new`) aren't
     /// captured yet.
     field_inits: HashMap<StructId, Vec<(String, Const)>>,
+    /// N8: instance fields whose initializer is NOT a constant (`int32[] a =
+    /// new int32[3];`), per type: lowered into a per-type `{prefix}$finit(this)`
+    /// that construction calls after the constant defaults (they used to be
+    /// silently dropped, leaving the field zero/null).
+    field_init_dyn: HashMap<StructId, Vec<String>>,
     /// MX-T2: mixin definitions, keyed by mixin NAME → its overloads (by arity in
     /// v1) (mixins.md §3.2). A `Member::Mixin` records `owner = Some(id)`; a
     /// `Stmt::MixinDecl` (local mixin) records `owner = None`. Generic mixins are
@@ -537,6 +549,10 @@ impl StructTable {
         }
         // N8: the inference shape of every generic method, by name.
         t.gen_shapes = gen_shapes_of(&gmethods);
+        // N8: function-typed fields, by name.
+        for f in files {
+            register_field_fn_sigs(&f.unit.items, f.src, &mut t);
+        }
         // 3. Collect generic instantiations across the program; register one
         //    monomorphized type per distinct (generic, concrete-args) pair.
         let mut monos: MonoList = Vec::new();
@@ -3096,6 +3112,47 @@ fn register_type_struct(td: &TypeDecl, prefix: &str, src: &str, t: &mut StructTa
     }
 }
 
+/// N8: record every `function R(P)`-typed field's signature by field name
+/// (see `StructTable::field_fn_sigs`).
+fn register_field_fn_sigs(items: &[Item], src: &str, t: &mut StructTable) {
+    fn walk_type(td: &TypeDecl, src: &str, t: &mut StructTable) {
+        for m in &td.members {
+            match m {
+                Member::Field { name, ty: ty @ AstType::Function { is_delegate: false, .. }, .. } => {
+                    let sig = ret_fn_sig_of_ty(ty, src, t, &[]);
+                    let key = name.text(src).to_string();
+                    match t.field_fn_sigs.get(&key) {
+                        None => {
+                            t.field_fn_sigs.insert(key, sig);
+                        }
+                        Some(prev) if *prev != sig => {
+                            t.field_fn_sigs.insert(key, None);
+                        }
+                        _ => {}
+                    }
+                }
+                Member::Nested(n) => walk_type(n, src, t),
+                _ => {}
+            }
+            if let Member::Field { name, ty, .. } = m {
+                let is_arr = matches!(ty, AstType::Array { .. });
+                let key = format!("{}.{}", td.name.text(src), name.text(src));
+                let e = t.array_fields.entry(key).or_insert(is_arr);
+                *e &= is_arr;
+            }
+        }
+    }
+    for item in items {
+        match item {
+            Item::Namespace {
+                body: Some(body), ..
+            } => register_field_fn_sigs(body, src, t),
+            Item::Type(td) => walk_type(td, src, t),
+            _ => {}
+        }
+    }
+}
+
 /// N8: record, per member name, the int-backed enum its declared type names
 /// (see `StructTable::member_enums`). A same-named member of another type
 /// conflicts the entry to `None`.
@@ -3626,6 +3683,16 @@ fn fill_fields_at(
                     .entry(id)
                     .or_default()
                     .push((name.text(src).to_string(), c));
+            }
+            // N8: any other initializer runs in the type's `$finit`.
+            else if let Some(e) = init
+                && !is_default_expr(e, src)
+                && !matches!(e, Expr::Ident(q) if q.text(src) == "?")
+            {
+                t.field_init_dyn
+                    .entry(id)
+                    .or_default()
+                    .push(name.text(src).to_string());
             }
         }
     }
@@ -7411,6 +7478,58 @@ fn lower_type_at(
         Some(id) => &structs.methods[id.0 as usize],
         None => &empty,
     };
+    // N8: the non-constant instance field initializers, as one
+    // `{prefix}$finit(this)` method of `this.f = <init>;` statements.
+    if let Some(id) = owner_id
+        && let Some(names) = structs.field_init_dyn.get(&id)
+    {
+        let stmts: Vec<Stmt> = td
+            .members
+            .iter()
+            .filter_map(|m| match m {
+                Member::Field { name, init: Some(e), .. } if names.iter().any(|n| n == name.text(src)) => {
+                    Some(Stmt::Expr {
+                        span: *name,
+                        expr: Expr::Assign {
+                            span: *name,
+                            op: AssignOp::Assign,
+                            target: Box::new(Expr::Member {
+                                span: *name,
+                                base: Box::new(Expr::This(*name)),
+                                name: *name,
+                                conditional: false,
+                            }),
+                            value: Box::new(e.clone()),
+                        },
+                    })
+                }
+                _ => None,
+            })
+            .collect();
+        if !stmts.is_empty() {
+            let body = MethodBody::Block(Stmt::Block { span: td.name, stmts });
+            if let Some(func) = lower_method(
+                format!("{new_prefix}$finit"),
+                IrType::Void,
+                &[],
+                &body,
+                src,
+                sigs,
+                structs,
+                Some(IrType::Ref(id)),
+                env,
+                &[],
+                owner_id,
+                None,
+                None,
+                None,
+                file_name,
+                &mut m.alloc_sites,
+            ) {
+                m.add_function(func);
+            }
+        }
+    }
     for member in &td.members {
         match member {
             Member::Method {
@@ -10092,6 +10211,32 @@ impl<'a> Lowerer<'a> {
                     };
                     return self.expr(&call, src);
                 }
+                // N8: `mOp(a, b)` inside the type — a bare call of a
+                // `function R(P)` field (instance or static): load the code
+                // pointer and call through it (it used to emit a direct call
+                // to a symbol named after the field, failing at link time).
+                if let Expr::Ident(s) = &**callee
+                    && let n = s.text(src)
+                    && self.lookup(n).is_none()
+                    && !self.methods.contains_key(n)
+                    && !self.local_fns.contains_key(n)
+                    && !self.fn_sigs.contains_key(n)
+                    && matches!(self.bare_member(n), Some(BareName::Field | BareName::Static(..)))
+                    && let Some(Some((ret, ptys))) = self.structs.field_fn_sigs.get(n).cloned()
+                    && ptys.len() == args.len()
+                {
+                    let (fp, _) = self.expr(callee, src);
+                    // The uniform function-value convention: `code(target,
+                    // args…)` — a field holds a bare code pointer (a `$mref$`
+                    // thunk or a non-capturing lambda), so the target is null.
+                    let mut call_args = vec![Value::Const(Const::Null)];
+                    for (a, &p) in args.iter().zip(&ptys) {
+                        let (v, t) = self.arg_value(a, src);
+                        call_args.push(self.coerce(v, t, p));
+                    }
+                    let r = self.fb.call_indirect(fp, call_args, ret);
+                    return (r, ret);
+                }
                 // N8: `Pt(1, 2)` — calling a value-struct type by name constructs
                 // it (as upstream; the same as `Pt p = .(1, 2)`). A class called
                 // that way is a diagnostic (it needs `new`/`scope`), never a call
@@ -10769,6 +10914,21 @@ impl<'a> Lowerer<'a> {
     /// stack slot, or a struct field address via `fieldaddr`. `None` for
     /// anything not (yet) a storable place — callers degrade.
     fn lvalue(&mut self, e: &Expr, src: &str) -> Option<(Value, IrType)> {
+        // N8: `mItems[i]` on a bare instance field means `this.mItems[i]` —
+        // the index paths read the element type off the field (a bare name
+        // has none, and the read used to lower to `undef`).
+        if let Expr::Index { span, base, args } = e
+            && let Expr::Ident(s) = &**base
+            && self.lookup(s.text(src)).is_none()
+            && matches!(self.bare_member(s.text(src)), Some(BareName::Field))
+        {
+            let rewritten = Expr::Index {
+                span: *span,
+                base: Box::new(implicit_this_member(*s)),
+                args: args.clone(),
+            };
+            return self.lvalue(&rewritten, src);
+        }
         match e {
             Expr::Paren { inner, .. } => self.lvalue(inner, src),
             Expr::Ident(s) => self.lookup(s.text(src)).or_else(|| {
@@ -12782,6 +12942,30 @@ impl<'a> Lowerer<'a> {
         );
     }
 
+    /// N8: whether `e` is a heap array (`T[]`) — an array local/param, or a
+    /// `T[]` field reached through `this` or a class-typed local.
+    fn is_array_expr(&self, e: &Expr, src: &str) -> bool {
+        match e {
+            Expr::Ident(s) => self.array_locals.contains(s.text(src)),
+            Expr::Member { base, name, .. } => {
+                let owner = match &**base {
+                    Expr::This(_) => self.cur_type,
+                    Expr::Ident(b) => match self.lookup(b.text(src)) {
+                        Some((_, IrType::Ref(id))) => Some(id),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                owner.is_some_and(|id| {
+                    let n = &self.structs.defs[id.0 as usize].name;
+                    let simple = n.rsplit('.').next().unwrap_or(n);
+                    self.structs.array_fields.get(&format!("{simple}.{}", name.text(src))) == Some(&true)
+                })
+            }
+            _ => false,
+        }
+    }
+
     /// `a.Count` / `a.Length` for a heap-array local → load the length header
     /// stored at `elements_ptr - 8`. `None` unless `base` is a known array local
     /// and `name` is `Count`/`Length`.
@@ -12789,8 +12973,7 @@ impl<'a> Lowerer<'a> {
         if !matches!(name, "Count" | "Length") {
             return None;
         }
-        let Expr::Ident(s) = base else { return None };
-        if !self.array_locals.contains(s.text(src)) {
+        if !self.is_array_expr(base, src) {
             return None;
         }
         let (ptr, _) = self.expr(base, src);
@@ -13027,8 +13210,7 @@ impl<'a> Lowerer<'a> {
         // Thunk mode (the run-corpus default) that goes straight to CRT `free`,
         // and the MS-T1 ledger keys each allocation by the alloc base too. So
         // only the symbol name changes (`free` → `newbf_free`); the −8 stays.
-        if let Expr::Ident(s) = operand
-            && self.array_locals.contains(s.text(src))
+        if self.is_array_expr(operand, src)
         {
             let (ptr, _) = self.expr(operand, src);
             let base = self
@@ -13319,6 +13501,19 @@ impl<'a> Lowerer<'a> {
             {
                 let fp = self.fb.field_addr(obj.clone(), id, idx as u32);
                 self.fb.store(fp, Value::Const(c));
+            }
+        }
+        // N8: then the non-constant initializers, base type's first.
+        let mut chain = Vec::new();
+        let mut cur = Some(id);
+        while let Some(cid) = cur {
+            chain.push(cid);
+            cur = self.structs.bases[cid.0 as usize];
+        }
+        for cid in chain.into_iter().rev() {
+            if self.structs.field_init_dyn.contains_key(&cid) {
+                let sym = format!("{}$finit", self.structs.prefixes[cid.0 as usize]);
+                self.fb.call(sym, vec![obj.clone()], IrType::Void);
             }
         }
     }
@@ -14322,6 +14517,29 @@ impl<'a> Lowerer<'a> {
         }
         if let Some(r) = self.lower_builtin_receiver_call(base, mname, &arg_vals, src) {
             return r;
+        }
+        // N8: `o.mOp(a, b)` / `Type.sOp(a)` — no method of that name, but a
+        // `function R(P)` field: load the code pointer and call through it.
+        // (Only for a place-like receiver, which loading again can't change.)
+        if let Some(Some((ret, ptys))) = self.structs.field_fn_sigs.get(mname).cloned()
+            && ptys.len() == arg_vals.len()
+            && is_place_like(base)
+        {
+            let member = Expr::Member {
+                span: base.span(),
+                base: Box::new(base.clone()),
+                name: field_name_span(base, mname, src),
+                conditional: false,
+            };
+            let (fp, _) = self.expr(&member, src);
+            // Uniform `code(target, args…)`; a field's code pointer has no
+            // target (see the bare-name field call).
+            let mut call_args = vec![Value::Const(Const::Null)];
+            for ((v, t), &p) in arg_vals.into_iter().zip(&ptys) {
+                call_args.push(self.coerce(v, t, p));
+            }
+            let r = self.fb.call_indirect(fp, call_args, ret);
+            return (r, ret);
         }
         // Unresolved — arguments were already evaluated for their effects.
         // N7: a diagnostic, never a silent `undef`.
@@ -18179,4 +18397,27 @@ fn strip_parens(e: &Expr) -> &Expr {
         Expr::Paren { inner, .. } => strip_parens(inner),
         other => other,
     }
+}
+
+/// N8: a receiver that evaluating twice can't change — a name, `this`, or a
+/// field chain of those.
+fn is_place_like(e: &Expr) -> bool {
+    match e {
+        Expr::Ident(_) | Expr::This(_) => true,
+        Expr::Paren { inner, .. } => is_place_like(inner),
+        Expr::Member { base, .. } => is_place_like(base),
+        _ => false,
+    }
+}
+
+/// N8: the span of member name `name` written after receiver `base`
+/// (`base.name`) — the first occurrence of it after the receiver's text.
+fn field_name_span(base: &Expr, name: &str, src: &str) -> Span {
+    let hi = base.span().hi as usize;
+    let lo = src
+        .get(hi..)
+        .and_then(|rest| rest.find(name))
+        .map_or(hi, |off| hi + off);
+    let sp = base.span();
+    Span { file: sp.file, lo: lo as u32, hi: (lo + name.len()) as u32 }
 }
