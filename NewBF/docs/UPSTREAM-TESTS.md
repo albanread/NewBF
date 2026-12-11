@@ -20,7 +20,7 @@
 | Defaults.bf | no | 0 / 0 | Defaults.bf:43: error: undefined value reaches code: sitofp is undef:i64 (in 'Defaults.CheckBasics') |
 | Delegates.bf | no | 0 / 0 | Delegates.bf:204: error: no method 'GetHashCode' matching these arguments on 'act' (in 'Delegates.TestBasics') |
 | EmittedInterfaces.bf | no | 0 / 0 | EmittedInterfaces.bf:17: error: no method 'EmitAddInterface' matching these arguments on 'Compiler' (in 'EmittedInterfaces.WidgetAttribute.ApplyToType') |
-| Enums.bf | no | 0 / 0 | Enums.bf:298: error: undefined value reaches code: cmp eq is undef:i64 (in 'Enums.TestCases') |
+| Enums.bf | no | 0 / 0 | Enums.bf:327: error: undefined value reaches code: inttoptr is undef:i64 (in 'Enums.TestCrepr') |
 | Expressions.bf | no | 0 / 0 | Expressions.bf:15: error: the name '{ |
 | ExtensionMethods.bf | no | 0 / 0 | ExtensionMethods.bf:32: error: no method 'Remove' matching these arguments on '"Abc"' (in 'ExtensionMethods.ClassA.Test') |
 | Extensions.bf | no | 0 / 0 | Extensions.bf:336: error: no method 'ToRawData' matching these arguments on 'intSpan' (in 'Extensions.TestBasics') |

@@ -11412,6 +11412,16 @@ impl<'a> Lowerer<'a> {
         if let Some(inner) = self.alloc_method_ref(e, src) {
             return self.expr(inner, src);
         }
+        // N15: `typeof(T).Size` is the byte size of `T` as NewBF lays it out
+        // (an int-backed enum is an `int32`; a class is a reference).
+        if let Expr::Member { base, name, conditional: false, .. } = e
+            && name.text(src) == "Size"
+            && let Expr::TypeOf { ty, .. } = strip_parens(base)
+        {
+            let it = lower_value_ty(ty, src, self.structs, self.env);
+            let n = self.size_of_ty(it);
+            return (self.coerce(n, IrType::I64, IrType::I32), IrType::I32);
+        }
         match e {
             Expr::Int(s) => (Value::int(parse_int(s.text(src)), IrType::I64), IrType::I64),
             Expr::Float(s) => (
