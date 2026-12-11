@@ -1,4 +1,4 @@
-**Totals: 14/78 files compiled; 12/12 `[Test]` methods passed** (the total counts only files that compiled).
+**Totals: 15/78 files compiled; 13/13 `[Test]` methods passed** (the total counts only files that compiled).
 
 | file | compiled? | passed / total | first diagnostic |
 |---|---|---|---|
@@ -6,7 +6,7 @@
 | Anonymous.bf | no | 0 / 0 | Anonymous.bf:14: error: cannot assign to 'retVals.mA': not a storable place (in 'Anonymous.StructA.GetVals') |
 | Append.bf | no | 0 / 0 | Append.bf:92: error: the name 'Self' does not exist in the current context (in 'Append.ClassG.get_sValue') |
 | AppendDebugInfo.bf | no | 0 / 0 | AppendDebugInfo.bf:22: error: the name 'GuardSize' does not exist in the current context (in 'AppendDebugInfo.GuardAlloc.Alloc') |
-| Arrays.bf | no | 0 / 0 | Arrays.bf:22: error: undefined value reaches code: stored value is undef:%s36 (in 'Arrays.TestPacking') |
+| Arrays.bf | yes | 1 / 1 |  |
 | Bitfields.bf | no | 0 / 0 | Bitfields.bf:33: error: cannot assign to 'sa.A': not a storable place (in 'Bitfields.TestBasics') |
 | Boxing.bf | no | 0 / 0 | Boxing.bf:75: error: no method 'GetBoxed' matching these arguments on 'saVariant' (in 'Boxing.TestBasics') |
 | Cascades.bf | no | 0 / 0 | Cascades.bf:53: error: the name 'b' does not exist in the current context (in 'Cascades.TestBasics') |
@@ -18,7 +18,7 @@
 | CrashCatcher.bf | yes | 0 / 0 |  |
 | CustomObjectAlloc.bf | no | 0 / 0 | CustomObjectAlloc.bf:23: error: the name 'GuardSize' does not exist in the current context (in 'CustomObjectAlloc.ObjAllocator.AllocObject') |
 | Defaults.bf | no | 0 / 0 | Defaults.bf:43: error: undefined value reaches code: sitofp is undef:i64 (in 'Defaults.CheckBasics') |
-| Delegates.bf | no | 0 / 0 | Delegates.bf:171: error: the name 'dlg2' does not exist in the current context (an outside symbol needs an 'extern' with '[LinkName]') (in 'Delegates.TestBasics |
+| Delegates.bf | no | 0 / 0 | Delegates.bf:181: error: no method 'Dispose' matching these arguments on 'e' (in 'Delegates.TestBasics') |
 | EmittedInterfaces.bf | no | 0 / 0 | EmittedInterfaces.bf:17: error: no method 'EmitAddInterface' matching these arguments on 'Compiler' (in 'EmittedInterfaces.WidgetAttribute.ApplyToType') |
 | Enums.bf | no | 0 / 0 | Enums.bf:288: error: '.B' is ambiguous here (a case of EnumA, EnumB, EnumC, EnumD, EnumE, EnumG, EnumH, EnumI, EnumM, EnumN); write it qualified ('Enum.B') (in  |
 | Expressions.bf | no | 0 / 0 | Expressions.bf:15: error: the name '{ |
@@ -41,7 +41,7 @@
 | Lambdas.bf | no | 0 / 0 | Lambdas.bf:157: parse error: expected an expression |
 | LocalFunctions.bf | no | 0 / 0 | LocalFunctions.bf:115: error: the name 'MixA' does not exist in the current context (an outside symbol needs an 'extern' with '[LinkName]') (in 'LocalFunctions. |
 | Lookups.bf | no | 0 / 0 | Lookups.bf:16: error: the name 'global' does not exist in the current context (in '{.Main') |
-| Loops.bf | no | 0 / 0 | Loops.bf:96: error: operator '..<' is not supported on these operands (in 'Loops.TestBasics') |
+| Loops.bf | no | 0 / 0 | Loops.bf:115: error: operator '...' is not supported on these operands (in 'Loops.TestBasics') |
 | MathIntrinsics.bf | no | 0 / 0 | MathIntrinsics.bf:72: error: undefined value reaches code: sub is undef:i64 (in 'MathIntrinsics.TestFusedRounding') |
 | MemoryIntrinsics.bf | yes | 1 / 1 |  |
 | MethodCalls.bf | no | 0 / 0 | MethodCalls.bf:286: error: cannot infer the type arguments of generic method 'AddFloats' from these arguments; write them explicitly ('AddFloats<…>(…)') (in 'Me |

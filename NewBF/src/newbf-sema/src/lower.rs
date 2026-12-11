@@ -3114,6 +3114,55 @@ fn instance_recv_owner(
     }
 }
 
+/// N14: the value of an enum case's `= expr`: integer and char literals,
+/// earlier cases of the same enum by name, parentheses, casts, unary `- + ~`
+/// and the integer binary operators. `None` for anything else.
+fn enum_case_const(e: &Expr, src: &str, cases: Option<&HashMap<String, i64>>) -> Option<i64> {
+    let ev = |x: &Expr| enum_case_const(x, src, cases);
+    Some(match e {
+        Expr::Int(s) => parse_int(s.text(src)) as i64,
+        Expr::Char(s) => decode_char_literal(s.text(src)) as i64,
+        Expr::Paren { inner, .. } => ev(inner)?,
+        Expr::Cast { operand, .. } => ev(operand)?,
+        Expr::Ident(s) => *cases?.get(s.text(src))?,
+        Expr::Unary { op: UnOp::Neg, operand, .. } => ev(operand)?.wrapping_neg(),
+        Expr::Unary { op: UnOp::Pos, operand, .. } => ev(operand)?,
+        Expr::Unary { op: UnOp::BitNot, operand, .. } => !ev(operand)?,
+        Expr::Binary { op, lhs, rhs, .. } => {
+            let (a, b) = (ev(lhs)?, ev(rhs)?);
+            match op {
+                AstBin::Add => a.wrapping_add(b),
+                AstBin::Sub => a.wrapping_sub(b),
+                AstBin::Mul => a.wrapping_mul(b),
+                AstBin::Div if b != 0 => a.wrapping_div(b),
+                AstBin::Mod if b != 0 => a.wrapping_rem(b),
+                AstBin::Shl => a.wrapping_shl(b as u32),
+                AstBin::Shr => a.wrapping_shr(b as u32),
+                AstBin::BitAnd => a & b,
+                AstBin::BitOr => a | b,
+                AstBin::BitXor => a ^ b,
+                _ => return None,
+            }
+        }
+        _ => return None,
+    })
+}
+
+/// N14: `Enum.GetMaxValue<E>` / `GetMinValue<E>` / `GetCount<E>` naming an
+/// int-backed enum `E`: `(E, method name)`.
+fn enum_intrinsic_call<'s>(callee: &Expr, src: &'s str, structs: &StructTable) -> Option<(String, &'s str)> {
+    let Expr::Generic { base, args, .. } = callee else { return None };
+    let Expr::Member { base: owner, name, .. } = &**base else { return None };
+    let Expr::Ident(o) = &**owner else { return None };
+    let which = name.text(src);
+    if o.text(src) != "Enum" || args.len() != 1 || !matches!(which, "GetMaxValue" | "GetMinValue" | "GetCount") {
+        return None;
+    }
+    let AstType::Path { segments, .. } = &args[0] else { return None };
+    let en = segments.last()?.name.text(src);
+    structs.enums.contains_key(en).then(|| (en.to_string(), which))
+}
+
 /// N6: the placeholder a generic delegate template binds its `i`th type
 /// parameter to (an integer width no real type has).
 fn delegate_tparam(i: usize) -> IrType {
@@ -3504,6 +3553,12 @@ fn register_enum_type(td: &TypeDecl, src: &str, t: &mut StructTable) {
                     }
                     Some(Expr::Char(s)) => {
                         let v = decode_char_literal(s.text(src)) as i64;
+                        next = v.wrapping_add(1);
+                        v
+                    }
+                    // N14: `-2`, `1 << 3`, `A | B`: a constant expression
+                    // over literals and the cases declared before it.
+                    Some(e) if let Some(v) = enum_case_const(e, src, t.enums.get(&enum_name)) => {
                         next = v.wrapping_add(1);
                         v
                     }
@@ -9406,6 +9461,9 @@ impl<'a> Lowerer<'a> {
                     self.structs.member_enums.get(n).cloned().flatten()
                 }
             }
+            Expr::Call { callee, .. } if let Some((en, w)) = enum_intrinsic_call(callee, src, self.structs) => {
+                (w != "GetCount").then_some(en)
+            }
             Expr::Call { callee, .. } => match strip_parens(callee) {
                 // A bare call: the enclosing type's method first.
                 Expr::Ident(n) => self.member_enum_in(self.cur_type_simple_name(), n.text(src)),
@@ -10206,6 +10264,15 @@ impl<'a> Lowerer<'a> {
                 let count_loop = src
                     .get(name.hi as usize..)
                     .is_some_and(|t| t.trim_start().starts_with('<'));
+                // N14: `(lo..<hi).Reversed` / `(lo...hi).Reversed` counts down.
+                let (iter, rev) = match iter {
+                    Expr::Member { base, name: m, .. } if m.text(src) == "Reversed"
+                        && matches!(strip_parens(base), Expr::Binary { op: AstBin::Range | AstBin::ClosedRange, .. }) =>
+                    {
+                        (strip_parens(base), true)
+                    }
+                    other => (other, false),
+                };
                 let range = match iter {
                     Expr::Binary {
                         op: rop @ (AstBin::Range | AstBin::ClosedRange),
@@ -10231,6 +10298,17 @@ impl<'a> Lowerer<'a> {
                     let ity = common_type(lot, hit);
                     let lo = self.coerce(lo, lot, ity);
                     let hi = self.coerce(hi, hit, ity);
+                    // Reversed: start at the last value, stop below `lo`.
+                    let (lo, hi) = if rev {
+                        let last = if matches!(rop, AstBin::ClosedRange) {
+                            hi
+                        } else {
+                            self.fb.bin(IrBin::Sub, hi, Value::int(1, ity), ity)
+                        };
+                        (last, lo)
+                    } else {
+                        (lo, hi)
+                    };
                     self.scopes.push(HashMap::new());
                     let hi_slot = self.fb.alloca(ity);
                     self.fb.store(hi_slot.clone(), hi);
@@ -10245,7 +10323,9 @@ impl<'a> Lowerer<'a> {
                     self.switch(head);
                     let iv = self.fb.load(var_slot.clone(), ity);
                     let hv = self.fb.load(hi_slot.clone(), ity);
-                    let pred = if matches!(rop, AstBin::ClosedRange) {
+                    let pred = if rev {
+                        CmpPred::Sge
+                    } else if matches!(rop, AstBin::ClosedRange) {
                         CmpPred::Sle
                     } else {
                         CmpPred::Slt
@@ -10262,7 +10342,8 @@ impl<'a> Lowerer<'a> {
                     }
                     self.switch(cont);
                     let iv = self.fb.load(var_slot.clone(), ity);
-                    let inc = self.fb.bin(IrBin::Add, iv, Value::int(1, ity), ity);
+                    let step = if rev { IrBin::Sub } else { IrBin::Add };
+                    let inc = self.fb.bin(step, iv, Value::int(1, ity), ity);
                     self.fb.store(var_slot, inc);
                     self.fb.br(head);
                     self.switch(exit);
@@ -11228,6 +11309,20 @@ impl<'a> Lowerer<'a> {
                 op, target, value, ..
             } => self.assign(*op, target, value, src),
             Expr::Call { span, callee, args } => {
+                // N14: `Enum.GetMaxValue<E>()`, `GetMinValue<E>()` and
+                // `GetCount<E>()` of an int-backed enum are constants.
+                if args.is_empty()
+                    && let Some((en, which)) = enum_intrinsic_call(callee, src, self.structs)
+                {
+                    let cases = &self.structs.enums[&en];
+                    let ty = self.structs.ty_of(&en).unwrap_or(I32);
+                    let v = match which {
+                        "GetMaxValue" => cases.values().copied().max().unwrap_or(-1),
+                        "GetMinValue" => cases.values().copied().min().unwrap_or(0),
+                        _ => return (Value::int(cases.len() as i128, IrType::I64), IrType::I64),
+                    };
+                    return (Value::int(v as i128, ty), ty);
+                }
                 // N4/DE-T3a: invoke-all — `e.N(args)`, bare `N(args)` inside
                 // the type, or `….N.Invoke(args)` on an `event` field.
                 if let Some(r) = self.try_lower_event_invoke(callee, args, src) {
