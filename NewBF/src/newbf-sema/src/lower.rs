@@ -228,6 +228,9 @@ struct StructTable {
     /// type names, across every user type; `None` when same-named members
     /// disagree (the name then gives no hint).
     member_enums: HashMap<String, Option<String>>,
+    /// N8: per generic-method name, each declaration's inference shape (see
+    /// [`GenShape`]) — so `Max(a, b)` infers `T` from its arguments.
+    gen_shapes: HashMap<String, Vec<GenShape>>,
     /// Payload (tagged-union) enums — `enum Opt { Some(int32), None }`: the enum
     /// name -> the value-struct id backing it (`{$disc:i32, $p0, $p1, …}`). The
     /// enum type lowers to `Struct(id)`; a case constructs/matches that struct.
@@ -532,6 +535,8 @@ impl StructTable {
         for f in files {
             index_generic_methods(&f.unit.items, f.src, &t, &mut gmethods);
         }
+        // N8: the inference shape of every generic method, by name.
+        t.gen_shapes = gen_shapes_of(&gmethods);
         // 3. Collect generic instantiations across the program; register one
         //    monomorphized type per distinct (generic, concrete-args) pair.
         let mut monos: MonoList = Vec::new();
@@ -822,6 +827,101 @@ fn index_generic_decls<'a>(items: &'a [Item], src: &'a str, out: &mut GenericDec
 /// cross-class static call (e.g. `list_hof.bf`'s `Map`/`Filter`/`Fold`, called
 /// bare from another class) keeps resolving exactly as before.
 type GenMethodDecls<'a> = HashMap<(Option<StructId>, String), Vec<(&'a Member, &'a str)>>;
+
+/// N8: how to infer a generic method's type arguments from a call's value
+/// arguments: its value arity, and for each type parameter the index of the
+/// first value parameter declared as exactly that parameter (`T a`, `ref T
+/// a`). A type parameter no value parameter names (`R Make<R>()`) is `None`
+/// — not inferable; the call must spell its type arguments.
+#[derive(Clone, Debug, Default)]
+struct GenShape {
+    arity: usize,
+    from: Vec<Option<usize>>,
+}
+
+fn gen_shapes_of(gmethods: &GenMethodDecls) -> HashMap<String, Vec<GenShape>> {
+    let mut out: HashMap<String, Vec<GenShape>> = HashMap::new();
+    for ((owner, name), decls) in gmethods {
+        if owner.is_some() {
+            continue; // every decl is also in its `(None, name)` bucket
+        }
+        for (m, src) in decls {
+            let Member::Method { generic_params, params, .. } = m else {
+                continue;
+            };
+            let from = generic_params
+                .iter()
+                .map(|gp| {
+                    let g = gp.name.text(src);
+                    params.iter().position(|p| match &p.ty {
+                        AstType::Path { segments, .. } => {
+                            segments.len() == 1
+                                && segments[0].args.is_empty()
+                                && segments[0].name.text(src) == g
+                        }
+                        _ => false,
+                    })
+                })
+                .collect();
+            out.entry(name.clone()).or_default().push(GenShape {
+                arity: params.len(),
+                from,
+            });
+        }
+    }
+    out
+}
+
+/// N8: the static type of a call argument for type-argument inference. A
+/// deliberately shallow typing that the monomorph collector and the call
+/// site both run (they must agree, or the inferred monomorph would not
+/// exist): literals, a local/param by its declared type (`lookup`), `ref` /
+/// `out` / `mut x`, a cast, parentheses. `None` for anything else.
+fn infer_arg_ty(
+    e: &Expr,
+    src: &str,
+    t: &StructTable,
+    env: &[(String, IrType)],
+    lookup: &dyn Fn(&str) -> Option<IrType>,
+) -> Option<IrType> {
+    match e {
+        Expr::Paren { inner, .. } => infer_arg_ty(inner, src, t, env, lookup),
+        Expr::Int(_) => Some(IrType::I64),
+        Expr::Float(s) => {
+            let txt = s.text(src);
+            Some(if txt.ends_with('f') || txt.ends_with('F') { IrType::F32 } else { IrType::F64 })
+        }
+        Expr::Bool(_) => Some(IrType::Bool),
+        Expr::Char(_) => Some(IrType::U8),
+        Expr::Ident(s) => lookup(s.text(src)),
+        Expr::Prefix {
+            kw: PrefixKw::Ref | PrefixKw::Out | PrefixKw::Mut,
+            operand,
+            ..
+        } => infer_arg_ty(operand, src, t, env, lookup),
+        Expr::Cast { ty, .. } => Some(lower_ty_env(ty, src, t, env)),
+        _ => None,
+    }
+}
+
+/// N8: infer `name`'s type arguments from `args` — the first declaration of
+/// that name whose value arity matches and whose every type parameter is
+/// named by some value parameter with an inferable argument.
+fn infer_targs(
+    name: &str,
+    args: &[Expr],
+    src: &str,
+    t: &StructTable,
+    env: &[(String, IrType)],
+    lookup: &dyn Fn(&str) -> Option<IrType>,
+) -> Option<Vec<IrType>> {
+    t.gen_shapes.get(name)?.iter().filter(|g| g.arity == args.len()).find_map(|g| {
+        g.from
+            .iter()
+            .map(|ix| infer_arg_ty(&args[(*ix)?], src, t, env, lookup))
+            .collect::<Option<Vec<IrType>>>()
+    })
+}
 
 /// Index generic methods (those with type parameters) keyed by `(owner, name)`,
 /// paired with the owning file's `src`. Each decl is inserted under both its
@@ -1979,12 +2079,8 @@ fn record_method_inst<'a>(
         return;
     };
     let Member::Method {
-        generic_params,
-        params,
-        return_ty,
         modifiers,
         attributes,
-        body,
         ..
     } = member
     else {
@@ -2019,6 +2115,50 @@ fn record_method_inst<'a>(
         return;
     }
     let argtys: Vec<IrType> = targs.iter().map(|a| lower_ty_env(a, src, t, env)).collect();
+    record_method_inst_tys(name, argtys, generics, gmethods, t, seen, monos, env, owner);
+}
+
+/// The type-checked half of [`record_method_inst`]: record the monomorph of
+/// generic method `name` (of `owner`) at concrete type arguments `argtys` —
+/// spelled at the call (`M<int32>(…)`) or N8-inferred from its arguments.
+#[allow(clippy::too_many_arguments)] // recursive collector: threaded visitor state
+fn record_method_inst_tys<'a>(
+    name: &str,
+    argtys: Vec<IrType>,
+    generics: &GenericDecls<'a>,
+    gmethods: &GenMethodDecls<'a>,
+    t: &mut StructTable,
+    seen: &mut Vec<String>,
+    monos: &mut MonoList<'a>,
+    _env: &[(String, IrType)],
+    owner: Option<StructId>,
+) {
+    let Some(&(member, mdecl_src)) = gmethods.get(&(owner, name.to_string())).and_then(|v| {
+        v.iter().find(|(m, _)| {
+            matches!(m, Member::Method { generic_params, .. } if generic_params.len() == argtys.len())
+        })
+    }) else {
+        return;
+    };
+    let Member::Method {
+        generic_params,
+        params,
+        return_ty,
+        modifiers,
+        attributes,
+        body,
+        ..
+    } = member
+    else {
+        return;
+    };
+    if modifiers
+        .iter()
+        .any(|(mo, _)| matches!(mo, Modifier::Virtual | Modifier::Override))
+        || has_comptime_attr(attributes, mdecl_src)
+    {
+        return;
+    }
     if argtys.len() != generic_params.len() {
         return;
     }
@@ -2357,6 +2497,14 @@ fn collect_insts_stmt<'a>(
                 // are deliberately *not* recorded — a receiver they back is a
                 // diagnosed shape, never silently mis-owned (doc §3.4).
                 locals.push((name.text(src).to_string(), lower_ty_env(ty, src, t, env)));
+            } else if let Some(e) = init {
+                // N8: a `var`/`let` local whose initializer the shallow
+                // inference typing can type (a literal, another local, a
+                // cast) — so `Max(v, 4)` on it infers as the call site does.
+                let lookup = |n: &str| locals.iter().rev().find(|(ln, _)| ln == n).map(|(_, ty)| *ty);
+                if let Some(ty) = infer_arg_ty(e, src, t, env, &lookup) {
+                    locals.push((name.text(src).to_string(), ty));
+                }
             }
             if let Some(e) = init {
                 collect_insts_expr(
@@ -2621,6 +2769,34 @@ fn collect_insts_expr<'a>(
         | Expr::Index {
             base: callee, args, ..
         } => {
+            // N8: `Max(a, b)` — a generic method called without type
+            // arguments: infer them from the value arguments (the call site
+            // runs the same `infer_targs`) and record that monomorph.
+            if let Expr::Call { .. } = e
+                && let Some(name) = generic_callee_name(callee, src)
+                && t.gen_shapes.contains_key(name)
+            {
+                let lookup = |n: &str| locals.iter().rev().find(|(ln, _)| ln == n).map(|(_, ty)| *ty);
+                if let Some(tys) = infer_targs(name, args, src, t, env, &lookup) {
+                    match &**callee {
+                        Expr::Ident(_) => {
+                            let owner = bare_gen_owner(cur_owner, name, gmethods);
+                            record_method_inst_tys(name, tys, generics, gmethods, t, seen, monos, env, owner);
+                        }
+                        Expr::Member { base: mbase, .. } => {
+                            let owner = if let Some(id) = qualified_gen_owner(mbase, src, t) {
+                                Some(id)
+                            } else {
+                                instance_recv_owner(mbase, src, &lookup, cur_owner, env, t)
+                            };
+                            if let Some(owner) = owner {
+                                record_method_inst_tys(name, tys, generics, gmethods, t, seen, monos, env, Some(owner));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
             collect_insts_expr(
                 callee, src, generics, gmethods, t, seen, monos, env, cur_owner, locals,
             );
@@ -8265,6 +8441,75 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// N8: `M(args)` / `T.M(args)` / `x.M(args)` naming a generic method with
+    /// no ordinary method of that name in reach: infer its type arguments from
+    /// `args` and call that monomorph. Not inferable (or no monomorph) is a
+    /// diagnostic asking for explicit type arguments — never a dangling call.
+    fn try_inferred_generic_call(
+        &mut self,
+        callee: &Expr,
+        args: &[Expr],
+        src: &str,
+    ) -> Option<(Value, IrType)> {
+        let name = generic_callee_name(callee, src)?;
+        if !self.structs.gen_shapes.contains_key(name) {
+            return None;
+        }
+        let plain = |id: StructId| -> bool {
+            let mut cur = Some(id);
+            while let Some(c) = cur {
+                if self.structs.methods[c.0 as usize].contains_key(name) {
+                    return true;
+                }
+                cur = self.structs.bases[c.0 as usize];
+            }
+            false
+        };
+        match callee {
+            Expr::Ident(s) => {
+                if self.lookup(s.text(src)).is_some()
+                    || self.methods.contains_key(name)
+                    || self.local_fns.contains_key(name)
+                    || self.fn_sigs.contains_key(name)
+                {
+                    return None;
+                }
+            }
+            Expr::Member { base, .. } => {
+                let owner = qualified_gen_owner(base, src, self.structs).or_else(|| {
+                    let lookup = |n: &str| self.lookup(n).map(|(_, ty)| ty);
+                    instance_recv_owner(base, src, &lookup, self.cur_type, self.env, self.structs)
+                });
+                match owner {
+                    Some(o) if !plain(o) => {}
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        }
+        let inferred = {
+            let lookup = |n: &str| self.lookup(n).map(|(_, ty)| ty);
+            infer_targs(name, args, src, self.structs, self.env, &lookup)
+        };
+        if let Some(tys) = inferred
+            && let Some(r) = self.lower_generic_call_tys(callee, name, &tys, args, src)
+        {
+            return Some(r);
+        }
+        let sp = match callee {
+            Expr::Member { name: n, .. } => *n,
+            other => other.span(),
+        };
+        self.diag_at(
+            sp,
+            src,
+            &format!(
+                "cannot infer the type arguments of generic method `{name}` from these arguments; write them explicitly (`{name}<…>(…)`)"
+            ),
+        );
+        Some((undef(IrType::I64), IrType::I64))
+    }
+
     /// N8: the enclosing type's simple (last-segment) name.
     fn cur_type_simple_name(&self) -> Option<String> {
         let id = self.cur_type?;
@@ -9872,6 +10117,13 @@ impl<'a> Lowerer<'a> {
                             return (undef(IrType::I64), IrType::I64);
                         }
                     }
+                }
+                // N8: a generic method called without type arguments
+                // (`Max(a, b)`): infer them from the arguments, exactly as the
+                // collector did, unless an ordinary method of that name is in
+                // reach (it wins, as a non-generic overload does upstream).
+                if let Some(r) = self.try_inferred_generic_call(callee, args, src) {
+                    return r;
                 }
                 // Generic-method call `Name<Args>(args)`: resolve to the mangled
                 // monomorph emitted during lowering and call it directly.
@@ -13561,7 +13813,20 @@ impl<'a> Lowerer<'a> {
             .iter()
             .map(|a| lower_ty_env(a, src, self.structs, self.env))
             .collect();
-        let codes = type_codes(&argtys);
+        self.lower_generic_call_tys(base, mname, &argtys, args, src)
+    }
+
+    /// [`Self::lower_generic_call`] at concrete type arguments `argtys` —
+    /// spelled at the call, or N8-inferred from the value arguments.
+    fn lower_generic_call_tys(
+        &mut self,
+        base: &Expr,
+        mname: &str,
+        argtys: &[IrType],
+        args: &[Expr],
+        src: &str,
+    ) -> Option<(Value, IrType)> {
+        let codes = type_codes(argtys);
         // A non-capturing resolver (takes the table explicitly) so it never holds
         // a `self` borrow across the later `&mut self` IR emission.
         let lookup_sig = |t: &StructTable, owner: Option<StructId>| -> Option<MethodSig> {

@@ -211,3 +211,31 @@ fn class_called_like_a_function_is_a_diagnostic() {
         emit.diagnostics
     );
 }
+
+/// N8: a generic method whose type argument no value argument determines
+/// (`R Make<R>()` called as `Make()`) is a diagnostic asking for explicit type
+/// arguments — never a call to a monomorph that was never emitted.
+#[test]
+fn uninferable_generic_call_is_a_diagnostic() {
+    let src = "class Program {\n\
+               \tstatic R Make<R>() { return default; }\n\
+               \tpublic static int32 Main() {\n\
+               \t\tint32 v = Make();\n\
+               \t\treturn v;\n\
+               \t}\n\
+               }\n";
+    let (unit, pdiags) = parse_file(src, FileId(0));
+    assert!(pdiags.is_empty(), "parse diagnostics: {pdiags:?}");
+    let files = [SourceFile {
+        file: FileId(0),
+        src,
+        unit: &unit,
+        name: "noinfer.bf",
+    }];
+    let (_module, emit) = newbf_comptime::run_emission(&files).expect("emission returns Ok");
+    assert!(
+        emit.diagnostics.iter().any(|d| d.contains("noinfer.bf:4") && d.contains("cannot infer the type arguments of generic method `Make`")),
+        "{:?}",
+        emit.diagnostics
+    );
+}
