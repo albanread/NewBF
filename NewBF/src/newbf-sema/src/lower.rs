@@ -1036,6 +1036,10 @@ type GenMethodDecls<'a> = HashMap<(Option<StructId>, String), Vec<(&'a Member, &
 struct GenShape {
     arity: usize,
     from: Vec<Option<usize>>,
+    /// N21: per type parameter not in `from`, a value parameter whose type is
+    /// a generic type naming it as an argument (`Dictionary<K, V> d`):
+    /// `(parameter index, generic type name, argument position)`.
+    nested: Vec<Option<(usize, String, usize)>>,
     /// N17: the type parameters' names, and per parameter of a `function`/
     /// `delegate` type its parameter type texts and whether it is a delegate
     /// (so `=> M` passed there is decided by that type).
@@ -1067,6 +1071,23 @@ fn gen_shapes_of(gmethods: &GenMethodDecls) -> HashMap<String, Vec<GenShape>> {
                     })
                 })
                 .collect();
+            let nested = generic_params
+                .iter()
+                .map(|gp| {
+                    let g = gp.name.text(src);
+                    params.iter().enumerate().find_map(|(pi, p)| match &p.ty {
+                        AstType::Path { segments, .. } => {
+                            let last = segments.last()?;
+                            let pos = last.args.iter().position(|a| {
+                                matches!(a, AstType::Path { segments: s2, .. }
+                                    if s2.len() == 1 && s2[0].args.is_empty() && s2[0].name.text(src) == g)
+                            })?;
+                            Some((pi, last.name.text(src).to_string(), pos))
+                        }
+                        _ => None,
+                    })
+                })
+                .collect();
             let gnames = generic_params.iter().map(|gp| gp.name.text(src).to_string()).collect();
             let fn_params = params
                 .iter()
@@ -1080,6 +1101,7 @@ fn gen_shapes_of(gmethods: &GenMethodDecls) -> HashMap<String, Vec<GenShape>> {
             out.entry(name.clone()).or_default().push(GenShape {
                 arity: params.len(),
                 from,
+                nested,
                 gnames,
                 fn_params,
             });
@@ -1136,7 +1158,28 @@ fn infer_targs(
     t.gen_shapes.get(name)?.iter().filter(|g| g.arity == args.len()).find_map(|g| {
         g.from
             .iter()
-            .map(|ix| infer_arg_ty(&args[(*ix)?], src, t, env, lookup))
+            .enumerate()
+            .map(|(gi, ix)| match ix {
+                Some(ix) => infer_arg_ty(&args[*ix], src, t, env, lookup),
+                // N21: `Dictionary<K, V> d` given a `Dictionary<int, float>`
+                // or a class derived from one: K and V from its type arguments.
+                None => {
+                    let (pi, gname, pos) = g.nested.get(gi)?.as_ref()?;
+                    let mut cur = match infer_arg_ty(&args[*pi], src, t, env, lookup)? {
+                        IrType::Ref(id) | IrType::Struct(id) => Some(id),
+                        _ => None,
+                    };
+                    while let Some(id) = cur {
+                        if let Some((_, _, menv)) =
+                            t.monos.iter().find(|(mid, mname, menv)| *mid == id && mname == gname && *pos < menv.len())
+                        {
+                            return Some(menv[*pos].1);
+                        }
+                        cur = t.bases[id.0 as usize];
+                    }
+                    None
+                }
+            })
             .collect::<Option<Vec<IrType>>>()
     })
 }
@@ -2865,11 +2908,28 @@ fn collect_insts_type<'a>(
                 params,
                 return_ty,
                 body,
+                generic_params,
                 ..
             } => {
-                use_in_type(return_ty, src, generics, gmethods, t, seen, monos, env);
+                // N21: a generic method's own type parameters are unknown here:
+                // a signature type naming one (`Dictionary<K, V> d`) is
+                // instantiated per monomorph, not as `Dictionary<ptr, ptr>`.
+                let gnames: Vec<&str> = generic_params.iter().map(|g| g.name.text(src)).collect();
+                let names_gp = |ty: &AstType| {
+                    !gnames.is_empty()
+                        && ty
+                            .span()
+                            .text(src)
+                            .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                            .any(|w| gnames.contains(&w))
+                };
+                if !names_gp(return_ty) {
+                    use_in_type(return_ty, src, generics, gmethods, t, seen, monos, env);
+                }
                 for p in params {
-                    use_in_type(&p.ty, src, generics, gmethods, t, seen, monos, env);
+                    if !names_gp(&p.ty) {
+                        use_in_type(&p.ty, src, generics, gmethods, t, seen, monos, env);
+                    }
                 }
                 if let MethodBody::Block(s) = body {
                     let mut locals = param_locals(params, src, t, env);
