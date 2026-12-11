@@ -1,6 +1,6 @@
 # NewBF against upstream Beef's own language tests
 
-Generated 2026-12-11 at commit 0765756 (the table is committed in the next commit) by
+Generated 2026-12-11 at commit 657ce96 (the table is committed in the next commit) by
 `cargo run -p newbf-tests --bin upstream_tests -- $NEWBF_UPSTREAM docs/UPSTREAM-TESTS.md`,
 where `NEWBF_UPSTREAM` is upstream's `IDEHelper/Tests/src` (78 files of `[Test]`
 methods; they are read from the upstream checkout and never copied here).
@@ -10,7 +10,7 @@ Each file is compiled alone with NewBF's corlib and a minimal `Test` shim
 method runs under the JIT in a child process. "first diagnostic" is the first
 error that stopped the compile, or the tests that crashed or hung.
 
-**Totals: 13/78 files compiled; 4/14 `[Test]` methods passed** (the total counts only files that compiled).
+**Totals: 13/78 files compiled; 5/14 `[Test]` methods passed** (the total counts only files that compiled).
 
 | file | compiled? | passed / total | first diagnostic |
 |---|---|---|---|
@@ -29,7 +29,7 @@ error that stopped the compile, or the tests that crashed or hung.
 | Constraints.bf | no | 0 / 0 | Constraints.bf:167: error: no method 'Get' matching these arguments on 'node' (in 'Constraints.TestCRTPChain') |
 | CrashCatcher.bf | yes | 0 / 0 |  |
 | CustomObjectAlloc.bf | no | 0 / 0 | CustomObjectAlloc.bf:23: error: the name 'GuardSize' does not exist in the current context (in 'CustomObjectAlloc.ObjAllocator.AllocObject') |
-| Defaults.bf | yes | 0 / 1 | the Test shim did not link |
+| Defaults.bf | yes | 0 / 1 | JIT link failed (an unresolved symbol, with no diagnostic) |
 | Delegates.bf | no | 0 / 0 | Delegates.bf:181: error: no method 'Dispose' matching these arguments on 'e' (in 'Delegates.TestBasics') |
 | EmittedInterfaces.bf | no | 0 / 0 | EmittedInterfaces.bf:17: error: no method 'EmitAddInterface' matching these arguments on 'Compiler' (in 'EmittedInterfaces.WidgetAttribute.ApplyToType') |
 | Enums.bf | no | 0 / 0 | Enums.bf:54: error: cannot assign to 'this': not a storable place (in 'Enums.EnumG.Set') |
@@ -53,7 +53,7 @@ error that stopped the compile, or the tests that crashed or hung.
 | Lambdas.bf | no | 0 / 0 | Lambdas.bf:157: parse error: expected an expression |
 | LocalFunctions.bf | no | 0 / 0 | LocalFunctions.bf:367: error: the name 'LocalA' does not exist in the current context (in 'LocalFunctions.TestL') |
 | Lookups.bf | no | 0 / 0 | Lookups.bf:16: error: the name 'global' does not exist in the current context (in '{.Main') |
-| Loops.bf | no | 0 / 0 | Loops.bf:115: error: no method 'Contains' matching these arguments on '(1...3)' (in 'Loops.TestBasics') |
+| Loops.bf | no | 0 / 0 | Loops.bf:96: error: operator '..<' is not supported on these operands (in 'Loops.TestBasics') |
 | MathIntrinsics.bf | no | 0 / 0 | MathIntrinsics.bf:9: error: no method 'Sqrt' matching these arguments on 'Math' (in 'MathIntrinsics.SqrtFloat') |
 | MemoryIntrinsics.bf | no | 0 / 0 | MemoryIntrinsics.bf:8: error: no method 'MemCmp' matching these arguments on 'Internal' (in 'MemoryIntrinsics.Compare') |
 | MethodCalls.bf | no | 0 / 0 | MethodCalls.bf:154: error: cannot assign to 'scPtr.mData[0]': not a storable place (in 'MethodCalls.ModifyC') |
@@ -62,7 +62,7 @@ error that stopped the compile, or the tests that crashed or hung.
 | NullConditional.bf | no | 0 / 0 | NullConditional.bf:82: error: the name 'i' does not exist in the current context (in 'NullConditional.TestBasic') |
 | Nullable.bf | no | 0 / 0 | Nullable.bf:58: error: no method 'TryGetValue' matching these arguments on 'intn' (in 'Nullable.TestPrimitives') |
 | Numerics.bf | no | 0 / 0 | Numerics.bf:18: error: the name 'bool4' does not exist in the current context (in 'Numerics.TestNativeVectors') |
-| Objects.bf | yes | 0 / 2 | the Test shim did not link |
+| Objects.bf | yes | 0 / 2 | JIT link failed (an unresolved symbol, with no diagnostic) |
 | Opaques.bf | no | 0 / 0 | Opaques.bf:19: error: cannot assign to 'saPtr.mA': not a storable place (in 'Opaques.Modify') |
 | Operators.bf | no | 0 / 0 | Operators.bf:60: error: the name 'ZERO_FLAG_BYTE_POSITION' does not exist in the current context (in 'Operators.FlagsRegister.operator uint8') |
 | Params.bf | no | 0 / 0 | Params.bf:20: error: no method 'GetGenericArgType' matching these arguments on 'methodInfo' (in 'Params.StringFormatAttribute.OnMethodInit') |
@@ -76,7 +76,7 @@ error that stopped the compile, or the tests that crashed or hung.
 | Scopes.bf | yes | 2 / 4 |  |
 | ShortCircuit.bf | no | 0 / 0 | ShortCircuit.bf:34: error: the name 'cOff' does not exist in the current context (in 'ShortCircuit.TestConstFalseAndCase') |
 | SizedArrays.bf | no | 0 / 0 | SizedArrays.bf:36: error: cannot assign to 'val0[1]': not a storable place (in 'SizedArrays.TestBasics') |
-| Spaceship.bf | yes | 0 / 1 |  |
+| Spaceship.bf | yes | 1 / 1 |  |
 | Strings.bf | no | 0 / 0 | Strings.bf:26: error: no method 'ToConstNativeW' matching these arguments on '"Test"' (in 'Strings.TestBasics') |
 | StructInit.bf | no | 0 / 0 | StructInit.bf:54: error: cannot assign to 'mE0[0]': not a storable place (in 'StructInit.StructE.$ctor0') |
 | Structs.bf | no | 0 / 0 | Structs.bf:154: error: cannot assign to 'so.mA': not a storable place (in 'Structs.GetStructN') |
