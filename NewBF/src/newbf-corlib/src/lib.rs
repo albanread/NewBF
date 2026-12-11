@@ -54,6 +54,11 @@ pub fn prelude() -> &'static [(&'static str, &'static str)] {
         ("Console.bf", include_str!("../bf/Console.bf")),
         ("Pool.bf", include_str!("../bf/Pool.bf")),
         ("Handle.bf", include_str!("../bf/Handle.bf")),
+        // System.Collections.IEnumerator<T> / IEnumerable<T> (N3) — the
+        // upstream interface pair (MIT, BeefyTech). Before List.bf, whose
+        // `List<T> : IEnumerable<T>` names it; `Result<T>` (its GetNext return)
+        // resolves by name regardless of prelude order.
+        ("IEnumerator.bf", include_str!("../bf/IEnumerator.bf")),
         ("List.bf", include_str!("../bf/List.bf")),
         ("Probe.bf", include_str!("../bf/Probe.bf")),
         ("Option.bf", include_str!("../bf/Option.bf")),

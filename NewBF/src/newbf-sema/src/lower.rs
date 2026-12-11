@@ -3425,6 +3425,30 @@ fn fill_members_at(
                     && let IrType::Ref(iface_id) = lower_ty_env(iface_ty, src, t, env)
                     && is_interface(t, iface_id)
                 {
+                    // N3: when the class ALSO declares a regular (non-explicit)
+                    // method of the same name with the same formals (corlib
+                    // `List<T>`: by-value `GetEnumerator()` beside the explicit
+                    // `IEnumerable<T>.GetEnumerator()`), the explicit impl gets
+                    // its own symbol and stays OUT of `methods[id]` — it is
+                    // reachable only through the itable, and a direct call
+                    // `xs.GetEnumerator()` keeps resolving to the regular one.
+                    // `lower_type_at` emits it under the same symbol (it reads
+                    // `explicit_impls`). Declaration order does not matter.
+                    let shadowed = td.members.iter().any(|m2| {
+                        matches!(m2, Member::Method { name: n2, params: p2, explicit_iface: None, generic_params: g2, .. }
+                            if n2.text(src) == nm
+                                && g2.is_empty()
+                                && p2.iter().map(|p| param_ir_ty(p, src, t, env)).collect::<Vec<_>>() == explicit)
+                    });
+                    if shadowed {
+                        let mut esig = sig.clone();
+                        esig.full_name = format!(
+                            "{}{}$explicit${}",
+                            t.prefixes[id.0 as usize], nm, t.defs[iface_id.0 as usize].name
+                        );
+                        t.explicit_impls.insert((id, iface_id, nm.clone()), esig);
+                        continue;
+                    }
                     t.explicit_impls
                         .insert((id, iface_id, nm.clone()), sig.clone());
                 }
@@ -6366,7 +6390,23 @@ fn lower_type_at(
                     .iter()
                     .map(|p| param_ir_ty(p, src, structs, env))
                     .collect();
-                let full_name = sigs
+                // N3: an explicit interface impl emits under the symbol its
+                // `explicit_impls` entry carries (distinct when a same-named
+                // regular method exists — see `fill_members_at`).
+                let explicit_sym = match member {
+                    Member::Method {
+                        explicit_iface: Some(iface_ty),
+                        ..
+                    } => match (owner_id, lower_ty_env(iface_ty, src, structs, env)) {
+                        (Some(oid), IrType::Ref(iid)) => structs
+                            .explicit_impls
+                            .get(&(oid, iid, name.text(src).to_string()))
+                            .map(|s| s.full_name.clone()),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let full_name = explicit_sym.or_else(|| sigs
                     .get(name.text(src))
                     .and_then(|cands| {
                         cands.iter().find(|s| {
@@ -6378,7 +6418,7 @@ fn lower_type_at(
                             formal == explicit.as_slice()
                         })
                     })
-                    .map(|s| s.full_name.clone())
+                    .map(|s| s.full_name.clone()))
                     .unwrap_or_else(|| format!("{new_prefix}{}", name.text(src)));
                 // FV-T3: a `function R(P)` *return type* is a closure-carrying
                 // position, so it lowers to `$Func` (`lower_value_ty`) — letting
@@ -7087,7 +7127,15 @@ impl<'a> Lowerer<'a> {
                 let join_b = self.fb.create_block("scope.join");
                 self.fb.cond_br(is_set, free_b, join_b);
                 self.fb.switch_to(free_b);
-                self.emit_destroy(ptr, id);
+                if is_interface(self.structs, id) {
+                    // N3: an interface-typed owned slot (the heap enumerator an
+                    // `IEnumerable<T>` foreach obtained) takes the bare free —
+                    // the same branch `lower_delete` uses for an interface-typed
+                    // value (no `$dtor` slot through an interface, GI §5).
+                    self.fb.call("newbf_free", vec![ptr], IrType::Void);
+                } else {
+                    self.emit_destroy(ptr, id);
+                }
                 self.fb.br(join_b);
                 self.fb.switch_to(join_b);
             }
@@ -7840,6 +7888,85 @@ impl<'a> Lowerer<'a> {
                             return;
                         }
                     }
+                }
+                // N3: `foreach` over an INTERFACE-typed value — `IEnumerator<T>`
+                // (drive it in place, not owned) or `IEnumerable<T>` (dispatch
+                // `GetEnumerator()` through its itable; the heap enumerator it
+                // returns is OWNED by the loop and freed on every exit edge).
+                // Each step dispatches `GetNext() -> Result<T>` through the
+                // enumerator's itable: `.Ok(v)` binds `v`, `.Err` exits.
+                if let IrType::Ref(iid) = coll_ty
+                    && is_interface(self.structs, iid)
+                    && let Some((owned, eiid, rid, ok_disc, elem_ty)) = self.iface_enum_plan(iid)
+                {
+                    self.scopes.push(HashMap::new());
+                    // The enumerator pointer lives in a slot (loaded per use).
+                    // An owned one is registered as a null-guarded `Slot` cleanup
+                    // in its own frame BELOW the loop depth, exactly like the
+                    // IT-T1 Dispose hook: freed once at `exit` (fall-off/break) or
+                    // by `free_all_scopes` on `return`, never by `continue`.
+                    let e_slot = self.fb.alloca(IrType::Ptr);
+                    let e_val = if owned {
+                        self.emit_iface_dispatch(coll, iid, "GetEnumerator", Vec::new())
+                            .map(|(v, _)| v)
+                            .unwrap_or(Value::Const(Const::Null))
+                    } else {
+                        coll
+                    };
+                    self.fb.store(e_slot.clone(), e_val);
+                    let var_slot = self.fb.alloca(elem_ty);
+                    self.bind(name.text(src), var_slot.clone(), elem_ty, None);
+                    self.scope_allocs.push((self.fb.current_block(), Vec::new()));
+                    if owned {
+                        let frame = &mut self.scope_allocs.last_mut().unwrap().1;
+                        frame.push(ScopeAlloc::Slot {
+                            slot: e_slot.clone(),
+                            id: eiid,
+                            bind_slot: None,
+                        });
+                    }
+                    let rty = IrType::Struct(rid);
+                    let r_slot = self.fb.alloca(rty);
+                    let head = self.fb.create_block("foreach.head");
+                    let body_b = self.fb.create_block("foreach.body");
+                    let cont = self.fb.create_block("foreach.cont");
+                    let exit = self.fb.create_block("foreach.exit");
+                    self.fb.br(head);
+                    // head: r = e.GetNext(); r.$disc == Ok ? body : exit
+                    self.switch(head);
+                    let e = self.fb.load(e_slot.clone(), IrType::Ptr);
+                    let r = self
+                        .emit_iface_dispatch(e, eiid, "GetNext", Vec::new())
+                        .map(|(v, _)| v)
+                        .unwrap_or_else(|| undef(rty));
+                    self.fb.store(r_slot.clone(), r);
+                    let i32t = IrType::Int {
+                        bits: 32,
+                        signed: true,
+                    };
+                    let da = self.fb.field_addr(r_slot.clone(), rid, 0);
+                    let disc = self.fb.load(da, i32t);
+                    let is_ok = self.fb.cmp(CmpPred::Eq, disc, Value::int(ok_disc as i128, i32t));
+                    self.fb.cond_br(is_ok, body_b, exit);
+                    self.terminated = true;
+                    // body: name = r.$p0; <body>
+                    self.switch(body_b);
+                    let pa = self.fb.field_addr(r_slot.clone(), rid, 1);
+                    let elem = self.fb.load(pa, elem_ty);
+                    self.fb.store(var_slot.clone(), elem);
+                    self.loops.push((cont, exit, self.scope_allocs.len()));
+                    self.stmt(body, src);
+                    self.loops.pop();
+                    if !self.terminated {
+                        self.fb.br(cont);
+                    }
+                    self.switch(cont);
+                    self.fb.br(head);
+                    self.switch(exit);
+                    self.free_scope_top();
+                    self.scope_allocs.pop();
+                    self.scopes.pop();
+                    return;
                 }
                 // else: a non-iterable collection (no Count/Get, no
                 // GetEnumerator/MoveNext/Current) degrades to a skipped body —
@@ -11986,6 +12113,48 @@ impl<'a> Lowerer<'a> {
     /// `this : Ref(iface)`) — the bare `A()` becomes an interface dispatch on
     /// `this`, NOT a direct call (an abstract sibling has no direct symbol).
     /// Returns `None` if `mname` isn't an interface slot of `iface_id`.
+    /// N3: the interface-typed `foreach` plan for an interface id `iid`:
+    /// `(owned, enumerator iface id, Result struct id, Ok disc, element type)`.
+    /// `iid` is itself an enumerator when its itable has `GetNext() -> R` with
+    /// `R` a payload enum whose `Ok` case carries exactly one payload (the
+    /// `Result<T>` shape) — not owned; it is an enumerable when it has
+    /// `GetEnumerator() -> Ref(E)` with `E` such an enumerator interface —
+    /// owned (the loop frees it). `None` for any other interface.
+    fn iface_enum_plan(&self, iid: StructId) -> Option<(bool, StructId, StructId, i64, IrType)> {
+        let next_of = |id: StructId| -> Option<(StructId, i64, IrType)> {
+            let (_, sig) = self.structs.imethods[id.0 as usize]
+                .iter()
+                .find(|(n, s)| n == "GetNext" && s.params.len() == 1)?;
+            let IrType::Struct(rid) = sig.ret else {
+                return None;
+            };
+            let (_, disc, ptys) = self
+                .structs
+                .enum_cases
+                .get(&rid)?
+                .iter()
+                .find(|(n, _, _)| n == "Ok")?;
+            match ptys.as_slice() {
+                [t] => Some((rid, *disc, *t)),
+                _ => None,
+            }
+        };
+        if let Some((rid, disc, t)) = next_of(iid) {
+            return Some((false, iid, rid, disc, t));
+        }
+        let (_, ge) = self.structs.imethods[iid.0 as usize]
+            .iter()
+            .find(|(n, s)| n == "GetEnumerator" && s.params.len() == 1)?;
+        let IrType::Ref(eid) = ge.ret else {
+            return None;
+        };
+        if !is_interface(self.structs, eid) {
+            return None;
+        }
+        let (rid, disc, t) = next_of(eid)?;
+        Some((true, eid, rid, disc, t))
+    }
+
     fn emit_iface_dispatch(
         &mut self,
         body_ptr: Value,

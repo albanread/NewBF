@@ -6,7 +6,12 @@
 // over-allocates 8 bytes per slot (the max scalar width) pending a sizeof(T)
 // operator; growth copies element-by-element through the typed pointer, so no
 // byte-level memcpy (and no sizeof) is needed for the copy.
-class List<T> {
+// N3: `List<T> : IEnumerable<T>` (the upstream relationship). Its own
+// `GetEnumerator()` stays the by-value `ListEnumerator<T>` (and `foreach` over a
+// List still takes the Count/Get fast path); the INTERFACE method is an explicit
+// implementation returning a heap `ListIterator<T>`, reached only through an
+// `IEnumerable<T>`-typed value — the consumer owns (deletes) it.
+class List<T> : IEnumerable<T> {
 	T* mItems;
 	int mCount;
 	int mCap;
@@ -34,6 +39,11 @@ class List<T> {
 		e.mCount = this.mCount;
 		e.mIndex = -1;          // -1 before the first MoveNext
 		return e;
+	}
+
+	// IEnumerable<T>: a heap cursor over this list (caller owns it).
+	IEnumerator<T> IEnumerable<T>.GetEnumerator() {
+		return new ListIterator<T>(this.mItems, this.mCount);
 	}
 
 	// A fresh heap `T[]` holding a copy of the elements (length = Count). The
@@ -219,6 +229,31 @@ struct ListEnumerator<T> {
 	public T Current { get { return this.mItems[this.mIndex]; } }
 	// Scope-cleanup hook (no-op for this value enumerator — nothing to free).
 	public void Dispose() { }
+}
+
+// N3: the heap `IEnumerator<T>` a List hands out through `IEnumerable<T>`.
+// Top-level for the same reason as `ListEnumerator<T>` (nested generics are not
+// monomorphized). It borrows the list's buffer (no dtor; the list must outlive
+// it) — which is also why freeing it through an interface-typed value (no
+// `$dtor` slot) is sound.
+class ListIterator<T> : IEnumerator<T> {
+	T* mItems;
+	int mCount;
+	int mIndex;
+
+	public this(T* items, int count) {
+		this.mItems = items;
+		this.mCount = count;
+		this.mIndex = 0;
+	}
+
+	public Result<T> GetNext() {
+		if (this.mIndex >= this.mCount)
+			return .Err;
+		T v = this.mItems[this.mIndex];
+		this.mIndex = this.mIndex + 1;
+		return .Ok(v);
+	}
 }
 
 // Higher-order functions over List<T> — the payoff of lambdas/closures. These
