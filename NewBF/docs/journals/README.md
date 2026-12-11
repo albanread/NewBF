@@ -21,3 +21,5 @@ that's expensive to re-derive and invisible in a diff.
   model + GC escape-hatch direction; the value-struct layout sprint.
 - [2026-12-11](2026-12-11.md) — N1: NewBF on POSIX (macOS arm64 first): mmap JIT
   + JITLink, POSIX stomp guard + signal crash dumps naming UAF sites, cc/zig AOT.
+- [2026-12-11-2](2026-12-11-2.md) — N2: Wave 4 generic interfaces GI-T1…T5: Seam B,
+  the mono `imethods` fill + dual link routing, mono dispatch, `is`/`as`, constraints.
