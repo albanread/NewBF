@@ -11399,6 +11399,12 @@ impl<'a> Lowerer<'a> {
                 }
             }),
             Expr::This(_) => self.this_slot.clone(),
+            // N10: `*p = v` stores through a typed pointer.
+            Expr::Unary { op: UnOp::Deref, operand, .. } => {
+                let elem = self.ptr_elem_of(operand, src)?;
+                let (v, _) = self.expr(operand, src);
+                Some((v, elem))
+            }
             Expr::Member { base, name, .. } => {
                 // A `static` field is a mutable global addressed as `Type.Field`.
                 // Resolving it here — before the instance-field path — makes

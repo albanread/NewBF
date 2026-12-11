@@ -22,7 +22,7 @@
 | EmittedInterfaces.bf | no | 0 / 0 | EmittedInterfaces.bf:17: error: no method 'EmitAddInterface' matching these arguments on 'Compiler' (in 'EmittedInterfaces.WidgetAttribute.ApplyToType') |
 | Enums.bf | no | 0 / 0 | Enums.bf:54: error: the type of a '(.)' cast cannot be inferred here (in 'Enums.EnumG.Set') |
 | Expressions.bf | no | 0 / 0 | Expressions.bf:15: error: the name '{ |
-| ExtensionMethods.bf | no | 0 / 0 | ExtensionMethods.bf:32: error: no method 'Remove' matching these arguments on '"Abc"' (in 'ExtensionMethods.ClassA.Test') |
+| ExtensionMethods.bf | no | 0 / 0 | ExtensionMethods.bf:23: error: cannot assign to '(&@this).mA': not a storable place (in 'ExtensionMethods.AddTo2') |
 | Extensions.bf | no | 0 / 0 | Extensions.bf:336: error: no method 'ToRawData' matching these arguments on 'intSpan' (in 'Extensions.TestBasics') |
 | FileHandles.bf | yes | 0 / 0 |  |
 | Floats.bf | no | 0 / 0 | Floats.bf:117: error: no method 'ToString' matching these arguments on 'value' (in 'Floats.RoundTripTest') |
@@ -51,7 +51,7 @@
 | Nullable.bf | no | 0 / 0 | Nullable.bf:58: error: no method 'TryGetValue' matching these arguments on 'intn' (in 'Nullable.TestPrimitives') |
 | Numerics.bf | no | 0 / 0 | Numerics.bf:18: error: the name 'bool4' does not exist in the current context (in 'Numerics.TestNativeVectors') |
 | Objects.bf | no | 0 / 0 | Objects.bf:38: error: undefined value reaches code: stored value is undef:ptr (in 'Objects.TestBasics') |
-| Opaques.bf | no | 0 / 0 | Opaques.bf:19: error: cannot assign to 'saPtr.mA': not a storable place (in 'Opaques.Modify') |
+| Opaques.bf | no | 0 / 0 | Opaques.bf:30: error: no method 'Modify' matching these arguments on 'sb' (in 'Opaques.TestBasics') |
 | Operators.bf | no | 0 / 0 | Operators.bf:60: error: the name 'ZERO_FLAG_BYTE_POSITION' does not exist in the current context (in 'Operators.FlagsRegister.operator uint8') |
 | Params.bf | no | 0 / 0 | Params.bf:20: error: no method 'GetGenericArgType' matching these arguments on 'methodInfo' (in 'Params.StringFormatAttribute.OnMethodInit') |
 | Precedence.bf | yes | 1 / 1 |  |
