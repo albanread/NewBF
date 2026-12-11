@@ -1786,6 +1786,7 @@ fn iface_own_slots(
                 // Interface slot methods are non-generic and dispatched via
                 // the vtable, not target-typed for inline-lambda args.
                 param_fn_sigs: Vec::new(),
+                defaults: Vec::new(),
             };
             slots.push((nm, sig, default_sym));
         }
@@ -2300,6 +2301,7 @@ fn record_method_inst_tys<'a>(
             is_instance,
             variadic,
             param_fn_sigs: fn_param_sigs,
+            defaults: Vec::new(),
         },
     );
     t.gen_method_monos.push(GenMethodMono {
@@ -3882,6 +3884,7 @@ fn fill_members_at(
                         is_instance: true,
                         variadic: None,
                         param_fn_sigs: Vec::new(),
+                        defaults: param_default_texts(params, src),
                     });
                 }
             }
@@ -3974,6 +3977,7 @@ fn fill_members_at(
                     is_instance,
                     variadic,
                     param_fn_sigs: fn_param_sigs,
+                    defaults: param_default_texts(params, src),
                 };
                 // A `virtual`/`override`/`abstract` instance method occupies a
                 // vtable slot; record it (in declaration order) for layout. A
@@ -4067,6 +4071,7 @@ fn fill_members_at(
                             is_instance,
                             variadic: None,
                             param_fn_sigs: Vec::new(),
+                            defaults: Vec::new(),
                         };
                         let bucket = t.methods[id.0 as usize]
                             .entry(format!("get_{nm}"))
@@ -4092,6 +4097,7 @@ fn fill_members_at(
                             is_instance,
                             variadic: None,
                             param_fn_sigs: Vec::new(),
+                            defaults: Vec::new(),
                         };
                         let bucket = t.methods[id.0 as usize]
                             .entry(format!("set_{nm}"))
@@ -7210,6 +7216,10 @@ struct MethodSig {
     /// erased `$Func` value-struct. Empty when no explicit param is a function
     /// type (the common case), so non-HOF signatures pay nothing.
     param_fn_sigs: Vec<Option<(IrType, Vec<IrType>)>>,
+    /// N10: per explicit parameter, the source text of its default value
+    /// (`int b = 5` → `Some("5")`). A call may omit a trailing run of
+    /// defaulted params; `finish_args` lowers the omitted defaults.
+    defaults: Vec<Option<String>>,
 }
 
 /// Whether `e` is a *target-typed pending* expression: a leading-dot dot-form
@@ -7389,6 +7399,19 @@ thread_local! {
     static LOWER_DIAGS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// N10: the source text of each parameter's default value, if any.
+fn param_default_texts(params: &[AstParam], src: &str) -> Vec<Option<String>> {
+    params
+        .iter()
+        .map(|p| {
+            p.default.as_ref().and_then(|e| {
+                let sp = e.span();
+                src.get(sp.lo as usize..sp.hi as usize).map(str::to_string)
+            })
+        })
+        .collect()
+}
+
 fn pick_overload<'s>(
     cands: &'s [MethodSig],
     arg_tys: &[IrType],
@@ -7401,7 +7424,19 @@ fn pick_overload<'s>(
     // behavior. `structs` is unused on the all-concrete path (the enum-case gate
     // only reads it for `Pending(EnumCase)` slots), so a default table is sound.
     let shapes: Vec<ArgShape> = arg_tys.iter().map(|t| ArgShape::Concrete(*t)).collect();
-    pick_overload_partial(cands, &shapes, members, &StructTable::default())
+    pick_overload_shapes(cands, &shapes, members, &StructTable::default(), false)
+}
+
+/// N10: as [`pick_overload`], but a candidate may also match by omitting a
+/// trailing run of defaulted params. The caller must append the defaults
+/// (`Lowerer::append_defaults`).
+fn pick_overload_dflt<'s>(
+    cands: &'s [MethodSig],
+    arg_tys: &[IrType],
+    members: bool,
+) -> Option<&'s MethodSig> {
+    let shapes: Vec<ArgShape> = arg_tys.iter().map(|t| ArgShape::Concrete(*t)).collect();
+    pick_overload_shapes(cands, &shapes, members, &StructTable::default(), true)
 }
 
 /// Shape-gated generalization of [`pick_overload`] over a *sparse* shape vector
@@ -7426,6 +7461,17 @@ fn pick_overload_partial<'s>(
     members: bool,
     structs: &StructTable,
 ) -> Option<&'s MethodSig> {
+    // Every caller emits through `finish_args`, which appends defaults.
+    pick_overload_shapes(cands, arg_shapes, members, structs, true)
+}
+
+fn pick_overload_shapes<'s>(
+    cands: &'s [MethodSig],
+    arg_shapes: &[ArgShape],
+    members: bool,
+    structs: &StructTable,
+    allow_defaults: bool,
+) -> Option<&'s MethodSig> {
     let mut best: Option<(&MethodSig, u32)> = None;
     'cand: for c in cands {
         if c.is_instance && !members {
@@ -7444,6 +7490,14 @@ fn pick_overload_partial<'s>(
             Some(_) if arg_shapes.len() + 1 >= formal.len() => (formal.len() - 1, 1),
             Some(_) => continue,
             None if formal.len() == arg_shapes.len() => (formal.len(), 0),
+            // N10: omitted trailing params that all have defaults.
+            None if allow_defaults
+                && formal.len() > arg_shapes.len()
+                && (arg_shapes.len()..formal.len())
+                    .all(|i| c.defaults.get(i).is_some_and(|d| d.is_some())) =>
+            {
+                (arg_shapes.len(), 1)
+            }
             None => continue,
         };
         // Score the fixed leading params zipped with the slots (truncating to the
@@ -10690,9 +10744,10 @@ impl<'a> Lowerer<'a> {
                     let resolved = self
                         .methods
                         .get(name)
-                        .and_then(|cands| pick_overload(cands, &arg_tys, false))
+                        .and_then(|cands| pick_overload_dflt(cands, &arg_tys, false))
                         .cloned();
                     if let Some(sig) = resolved {
+                        let given = arg_vals.len();
                         // Same-type call (incl. recursion). A `params T[]` callee
                         // packs the overflow args into a `T[]`; otherwise each arg
                         // coerces to its param type positionally.
@@ -10705,6 +10760,8 @@ impl<'a> Lowerer<'a> {
                                 .map(|(i, (v, t))| self.coerce(v, t, sig.params[i]))
                                 .collect()
                         };
+                        let mut coerced = coerced;
+                        self.append_defaults(&sig, given, &mut coerced);
                         let r = self.fb.call(sig.full_name, coerced, sig.ret);
                         (r, sig.ret)
                     } else {
@@ -12106,6 +12163,34 @@ impl<'a> Lowerer<'a> {
     /// (the *param* type, never a silent `undef(I64)` that would mis-coerce into a
     /// struct slot). Runs **exactly once** per call. Wired into `lower_method_call`'s
     /// `has_pending` fork (TA-3).
+    /// N10: lower a parameter's default value (its source text, re-parsed)
+    /// against the parameter's type.
+    fn lower_default(&mut self, text: &str, param_ty: IrType) -> Value {
+        let (e, pd) = newbf_parser::parse_expr(text, FileId(0));
+        if !pd.is_empty() {
+            return undef(param_ty);
+        }
+        let (v, t) = self
+            .lower_arg_targeted(param_ty, &e, text)
+            .unwrap_or_else(|| self.expr(&e, text));
+        self.coerce(v, t, param_ty)
+    }
+
+    /// N10: append the defaults of the explicit params after the `given`
+    /// explicit arguments of a call to `sig` (no-op for a full call).
+    fn append_defaults(&mut self, sig: &MethodSig, given: usize, call_args: &mut Vec<Value>) {
+        if sig.variadic.is_some() {
+            return;
+        }
+        let lead = usize::from(sig.is_instance);
+        let formal: Vec<IrType> = sig.params[lead..].to_vec();
+        for (i, &pt) in formal.iter().enumerate().skip(given) {
+            let Some(Some(text)) = sig.defaults.get(i).cloned() else { break };
+            let v = self.lower_default(&text, pt);
+            call_args.push(v);
+        }
+    }
+
     fn finish_args(
         &mut self,
         formal: &[IrType],
@@ -12113,6 +12198,7 @@ impl<'a> Lowerer<'a> {
         partial: Vec<Option<(Value, IrType)>>,
         args: &[Expr],
         src: &str,
+        defaults: &[Option<String>],
     ) -> Vec<Value> {
         debug_assert_eq!(
             partial.len(),
@@ -12163,6 +12249,15 @@ impl<'a> Lowerer<'a> {
                 }),
             };
             lowered.push((self.coerce(v, t, param_ty), param_ty));
+        }
+        // N10: lower the defaults of omitted trailing params. Each default is
+        // re-parsed from its source text and lowered against its param type.
+        if variadic.is_none() && args.len() < formal.len() {
+            for (i, &param_ty) in formal.iter().enumerate().skip(args.len()) {
+                let Some(Some(text)) = defaults.get(i) else { break };
+                let v = self.lower_default(text, param_ty);
+                lowered.push((v, param_ty));
+            }
         }
         match variadic {
             // Pack the fixed leading args + the tail into a fresh `T[]`. The
@@ -13593,7 +13688,7 @@ impl<'a> Lowerer<'a> {
                     // receiver, prepended below). Ctors are not variadic.
                     let formal: Vec<IrType> = ctor.params[1..].to_vec();
                     let mut call_args = vec![p.clone()];
-                    call_args.extend(self.finish_args(&formal, None, partial, args, src));
+                    call_args.extend(self.finish_args(&formal, None, partial, args, src, &ctor.defaults.clone()));
                     self.fb.call(ctor.full_name, call_args, IrType::Void);
                 }
             } else if self.structs.ctor_for(id, args.len()).is_some() {
@@ -14043,6 +14138,9 @@ impl<'a> Lowerer<'a> {
     fn construct_value_struct(&mut self, id: StructId, args: &[Expr], src: &str) -> (Value, IrType) {
         let ty = IrType::Struct(id);
         let slot = self.fb.alloca(ty);
+        // N10: a value struct starts all-zero (Beef's rule); field
+        // initializers and the ctor then overwrite what they set.
+        self.fb.store(slot.clone(), Value::Const(Const::Zero(ty)));
         self.emit_field_inits(slot.clone(), id);
         // TA-6 fork (§3.7, mirrors TA-5/TA-3): the hot path is "no pending args" —
         // a single O(args) syntactic scan gates the two-phase machinery. With no
@@ -14067,7 +14165,7 @@ impl<'a> Lowerer<'a> {
                 // below). Ctors are not variadic.
                 let formal: Vec<IrType> = ctor.params[1..].to_vec();
                 let mut call_args = vec![slot.clone()];
-                call_args.extend(self.finish_args(&formal, None, partial, args, src));
+                call_args.extend(self.finish_args(&formal, None, partial, args, src, &ctor.defaults.clone()));
                 self.fb.call(ctor.full_name, call_args, IrType::Void);
             }
         } else if self.structs.ctor_for(id, args.len()).is_some() {
@@ -14137,8 +14235,9 @@ impl<'a> Lowerer<'a> {
             match target {
                 Some(IrType::Struct(id)) => {
                     let slot = self.fb.alloca(IrType::Struct(id));
-                    // Field defaults first; explicit `field = value` entries below
-                    // (in assign_init_fields) override them.
+                    // N10: zero first, then field defaults; explicit entries
+                    // below (in assign_init_fields) override them.
+                    self.fb.store(slot.clone(), Value::Const(Const::Zero(IrType::Struct(id))));
                     self.emit_field_inits(slot.clone(), id);
                     (slot, id, true)
                 }
@@ -14200,17 +14299,54 @@ impl<'a> Lowerer<'a> {
                 && let Expr::Ident(nm) = &**tgt
                 && let Some(i) = fields.iter().position(|(n, _)| n == nm.text(src))
             {
-                let (v, vt) = self.expr(value, src);
+                let (v, vt) = self.lower_arg_targeted(fields[i].1, value, src)
+                    .unwrap_or_else(|| self.expr(value, src));
                 let cv = self.coerce(v, vt, fields[i].1);
                 let fp = self.fb.field_addr(obj.clone(), id, i as u32);
                 self.fb.store(fp, cv);
+            } else if let Expr::Assign { target: tgt, value, .. } = entry {
+                // N10: `Prop = v` calls the property's setter (on the type or a
+                // base). Anything else is a diagnostic, never a dropped entry.
+                let setter = match &**tgt {
+                    Expr::Ident(nm) => {
+                        let key = format!("set_{}", nm.text(src));
+                        let mut cur = Some(id);
+                        let mut found = None;
+                        while let Some(c) = cur {
+                            if let Some(sig) = self.structs.methods[c.0 as usize]
+                                .get(&key)
+                                .and_then(|v| v.iter().find(|m| m.is_instance && m.params.len() == 2))
+                            {
+                                found = Some(sig.clone());
+                                break;
+                            }
+                            cur = self.structs.bases[c.0 as usize];
+                        }
+                        found
+                    }
+                    _ => None,
+                };
+                if let Some(sig) = setter {
+                    let (v, vt) = self.lower_arg_targeted(sig.params[1], value, src)
+                        .unwrap_or_else(|| self.expr(value, src));
+                    let cv = self.coerce(v, vt, sig.params[1]);
+                    self.fb.call(sig.full_name, vec![obj.clone(), cv], sig.ret);
+                } else {
+                    self.diag_at(tgt.span(), src, "this initializer entry names no field or settable property");
+                }
             } else if let Some(cands) = &add_sigs {
                 // Collection initializer: `obj.Add(entry)`.
                 let (v, vt) = self.expr(entry, src);
-                if let Some(sig) = pick_overload(cands, &[vt], true).cloned() {
+                if let Some(sig) = pick_overload_dflt(cands, &[vt], true).cloned() {
                     let arg = self.coerce(v, vt, sig.params[1]);
-                    self.fb.call(sig.full_name, vec![obj.clone(), arg], sig.ret);
+                    let mut call_args = vec![obj.clone(), arg];
+                    self.append_defaults(&sig, 1, &mut call_args);
+                    self.fb.call(sig.full_name, call_args, sig.ret);
+                } else {
+                    self.diag_at(entry.span(), src, "no `Add` method takes this initializer entry");
                 }
+            } else {
+                self.diag_at(entry.span(), src, "this initializer entry is not a field, a property or an `Add` value");
             }
         }
     }
@@ -14671,7 +14807,7 @@ impl<'a> Lowerer<'a> {
         if args.iter().any(|a| arg_is_pending(a, src)) {
             let (partial, _shapes) = self.lower_args_phase1(args, src);
             let formal: Vec<IrType> = sig.params[leading..].to_vec();
-            call_args.extend(self.finish_args(&formal, sig.variadic, partial, args, src));
+            call_args.extend(self.finish_args(&formal, sig.variadic, partial, args, src, &sig.defaults.clone()));
         } else {
             let arg_vals: Vec<(Value, IrType)> =
                 args.iter().map(|a| self.arg_value(a, src)).collect();
@@ -14881,15 +15017,17 @@ impl<'a> Lowerer<'a> {
             while let Some(id) = bid {
                 if let Some(sig) = self.structs.methods[id.0 as usize]
                     .get(mname)
-                    .and_then(|cands| pick_overload(cands, &arg_tys, true))
+                    .and_then(|cands| pick_overload_dflt(cands, &arg_tys, true))
                     .cloned()
                 {
                     let this_v = self.fb.load(slot, this_ty);
                     let mut call_args = vec![this_v];
+                    let given = arg_vals.len();
                     for (i, (v, t)) in arg_vals.into_iter().enumerate() {
                         let pt = sig.params.get(i + 1).copied().unwrap_or(t);
                         call_args.push(self.coerce(v, t, pt));
                     }
+                    self.append_defaults(&sig, given, &mut call_args);
                     let r = self.fb.call(sig.full_name, call_args, sig.ret);
                     return (r, sig.ret);
                 }
@@ -14911,13 +15049,13 @@ impl<'a> Lowerer<'a> {
         }) {
             if let Some(sig) = self.structs.methods[id.0 as usize]
                     .get(mname)
-                    .and_then(|cands| pick_overload(cands, &arg_tys, false))
+                    .and_then(|cands| pick_overload_dflt(cands, &arg_tys, false))
                     .cloned()
             {
                 // FV-T6b: record inline-lambda arg param types from this
                 // qualified-static HOF method's resolved sig.
                 self.record_inline_lambda_sigs(&sig.param_fn_sigs, args);
-                let call_args: Vec<Value> = if let Some(elem) = sig.variadic {
+                let mut call_args: Vec<Value> = if let Some(elem) = sig.variadic {
                     self.pack_variadic_args(&sig.params, elem, arg_vals.clone())
                 } else {
                     arg_vals
@@ -14927,6 +15065,7 @@ impl<'a> Lowerer<'a> {
                         .map(|(i, (v, t))| self.coerce(v, t, sig.params[i]))
                         .collect()
                 };
+                self.append_defaults(&sig, arg_vals.len(), &mut call_args);
                 let r = self.fb.call(sig.full_name, call_args, sig.ret);
                 return (r, sig.ret);
             }
@@ -15003,9 +15142,10 @@ impl<'a> Lowerer<'a> {
         if let Some((body_ptr, owner_id)) = self.struct_base(base, src)
             && let Some(sig) = self.structs.methods[owner_id.0 as usize]
                 .get(mname)
-                .and_then(|cands| pick_overload(cands, &arg_tys, true))
+                .and_then(|cands| pick_overload_dflt(cands, &arg_tys, true))
                 .cloned()
         {
+            let given = arg_vals.len();
             // FV-T6b: record any inline-lambda arg's param types from the
             // resolved sig (a non-generic HOF instance method, e.g.
             // `scaled.Filter(x => x > 15)`). The lambda's value was already
@@ -15031,6 +15171,7 @@ impl<'a> Lowerer<'a> {
                     call_args.push(self.coerce(v, t, pt));
                     pidx += 1;
                 }
+                self.append_defaults(&sig, given, &mut call_args);
             }
             // Virtual dispatch: if the method occupies a vtable slot on the
             // receiver's static type, call through the object's `$header` vtable
@@ -15220,7 +15361,7 @@ impl<'a> Lowerer<'a> {
                     // Instance method: formal params exclude the leading `this`.
                     let formal: Vec<IrType> = sig.params[1..].to_vec();
                     let mut call_args = vec![this_v];
-                    call_args.extend(self.finish_args(&formal, sig.variadic, partial, args, src));
+                    call_args.extend(self.finish_args(&formal, sig.variadic, partial, args, src, &sig.defaults.clone()));
                     let r = self.fb.call(sig.full_name, call_args, sig.ret);
                     return (r, sig.ret);
                 }
@@ -15243,7 +15384,7 @@ impl<'a> Lowerer<'a> {
                 if let Some(sig) = sig {
                     // Static method: formals are the whole param list (no `this`).
                     let formal: Vec<IrType> = sig.params.clone();
-                    let call_args = self.finish_args(&formal, sig.variadic, partial, args, src);
+                    let call_args = self.finish_args(&formal, sig.variadic, partial, args, src, &sig.defaults.clone());
                     let r = self.fb.call(sig.full_name, call_args, sig.ret);
                     return (r, sig.ret);
                 }
@@ -15272,7 +15413,7 @@ impl<'a> Lowerer<'a> {
                 if sig.is_instance {
                     call_args.push(body_ptr.clone());
                 }
-                call_args.extend(self.finish_args(&formal, sig.variadic, partial, args, src));
+                call_args.extend(self.finish_args(&formal, sig.variadic, partial, args, src, &sig.defaults.clone()));
                 // Virtual dispatch through the object's vtable when the method
                 // occupies a slot on the receiver's static type; else a direct
                 // call. RF-T2: route through `load_vtable_base` (struct-GEP
@@ -15342,7 +15483,7 @@ impl<'a> Lowerer<'a> {
         // A local (nested) function in scope → a direct call to its emitted
         // `$localfn{N}` symbol; pending args back-fill against its known `ptys`.
         if let Some((sym, ret, ptys)) = self.local_fns.get(name).cloned() {
-            let call_args = self.finish_args(&ptys, None, partial, args, src);
+            let call_args = self.finish_args(&ptys, None, partial, args, src, &[]);
             return (self.fb.call(sym, call_args, ret), ret);
         }
 
@@ -15363,7 +15504,7 @@ impl<'a> Lowerer<'a> {
                 self.fb.load(a, IrType::Ptr)
             };
             let mut call_args: Vec<Value> = vec![target];
-            call_args.extend(self.finish_args(&ptys, None, partial, args, src));
+            call_args.extend(self.finish_args(&ptys, None, partial, args, src, &[]));
             debug_assert_eq!(
                 call_args.len(),
                 ptys.len() + 1,
@@ -15385,7 +15526,7 @@ impl<'a> Lowerer<'a> {
             .cloned();
         if let Some(sig) = resolved {
             let formal: Vec<IrType> = sig.params.clone();
-            let call_args = self.finish_args(&formal, sig.variadic, partial, args, src);
+            let call_args = self.finish_args(&formal, sig.variadic, partial, args, src, &sig.defaults.clone());
             let r = self.fb.call(sig.full_name, call_args, sig.ret);
             return (r, sig.ret);
         }
@@ -17436,6 +17577,7 @@ mod tests {
             is_instance: false,
             variadic: None,
             param_fn_sigs: Vec::new(),
+            defaults: Vec::new(),
         }
     }
 
