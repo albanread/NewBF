@@ -204,3 +204,70 @@ pub extern "C" fn newbf_guard_enter_comptime() {
 pub extern "C" fn newbf_guard_exit_comptime() {
     guard::guard_exit_comptime();
 }
+
+// ──────────────────────────────────────────────────────────────────── //
+// Console output: one portable C-ABI seam                              //
+// ──────────────────────────────────────────────────────────────────── //
+//
+// corlib `Console.WriteBytes` calls `newbf_console_write` rather than an OS
+// API, so the same Beef source runs on Windows (GetStdHandle + WriteFile,
+// exactly what Console.bf used to call itself) and POSIX (write(2) on fd 1).
+// Unbuffered and length-based on both, so redirected output is captured in
+// order. The JIT binds it as an ORC absolute symbol; AOT links it from the
+// runtime staticlib.
+
+#[cfg(windows)]
+unsafe extern "system" {
+    fn GetStdHandle(n: u32) -> *mut core::ffi::c_void;
+    fn WriteFile(
+        h: *mut core::ffi::c_void,
+        buf: *const u8,
+        len: u32,
+        written: *mut u32,
+        overlapped: *mut core::ffi::c_void,
+    ) -> i32;
+}
+
+/// Write `len` bytes at `buf` to standard output, unbuffered.
+///
+/// # Safety
+/// `buf` must point to `len` readable bytes (or `len <= 0`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn newbf_console_write(buf: *const u8, len: i32) {
+    if buf.is_null() || len <= 0 {
+        return;
+    }
+    #[cfg(windows)]
+    unsafe {
+        let h = GetStdHandle(-11i32 as u32);
+        let mut written = 0u32;
+        WriteFile(h, buf, len as u32, &mut written, core::ptr::null_mut());
+    }
+    #[cfg(unix)]
+    unsafe {
+        let mut off = 0usize;
+        let total = len as usize;
+        while off < total {
+            let n = libc::write(1, buf.add(off) as *const libc::c_void, total - off);
+            if n < 0 {
+                if *libc_errno() == libc::EINTR {
+                    continue;
+                }
+                return;
+            }
+            off += n as usize;
+        }
+    }
+}
+
+#[cfg(unix)]
+unsafe fn libc_errno() -> *mut i32 {
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    unsafe {
+        libc::__error()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    unsafe {
+        libc::__errno_location()
+    }
+}

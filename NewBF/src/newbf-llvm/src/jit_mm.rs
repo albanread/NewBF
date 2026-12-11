@@ -108,7 +108,18 @@ impl NameTag {
 
 // ── Per-engine memory manager state ───────────────────────────────────
 
-const PAGE: usize = 4096;
+/// Section alignment granule: the OS page size (4 KiB on Windows/x86 Linux,
+/// 16 KiB on Apple Silicon), so a code section's protection flip never
+/// touches a neighbouring data section.
+#[cfg(windows)]
+fn page_size() -> usize {
+    4096
+}
+#[cfg(unix)]
+fn page_size() -> usize {
+    let p = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    if p > 0 { p as usize } else { 4096 }
+}
 /// One reservation per JIT'd module. Big enough for all sections, since
 /// `IMAGE_REL_AMD64_ADDR32NB` relocations in `.pdata` reference `.text` and
 /// `.xdata` as 32-bit RVAs — all sections must sit within 4 GiB of each
@@ -154,11 +165,12 @@ impl JitMm {
         }
         // Each section starts on its own page so a VirtualProtect to
         // EXECUTE_READ on finalize never drags adjacent data along.
-        let start = (b.used + (PAGE - 1)) & !(PAGE - 1);
+        let page = page_size();
+        let start = (b.used + (page - 1)) & !(page - 1);
         let user_align = (align as usize).max(8);
         let start = (start + user_align - 1) & !(user_align - 1);
         let end = start + size;
-        let end_rounded = (end + (PAGE - 1)) & !(PAGE - 1);
+        let end_rounded = (end + (page - 1)) & !(page - 1);
         if end_rounded > b.size {
             return std::ptr::null_mut();
         }
@@ -189,9 +201,26 @@ fn reserve_module_region() -> *mut u8 {
     }
 }
 
-#[cfg(not(windows))]
+/// POSIX: reserve the module region as inaccessible anonymous memory; pages
+/// are made read-write on commit and code pages flipped to read-execute on
+/// finalize (write-then-mprotect W^X). That is what both Linux and macOS
+/// arm64 accept for a process without the hardened runtime, so no MAP_JIT /
+/// `pthread_jit_write_protect_np` dance is needed. Code and data sections
+/// each start on their own page (`page_size()`, 16 KiB on Apple Silicon), so
+/// the RX flip never catches a data section.
+#[cfg(unix)]
 fn reserve_module_region() -> *mut u8 {
-    unimplemented!("jit_mm: non-Windows reservation not yet implemented")
+    let p = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            MODULE_RESERVE,
+            libc::PROT_NONE,
+            libc::MAP_PRIVATE | libc::MAP_ANON,
+            -1,
+            0,
+        )
+    };
+    if p == libc::MAP_FAILED { std::ptr::null_mut() } else { p as *mut u8 }
 }
 
 #[cfg(windows)]
@@ -201,9 +230,25 @@ fn commit_pages(p: *mut u8, size: usize) -> bool {
     !r.is_null()
 }
 
-#[cfg(not(windows))]
-fn commit_pages(_p: *mut u8, _size: usize) -> bool {
-    unimplemented!("jit_mm: non-Windows commit not yet implemented")
+#[cfg(unix)]
+fn commit_pages(p: *mut u8, size: usize) -> bool {
+    unsafe { libc::mprotect(p as *mut c_void, size, libc::PROT_READ | libc::PROT_WRITE) == 0 }
+}
+
+/// Round a section span out to whole pages (mprotect wants page-aligned).
+#[cfg(unix)]
+fn page_span(p: *mut u8, size: usize) -> (*mut c_void, usize) {
+    let pg = page_size();
+    let start = (p as usize) & !(pg - 1);
+    let end = (p as usize + size.max(1) + pg - 1) & !(pg - 1);
+    (start as *mut c_void, end - start)
+}
+
+#[cfg(unix)]
+unsafe extern "C" {
+    /// compiler-rt / libgcc: flush the instruction cache for a byte range.
+    /// A no-op on x86; required on aarch64 after writing code.
+    fn __clear_cache(start: *mut c_char, end: *mut c_char);
 }
 
 // ── RTDyld MM callbacks ───────────────────────────────────────────────
@@ -277,9 +322,23 @@ pub(crate) extern "C" fn finalize_memory(opaque: *mut c_void, err_msg: *mut *mut
         register_seh_for_module(&sections);
     }
 
-    #[cfg(not(windows))]
+    // POSIX: flip code sections to read-execute and flush the I-cache. EH
+    // frames (`__eh_frame`/`.eh_frame`) are registered by RTDyld itself
+    // through the default `RTDyldMemoryManager::registerEHFrames`
+    // (`__register_frame`), which our callback MM inherits.
+    #[cfg(unix)]
     {
-        let _ = (sections, err_msg);
+        for sec in sections.iter().filter(|s| s.is_code) {
+            let (start, len) = page_span(sec.ptr, sec.size);
+            unsafe {
+                __clear_cache(sec.ptr as *mut c_char, sec.ptr.add(sec.size) as *mut c_char);
+            }
+            if unsafe { libc::mprotect(start, len, libc::PROT_READ | libc::PROT_EXEC) } != 0 {
+                let msg = b"mprotect(PROT_READ|PROT_EXEC) failed for code section\0";
+                unsafe { *err_msg = msg.as_ptr() as *mut c_char };
+                return 1;
+            }
+        }
     }
 
     0

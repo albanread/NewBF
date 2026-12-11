@@ -1249,7 +1249,28 @@ impl<'ctx> Codegen<'ctx, '_> {
                 let f = self.get_or_declare(&callee.name, ty);
                 let meta: Vec<BasicMetadataValueEnum<'ctx>> =
                     argv.iter().map(|v| (*v).into()).collect();
-                let cs = self.builder.build_call(f, &meta, "call").unwrap();
+                let fty0 = f.get_type();
+                let cs = if fty0.is_var_arg() && fty0.count_param_types() == 0 {
+                    // A lazily-declared `<ret> @name(...)` callee: call it
+                    // through a *fixed* signature built from this site's
+                    // argument types. Calling it variadically would follow the
+                    // variadic convention, which differs from the fixed one on
+                    // Apple arm64 (variadic args go on the stack), so the C /
+                    // Rust callee (`newbf_alloc`, `malloc`, …) would read
+                    // garbage registers. On Win64/SysV the two coincide, so this
+                    // is a no-op there.
+                    let param_tys: Vec<BasicMetadataTypeEnum<'ctx>> =
+                        argv.iter().map(|v| v.get_type().into()).collect();
+                    let fixed = if ty == IrType::Void {
+                        self.ctx.void_type().fn_type(&param_tys, false)
+                    } else {
+                        self.basic_type_of(ty).fn_type(&param_tys, false)
+                    };
+                    let fp = f.as_global_value().as_pointer_value();
+                    self.builder.build_indirect_call(fixed, fp, &meta, "call").unwrap()
+                } else {
+                    self.builder.build_call(f, &meta, "call").unwrap()
+                };
                 if ty == IrType::Void {
                     None
                 } else {

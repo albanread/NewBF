@@ -192,6 +192,10 @@ impl OrcJit {
             newbf_runtime::newbf_free as *const () as usize,
         )?;
         jit_obj.add_absolute_symbol(
+            "newbf_console_write",
+            newbf_runtime::newbf_console_write as *const () as usize,
+        )?;
+        jit_obj.add_absolute_symbol(
             "newbf_install_crash_handler",
             newbf_runtime::newbf_install_crash_handler as *const () as usize,
         )?;
@@ -283,7 +287,8 @@ impl OrcJit {
         let err = unsafe { LLVMOrcLLJITLookup(self.jit, &mut addr, cname.as_ptr()) };
         if !err.is_null() {
             // Consume + discard the not-found error.
-            let _ = take_error(err);
+            let _e = take_error(err);
+            if std::env::var_os("NEWBF_JIT_DEBUG").is_some() { eprintln!("jit lookup {name}: {_e}"); }
             return None;
         }
         (addr != 0).then_some(addr)

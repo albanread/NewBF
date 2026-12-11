@@ -1,23 +1,15 @@
-// NewBF corlib — Console: text output over the Win32 console API.
+// NewBF corlib — Console: text output through the runtime's console seam.
 //
-// Uses GetStdHandle + WriteFile directly. WriteFile is unbuffered and
-// length-based, so output is captured correctly even when stdout is redirected
-// to a pipe or file (unlike WriteConsole, which needs a real console). The
-// `[LinkName]` externs resolve from kernel32 via the JIT's process search
-// generator — the same path the Internal allocator floor uses for the CRT.
+// `newbf_console_write` (newbf-runtime) is unbuffered and length-based on
+// every platform — GetStdHandle + WriteFile on Windows, write(2) on fd 1 on
+// POSIX — so output is captured correctly when stdout is a pipe or file. The
+// JIT binds it as an absolute symbol; AOT links it from the runtime staticlib.
 class Console {
-	[LinkName("GetStdHandle")]
-	public static extern void* GetStdHandle(int32 nStdHandle);
-	[LinkName("WriteFile")]
-	public static extern int32 WriteFile(void* handle, void* buffer, int32 bytes, void* written, void* overlapped);
+	[LinkName("newbf_console_write")]
+	public static extern void ConsoleWrite(void* buffer, int32 bytes);
 
-	// STD_OUTPUT_HANDLE is -11. The bytes-written out-param must be non-null for
-	// a synchronous write, so borrow a scratch cell from the allocator floor.
 	static void WriteBytes(void* buffer, int32 bytes) {
-		void* handle = Console.GetStdHandle(-11);
-		void* written = Internal.Malloc(8);
-		Console.WriteFile(handle, buffer, bytes, written, null);
-		Internal.Free(written);
+		Console.ConsoleWrite(buffer, bytes);
 	}
 
 	public static void Write(String s) {
