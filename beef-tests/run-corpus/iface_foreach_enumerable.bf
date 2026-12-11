@@ -1,9 +1,10 @@
-// expect: 46
+// expect: 67
 // N3 task 3: `foreach` over a value typed as the corlib `IEnumerable<int32>`.
 // `GetEnumerator()` dispatches through the itable and returns a HEAP
 // `IEnumerator<int32>` that the loop owns: it is freed once on every exit edge
 // (fall-off, `break`, and `return` from inside the body). The run corpus runs
-// under the Stomp guard, so a double free here would abort.
+// under the Stomp guard, so a double free here would abort. A value of the
+// CONCRETE class `Upto` iterates through its own `IEnumerable<int32>` block.
 class Counter : IEnumerator<int32> {
 	int32 mI;
 	int32 mN;
@@ -45,9 +46,12 @@ class Program {
 				break;
 			h += x;                        // 1 + 2 + 3 = 6
 		}
+		int32 c = 0;
+		for (var x in u)
+			c += x;                        // concrete receiver: 21
 		// Each loop gets a fresh enumerator: summing twice gives the same value.
 		int32 s2 = Sum(u);                 // 21
 		delete u;
-		return s + f + g + h + s2 - 5;     // 21 + 4 - 1 + 6 + 21 - 5 = 46
+		return s + f + g + h + s2 + c - 5; // 21 + 4 - 1 + 6 + 21 + 21 - 5 = 67
 	}
 }

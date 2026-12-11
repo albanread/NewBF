@@ -7895,10 +7895,23 @@ impl<'a> Lowerer<'a> {
                 // returns is OWNED by the loop and freed on every exit edge).
                 // Each step dispatches `GetNext() -> Result<T>` through the
                 // enumerator's itable: `.Ok(v)` binds `v`, `.Err` exits.
-                if let IrType::Ref(iid) = coll_ty
-                    && is_interface(self.structs, iid)
-                    && let Some((owned, eiid, rid, ok_disc, elem_ty)) = self.iface_enum_plan(iid)
-                {
+                // A CONCRETE class that implements such an interface (and was not
+                // claimed by the Count/Get or by-value GetEnumerator branches
+                // above) iterates through its own itable block for that interface
+                // — the object pointer IS a valid interface receiver.
+                let iface_plan = match coll_ty {
+                    IrType::Ref(cid) if is_interface(self.structs, cid) => {
+                        self.iface_enum_plan(cid).map(|p| (cid, p))
+                    }
+                    IrType::Ref(cid) if matches!(self.structs.kinds[cid.0 as usize], StructKind::Ref) => self
+                        .structs
+                        .iface_bases[cid.0 as usize]
+                        .iter()
+                        .rev()
+                        .find_map(|&i| self.iface_enum_plan(i).map(|p| (i, p))),
+                    _ => None,
+                };
+                if let Some((iid, (owned, eiid, rid, ok_disc, elem_ty))) = iface_plan {
                     self.scopes.push(HashMap::new());
                     // The enumerator pointer lives in a slot (loaded per use).
                     // An owned one is registered as a null-guarded `Slot` cleanup
