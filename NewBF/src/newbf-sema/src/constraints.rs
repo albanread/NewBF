@@ -63,7 +63,7 @@ use newbf_parser::{
 
 use crate::Diagnostic;
 use crate::build::SourceFile;
-use crate::intern::Interner;
+use crate::intern::{Interner, Symbol};
 use crate::model::{DefGraph, TypeId, TypeKindD, TypeRef};
 
 /// The classified form of **one** constraint atom (`generic-constraints.md`
@@ -117,11 +117,15 @@ pub(crate) enum ConstraintKind {
     GenericBound(String),
     /// `where T : IFaceD<int16>` — a single-segment path with generic args whose
     /// `(name, arity)` resolves to an in-program **generic interface** (GI-T5).
-    /// Enforced at ARITY level: the arg must implement *some* instantiation of
-    /// the interface (`resolve_base` ignores type args — an `IFaceD<int32>`
-    /// implementer satisfies `IFaceD<int16>`: a known false negative, deferred).
-    /// Carries the simple name and the arity.
-    GenericInterface(String, u32),
+    /// Enforced at ARGUMENT level (N3): the arg must implement the interface at
+    /// the bound's own type args — an `IFaceD<int32>`-only implementer violates
+    /// `IFaceD<int16>`. Args are compared only where both sides are concrete
+    /// (a primitive or an arity-0 in-program type); where either side is not
+    /// (a bound arg naming a generic param, a nested generic arg) the check
+    /// degrades to the GI-T5 arity level, never a false positive. Carries the
+    /// simple name, the arity, and per bound arg its simple name (`None` when it
+    /// is not a bare concrete name).
+    GenericInterface(String, u32, Vec<Option<String>>),
     /// `where T : float` / (post-`const`-strip) `where C : const int` — a
     /// single-segment path whose name is a **primitive** type. Primitive-name
     /// bound (`Constraints.bf:16`). Carries the primitive name.
@@ -916,28 +920,31 @@ impl InstCx<'_> {
             // `where T : IFaceD<int16>` (GI-T5) — like `Interface`, but the
             // target is looked up at its ARITY (`lookup_arity0` would miss the
             // arity-1 entry and silently skip). Arity-level only (R5).
-            ConstraintKind::GenericInterface(iface, arity) => {
+            ConstraintKind::GenericInterface(iface, arity, bound_args) => {
                 let Some(target) = self.index.lookup(iface, *arity) else {
                     return None;
                 };
+                let shown = bound_display(iface, bound_args);
                 if arg_is_primitive {
                     return Some(violation_msg(
                         pname,
                         arg_name,
-                        iface,
+                        &shown,
                         "a primitive that implements no in-program interface",
                     ));
                 }
                 let Some(start) = arg_id else {
                     return None;
                 };
-                match self.transitive_reaches(start, target) {
+                let want: Vec<Option<ArgKey>> =
+                    bound_args.iter().map(|a| a.as_deref().and_then(|n| self.arg_key(n))).collect();
+                match self.reaches_instantiation(start, target, &want) {
                     Decision::Satisfied => None,
                     Decision::Violated => Some(violation_msg(
                         pname,
                         arg_name,
-                        iface,
-                        "it does not implement that generic interface",
+                        &shown,
+                        "it does not implement that generic interface at those type arguments",
                     )),
                     Decision::Skip => None,
                 }
@@ -1015,6 +1022,91 @@ impl InstCx<'_> {
     /// index. A base path's last segment supplies the name and arity (so a
     /// generic base `Singleton<ClassC>` resolves to the arity-1 `Singleton`).
     /// Returns `None` for any non-path base or an unresolvable name+arity.
+    /// The concrete identity of a bare simple type name: a primitive by name,
+    /// else an arity-0 in-program type. `None` when neither (unknown/ambiguous).
+    fn arg_key(&self, name: &str) -> Option<ArgKey> {
+        if is_primitive_name(name) {
+            return Some(ArgKey::Prim(name.to_string()));
+        }
+        self.index.lookup_arity0(name).map(ArgKey::Ty)
+    }
+
+    /// The concrete identity of a base's type-arg under `env` (the enclosing
+    /// generic type's params bound to the args it was reached with). Only a bare
+    /// single-segment name resolves; anything else is `None` (uncertain).
+    fn base_arg_key(&self, arg: &TypeRef, env: &[(Symbol, Option<ArgKey>)]) -> Option<ArgKey> {
+        let TypeRef::Path { segments, .. } = arg else {
+            return None;
+        };
+        let [seg] = segments.as_slice() else {
+            return None;
+        };
+        if !seg.args.is_empty() {
+            return None;
+        }
+        if let Some((_, k)) = env.iter().find(|(p, _)| *p == seg.name) {
+            return k.clone();
+        }
+        self.arg_key(self.interner.resolve(seg.name))
+    }
+
+    /// N3: like [`Self::transitive_reaches`], but `target` (a generic interface)
+    /// must be reached at the type args `want`. Bases are walked with a
+    /// substitution env, so `class X : Box<int16>` + `class Box<U> : IFaceD<U>`
+    /// reaches `IFaceD<int16>`. Reaching `target` where every arg is known on
+    /// both sides and equal → `Satisfied`; where some arg is unknown on either
+    /// side → possibly satisfied (`Skip`, the GI-T5 arity-level answer); where a
+    /// known arg differs → that edge does not count. `Violated` only when the
+    /// whole chain resolved and no edge could match. An unresolvable base →
+    /// `Skip` (same rule as `transitive_reaches`).
+    fn reaches_instantiation(&self, start: TypeId, target: TypeId, want: &[Option<ArgKey>]) -> Decision {
+        type Env = Vec<(Symbol, Option<ArgKey>)>;
+        let mut visited: HashSet<(TypeId, Vec<Option<ArgKey>>)> = HashSet::new();
+        let mut stack: Vec<(TypeId, Env)> = vec![(start, Vec::new())];
+        let mut maybe = false;
+        while let Some((cur, env)) = stack.pop() {
+            let key = (cur, env.iter().map(|(_, k)| k.clone()).collect::<Vec<_>>());
+            if !visited.insert(key) {
+                continue;
+            }
+            for base_ref in &self.graph.ty(cur).bases {
+                let Some(bid) = self.resolve_base(base_ref) else {
+                    return Decision::Skip;
+                };
+                let args: Vec<Option<ArgKey>> = match base_ref {
+                    TypeRef::Path { segments, .. } => segments
+                        .last()
+                        .map(|l| l.args.iter().map(|a| self.base_arg_key(a, &env)).collect())
+                        .unwrap_or_default(),
+                    _ => Vec::new(),
+                };
+                if bid == target {
+                    let mut exact = args.len() == want.len();
+                    let mut differs = args.len() != want.len();
+                    for (have, w) in args.iter().zip(want) {
+                        match (have, w) {
+                            (Some(h), Some(w)) if h == w => {}
+                            (Some(_), Some(_)) => differs = true,
+                            _ => exact = false,
+                        }
+                    }
+                    if differs {
+                        continue; // a provably different instantiation.
+                    }
+                    if exact {
+                        return Decision::Satisfied;
+                    }
+                    maybe = true;
+                    continue;
+                }
+                let params = &self.graph.ty(bid).generic_params;
+                let benv: Env = params.iter().copied().zip(args).collect();
+                stack.push((bid, benv));
+            }
+        }
+        if maybe { Decision::Skip } else { Decision::Violated }
+    }
+
     fn resolve_base(&self, base: &TypeRef) -> Option<TypeId> {
         let TypeRef::Path { segments, .. } = base else {
             return None;
@@ -1037,6 +1129,19 @@ enum Decision {
     /// A base was unresolvable (External / generic / non-path) — skip the whole
     /// check (never a false positive).
     Skip,
+}
+
+/// A concrete type-arg identity for the arg-level generic-interface check.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum ArgKey {
+    Prim(String),
+    Ty(TypeId),
+}
+
+/// `IFaceD<int16>` for a diagnostic (`?` for an arg that is not a bare name).
+fn bound_display(iface: &str, args: &[Option<String>]) -> String {
+    let a: Vec<&str> = args.iter().map(|x| x.as_deref().unwrap_or("?")).collect();
+    format!("{iface}<{}>", a.join(", "))
 }
 
 /// Build the diagnostic message for a provable instantiation-level violation.
@@ -1136,7 +1241,19 @@ fn classify_constraint(
                     && let Some(id) = index.lookup(name, arity)
                     && index.kind_by_name_arity_of(id) == Some(TypeKindD::Interface)
                 {
-                    return ConstraintKind::GenericInterface(name.to_string(), arity);
+                    // Per bound arg: its bare simple name, unless it names a
+                    // generic param in scope (`where T : IFaceD<U>`) or is not a
+                    // bare name — then `None` (compared at arity level only).
+                    let args = last
+                        .args
+                        .iter()
+                        .map(|a| {
+                            type_simple_name(a, src)
+                                .filter(|n| !generic_params.iter().any(|gp| gp.name.text(src) == *n))
+                                .map(str::to_string)
+                        })
+                        .collect();
+                    return ConstraintKind::GenericInterface(name.to_string(), arity, args);
                 }
                 return ConstraintKind::GenericBound(name.to_string());
             }

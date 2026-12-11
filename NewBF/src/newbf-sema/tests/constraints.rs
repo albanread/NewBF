@@ -261,6 +261,22 @@ fn violate_generic_iface_diagnoses_once() {
     assert!(format!("{:?}", diags[0]).contains("Plain"), "the diagnostic names the violating arg: {diags:?}");
 }
 
+/// N3: arg-level generic-interface enforcement. `Only32` implements only
+/// `IFaceD<int32>` → `Use<Only32>` under `where T : IFaceD<int16>` diagnoses
+/// EXACTLY ONCE; the both-implementer, the generic-base-substituted `Via16`
+/// and the generic-param-bound `Open<…>` call stay clean.
+#[test]
+fn violate_generic_iface_args_diagnoses_once() {
+    let diags = local_constraint_diags("violate_generic_iface_args.bf");
+    assert_eq!(
+        diags.len(),
+        1,
+        "violate_generic_iface_args.bf must emit exactly one constraint diagnostic, got: {diags:?}"
+    );
+    let msg = format!("{:?}", diags[0]);
+    assert!(msg.contains("Only32") && msg.contains("IFaceD<int16>"), "names arg + bound: {diags:?}");
+}
+
 /// A value **struct** arg to a `where T : class` constraint is provably not a
 /// reference type → EXACTLY ONE diagnostic.
 #[test]
