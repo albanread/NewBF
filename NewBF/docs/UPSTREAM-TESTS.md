@@ -1,6 +1,6 @@
 # NewBF against upstream Beef's own language tests
 
-Generated 2026-12-11 at commit 2445fc5 (N10; the table is committed in the next commit) by
+Generated 2026-12-11 at commit 4cc0103 (N11) by
 `cargo run -p newbf-tests --bin upstream_tests -- $NEWBF_UPSTREAM docs/UPSTREAM-TESTS.md`,
 where `NEWBF_UPSTREAM` is upstream's `IDEHelper/Tests/src` (78 files of `[Test]`
 methods; they are read from the upstream checkout and never copied here).
@@ -10,7 +10,7 @@ Each file is compiled alone with NewBF's corlib and a minimal `Test` shim
 method runs under the JIT in a child process. "first diagnostic" is the first
 error that stopped the compile, or the tests that crashed or hung.
 
-**Totals: 7/78 files compiled; 3/3 `[Test]` methods passed** (the total counts only files that compiled).
+**Totals: 10/78 files compiled; 4/6 `[Test]` methods passed** (the total counts only files that compiled).
 
 | file | compiled? | passed / total | first diagnostic |
 |---|---|---|---|
@@ -25,7 +25,7 @@ error that stopped the compile, or the tests that crashed or hung.
 | Comptime.bf | no | 0 / 0 | Comptime.bf:48: error: no method 'EmitTypeBody' matching these arguments on 'Compiler' (in 'Comptime.IFaceAAttribute.ApplyToType') |
 | ConstEval.bf | no | 0 / 0 | ConstEval.bf:183: error: the name 'cStrB' does not exist in the current context (in 'ConstEval.TestBasics') |
 | ConstExprs.bf | no | 0 / 0 | ConstExprs.bf:107: error: no method 'GetVal' matching these arguments on 'cb' (in 'ConstExprs.TestBasics') |
-| ConstraintReification.bf | no | 0 / 0 | ConstraintReification.bf:41: error: the type of a '(.)' cast cannot be inferred here (in 'ConstraintReification.GetRuntimeType') |
+| ConstraintReification.bf | no | 0 / 0 | ConstraintReification.bf:47: error: no method 'Get' matching these arguments on 'Dispatch<int32>' (in 'ConstraintReification.TestReification') |
 | Constraints.bf | no | 0 / 0 | Constraints.bf:167: error: no method 'Get' matching these arguments on 'node' (in 'Constraints.TestCRTPChain') |
 | CrashCatcher.bf | yes | 0 / 0 |  |
 | CustomObjectAlloc.bf | no | 0 / 0 | CustomObjectAlloc.bf:23: error: the name 'GuardSize' does not exist in the current context (in 'CustomObjectAlloc.ObjAllocator.AllocObject') |
@@ -54,16 +54,16 @@ error that stopped the compile, or the tests that crashed or hung.
 | LocalFunctions.bf | no | 0 / 0 | LocalFunctions.bf:367: error: the name 'LocalA' does not exist in the current context (in 'LocalFunctions.TestL') |
 | Lookups.bf | no | 0 / 0 | Lookups.bf:16: error: the name 'global' does not exist in the current context (in '{.Main') |
 | Loops.bf | no | 0 / 0 | Loops.bf:96: error: operator '..<' is not supported on these operands (in 'Loops.TestBasics') |
-| MathIntrinsics.bf | no | 0 / 0 | MathIntrinsics.bf:9: error: no method 'Sqrt' matching these arguments on 'Math' (in 'MathIntrinsics.SqrtFloat') |
-| MemoryIntrinsics.bf | no | 0 / 0 | MemoryIntrinsics.bf:8: error: no method 'MemCmp' matching these arguments on 'Internal' (in 'MemoryIntrinsics.Compare') |
+| MathIntrinsics.bf | no | 0 / 0 | MathIntrinsics.bf:72: error: undefined value reaches code: sub is undef:i64 (in 'MathIntrinsics.TestFusedRounding') |
+| MemoryIntrinsics.bf | no | 0 / 0 | MemoryIntrinsics.bf:18: error: cannot take the address of this expression (in 'MemoryIntrinsics.CheckComparisons') |
 | MethodCalls.bf | no | 0 / 0 | MethodCalls.bf:154: error: cannot assign to 'scPtr.mData[0]': not a storable place (in 'MethodCalls.ModifyC') |
 | MethodSelection.bf | no | 0 / 0 | MethodSelection.bf:135: error: the name 'LibA' does not exist in the current context (in 'MethodSelection.TestBasics') |
 | Mixins.bf | no | 0 / 0 | Mixins.bf:182: error: no method 'MixA' matching these arguments on 'mc' (in 'Mixins.TestBasics') |
 | NullConditional.bf | no | 0 / 0 | NullConditional.bf:82: error: the name 'i' does not exist in the current context (in 'NullConditional.TestBasic') |
 | Nullable.bf | no | 0 / 0 | Nullable.bf:58: error: no method 'TryGetValue' matching these arguments on 'intn' (in 'Nullable.TestPrimitives') |
 | Numerics.bf | no | 0 / 0 | Numerics.bf:18: error: the name 'bool4' does not exist in the current context (in 'Numerics.TestNativeVectors') |
-| Objects.bf | no | 0 / 0 | Objects.bf:38: error: undefined value reaches code: stored value is undef:ptr (in 'Objects.TestBasics') |
-| Opaques.bf | no | 0 / 0 | Opaques.bf:30: error: no method 'Modify' matching these arguments on 'sb' (in 'Opaques.TestBasics') |
+| Objects.bf | yes | 0 / 2 |  |
+| Opaques.bf | yes | 1 / 1 |  |
 | Operators.bf | no | 0 / 0 | Operators.bf:60: error: the name 'ZERO_FLAG_BYTE_POSITION' does not exist in the current context (in 'Operators.FlagsRegister.operator uint8') |
 | Params.bf | no | 0 / 0 | Params.bf:20: error: no method 'GetGenericArgType' matching these arguments on 'methodInfo' (in 'Params.StringFormatAttribute.OnMethodInit') |
 | Precedence.bf | yes | 1 / 1 |  |
@@ -82,11 +82,11 @@ error that stopped the compile, or the tests that crashed or hung.
 | Structs.bf | no | 0 / 0 | Structs.bf:154: error: cannot assign to 'so.mA': not a storable place (in 'Structs.GetStructN') |
 | Switches.bf | no | 0 / 0 | Switches.bf:200: error: the name 'fallthrough' does not exist in the current context (in 'Switches.NestedBreakAssign') |
 | Threads.bf | no | 0 / 0 | Threads.bf:13: error: no method 'Start' matching these arguments on 'thread' (in 'Threads.TestJoinAfterJoined') |
-| TrackedAlloc.bf | no | 0 / 0 | TrackedAlloc.bf:13: error: no method 'MemSet' matching these arguments on 'Internal' (in 'TrackedAlloc.Alloc') |
+| TrackedAlloc.bf | yes | 0 / 0 |  |
 | Tuples.bf | no | 0 / 0 | Tuples.bf:93: parse error: expected ':' in conditional expression |
 | TypeLookup.bf | no | 0 / 0 | TypeLookup.bf:28: error: cannot assign to 'cc.mClassB_C': not a storable place (in 'TypeLookup.ClassA.Hey') |
-| TypeNames.bf | no | 0 / 0 | TypeNames.bf:32: error: no method 'GetFullName' matching these arguments on 'typeof' (in 'TypeNames.TestNames') |
-| TypedAllocatorMixins.bf | no | 0 / 0 | TypedAllocatorMixins.bf:45: error: undefined value reaches code: stored value is undef:ptr (in 'TypedAllocatorMixins.AllocateList') |
+| TypeNames.bf | no | 0 / 0 | TypeNames.bf:32: error: undefined value reaches code: cmp eq is undef:i64 (in 'TypeNames.TestNames') |
+| TypedAllocatorMixins.bf | no | 0 / 0 | TypedAllocatorMixins.bf:110: error: this pointer allocation is not supported (only 'new T[n]*') (in 'TypedAllocatorMixins.TestLifetime') |
 | Unions.bf | no | 0 / 0 | Unions.bf:59: error: cannot assign to '*((float*)&ub.mInt32)': not a storable place (in 'Unions.TestBasics') |
 | UsingField.bf | no | 0 / 0 | UsingField.bf:58: error: the name 'mX' does not exist in the current context (in 'UsingField.Vector2.$ctor2') |
 | UsingStatic.bf | no | 0 / 0 | UsingStatic.bf:40: error: the name 'sVal0' does not exist in the current context (in 'UsingStatic.TestBasics') |
