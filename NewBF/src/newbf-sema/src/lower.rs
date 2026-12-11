@@ -15108,6 +15108,15 @@ impl<'a> Lowerer<'a> {
                 {
                     self.construct_value_struct(tid, args, src)
                 }
+                // N12: `S { mA = 2 }` — a bare value-struct name: its default
+                // construction, then the entries.
+                (Expr::Ident(n), _)
+                    if self.lookup(n.text(src)).is_none()
+                        && let Some(IrType::Struct(tid)) = self.structs.ty_of(n.text(src))
+                        && !self.structs.enum_cases.contains_key(&tid) =>
+                {
+                    self.construct_value_struct(tid, &[], src)
+                }
                 _ => self.expr(base, src),
             };
             match t {

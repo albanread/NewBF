@@ -2,6 +2,7 @@
 // N12: `new S()` / `scope S()` of a value struct is an `S*` (upstream's
 // meaning): the constructed value (field initializers, constructor) in a heap
 // block that `delete` frees, or in a stack slot; `p.mA` reaches through it.
+// Also `S { mA = 2 }`: a bare struct name with an initializer.
 using System;
 struct Pt {
 	public int32 mX = 3;
@@ -26,6 +27,8 @@ class Program {
 		var bx = scope Box();
 		bx.mP = Pt(1, 2);
 		if (bx.mP.mY != 2) { bad += 8; }
+		Pt c = Pt { mY = 2 };
+		if (c.mX != 3 || c.mY != 2) { bad += 16; }
 		return bad;
 	}
 }
