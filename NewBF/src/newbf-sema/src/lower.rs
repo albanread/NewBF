@@ -1541,6 +1541,30 @@ fn register_tuple_type(ty: &AstType, src: &str, t: &mut StructTable) {
 /// the base's fields (right after its own `$header`), the matching field-element
 /// types, and any base methods/destructor it doesn't itself declare. Recursive +
 /// memoized, so a chain (`Cat : Dog : Animal`) composes base-first.
+/// N20: the symbol suffix of an indexer's accessors, so overloaded
+/// indexers (`this[int]`, `this[Range]`, `this[params int[]]`) get distinct
+/// symbols. A single non-`params` integer index keeps the bare name.
+fn indexer_suffix(index_params: &[AstParam], src: &str) -> String {
+    if index_params.is_empty() {
+        return String::new();
+    }
+    if let [p] = index_params
+        && p.modifier.is_none()
+        && primitive(p.ty.span().text(src)).is_int()
+    {
+        return String::new();
+    }
+    let mut out = String::from("$");
+    for p in index_params {
+        if matches!(p.modifier, Some((ParamModifier::Params, _))) {
+            out.push_str("params_");
+        }
+        out.extend(p.ty.span().text(src).chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }));
+        out.push('$');
+    }
+    out
+}
+
 /// N20: whether `id` is a `[Union]` or a value struct over one: its layout is
 /// placed by [`struct_layout`], not by LLVM.
 fn needs_explicit_layout(t: &StructTable, id: StructId) -> bool {
@@ -4720,12 +4744,17 @@ fn fill_members_at(
                         };
                         let acc_name = if index_params.is_empty() { format!("{k}_{nm}") } else { format!("{k}_this") };
                         if seen.insert(acc_name.clone()) {
-                            let full = format!("{pfx}{acc_name}");
+                            let full = format!("{pfx}{acc_name}{}", indexer_suffix(index_params, src));
                             t.virtuals[id.0 as usize].push((acc_name, full));
                         }
                     }
                 }
                 let pty = lower_ty_env(ty, src, t, env);
+                // N20: `this[params int[] indices]`: a variadic indexer.
+                let idx_variadic = index_params
+                    .last()
+                    .filter(|p| matches!(p.modifier, Some((ParamModifier::Params, _))))
+                    .and_then(|p| pointer_elem_env(&p.ty, src, t, env));
                 let idx_tys: Vec<IrType> = index_params
                     .iter()
                     .map(|p| lower_ty_env(&p.ty, src, t, env))
@@ -4738,11 +4767,11 @@ fn fill_members_at(
                         }
                         ps.extend(idx_tys.iter().copied());
                         let sig = MethodSig {
-                            full_name: format!("{}get_{}", t.prefixes[id.0 as usize], nm),
+                            full_name: format!("{}get_{}{}", t.prefixes[id.0 as usize], nm, indexer_suffix(index_params, src)),
                             ret: pty,
                             params: ps,
                             is_instance,
-                            variadic: None,
+                            variadic: idx_variadic,
                             param_fn_sigs: Vec::new(),
                             defaults: Vec::new(),
                         };
@@ -4764,11 +4793,11 @@ fn fill_members_at(
                         ps.extend(idx_tys.iter().copied());
                         ps.push(pty);
                         let sig = MethodSig {
-                            full_name: format!("{}set_{}", t.prefixes[id.0 as usize], nm),
+                            full_name: format!("{}set_{}{}", t.prefixes[id.0 as usize], nm, indexer_suffix(index_params, src)),
                             ret: IrType::Void,
                             params: ps,
                             is_instance,
-                            variadic: None,
+                            variadic: idx_variadic,
                             param_fn_sigs: Vec::new(),
                             defaults: Vec::new(),
                         };
@@ -9469,7 +9498,7 @@ fn lower_type_at(
                     if matches!(acc.kind, AccessorKind::Get)
                         && !matches!(acc.body, MethodBody::None)
                     {
-                        let full_name = format!("{new_prefix}get_{nm}");
+                        let full_name = format!("{new_prefix}get_{nm}{}", indexer_suffix(index_params, src));
                         if let Some(func) = lower_method(
                             full_name,
                             ret,
@@ -9498,7 +9527,7 @@ fn lower_type_at(
                     {
                         let pty = lower_ty_env(ty, src, structs, env);
                         let mut fb = FunctionBuilder::new(
-                            format!("{new_prefix}get_{nm}"),
+                            format!("{new_prefix}get_{nm}{}", indexer_suffix(index_params, src)),
                             vec![IrParam {
                                 name: Some("this".to_string()),
                                 ty: IrType::Ref(oid),
@@ -9517,7 +9546,7 @@ fn lower_type_at(
                         && !matches!(acc.body, MethodBody::None)
                     {
                         let pty = lower_ty_env(ty, src, structs, env);
-                        let full_name = format!("{new_prefix}set_{nm}");
+                        let full_name = format!("{new_prefix}set_{nm}{}", indexer_suffix(index_params, src));
                         if let Some(func) = lower_method(
                             full_name,
                             IrType::Void,
@@ -9548,7 +9577,7 @@ fn lower_type_at(
                     {
                         let pty = lower_ty_env(ty, src, structs, env);
                         let mut fb = FunctionBuilder::new(
-                            format!("{new_prefix}set_{nm}"),
+                            format!("{new_prefix}set_{nm}{}", indexer_suffix(index_params, src)),
                             vec![
                                 IrParam {
                                     name: Some("this".to_string()),
@@ -16046,6 +16075,7 @@ impl<'a> Lowerer<'a> {
         if sig.is_instance
             && !matches!(strip_parens(base), Expr::Base(_))
             && let Some(&slot) = self.structs.vslots[owner.0 as usize].get(acc)
+            && self.structs.vimpls[owner.0 as usize].get(slot) == Some(&sig.full_name)
         {
             let vtbl = self.load_vtable_base(args[0].clone());
             let slotp = self.fb.elem_addr(vtbl, IrType::Ptr, Value::int(slot as i128, IrType::I64));
@@ -16168,15 +16198,19 @@ impl<'a> Lowerer<'a> {
             .get("get_this")
             .and_then(|c| pick_overload(c, &arg_tys, true))?
             .clone();
+        // N20: `a[i, j, k]` on a `this[params T[] …]` indexer.
+        if let Some(elem) = getter.variadic {
+            let mut call_args = vec![body_ptr];
+            call_args.extend(self.pack_variadic_args(&getter.params[1..], elem, arg_vals));
+            return Some((self.fb.call(getter.full_name, call_args, getter.ret), getter.ret));
+        }
         let mut call_args = vec![body_ptr];
         for (i, (v, t)) in arg_vals.into_iter().enumerate() {
             let pt = getter.params.get(i + 1).copied().unwrap_or(t);
             call_args.push(self.coerce(v, t, pt));
         }
-        Some((
-            self.fb.call(getter.full_name, call_args, getter.ret),
-            getter.ret,
-        ))
+        let ret = getter.ret;
+        Some((self.accessor_call(base, owner, "get_this", getter, call_args), ret))
     }
 
     /// `obj[i] = v` for a user type with an indexer → call `set_this(this, idx…,
@@ -16196,10 +16230,28 @@ impl<'a> Lowerer<'a> {
             .map(|(_, t)| *t)
             .chain(std::iter::once(rhs_ty))
             .collect();
-        let setter = self.structs.methods[owner.0 as usize]
-            .get("set_this")
-            .and_then(|c| pick_overload(c, &arg_tys, true))?
-            .clone();
+        let cands = self.structs.methods[owner.0 as usize].get("set_this")?;
+        let fixed: Vec<MethodSig> = cands.iter().filter(|c| c.variadic.is_none()).cloned().collect();
+        let setter = match pick_overload(&fixed, &arg_tys, true) {
+            Some(s) => s.clone(),
+            // N20: `a[i, j, k] = v` on a `this[params T[] …]` indexer: the
+            // indices pack into the `T[]`, the value follows it.
+            None => {
+                let s = cands
+                    .iter()
+                    .find(|c| c.variadic.is_some() && c.params.len() - 2 <= arg_vals.len())?
+                    .clone();
+                let elem = s.variadic?;
+                let n = s.params.len();
+                let mut call_args = vec![body_ptr];
+                call_args.extend(self.pack_variadic_args(&s.params[1..n - 1], elem, arg_vals));
+                let val_pty = s.params[n - 1];
+                let val = self.coerce(rhs, rhs_ty, val_pty);
+                call_args.push(val.clone());
+                self.fb.call(s.full_name, call_args, IrType::Void);
+                return Some((val, val_pty));
+            }
+        };
         let mut call_args = vec![body_ptr];
         for (i, (v, t)) in arg_vals.into_iter().enumerate() {
             let pt = setter.params.get(i + 1).copied().unwrap_or(t);
@@ -16208,7 +16260,7 @@ impl<'a> Lowerer<'a> {
         let val_pty = *setter.params.last().unwrap();
         let val = self.coerce(rhs, rhs_ty, val_pty);
         call_args.push(val.clone());
-        self.fb.call(setter.full_name, call_args, IrType::Void);
+        self.accessor_call(base, owner, "set_this", setter, call_args);
         Some((val, val_pty))
     }
 
