@@ -339,6 +339,34 @@ fixed-size array field (`static int[8] sArr = .(1, 2);`, `static Pt sP;`)
 is a zero-initialized module global, read, written and indexed in place.
 `static int[?] …` (length from the initializer) is not supported yet.
 
+**Custom allocators** (N22, `custom_allocator.bf`). `new:alloc T()` asks
+`alloc` for the object's memory: its `AllocObject(TypeInstance type, int
+size)` if it has one, else `AllocTyped(Type, int size, int align)`, else
+`Alloc(int size, int align)` (that memory is zeroed for you). NewBF then
+writes the object header, runs the field initializers and the
+constructor, as `new` does. `delete:alloc obj` runs the destructors, then
+`alloc.Free(obj)`; `delete:null obj` runs only the destructors. These
+objects are the allocator's business: the memory guard never sees them,
+while every default `new` is still tracked. `TypeInstance` is `Type`;
+`type.InstanceSize` is the object's whole size. Two `Type`s are `==` when
+they name the same type.
+
+```beef
+GuardAlloc alloc = scope .();
+ClassA ca = new:alloc ClassA();
+delete:alloc ca;
+```
+
+Not yet: an allocator reached through an interface (`IRawAllocator a`),
+mixin allocators (`new:ScopedAlloc! T()`), and `[Align]`.
+
+**Switches and loops** (N22). `fallthrough;` continues into the next arm's
+body (`switch_fallthrough.bf`); in the last arm it is an error. `break
+LABEL` and `continue LABEL` target the loop or switch written after
+`LABEL:`, and `break`/`continue` run the `defer`s of the blocks they leave
+(`labeled_break_defer.bf`). `int[?] a = .(1, 2, 3)` (a field, static or
+not, or a local) takes its length from the initializer.
+
 ## Not yet (write it another way, or expect a diagnostic)
 
 - **Keywords cannot be names.** Beef reserves every keyword, so `bool
@@ -346,7 +374,13 @@ is a zero-initialized module global, read, written and indexed in place.
 - **`Result<void, E>`** is not supported: use `Result<bool, E>`.
 - **Inference of generic type arguments** reads only simple arguments:
   literals, locals and parameters, `var` locals initialized from those,
-  `ref`/`out`, and casts. For anything more complex, write
+  `ref`/`out`, casts, `recv.M()` by M's return type, a type argument of
+  a parameter's generic type (`Dictionary<K, V> d`), a lambda for a bare
+  `F` with `where F : delegate void()` (N22), and `T` of `delegate void(T
+  v) dlg` from a delegate local's declared type (N22,
+  `generic_infer_delegate.bf`). Not through an argument's interfaces (a
+  struct enumerator for `IEnumerator<T>` would need boxing), from `params
+  T[C]`, or for an extension's `this TLeft`. For those, write
   `M<int32>(…)`. A type argument that appears in no parameter (`R Make<R>()`)
   must always be written out.
 - **A bare `.Case`** whose enum cannot be told from the source (no declared
@@ -373,7 +407,9 @@ is a zero-initialized module global, read, written and indexed in place.
   a `let` local or an rvalue. A struct-typed *parameter* counts as mutable
   (upstream: immutable). A `ref` auto-property (`ref T P { get mut; set
   mut; }`) is stored as a plain field. `[SkipCall]` on a computed property
-  makes its reads the type's default; `[SkipCall]` on a method is ignored.
+  makes its reads the type's default. `[SkipCall]` on a method (N22) skips
+  its body, so a call yields the return type's default; the call's
+  arguments are still evaluated (`sized_infer_skipcall.bf`).
 - A derived **value struct**'s constructor runs its bases' parameterless
   constructors first unless it has an explicit `: base(…)`/`: this(…)`
   (N21); a value struct that declares no constructor runs none.
