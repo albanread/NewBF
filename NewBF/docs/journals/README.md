@@ -44,3 +44,6 @@ that's expensive to re-derive and invisible in a diff.
   names as one diagnostic and parse errors failing `compile`, `Pt(1, 2)`,
   generic method type inference, `function` fields, non-constant field
   initializers; `docs/GUIDE.md`.
+- [2026-12-11-13](2026-12-11-13.md) — N13: delegates callable by name, `[&]`
+  captures, a real `Nullable<T>`, bare `.A` against payload/parameter enums,
+  `scope S()` destructors, `s.this(…)`, nested generic types.

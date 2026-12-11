@@ -142,6 +142,21 @@ assign `this = (.)v` (`enum_methods.bf`). Initializer blocks `this { … }`
 (`init_block.bf`). `new S()` / `scope S()` of a value struct give an `S*`,
 and `S { mA = 2 }` works (`struct_new_ptr.bf`).
 
+Since N13: an inline `delegate R(P)` local or parameter is callable by name
+like a `function`; `scope [&] (a, b) => …` captures by reference; `ref`
+params of a delegate type bind by address in the lambda; a `var` from a
+local function that returns an `Action` is callable; `uint8(x)` is a cast
+(`delegate_call_by_name.bf`). `T?` of a value type is a real
+`Nullable<T>` with `HasValue`, `Value`, `TryGetValue`, `GetValueOrDefault`,
+`??`, `??=`, `null`, lifted `==`/orderings/`+ - * & | ^`, and
+`n case .Ok(let v)` (`nullable_value.bf`). `a?.F = v` skips when `a` is null
+(`null_conditional_assign.bf`). A bare `.A` resolves against a payload's or a
+parameter's enum (`enum_dot_payload_param.bf`). `scope S()` runs `~this()`
+(`scope_struct_dtor.bf`), `s.this(…)` constructs in place and `.[3](.(), )`
+types each element (`array_dot_init_this_call.bf`). Generic types nested in
+a type work (`nested_generic_class.bf`), and so do `(&x).f` and `this in T`
+(`addr_member_this_in.bf`).
+
 **Control flow**: `switch` with `case .X(let v) when …`, `if (x case
 .Some(let v))`, `foreach` over arrays, ranges, `List` and your own
 enumerators, `yield` iterators (`lazy_*`, `yield_*`), local functions.
@@ -211,8 +226,11 @@ the ROSLIN table.
 - **Default parameter values** (`F(int a, int b = 5)`, then `F(1)`) work for
   methods and constructors. The default is re-read from its source text at
   each call, so it should be a constant or a static name.
-- **Struct inheritance** is not supported, and `T?` is plain `T`
-  (there is no has-value flag yet).
+- **Struct inheritance** is not supported. `T?` of a class is plain `T`.
+  Lifted `/` and `%` on nullables are not supported.
+- **`delete` of a delegate** frees nothing yet: a closure env made by
+  `new [&] () => …` leaks.
+- **Local functions** cannot use the enclosing method's locals yet.
 - **A call to an unknown name is an error**, also on Windows. Declare a C
   function with `[LinkName("sym")] static extern …` (see "C symbols the
   corlib links").
