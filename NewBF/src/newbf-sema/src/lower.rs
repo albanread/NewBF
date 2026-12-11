@@ -660,6 +660,13 @@ impl StructTable {
         for f in files {
             register_field_fn_sigs(&f.unit.items, f.src, &mut t);
         }
+        // 2b. N18: tuple shapes of plain types first, so a generic method's
+        //     concrete `(int, int)` return is a struct when its monomorph's
+        //     signature is recorded in step 3. (Step 3b registers again, for
+        //     shapes naming a monomorph; registration is idempotent.)
+        for f in files {
+            register_tuples(&f.unit.items, f.src, &mut t);
+        }
         // 3. Collect generic instantiations across the program; register one
         //    monomorphized type per distinct (generic, concrete-args) pair.
         let mut monos: MonoList = Vec::new();
@@ -1324,6 +1331,20 @@ fn register_tuples_in_type(td: &TypeDecl, src: &str, t: &mut StructTable) {
                 }
                 if let MethodBody::Block(s) = body {
                     register_tuples_in_stmt(s, src, t);
+                }
+            }
+            // N18: a generic method's signature tuple that names none of its
+            // type parameters (`(int, int) MethodT<T>()`) is concrete.
+            Member::Method { params, return_ty, generic_params, .. } => {
+                let names: Vec<&str> = generic_params.iter().map(|g| g.name.text(src)).collect();
+                let concrete = |ty: &AstType| {
+                    let txt = src.get(ty.span().lo as usize..ty.span().hi as usize).unwrap_or("");
+                    !txt.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| names.contains(&w))
+                };
+                for ty in std::iter::once(return_ty).chain(params.iter().map(|p| &p.ty)) {
+                    if concrete(ty) {
+                        register_tuple_type(ty, src, t);
+                    }
                 }
             }
             Member::Constructor { params, body, .. } => {
