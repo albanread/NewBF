@@ -9286,6 +9286,18 @@ impl<'a> Lowerer<'a> {
                 {
                     return self.lower_ident_call_pending(s.text(src), args, src);
                 }
+                // N4: a bare same-type call with an inline lambda argument
+                // target-types the lambda from the callee's `function`/delegate
+                // param — when the name has a single candidate (with overloads
+                // the pick needs the arg types, which need the lambda typed).
+                if let Expr::Ident(s) = &**callee
+                    && self.lookup(s.text(src)).is_none()
+                    && let Some(cands) = self.methods.get(s.text(src))
+                    && cands.len() == 1
+                {
+                    let sigs = cands[0].param_fn_sigs.clone();
+                    self.record_inline_lambda_sigs(&sigs, args);
+                }
                 let arg_vals: Vec<(Value, IrType)> =
                     args.iter().map(|a| self.arg_value(a, src)).collect();
                 if let Expr::Ident(s) = &**callee {
