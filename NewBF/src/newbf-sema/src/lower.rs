@@ -7083,10 +7083,13 @@ fn inject_static_inits(m: &mut Module) {
 /// unchanged). The returned `(String, CompUnit)` own all their data (no borrow of
 /// the inputs), so the caller can keep them alive as long as the `SourceFile`s
 /// that point into them.
+/// Fresh FileIds for re-parsed generator files, well above the prelude band
+/// (10_000+) and the user band so spans never collide with an existing file.
+const GENERATOR_FILE_BASE: u32 = 50_000;
+
 fn rewrite_generators(inputs: &[(&str, &CompUnit)]) -> Vec<(usize, String, CompUnit)> {
     // Fresh FileIds for re-parsed generator files, well above the prelude band
     // (10_000+) and the user band so spans never collide with an existing file.
-    const GENERATOR_FILE_BASE: u32 = 50_000;
     let mut out = Vec::new();
     for (i, (src, unit)) in inputs.iter().enumerate() {
         let mut edits: Vec<SrcEdit> = Vec::new();
@@ -7648,22 +7651,34 @@ pub fn lower_program(files: &[SourceFile<'_>], _program: &Program) -> Module {
 }
 
 /// N10: one diagnostic per reachable `undef` use, naming the function and
-/// (when the statement span is known) `file:line`.
+/// `file:line`. N18: a file rewritten for its generators is re-parsed under
+/// `GENERATOR_FILE_BASE + index` (its index in `all`), so its spans match it
+/// by that id too; a use with no span of its own takes the first
+/// span in its function, so no hit is placeless.
 fn lint_undefs(all: &[SourceFile], m: &mut Module) {
+    let at_of = |sp: Span| -> Option<String> {
+        all.iter()
+            .enumerate()
+            .find(|(i, sf)| sf.file == sp.file || sp.file.0 == GENERATOR_FILE_BASE + *i as u32)
+            .map(|(_, sf)| {
+                let line = sf.src.get(..sp.lo as usize).map_or(0, |p| p.matches('\n').count() + 1);
+                format!("{}:{line}", if sf.name.is_empty() { "<input>" } else { sf.name })
+            })
+    };
     let mut seen = HashSet::new();
     for f in &m.funcs {
-        for u in newbf_ir::undef_uses(f) {
-            let at = u.span.and_then(|sp| {
-                all.iter().find(|sf| sf.file == sp.file).map(|sf| {
-                    let line = sf.src.get(..sp.lo as usize).map_or(0, |p| p.matches('\n').count() + 1);
-                    format!("{}:{line}", if sf.name.is_empty() { "<input>" } else { sf.name })
-                })
+        let uses = newbf_ir::undef_uses(f);
+        if uses.is_empty() {
+            continue;
+        }
+        let first_span = f.insts.iter().find_map(|d| d.span).or_else(|| f.blocks.iter().find_map(|b| b.term_span));
+        for u in uses {
+            let at = u.span.or(first_span).and_then(at_of).unwrap_or_else(|| {
+                format!("<generated code for `{}`, no source span>", f.name)
             });
             let msg = format!(
-                "{}: error: undefined value reaches code: {} (in `{}`)",
-                at.unwrap_or_else(|| "<unknown>".into()),
-                u.what,
-                u.func
+                "{at}: error: undefined value reaches code: {} (in `{}`)",
+                u.what, u.func
             );
             if seen.insert(msg.clone()) {
                 m.diagnostics.push(msg);
@@ -19933,6 +19948,31 @@ mod tests {
     use crate::build::SourceFile;
     use newbf_ir::InstKind;
     use newbf_parser::parse_file;
+
+    /// N18: an undef in a file rewritten for its generators (re-parsed under
+    /// `GENERATOR_FILE_BASE + index`) names that file and line, and one with
+    /// no span of its own takes its function's first span: never `<unknown>`.
+    #[test]
+    fn undef_lint_names_a_line_for_every_hit() {
+        let src = "class A {}\nclass B {}\nclass C {}\n";
+        let (unit, _) = parse_file(src, FileId(0));
+        let all = [SourceFile { file: FileId(0), src, unit: &unit, name: "gen.bf" }];
+        let mut m = Module::new("t");
+        let ptr = newbf_ir::Param { name: None, ty: IrType::Ptr };
+        let mut fb = FunctionBuilder::new("f", vec![ptr], IrType::Void);
+        // Line 3 of the rewritten file 0.
+        fb.set_cur_span(Some(Span { file: FileId(GENERATOR_FILE_BASE), lo: 22, hi: 30 }));
+        fb.store(fb.param(0), Value::Const(Const::Undef(IrType::I32)));
+        fb.set_cur_span(None);
+        fb.store(fb.param(0), Value::Const(Const::Undef(IrType::I64)));
+        fb.ret(None);
+        m.add_function(fb.finish());
+        lint_undefs(&all, &mut m);
+        assert_eq!(m.diagnostics.len(), 2, "{:?}", m.diagnostics);
+        for d in &m.diagnostics {
+            assert!(d.starts_with("gen.bf:3: error: undefined value"), "{d}");
+        }
+    }
 
     /// FV-T1: `$Func` is registered FIRST, so `func_struct == StructId(0)`, it is
     /// named `$Func`, and it has exactly two `Ptr` fields `code`/`target`. This
