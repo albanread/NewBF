@@ -3355,6 +3355,9 @@ impl<'a> Parser<'a> {
         if self.at_kw(Keyword::Operator) {
             let op_lo = self.start();
             self.bump(); // operator
+            // N10: the target type is the return type (`operator StructA(float)`
+            // returns a `StructA`), not an error type that lowers to `ptr`.
+            let target = if self.at(TokenKind::LParen) { None } else { Some(self.ty()) };
             while !self.at(TokenKind::LParen) && !self.at(TokenKind::Eof) {
                 self.bump();
             }
@@ -3366,7 +3369,7 @@ impl<'a> Parser<'a> {
                 span: self.finish(lo),
                 attributes,
                 modifiers,
-                return_ty: Type::Error(name),
+                return_ty: target.unwrap_or(Type::Error(name)),
                 name,
                 generic_params: Vec::new(),
                 params,

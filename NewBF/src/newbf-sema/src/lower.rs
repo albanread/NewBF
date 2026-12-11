@@ -8209,6 +8209,7 @@ fn lower_method(
     match body_stmt {
         MethodBody::Block(stmt) => lw.stmt(stmt, src),
         MethodBody::Expr(expr) => {
+            lw.fb.set_cur_span(Some(expr.span()));
             let (v, t) = lw.expr(expr, src);
             if lw.ret_ty == IrType::Void {
                 lw.ret(None);
@@ -8288,6 +8289,7 @@ fn emit_closure(
     match body_stmt {
         MethodBody::Block(stmt) => lw.stmt(stmt, src),
         MethodBody::Expr(expr) => {
+            lw.fb.set_cur_span(Some(expr.span()));
             let (v, t) = lw.expr(expr, src);
             if lw.ret_ty == IrType::Void {
                 lw.ret(None);
@@ -10870,6 +10872,10 @@ impl<'a> Lowerer<'a> {
             // the target type (the same machinery implicit coercions use:
             // int↔int width changes, int↔float, float width changes).
             Expr::Cast { ty, operand, .. } => {
+                if let AstType::Var(sp) = ty {
+                    self.diag_at(*sp, src, "the type of a `(.)` cast cannot be inferred here");
+                    return (undef(IrType::I64), IrType::I64);
+                }
                 let (v, vt) = self.expr(operand, src);
                 let to = lower_ty_env(ty, src, self.structs, self.env);
                 (self.coerce(v, vt, to), to)
@@ -11663,6 +11669,13 @@ impl<'a> Lowerer<'a> {
         // `Expr::Ident("default")` → `undef(I64)` (garbage when coerced).
         if is_default_expr(e, src) {
             return Some((zero_of(target), target));
+        }
+        // N10: `(.)x` casts to the target type.
+        if let Expr::Cast { ty: AstType::Var(_), operand, .. } = strip_parens(e) {
+            let (v, vt) = self
+                .lower_arg_targeted(target, operand, src)
+                .unwrap_or_else(|| self.expr(operand, src));
+            return Some((self.coerce(v, vt, target), target));
         }
         self.try_target_typed_enum(target, e, src)
             .or_else(|| self.try_target_typed_tuple(target, e, src))
@@ -15704,9 +15717,54 @@ impl<'a> Lowerer<'a> {
             (a, b) if a.is_pointer() && b.is_pointer() => v,
             (a, b) if a.is_pointer() && b.is_int() => self.fb.cast(CastKind::PtrToInt, v, to),
             (a, b) if a.is_int() && b.is_pointer() => self.fb.cast(CastKind::IntToPtr, v, to),
-            // No single cast bridges the gap — stay well-typed with an undef.
-            _ => undef(to),
+            // N10: a user conversion operator (`static implicit operator T(F)`
+            // on either side). Otherwise no cast bridges the gap: the undef
+            // keeps the IR well-typed and the undef lint reports its line.
+            _ => match self.try_conversion_operator(v, from, to) {
+                Some(r) => r,
+                None => undef(to),
+            },
         }
+    }
+
+    /// N10: call a conversion operator `operator To(From)` declared on `to`'s
+    /// or `from`'s type. Exact parameter match first, then one the value
+    /// converts to by a numeric or pointer cast.
+    fn try_conversion_operator(&mut self, v: Value, from: IrType, to: IrType) -> Option<Value> {
+        let owners: Vec<StructId> = [to, from]
+            .iter()
+            .filter_map(|t| match t {
+                IrType::Struct(id) | IrType::Ref(id) => Some(*id),
+                _ => None,
+            })
+            .collect();
+        let mut exact = None;
+        let mut loose = None;
+        for id in owners {
+            for (key, sigs) in &self.structs.methods[id.0 as usize] {
+                let k: String = key.split_whitespace().collect();
+                let Some(rest) = k.strip_prefix("operator") else { continue };
+                if !rest.starts_with(|c: char| c.is_alphabetic() || c == '_') {
+                    continue;
+                }
+                for sig in sigs {
+                    if sig.is_instance || sig.params.len() != 1 || sig.ret != to {
+                        continue;
+                    }
+                    let p = sig.params[0];
+                    if p == from {
+                        exact.get_or_insert_with(|| sig.clone());
+                    } else if (p.is_int() || p.is_float() || p.is_pointer())
+                        && (from.is_int() || from.is_float() || from.is_pointer())
+                    {
+                        loose.get_or_insert_with(|| sig.clone());
+                    }
+                }
+            }
+        }
+        let sig = exact.or(loose)?;
+        let a = self.coerce(v, from, sig.params[0]);
+        Some(self.fb.call(sig.full_name.clone(), vec![a], sig.ret))
     }
 }
 
