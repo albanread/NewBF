@@ -201,3 +201,24 @@ fn no_leak_balanced_exits_clean_with_zero_live() {
         }
     );
 }
+
+/// N14: `closure_delete_balanced.bf` — `delete` of a `new` closure frees its
+/// env, `delete` of a bound method delegate does not free the object, and a
+/// `scope` lambda's env is freed at scope exit: the ledger ends at zero.
+#[test]
+fn closure_delete_balanced_exits_clean_with_zero_live() {
+    let (code, err) = run_child_captured("leakcheck", "closure_delete_balanced.bf");
+    assert_eq!(code, 0, "closure_delete_balanced: expected clean exit, got {code}: {err}");
+}
+
+/// N14: `closure_leak.bf` — a `new` closure never deleted is a leak, and the
+/// report names the lambda's site.
+#[test]
+fn closure_leak_is_reported_with_its_site() {
+    let (code, err) = run_child_captured("leakcheck", "closure_leak.bf");
+    assert_eq!(code, LEAK_EXIT, "closure_leak: expected LEAK_EXIT, got {code}: {err}");
+    assert!(
+        err.contains("Program.Main @") && err.contains("closure_leak.bf:9"),
+        "closure_leak: the report should name the lambda's site, got: {err}"
+    );
+}

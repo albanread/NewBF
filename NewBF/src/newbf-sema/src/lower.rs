@@ -122,7 +122,18 @@ enum ScopeAlloc {
     /// taken before the declaration ran never sees the entry (frames are
     /// filled as lowering proceeds).
     StructDtor { addr: Value, id: StructId },
+    /// N14: a `scope` lambda's closure env. `slot` is an entry-block
+    /// null-initialized alloca holding the env pointer; cleanup frees it when
+    /// non-null (no destructor: an env holds only captured words).
+    RawSlot { slot: Value, bind_slot: Option<Value> },
 }
+
+/// N14: the first word of every closure env. A `$Func`'s `target` is either
+/// a closure env (which the delegate owns) or a bound method's object (which
+/// it does not); `delete` frees the target only when it starts with this
+/// word. A class object starts with its (even) ClassVData pointer, so it can
+/// never match this odd value.
+const CLOSURE_ENV_MAGIC: i128 = 0x4E42_4643_4C4F_5355;
 
 fn struct_kind(td: &TypeDecl) -> Option<StructKind> {
     match td.kind {
@@ -8795,10 +8806,11 @@ fn emit_closure(
     let self_env = Value::Param(0);
     let by_ref = structs.lambda_by_ref.borrow().contains(name);
     for (i, (n, t)) in caps.iter().enumerate() {
+        // N14: word 0 of the env is `CLOSURE_ENV_MAGIC`.
         let addr = lw.fb.elem_addr(
             self_env.clone(),
             IrType::Ptr,
-            Value::int(i as i128, IrType::I64),
+            Value::int(i as i128 + 1, IrType::I64),
         );
         // N13: a `[&]` env slot holds the enclosing local's address.
         let addr = if by_ref { lw.fb.load(addr, IrType::Ptr) } else { addr };
@@ -8885,6 +8897,8 @@ struct Lowerer<'a> {
     /// N10: the element type of the last `&place` lowered, so `var p = &s;`
     /// knows `p` points to `s`'s type.
     last_addr_elem: Option<IrType>,
+    /// N14: the env of the closure the last capturing lambda built.
+    last_closure_env: Option<Value>,
     /// N11: the class a target-typed `new .(…)` / `scope .(…)` constructs.
     new_target: Option<StructId>,
     /// The enclosing type being lowered (the owner of the current method/ctor/
@@ -9017,6 +9031,7 @@ impl<'a> Lowerer<'a> {
             arr_target: None,
             ret_arr_elem: None,
             last_addr_elem: None,
+            last_closure_env: None,
             new_target: None,
             cur_type,
             env,
@@ -9090,6 +9105,17 @@ impl<'a> Lowerer<'a> {
                     this_ptr.clone()
                 };
                 self.fb.call(full_name, vec![this_v], IrType::Void);
+            }
+            ScopeAlloc::RawSlot { slot, .. } => {
+                let ptr = self.fb.load(slot.clone(), IrType::Ptr);
+                let is_set = self.fb.cmp(CmpPred::Ne, ptr.clone(), Value::Const(Const::Null));
+                let free_b = self.fb.create_block("scope.envfree");
+                let join_b = self.fb.create_block("scope.envjoin");
+                self.fb.cond_br(is_set, free_b, join_b);
+                self.fb.switch_to(free_b);
+                self.fb.call("newbf_free", vec![ptr], IrType::Void);
+                self.fb.br(join_b);
+                self.fb.switch_to(join_b);
             }
             ScopeAlloc::StructDtor { addr, id } => {
                 if let Some(d) = self.structs.dtor_of(*id) {
@@ -9871,7 +9897,8 @@ impl<'a> Lowerer<'a> {
                 {
                     match last {
                         ScopeAlloc::Direct { bind_slot, .. }
-                        | ScopeAlloc::Slot { bind_slot, .. } => *bind_slot = Some(slot.clone()),
+                        | ScopeAlloc::Slot { bind_slot, .. }
+                        | ScopeAlloc::RawSlot { bind_slot, .. } => *bind_slot = Some(slot.clone()),
                         // A `foreach` Dispose hook is never produced by a `scope
                         // T()` initializer, so this arm is unreachable on this
                         // path; leave it untouched (no bind_slot to tag).
@@ -11015,21 +11042,24 @@ impl<'a> Lowerer<'a> {
                 // the captures (no leading code-pointer slot, FV-T3); each capture
                 // is stored at index `i`. `emit_closure` reads them back at
                 // `$self[i]`.
-                let words = caps.len() as i128;
-                // MS-T7: the closure env is a compiler-synthesized allocation
-                // (no user `new`), so it carries no named site (`site_id = 0`) —
-                // it is excluded from named-leak reporting (memory-safety.md §6).
+                // N14: word 0 is `CLOSURE_ENV_MAGIC` (so `delete` can tell an
+                // owned env from a bound object); capture `i` is word `i + 1`.
+                let words = caps.len() as i128 + 1;
+                // N14: the env is named by the lambda's site, so a leaked
+                // closure is reported as `<function> @ file:line`.
                 let env = self.heap_alloc(
                     Value::int(words * 8, IrType::I64),
                     AllocKind::Raw,
                     IrType::Ptr,
-                    None,
+                    Some((*span, src)),
                 );
+                self.fb.store(env.clone(), Value::int(CLOSURE_ENV_MAGIC, IrType::I64));
+                self.last_closure_env = Some(env.clone());
                 for (i, (_n, slot, ty)) in caps.iter().enumerate() {
                     let dst = self.fb.elem_addr(
                         env.clone(),
                         IrType::Ptr,
-                        Value::int(i as i128, IrType::I64),
+                        Value::int(i as i128 + 1, IrType::I64),
                     );
                     // N13: `[&]` stores the local's address, not its value.
                     let val = if by_ref { slot.clone() } else { self.fb.load(slot.clone(), *ty) };
@@ -11445,7 +11475,22 @@ impl<'a> Lowerer<'a> {
                 kw: PrefixKw::New | PrefixKw::Scope,
                 operand,
                 ..
-            } if matches!(lambda_core(operand), Expr::Lambda { .. }) => self.expr(operand, src),
+            } if matches!(lambda_core(operand), Expr::Lambda { .. }) => {
+                self.last_closure_env = None;
+                let r = self.expr(operand, src);
+                // N14: a `scope` lambda's env is freed at the end of the scope.
+                if matches!(e, Expr::Prefix { kw: PrefixKw::Scope, .. })
+                    && let Some(env) = self.last_closure_env.take()
+                    && !self.scope_allocs.is_empty()
+                {
+                    let slot = self.fb.entry_null_slot();
+                    self.fb.store(slot.clone(), env);
+                    if let Some((_, frame)) = self.scope_allocs.last_mut() {
+                        frame.push(ScopeAlloc::RawSlot { slot, bind_slot: None });
+                    }
+                }
+                r
+            }
             // Heap allocation / free.
             Expr::Prefix {
                 kw: PrefixKw::New,
@@ -15106,11 +15151,33 @@ impl<'a> Lowerer<'a> {
             return (Value::Const(Const::Undef(IrType::Void)), IrType::Void);
         }
         let (v, t) = self.expr(operand, src);
-        // N13: `delete act` of a delegate value. Its `target` is either a
-        // closure env or the object of a bound method reference, which the
-        // delegate does not own; the two cannot be told apart at run time
-        // yet, so nothing is freed (a closure env leaks).
+        // N14: `delete act` of a delegate value. Its `target` is either a
+        // closure env (owned: freed) or the object of a bound method reference
+        // (not owned: kept). An env starts with `CLOSURE_ENV_MAGIC`.
         if t == IrType::Struct(self.structs.func_struct) {
+            let fid = self.structs.func_struct;
+            let tmp = self.fb.alloca(IrType::Struct(fid));
+            self.fb.store(tmp.clone(), v);
+            let taddr = self.fb.field_addr(tmp, fid, 1);
+            let target = self.fb.load(taddr, IrType::Ptr);
+            let is_set = self.fb.cmp(CmpPred::Ne, target.clone(), Value::Const(Const::Null));
+            let chk_b = self.fb.create_block("dlg.chk");
+            let free_b = self.fb.create_block("dlg.free");
+            let join_b = self.fb.create_block("dlg.join");
+            self.fb.cond_br(is_set, chk_b, join_b);
+            self.fb.switch_to(chk_b);
+            let w = self.fb.load(target.clone(), IrType::I64);
+            let is_env = self.fb.cmp(CmpPred::Eq, w, Value::int(CLOSURE_ENV_MAGIC, IrType::I64));
+            self.fb.cond_br(is_env, free_b, join_b);
+            self.fb.switch_to(free_b);
+            self.fb.call("newbf_free", vec![target], IrType::Void);
+            self.fb.br(join_b);
+            self.fb.switch_to(join_b);
+            if let Expr::Ident(s) = operand
+                && let Some((bind_slot, _)) = self.lookup(s.text(src))
+            {
+                self.deregister_scope_binding(&bind_slot);
+            }
             return (Value::Const(Const::Undef(IrType::Void)), IrType::Void);
         }
         if let IrType::Ref(id) = t {
@@ -15164,6 +15231,7 @@ impl<'a> Lowerer<'a> {
                     // A `foreach` Dispose hook has no bind_slot — never matches a
                     // `delete x` de-registration.
                     ScopeAlloc::DisposeHook { .. } | ScopeAlloc::StructDtor { .. } => None,
+                    ScopeAlloc::RawSlot { bind_slot, .. } => bind_slot.as_ref(),
                 };
                 if slot == Some(bind_slot) {
                     found = Some((fi, ei));
@@ -15175,7 +15243,7 @@ impl<'a> Lowerer<'a> {
                 ScopeAlloc::Direct { .. } => {
                     self.scope_allocs[fi].1.remove(ei);
                 }
-                ScopeAlloc::Slot { slot, .. } => {
+                ScopeAlloc::Slot { slot, .. } | ScopeAlloc::RawSlot { slot, .. } => {
                     self.fb.store(slot, Value::Const(Const::Null));
                 }
                 // Unreachable: a Dispose hook never has a matching bind_slot.

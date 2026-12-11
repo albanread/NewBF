@@ -75,6 +75,13 @@ fn main() {
             let _ = main();
             // Balanced new/delete ⇒ the ledger has zero live entries.
             let live = newbf_llvm::live_count();
+            // N14: name each leak's `new` site (`<function> @ file:line`).
+            if live != 0 {
+                for l in newbf_llvm::report_leaks() {
+                    let site = newbf_llvm::format_site(l.site_id).unwrap_or_else(|| format!("site_id={}", l.site_id));
+                    eprintln!("guard_runner: leak: {site} (size={})", l.size);
+                }
+            }
             // Release VM ranges / clear the ledger (parity with the in-process
             // harness's between-program discipline; harmless here at exit).
             newbf_llvm::guard_reset();
