@@ -5871,6 +5871,15 @@ fn collect_type_generator_edits(td: &TypeDecl, owner: &str, src: &str, cx: &mut 
     }
 }
 
+/// N6: `A.B.C` as text when `e` is a pure dotted identifier path.
+fn dotted_path(e: &Expr, src: &str) -> Option<String> {
+    match e {
+        Expr::Ident(s) => Some(s.text(src).to_string()),
+        Expr::Member { base, name, conditional: false, .. } => Some(format!("{}.{}", dotted_path(base, src)?, name.text(src))),
+        _ => None,
+    }
+}
+
 /// The synthesized per-type static-initializer method (N6). `lower_program`
 /// calls every one, in declaration order, at the start of `Main`.
 const STATIC_INIT_METHOD: &str = "__newbf_sinit";
@@ -10235,6 +10244,20 @@ impl<'a> Lowerer<'a> {
                     if let Some(&ty) = self.structs.statics.get(&sym) {
                         return Some((self.fb.global_addr(sym), ty));
                     }
+                }
+                // N6: `Outer.Inner.sX` (a nested type's static through its
+                // dotted path) and `Box<int32>.sX` / `Box<T>.sX` (a monomorph's
+                // static, named through the instantiation).
+                let static_sym = if let Some(id) = self.generic_type_base(base, src) {
+                    Some(format!("{}{}", self.structs.prefixes[id.0 as usize], name.text(src)))
+                } else {
+                    dotted_path(base, src).map(|p| format!("{p}.{}", name.text(src)))
+                };
+                if let Some(sym) = static_sym
+                    && self.lookup(sym.split('.').next().unwrap_or("")).is_none()
+                    && let Some(&ty) = self.structs.statics.get(&sym)
+                {
+                    return Some((self.fb.global_addr(sym), ty));
                 }
                 let (body_ptr, id) = self.struct_base(base, src)?;
                 let fname = name.text(src);
