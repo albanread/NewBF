@@ -48,6 +48,13 @@ struct Type {
 	public char8* GetName() { return this.mName; }
 	// The object instance size in bytes (the backend's `get_size`).
 	public int32 GetSize() { return this.mSize; }
+	// N22: the byte size of an instance (a class: its whole object, header
+	// included), what a custom allocator is asked for.
+	public int InstanceSize { get { return this.mSize; } }
+	// N22: upstream's class vtable pointer, which an `AllocObject` allocator
+	// writes into the object's first word. NewBF writes the object header
+	// itself once `AllocObject` returns, so this is null.
+	public void* mTypeClassVData { get { return null; } }
 	// The dense runtime type-id (stable per type; distinct across types).
 	public int32 GetTypeId() { return this.mTypeId; }
 	// The number of reflected fields (0 unless the type is [Reflect(.Fields)]).

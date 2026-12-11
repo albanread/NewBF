@@ -1,4 +1,4 @@
-**Totals: 22/78 files compiled; 18/18 `[Test]` methods passed** (the total counts only files that compiled).
+**Totals: 23/78 files compiled; 19/19 `[Test]` methods passed** (the total counts only files that compiled).
 
 | file | compiled? | passed / total | first diagnostic |
 |---|---|---|---|
@@ -16,7 +16,7 @@
 | ConstraintReification.bf | no | 0 / 0 | ConstraintReification.bf:39: error: undefined value reaches code: cmp sge is undef:i64 (in 'ConstraintReification.GetRuntimeType') |
 | Constraints.bf | no | 0 / 0 | Constraints.bf:45: error: cannot infer the type arguments of generic method 'Method1' from these arguments; write them explicitly ('Method1<…>(…)') (in 'Constra |
 | CrashCatcher.bf | yes | 0 / 0 |  |
-| CustomObjectAlloc.bf | no | 0 / 0 | CustomObjectAlloc.bf:26: error: undefined value reaches code: argument 2 of 'Internal.MemSet' is undef:i64 (in 'CustomObjectAlloc.ObjAllocator.AllocObject') |
+| CustomObjectAlloc.bf | yes | 1 / 1 |  |
 | Defaults.bf | no | 0 / 0 | Defaults.bf:43: error: undefined value reaches code: sitofp is undef:i64 (in 'Defaults.CheckBasics') |
 | Delegates.bf | no | 0 / 0 | Delegates.bf:278: error: undefined value reaches code: stored value is undef:ptr (in 'Delegates.TestCasting') |
 | EmittedInterfaces.bf | no | 0 / 0 | EmittedInterfaces.bf:17: error: no method 'EmitAddInterface' matching these arguments on 'Compiler' (in 'EmittedInterfaces.WidgetAttribute.ApplyToType') |
@@ -61,7 +61,7 @@
 | Reflection2.bf | no | 0 / 0 | Reflection2.bf:14: error: undefined value reaches code: cmp ne is undef:i64 (in 'Reflection2.RemovePtr') |
 | ReflectionInvoke.bf | no | 0 / 0 | ReflectionInvoke.bf:81: error: no method 'GetMethods' matching these arguments on 'type' (in 'ReflectionInvoke.Method') |
 | ScopeStackMark.bf | no | 0 / 0 | ScopeStackMark.bf:17: error: the name 'GC' does not exist in the current context (in 'ScopeStackMark.Item.$dtor') |
-| Scopes.bf | no | 0 / 0 | Scopes.bf:61: error: undefined value reaches code: returned value is undef:%s70 (in 'Scopes.GetDisposable') |
+| Scopes.bf | no | 0 / 0 | Scopes.bf:61: error: undefined value reaches code: returned value is undef:%s72 (in 'Scopes.GetDisposable') |
 | ShortCircuit.bf | yes | 1 / 1 |  |
 | SizedArrays.bf | no | 0 / 0 | SizedArrays.bf:106: error: cannot infer the type arguments of generic method 'SumAll' from these arguments; write them explicitly ('SumAll<…>(…)') (in 'SizedArr |
 | Spaceship.bf | yes | 1 / 1 |  |

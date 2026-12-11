@@ -54,6 +54,7 @@ pub fn prelude() -> &'static [(&'static str, &'static str)] {
         // Type.bf (a duplicate corpus `Compiler` is skipped at registration).
         ("Compiler.bf", include_str!("../bf/Compiler.bf")),
         ("Console.bf", include_str!("../bf/Console.bf")),
+        ("Allocator.bf", include_str!("../bf/Allocator.bf")),
         ("Pool.bf", include_str!("../bf/Pool.bf")),
         ("Handle.bf", include_str!("../bf/Handle.bf")),
         // System.Collections.IEnumerator<T> / IEnumerable<T> (N3) — the

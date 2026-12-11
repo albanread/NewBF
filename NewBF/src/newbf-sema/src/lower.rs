@@ -868,6 +868,8 @@ impl StructTable {
     }
 
     fn ty_of(&self, name: &str) -> Option<IrType> {
+        // N22: upstream's `TypeInstance` (a class's `Type`) is NewBF's `Type`.
+        let name = if name == "TypeInstance" { "Type" } else { name };
         self.by_name
             .get(name)
             .map(|&id| match self.kinds[id.0 as usize] {
@@ -10424,6 +10426,10 @@ struct Lowerer<'a> {
     /// heap-allocation site table (`<function> @ file:line`). `""` when unknown
     /// (compiler-synthesized bodies). The function name comes from `self.fb`.
     file_name: String,
+    /// N22: the allocator of the `new:alloc T()` being lowered (its value and
+    /// class). `heap_alloc` of the object takes it and asks the allocator for
+    /// the memory instead of `newbf_alloc`.
+    custom_alloc: Option<(Value, StructId)>,
     /// MS-T7: the module's heap-allocation site table. `heap_alloc` records one
     /// [`AllocSite`] per `new`/array/closure allocation and passes its INDEX as
     /// the `site_id` (the third `newbf_alloc` arg). Borrowed mutably from the
@@ -10492,6 +10498,7 @@ impl<'a> Lowerer<'a> {
             // leaks across methods (mixins.md §4 "reset empty in `Lowerer::new`").
             mixin_stack: Vec::new(),
             file_name: file_name.to_string(),
+            custom_alloc: None,
             alloc_sites,
         }
     }
@@ -13886,6 +13893,48 @@ impl<'a> Lowerer<'a> {
                 kw: PrefixKw::New,
                 operand,
                 span,
+                qualifier: Some(q),
+            } if self.custom_alloc.is_none() && self.custom_allocator(*q, src).is_some() => {
+                // N22: `new:alloc T()` — `heap_alloc` takes the allocator.
+                self.custom_alloc = self.custom_allocator(*q, src);
+                let r = self.expr(
+                    &Expr::Prefix { span: *span, kw: PrefixKw::New, qualifier: None, operand: operand.clone() },
+                    src,
+                );
+                self.custom_alloc = None;
+                r
+            }
+            Expr::Prefix {
+                kw: PrefixKw::Delete,
+                operand,
+                qualifier: Some(q),
+                ..
+            } if q.text(src) == "null" || self.custom_allocator(*q, src).is_some() => {
+                // N22: `delete:alloc obj` runs the destructors, then gives the
+                // memory back with `alloc.Free(obj)`; `delete:null obj` only
+                // runs the destructors.
+                let alloc = if q.text(src) == "null" { None } else { self.custom_allocator(*q, src) };
+                let (v, t) = self.expr(operand, src);
+                if let IrType::Ref(id) = t
+                    && !is_interface(self.structs, id)
+                {
+                    for dtor in dtor_chain(self.structs, id) {
+                        self.fb.call(dtor, vec![v.clone()], IrType::Void);
+                    }
+                    emit_field_dtors(&mut self.fb, self.structs, v.clone(), id, 0);
+                }
+                if let Some((a, aid)) = alloc
+                    && let Some(m) = self.method_in_chain(aid, "Free").filter(|m| m.params.len() == 2)
+                {
+                    let p = self.coerce(v, t, m.params[1]);
+                    self.fb.call(m.full_name.clone(), vec![a, p], m.ret);
+                }
+                (Value::Const(Const::Undef(IrType::Void)), IrType::Void)
+            }
+            Expr::Prefix {
+                kw: PrefixKw::New,
+                operand,
+                span,
                 ..
             } => {
                 // N11: `new T[n]*` is a raw block of `n` elements with no
@@ -14386,6 +14435,30 @@ impl<'a> Lowerer<'a> {
             && let Some(res) = self.nullable_binary(op, (l.clone(), lt), (r.clone(), rt), lhs, rhs, src)
         {
             return res;
+        }
+        // N22: two `Type`s are the same type when their ids are (a `Type`
+        // held in a local or field is a copy of the metadata, so its address
+        // is not its identity).
+        if matches!(op, AstBin::Eq | AstBin::Ne)
+            && let Some(tid) = self.structs.by_name.get("Type").copied()
+            && matches!(lt, IrType::Ref(x) | IrType::Struct(x) if x == tid)
+            && matches!(rt, IrType::Ref(x) | IrType::Struct(x) if x == tid)
+        {
+            let mut id_of = |v: Value, t: IrType| {
+                let base = if let IrType::Struct(_) = t {
+                    let slot = self.fb.alloca(t);
+                    self.fb.store(slot.clone(), v);
+                    slot
+                } else {
+                    v
+                };
+                let a = self.fb.field_addr(base, tid, 1);
+                self.fb.load(a, IrType::I32)
+            };
+            let li = id_of(l.clone(), lt);
+            let ri = id_of(r.clone(), rt);
+            let pred = if op == AstBin::Eq { CmpPred::Eq } else { CmpPred::Ne };
+            return (self.fb.cmp(pred, li, ri), IrType::Bool);
         }
         // Operator overloading: when an operand is a user type (`struct`/`class`)
         // and it (or the other operand's type) defines a static `operator <sym>`
@@ -17024,6 +17097,76 @@ impl<'a> Lowerer<'a> {
     ///   `<enclosing function> @ <file>:<line>` is recorded and its index passed;
     ///   when `None` (a synthesized allocation with no user source location) the
     ///   placeholder `site_id = 0` is passed and no site is recorded.
+    /// N22: the instance method `name` of class `cid` or of one of its bases.
+    fn method_in_chain(&self, cid: StructId, name: &str) -> Option<MethodSig> {
+        let mut cur = Some(cid);
+        while let Some(id) = cur {
+            if let Some(m) = self.structs.methods[id.0 as usize].get(name).and_then(|v| v.iter().find(|m| m.is_instance)) {
+                return Some(m.clone());
+            }
+            cur = self.structs.bases[id.0 as usize];
+        }
+        None
+    }
+
+    /// N22: the allocator class behind `new:alloc` / `delete:alloc`, when
+    /// `q` names a value of a class with an `AllocObject`, `AllocTyped` or
+    /// `Alloc` method. `None` for `new:this`, `delete:null` and the like.
+    fn custom_allocator(&mut self, q: Span, src: &str) -> Option<(Value, StructId)> {
+        let qn = q.text(src);
+        let mut is_field = false;
+        let mut cur = self.cur_type;
+        while let Some(c) = cur {
+            is_field |= self.structs.defs[c.0 as usize].fields.iter().any(|f| f.name == qn);
+            cur = self.structs.bases[c.0 as usize];
+        }
+        if matches!(qn, "this" | "null" | "mixin" | "append") || self.lookup(qn).is_none() && !is_field {
+            return None;
+        }
+        let (v, t) = self.expr(&Expr::Ident(q), src);
+        let IrType::Ref(cid) = t else { return None };
+        if is_interface(self.structs, cid) {
+            return None; // dispatch through an interface allocator: not yet
+        }
+        ["AllocObject", "AllocTyped", "Alloc", "Free"]
+            .iter()
+            .any(|n| self.method_in_chain(cid, n).is_some())
+            .then_some((v, cid))
+    }
+
+    /// N22: `new:alloc T()`'s memory: `alloc.AllocObject(typeof(T), size)`,
+    /// else `alloc.AllocTyped(typeof(T), size, align)`, else
+    /// `alloc.Alloc(size, align)` (zeroed here; `AllocObject` zeroes it
+    /// itself). The object never meets the memory guard: it is the
+    /// allocator's business.
+    fn custom_heap_alloc(&mut self, alloc: Value, aid: StructId, id: StructId, size: Value) -> Option<Value> {
+        let tyg = || type_global_name(&self.structs.prefixes[id.0 as usize]);
+        let (m, args) = if let Some(m) = self.method_in_chain(aid, "AllocObject").filter(|m| m.params.len() == 3) {
+            let g = tyg();
+            (m, vec![self.fb.global_addr(g), size.clone()])
+        } else if let Some(m) = self.method_in_chain(aid, "AllocTyped").filter(|m| m.params.len() == 4) {
+            let g = tyg();
+            (m, vec![self.fb.global_addr(g), size.clone(), Value::int(16, IrType::I64)])
+        } else if let Some(m) = self.method_in_chain(aid, "Alloc").filter(|m| m.params.len() == 3) {
+            (m, vec![size.clone(), Value::int(16, IrType::I64)])
+        } else {
+            return None;
+        };
+        let type_ref = self.structs.by_name.get("Type").copied().map_or(IrType::Ptr, IrType::Ref);
+        let mut call_args = vec![alloc];
+        for (i, a) in args.into_iter().enumerate() {
+            let from = if a == size || matches!(a, Value::Const(_)) { IrType::I64 } else { type_ref };
+            call_args.push(self.coerce(a, from, m.params[i + 1]));
+        }
+        let zero = !m.full_name.ends_with("AllocObject") && !m.full_name.contains("AllocObject$");
+        let raw = self.fb.call(m.full_name.clone(), call_args, m.ret);
+        let p = self.coerce(raw, m.ret, IrType::Ptr);
+        if zero {
+            self.fb.call("memset", vec![p.clone(), Value::int(0, IrType::I32), size], IrType::Ptr);
+        }
+        Some(self.fb.cast(CastKind::Bitcast, p, IrType::Ref(id)))
+    }
+
     fn heap_alloc(
         &mut self,
         size: Value,
@@ -17031,6 +17174,12 @@ impl<'a> Lowerer<'a> {
         ret_ty: IrType,
         site: Option<(Span, &str)>,
     ) -> Value {
+        if let AllocKind::Object(id) = kind
+            && let Some((alloc, aid)) = self.custom_alloc.take()
+            && let Some(p) = self.custom_heap_alloc(alloc, aid, id, size.clone())
+        {
+            return p;
+        }
         let type_id = match kind {
             AllocKind::Object(id) => id.0 as i32,
             AllocKind::Array { header_bytes } => {
