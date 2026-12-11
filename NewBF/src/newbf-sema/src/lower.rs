@@ -5891,6 +5891,17 @@ pub fn lower_program(files: &[SourceFile<'_>], _program: &Program) -> Module {
     for f in &all {
         lower_items(&f.unit.items, "", f.src, f.name, &structs, &mut m);
     }
+    // CMV2-T1.5: a `[Comptime]` method is compile-time-only (stripped from the
+    // final program), so it is not part of its type's reflected method set —
+    // neither in the comptime sandbox nor at runtime. `m.comptime` is filled
+    // while lowering the bodies above, after `assign_type_ids_and_meta` built
+    // the metadata, so the filter runs here.
+    if !m.comptime.is_empty() {
+        let ct: HashSet<String> = m.comptime.iter().cloned().collect();
+        for tm in &mut m.type_meta {
+            tm.methods.retain(|mm| !ct.contains(&mm.symbol));
+        }
+    }
     // Emit each collected lambda as a free function `$lambdaN() -> R { body }`.
     // An expression body (`=> e`) returns `e`; a block body lowers as-is.
     for (name, ret, params, body, lsrc) in &lambda_emits {

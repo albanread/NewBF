@@ -886,6 +886,61 @@ mod tests {
         );
     }
 
+    /// **CMV2-T1 — method + attribute reflection inside the sandbox.** The
+    /// generator binds a `MethodInfo` local (`GetMethod(0).GetName()`, the first
+    /// of `Gauge`'s sorted non-comptime methods `{Read, Zero}`) and an
+    /// `AttributeInfo` local (`GetCustomAttribute(0).GetIntArg(0)` = 40), and the
+    /// method COUNT must exclude the generator itself (CMV2-T1.5: 2, not 3). The
+    /// emitted member returns `count + arg + (name == "Read" ? 0 : 100)`, so 42
+    /// is reachable only if all three reads worked in the sandbox. Also pins the
+    /// strip: the corlib `Type.GetMethod` / `Type.GetCustomAttribute` survive, the
+    /// generator and the shim do not.
+    #[test]
+    fn sandbox_generator_reflects_methods_and_attribute_args() {
+        let src = r#"
+            class Scale : Attribute { public this(int32 n) { } }
+            [Reflect(.Methods), Reflect, Scale(40)]
+            class Gauge {
+                public int32 Zero() { return 0; }
+                public int32 Read() { return 1; }
+
+                [Comptime, EmitGenerator]
+                public static void Generate() {
+                    int n = typeof(Gauge).GetMethodCount();
+                    MethodInfo m = typeof(Gauge).GetMethod(0);
+                    int miss = Internal.StrEq(m.GetName(), "Read") ? 0 : 100;
+                    AttributeInfo a = typeof(Gauge).GetCustomAttribute(0);
+                    int arg = (int)a.GetIntArg(0);
+                    int total = n + arg + miss;
+                    String s = new String("public int32 Probe() { return ");
+                    s.Append(total);
+                    s.Append("; }");
+                    Compiler.EmitTypeBody(s);
+                    delete s;
+                }
+            }
+            class Program {
+                public static int32 Main() {
+                    Gauge g = new Gauge();
+                    int32 r = g.Probe();
+                    delete g;
+                    return r;
+                }
+            }
+        "#;
+        let (module, outcome) = emit_over(src);
+        assert!(outcome.diagnostics.is_empty(), "{:?}", outcome.diagnostics);
+        for keep in ["Type.GetMethod", "Type.GetCustomAttribute", "MethodInfo.GetName", "AttributeInfo.GetIntArg"] {
+            assert!(module.funcs.iter().any(|f| f.name.contains(keep)), "corlib `{keep}` survives the strip");
+        }
+        assert!(!module.funcs.iter().any(|f| f.name.contains("Generate")), "the generator is stripped");
+        assert!(!module.funcs.iter().any(|f| f.name == "__newbf_ct_emit"), "the shim is stripped");
+        let jit = OrcJit::from_ir(&module).expect("final module JIT-links clean");
+        let addr = jit.lookup("Program.Main").expect("Program.Main resolves");
+        let main: extern "C" fn() -> i32 = unsafe { std::mem::transmute(addr) };
+        assert_eq!(main(), 42, "count 2 (generator excluded) + attribute arg 40 + name hit");
+    }
+
     /// **CR-T1 — the companion `from_ir` sandbox-shaped unit test (R5 pin).** Where
     /// the integration test above drives the *whole* `run_emission` pipeline, this
     /// isolates the one thing the app-JIT `reflect_field_*.bf` tests don't: a
