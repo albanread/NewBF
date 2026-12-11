@@ -1919,12 +1919,16 @@ fn record_inst<'a>(
 /// seen-set needed). `owner` selects both the decl bucket and the mangled
 /// symbol: `Some(id)` for a same-class/qualified call (decl lives on `id`),
 /// `None` for a bare cross-class static (the retained fallback bucket).
-fn record_method_inst(
+#[allow(clippy::too_many_arguments)] // recursive collector: threaded visitor state
+fn record_method_inst<'a>(
     name: &str,
     targs: &[AstType],
-    src: &str,
-    gmethods: &GenMethodDecls,
+    src: &'a str,
+    generics: &GenericDecls<'a>,
+    gmethods: &GenMethodDecls<'a>,
     t: &mut StructTable,
+    seen: &mut Vec<String>,
+    monos: &mut MonoList<'a>,
     env: &[(String, IrType)],
     owner: Option<StructId>,
 ) {
@@ -1944,6 +1948,7 @@ fn record_method_inst(
         return_ty,
         modifiers,
         attributes,
+        body,
         ..
     } = member
     else {
@@ -2015,6 +2020,14 @@ fn record_method_inst(
         }
         None => method_env,
     };
+    // N6: the generic types the method's signature names under its env
+    // (`G<T>` in `static G<T> Mk<T>(T v)` → `G$i64`) are registered BEFORE the
+    // signature is lowered, so the return/param types resolve to the monomorph
+    // instead of the `Ptr` fallback.
+    use_in_type(return_ty, mdecl_src, generics, gmethods, t, seen, monos, &env);
+    for p in params {
+        use_in_type(&p.ty, mdecl_src, generics, gmethods, t, seen, monos, &env);
+    }
     // GM-A3a: an instance generic method (non-static, declared on a *concrete*
     // owner) takes a leading `this: Ref(owner)` and is dispatched with a real
     // receiver. A `None`-bucket entry (bare cross-class static) and a static
@@ -2068,8 +2081,15 @@ fn record_method_inst(
         owner,
         sym: mangled,
         name: name.to_string(),
-        env,
+        env: env.clone(),
     });
+    // N6: and the instantiations its BODY needs under the same env (a local
+    // `G<T> g` / a nested generic call `Other<T>(…)`), after the sig is
+    // recorded so a self-recursive call dedups.
+    if let MethodBody::Block(b) = body {
+        let mut locals = param_locals(params, mdecl_src, t, &env);
+        collect_insts_stmt(b, mdecl_src, generics, gmethods, t, seen, monos, &env, owner, &mut locals);
+    }
 }
 
 /// Whether a generic-method call's type-argument is an **abstract** (unbound)
@@ -2419,7 +2439,7 @@ fn collect_insts_gen_call<'a>(
         // `list_hof.bf`'s `Map`/`Filter`/`Fold`). Must match the call
         // site's rule exactly (see `bare_gen_owner`).
         let owner = bare_gen_owner(cur_owner, name, gmethods);
-        record_method_inst(name, args, src, gmethods, t, env, owner);
+        record_method_inst(name, args, src, generics, gmethods, t, seen, monos, env, owner);
     } else if let Expr::Member { name, base: mbase, .. } = base {
         let mname = name.text(src);
         // First try a *qualified static* call `Type.Method<Args>(…)`: the
@@ -2441,7 +2461,7 @@ fn collect_insts_gen_call<'a>(
         // diagnosis (no `None`-bucket static mono, no dangling symbol),
         // matching the call site, which emits no call for that shape.
         if let Some(owner) = owner {
-            record_method_inst(mname, args, src, gmethods, t, env, Some(owner));
+            record_method_inst(mname, args, src, generics, gmethods, t, seen, monos, env, Some(owner));
         }
         collect_insts_expr(
             mbase, src, generics, gmethods, t, seen, monos, env, cur_owner, locals,
@@ -5660,6 +5680,7 @@ fn collect_type_generator_edits(td: &TypeDecl, owner: &str, src: &str, cx: &mut 
                 name,
                 generic_params,
                 params,
+                constraints,
                 body,
                 ..
             } => {
@@ -5674,14 +5695,33 @@ fn collect_type_generator_edits(td: &TypeDecl, owner: &str, src: &str, cx: &mut 
                             AstType::Path { segments, .. } => segments.last().map(|s| s.args[0].span().text(src)),
                             _ => None,
                         };
-                        let res = if !generic_params.is_empty() || !td.generic_params.is_empty() {
-                            Err("a generic generator or owner type (v1 enumerators are non-generic)".to_string())
+                        let res = if owner.contains('<') {
+                            Err("a generator nested in a generic outer type".to_string())
                         } else {
                             let sname = format!("__Gen{}_{}", cx.file, cx.next);
+                            let mut generic: Vec<String> =
+                                td.generic_params.iter().map(|g| g.name.text(src).to_string()).collect();
+                            let owner_name = if generic.is_empty() {
+                                owner.to_string()
+                            } else {
+                                format!("{owner}<{}>", generic.join(", "))
+                            };
+                            generic.extend(generic_params.iter().map(|g| g.name.text(src).to_string()));
+                            let mut wheres = String::new();
+                            for w in td.constraints.iter().chain(constraints.iter()) {
+                                let cs: Vec<&str> = w.constraints.iter().map(|c| c.span().text(src)).collect();
+                                wheres.push_str(&format!(" where {} : {}", w.name.text(src), cs.join(", ")));
+                            }
+                            let go = crate::coroutine::GenOwner {
+                                name: owner_name,
+                                is_class: td.kind == TypeKind::Class,
+                                members: &td.members,
+                                generic,
+                                wheres,
+                            };
                             crate::coroutine::lower_coroutine(
                                 src,
-                                owner,
-                                &td.members,
+                                &go,
                                 &sname,
                                 elem.unwrap_or("int"),
                                 params,
@@ -5717,7 +5757,13 @@ fn collect_type_generator_edits(td: &TypeDecl, owner: &str, src: &str, cx: &mut 
                 }
             }
             Member::Nested(inner) => {
-                let o = format!("{owner}.{}", inner.name.text(src));
+                // A generic outer type is recorded in the owner text (`<…>`),
+                // which makes the nested generators fall back.
+                let o = if td.generic_params.is_empty() {
+                    format!("{owner}.{}", inner.name.text(src))
+                } else {
+                    format!("{owner}<…>.{}", inner.name.text(src))
+                };
                 collect_type_generator_edits(inner, &o, src, cx, edits)
             }
             _ => {}
@@ -13132,6 +13178,22 @@ impl<'a> Lowerer<'a> {
         Some((r, sig.ret))
     }
 
+    /// N6: the monomorph a generic-instantiation receiver `Box<int32>` (as in
+    /// `Box<int32>.Make()`) names, if it is registered.
+    fn generic_type_base(&self, base: &Expr, src: &str) -> Option<StructId> {
+        let Expr::Generic { base: gb, args, .. } = base else {
+            return None;
+        };
+        let Expr::Ident(n) = &**gb else {
+            return None;
+        };
+        let argtys: Vec<IrType> = args.iter().map(|a| lower_ty_env(a, src, self.structs, self.env)).collect();
+        match self.structs.ty_of(&mangle_generic(n.text(src), &argtys))? {
+            IrType::Ref(id) | IrType::Struct(id) => Some(id),
+            _ => None,
+        }
+    }
+
     fn lower_method_call(
         &mut self,
         base: &Expr,
@@ -13184,12 +13246,13 @@ impl<'a> Lowerer<'a> {
         }
 
         // Qualified static call `Type.Method(args)`: the base names a registered
-        // type (not a local). `members: false` keeps only static overloads.
-        if let Expr::Ident(s) = base {
-            let name = s.text(src);
-            if self.lookup(name).is_none()
-                && let Some(&id) = self.structs.by_name.get(name)
-                && let Some(sig) = self.structs.methods[id.0 as usize]
+        // type (not a local) — or (N6) a generic instantiation `Box<int32>`,
+        // whose monomorph is the owner. `members: false` keeps only statics.
+        if let Some(id) = self.generic_type_base(base, src).or_else(|| match base {
+            Expr::Ident(s) if self.lookup(s.text(src)).is_none() => self.structs.by_name.get(s.text(src)).copied(),
+            _ => None,
+        }) {
+            if let Some(sig) = self.structs.methods[id.0 as usize]
                     .get(mname)
                     .and_then(|cands| pick_overload(cands, &arg_tys, false))
                     .cloned()
@@ -13411,11 +13474,12 @@ impl<'a> Lowerer<'a> {
         }
 
         // Qualified static call `Type.Method(args)`: the base names a registered
-        // type (not a local). `members: false` keeps only static overloads.
-        if let Expr::Ident(s) = base {
-            let name = s.text(src);
-            if self.lookup(name).is_none()
-                && let Some(&id) = structs.by_name.get(name)
+        // type (not a local), or (N6) a generic instantiation `Box<int32>`.
+        // `members: false` keeps only static overloads.
+        if let Some(id) = self.generic_type_base(base, src).or_else(|| match base {
+            Expr::Ident(s) if self.lookup(s.text(src)).is_none() => structs.by_name.get(s.text(src)).copied(),
+            _ => None,
+        }) {
             {
                 let sig = structs.methods[id.0 as usize]
                     .get(mname)

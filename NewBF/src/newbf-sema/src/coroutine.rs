@@ -219,6 +219,10 @@ struct Synth<'a> {
     src: &'a str,
     owner: String,
     owner_statics: HashSet<String>,
+    /// Instance members of a class owner (instance generators): a bare
+    /// reference becomes `this.mThis.name`.
+    owner_instance: HashSet<String>,
+    instance: bool,
     params: Vec<(String, String)>,
     /// Every local declared in the body: name → declared type text (None for
     /// `var` until inferred).
@@ -276,6 +280,9 @@ impl<'a> Synth<'a> {
         if self.owner_statics.contains(name) {
             return Some(format!("{}.{name}", self.owner));
         }
+        if self.instance && self.owner_instance.contains(name) {
+            return Some(format!("this.mThis.{name}"));
+        }
         None
     }
 
@@ -296,6 +303,7 @@ impl<'a> Synth<'a> {
             | Expr::SizeOf { .. }
             | Expr::TypeOf { .. }
             | Expr::DotIdent { .. } => {}
+            Expr::This(s) if self.instance => out.push((s.lo as usize, s.hi as usize, "this.mThis".into())),
             Expr::This(_) | Expr::Base(_) => self.fail("`this`/`base` in a coroutine body"),
             Expr::Paren { inner: x, .. }
             | Expr::Unary { operand: x, .. }
@@ -616,14 +624,26 @@ fn explicit_ty(ty: &Option<Type>, src: &str) -> Option<String> {
     }
 }
 
-/// Plan the lazy lowering of one `[Coroutine]` generator method. `owner` is
-/// the owner type's (dotted) name, `owner_members` its members, `struct_name`
-/// the enumerator's name, `elem` the `E` of the `List<E>` return type.
-#[allow(clippy::too_many_arguments)]
+/// The generator's owner type, as the enumerator sees it.
+pub(crate) struct GenOwner<'a> {
+    /// The owner type as source text, with its generic args (`Outer.Box<T>`).
+    pub name: String,
+    pub is_class: bool,
+    pub members: &'a [Member],
+    /// Generic params of the enumerator: the owner's, then the method's.
+    pub generic: Vec<String>,
+    /// Their `where` clauses as source text (` where T : IFoo …`).
+    pub wheres: String,
+}
+
+/// Plan the lazy lowering of one `[Coroutine]` generator method. `struct_name`
+/// is the enumerator's (bare) name, `elem` the `E` of the `List<E>` return
+/// type. A generic generator / generic owner gets a generic enumerator
+/// `struct_name<T…>`; an instance generator of a class captures `this` as
+/// `mThis`.
 pub(crate) fn lower_coroutine(
     src: &str,
-    owner: &str,
-    owner_members: &[Member],
+    owner: &GenOwner<'_>,
     struct_name: &str,
     elem: &str,
     params: &[Param],
@@ -633,9 +653,10 @@ pub(crate) fn lower_coroutine(
     let MethodBody::Block(block) = body else {
         return Err("not a block body".into());
     };
-    if !is_static {
-        return Err("an instance method (v1 supports static generators)".into());
+    if !is_static && !owner.is_class {
+        return Err("an instance generator of a struct (the enumerator would capture a copy of `this`)".into());
     }
+    let owner_members = owner.members;
     if let Shape::Unsupported(why) = classify_generator_shape(block) {
         return Err(why);
     }
@@ -650,14 +671,18 @@ pub(crate) fn lower_coroutine(
         ps.push((n.text(src).to_string(), p.ty.span().text(src).to_string()));
     }
     let mut owner_statics = HashSet::new();
+    let mut owner_instance = HashSet::new();
     for m in owner_members {
         let (name, mods) = match m {
             Member::Method { name, modifiers, .. } => (name, modifiers),
             Member::Field { name, modifiers, .. } => (name, modifiers),
+            Member::Property { name, modifiers, .. } => (name, modifiers),
             _ => continue,
         };
-        if mods.iter().any(|(m, _)| *m == Modifier::Static) {
+        if mods.iter().any(|(m, _)| *m == Modifier::Static || *m == Modifier::Const) {
             owner_statics.insert(name.text(src).to_string());
+        } else {
+            owner_instance.insert(name.text(src).to_string());
         }
     }
     // Every local the body declares (names must be unique, v1) + range vars.
@@ -691,8 +716,10 @@ pub(crate) fn lower_coroutine(
     }
     let mut sy = Synth {
         src,
-        owner: owner.to_string(),
+        owner: owner.name.clone(),
         owner_statics,
+        owner_instance,
+        instance: !is_static,
         params: ps,
         local_tys,
         induction: induction.clone(),
@@ -754,6 +781,9 @@ pub(crate) fn lower_coroutine(
     }
     let mut fields = String::new();
     fields.push_str(&format!("\tpublic int32 mState;\n\tpublic {elem} mCurrent;\n"));
+    if !is_static {
+        fields.push_str(&format!("\tpublic {} mThis;\n", owner.name));
+    }
     for p in &sy.used_params {
         let t = &sy.params.iter().find(|(n, _)| n == p).unwrap().1;
         fields.push_str(&format!("\tpublic {t} mA_{p};\n"));
@@ -775,13 +805,23 @@ pub(crate) fn lower_coroutine(
         mn.push_str(&format!("\t\t\tif (this.mState == {i}) {{ {st}}}\n"));
     }
     mn.push_str("\t\t\treturn false;\n\t\t}\n\t}\n");
+    let owner_name = &owner.name;
+    let sty = if owner.generic.is_empty() {
+        struct_name.to_string()
+    } else {
+        format!("{struct_name}<{}>", owner.generic.join(", "))
+    };
+    let wheres = &owner.wheres;
     let decl = format!(
-        "\n// Synthesized by the lazy [Coroutine] transform for `{owner}`.\nstruct {struct_name} {{\n{fields}{mn}\
+        "\n// Synthesized by the lazy [Coroutine] transform for `{owner_name}`.\nstruct {sty}{wheres} {{\n{fields}{mn}\
          \tpublic {elem} Current {{ get {{ return this.mCurrent; }} }}\n\
          \tpublic void Dispose() {{ }}\n\
-         \tpublic {struct_name} GetEnumerator() {{ return this; }}\n}}\n"
+         \tpublic {sty} GetEnumerator() {{ return this; }}\n}}\n"
     );
-    let mut b = format!("{{ {struct_name} __g = .(); __g.mState = 0; ");
+    let mut b = format!("{{ {sty} __g = .(); __g.mState = 0; ");
+    if !is_static {
+        b.push_str("__g.mThis = this; ");
+    }
     for p in &sy.used_params {
         b.push_str(&format!("__g.mA_{p} = {p}; "));
     }
@@ -791,7 +831,7 @@ pub(crate) fn lower_coroutine(
         partition.induction.push(format!("cur:{n}"));
         partition.induction.push(format!("hi{i}"));
     }
-    Ok(Lowered { body: b, ret_ty: struct_name.to_string(), decl, partition })
+    Ok(Lowered { body: b, ret_ty: sty, decl, partition })
 }
 
 #[cfg(test)]
@@ -807,7 +847,8 @@ mod tests {
         let MethodBody::Block(b) = body else { panic!() };
         let shape = classify_generator_shape(b);
         let st = modifiers.iter().any(|(m, _)| *m == Modifier::Static);
-        (shape, lower_coroutine(src, "P", &td.members, "__Gen", "int32", params, st, body))
+        let owner = GenOwner { name: "P".into(), is_class: true, members: &td.members, generic: Vec::new(), wheres: String::new() };
+        (shape, lower_coroutine(src, &owner, "__Gen", "int32", params, st, body))
     }
 
     #[test]
