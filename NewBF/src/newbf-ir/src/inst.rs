@@ -286,6 +286,15 @@ pub enum InstKind {
     LoadTypeId {
         obj: Value,
     },
+    /// N4: load the class's **destroy thunk** from an object's `$header`:
+    /// `obj.$header` → `ClassVData` field 1 (`ptr mDestroy`) — the function
+    /// that runs the object's whole destructor chain (no free), or `null` when
+    /// the class has no destructor anywhere in its chain. `obj` may be
+    /// interface-typed: this is how `delete` through an interface runs the real
+    /// destructor. Result `Ptr`.
+    LoadDestroy {
+        obj: Value,
+    },
     /// The vtable base address from a `$header` pointer. `hdr` is a loaded
     /// `$header` value (a `%ClassVData*`); the result is a `ptr` to the
     /// `[N x ptr]` vtable array (RF-T2: `%ClassVData = { i32 mType, [N x ptr] }`,

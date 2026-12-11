@@ -5914,6 +5914,9 @@ pub fn lower_program(files: &[SourceFile<'_>], _program: &Program) -> Module {
     for thunk in &thunks {
         m.add_function(emit_method_ref_thunk(thunk));
     }
+    // N4: one `{prefix}$destroy` thunk per class with a destructor anywhere in
+    // its chain; the backend stores it in the class's ClassVData `mDestroy`.
+    emit_destroy_thunks(&structs, &mut m);
     // N4: move the lowering diagnostics (unresolved bare names) into the module.
     m.diagnostics = LOWER_DIAGS.with(|d| std::mem::take(&mut *d.borrow_mut()));
     m.diagnostics.dedup();
@@ -5929,6 +5932,55 @@ pub fn lower_program(files: &[SourceFile<'_>], _program: &Program) -> Module {
 ///     `<full>($self, P…)`. The receiver is a class body `Ptr` (target); in the
 ///     opaque-pointer IR it is ABI-identical to the method's `Ref(owner)` `this`
 ///     param, so the `((T)$self)` cast is implicit (no IR cast needed).
+/// The deduplicated destructor chain of a concrete class: derived first, root
+/// last (inheritance composes a base dtor into a derived that declares none,
+/// so one symbol can repeat down the chain).
+fn dtor_chain(structs: &StructTable, id: StructId) -> Vec<String> {
+    let mut seen: Vec<String> = Vec::new();
+    let mut cur = Some(id);
+    while let Some(cid) = cur {
+        if let Some(dtor) = structs.dtor_of(cid)
+            && !seen.contains(&dtor)
+        {
+            seen.push(dtor);
+        }
+        cur = structs.bases[cid.0 as usize];
+    }
+    seen
+}
+
+/// N4: emit `void {prefix}$destroy(ptr obj)` — the class's whole destructor
+/// chain, no free — for every class (`StructKind::Ref`) whose chain is
+/// non-empty and fully emitted. The backend points ClassVData `mDestroy` at it
+/// (null for a class without one), so `delete` through an interface or a base
+/// reference runs the object's REAL destructors.
+fn emit_destroy_thunks(structs: &StructTable, m: &mut Module) {
+    let emitted: HashSet<String> = m.funcs.iter().map(|f| f.name.clone()).collect();
+    for i in 0..structs.defs.len() {
+        if !matches!(structs.kinds[i], StructKind::Ref) {
+            continue;
+        }
+        let chain = dtor_chain(structs, StructId(i as u32));
+        if chain.is_empty() || !chain.iter().all(|d| emitted.contains(d)) {
+            continue;
+        }
+        let name = format!("{}$destroy", structs.prefixes[i]);
+        if emitted.contains(&name) {
+            continue;
+        }
+        let params = vec![IrParam {
+            name: Some("obj".to_string()),
+            ty: IrType::Ptr,
+        }];
+        let mut fb = FunctionBuilder::new(name, params, IrType::Void);
+        for d in chain {
+            fb.call(d, vec![Value::Param(0)], IrType::Void);
+        }
+        fb.ret(None);
+        m.add_function(fb.finish());
+    }
+}
+
 fn emit_method_ref_thunk(thunk: &MethodRefThunk) -> Function {
     let mut ir_params: Vec<IrParam> = vec![IrParam {
         name: Some("$self".to_string()),
@@ -7160,11 +7212,10 @@ impl<'a> Lowerer<'a> {
                 self.fb.cond_br(is_set, free_b, join_b);
                 self.fb.switch_to(free_b);
                 if is_interface(self.structs, id) {
-                    // N3: an interface-typed owned slot (the heap enumerator an
-                    // `IEnumerable<T>` foreach obtained) takes the bare free —
-                    // the same branch `lower_delete` uses for an interface-typed
-                    // value (no `$dtor` slot through an interface, GI §5).
-                    self.fb.call("newbf_free", vec![ptr], IrType::Void);
+                    // N3/N4: an interface-typed owned slot (the heap enumerator
+                    // an `IEnumerable<T>` foreach obtained) runs its real
+                    // destructor through its ClassVData, like `lower_delete`.
+                    self.emit_destroy_dynamic(ptr);
                 } else {
                     self.emit_destroy(ptr, id);
                 }
@@ -11418,8 +11469,10 @@ impl<'a> Lowerer<'a> {
             // cost of not running the dtor (resource cleanup lands with virtual
             // dtors through the `$header` vtable, memory-safety.md §10). This keeps
             // an interface id from ever reaching `emit_destroy` (asserted there).
+            // N4: through an interface the concrete class is unknown — run
+            // the real destructor chain from the object's ClassVData.
             if is_interface(self.structs, id) {
-                self.fb.call("newbf_free", vec![v], IrType::Void);
+                self.emit_destroy_dynamic(v);
             } else {
                 self.emit_destroy(v, id);
             }
@@ -11496,18 +11549,44 @@ impl<'a> Lowerer<'a> {
             !is_interface(self.structs, id),
             "emit_destroy called with interface id {id:?} — interface deletes must take the bare newbf_free branch"
         );
-        let mut seen: Vec<String> = Vec::new();
-        let mut cur = Some(id);
-        while let Some(cid) = cur {
-            if let Some(dtor) = self.structs.dtor_of(cid)
-                && !seen.contains(&dtor)
-            {
-                self.fb.call(dtor.clone(), vec![v.clone()], IrType::Void);
-                seen.push(dtor);
-            }
-            cur = self.structs.bases[cid.0 as usize];
+        // N4: a class some other class derives from may hold a more-derived
+        // object; its real chain is in the object's ClassVData.
+        if self.has_subclass(id) {
+            return self.emit_destroy_dynamic(v);
+        }
+        for dtor in dtor_chain(self.structs, id) {
+            self.fb.call(dtor, vec![v.clone()], IrType::Void);
         }
         self.fb.call("newbf_free", vec![v], IrType::Void);
+    }
+
+    /// Whether any class derives (directly or not) from `id`.
+    fn has_subclass(&self, id: StructId) -> bool {
+        self.structs.bases.iter().any(|b| *b == Some(id))
+    }
+
+    /// N4: destroy an object whose concrete class is not known statically (an
+    /// interface-typed value, or a reference to a class with subclasses): call
+    /// the destroy thunk in its ClassVData (`mDestroy`, null when the class has
+    /// no destructor), then free. A null object is a no-op, as `delete null`.
+    fn emit_destroy_dynamic(&mut self, v: Value) {
+        let not_null = self.fb.cmp(CmpPred::Ne, v.clone(), Value::Const(Const::Null));
+        let live_b = self.fb.create_block("del.live");
+        let call_b = self.fb.create_block("del.dtor");
+        let free_b = self.fb.create_block("del.free");
+        let done_b = self.fb.create_block("del.done");
+        self.fb.cond_br(not_null, live_b, done_b);
+        self.fb.switch_to(live_b);
+        let thunk = self.fb.load_destroy(v.clone());
+        let has = self.fb.cmp(CmpPred::Ne, thunk.clone(), Value::Const(Const::Null));
+        self.fb.cond_br(has, call_b, free_b);
+        self.fb.switch_to(call_b);
+        self.fb.call_indirect(thunk, vec![v.clone()], IrType::Void);
+        self.fb.br(free_b);
+        self.fb.switch_to(free_b);
+        self.fb.call("newbf_free", vec![v], IrType::Void);
+        self.fb.br(done_b);
+        self.fb.switch_to(done_b);
     }
 
     /// Lower a method call `receiver.Method(args)`. Resolves the receiver's

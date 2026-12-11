@@ -55,6 +55,7 @@ pub fn emit_module<'ctx>(ctx: &'ctx Context, ir: &IrModule) -> LlvmModule<'ctx> 
     classvdata_ty.set_body(
         &[
             ctx.i32_type().into(),
+            ptr_ty.into(), // N4: mDestroy — the destroy thunk, or null
             ptr_ty.array_type(0).into(),
         ],
         false,
@@ -339,11 +340,21 @@ impl<'ctx> Codegen<'ctx, '_> {
             // sits at offset 8 for any N (i32 + 4 pad → 8-aligned array), so it
             // is GEP-compatible with the canonical `%ClassVData` ({ i32, [0 x
             // ptr] }) `VtableBase`/`LoadTypeId` index through.
+            // N4: field 1 is `mDestroy` — sema's `{prefix}$destroy` thunk when
+            // it emitted one (the class has a destructor in its chain), else
+            // null. Found by symbol, like the vtable entries.
+            let destroy = vt
+                .name
+                .strip_suffix("$cvdata")
+                .and_then(|prefix| self.module.get_function(&format!("{prefix}$destroy")))
+                .map(|f| f.as_global_value().as_pointer_value())
+                .unwrap_or_else(|| ptr_ty.const_null());
             let cvdata_ty = self
                 .ctx
-                .struct_type(&[i32_ty.into(), arr_ty.into()], false);
+                .struct_type(&[i32_ty.into(), ptr_ty.into(), arr_ty.into()], false);
             let mtype = i32_ty.const_int(vt.type_id as u64, false);
-            let init = cvdata_ty.const_named_struct(&[mtype.into(), arr.into()]);
+            let init =
+                cvdata_ty.const_named_struct(&[mtype.into(), destroy.into(), arr.into()]);
             let g = self.module.add_global(cvdata_ty, None, &vt.name);
             g.set_initializer(&init);
             g.set_constant(true);
@@ -1197,14 +1208,15 @@ impl<'ctx> Codegen<'ctx, '_> {
                 .size_of()
                 .map(Into::into),
             // RF-T2: the vtable base from a loaded `$header` (a `%ClassVData*`).
-            // A struct-GEP into `%ClassVData` field 1 — LLVM computes the padded
-            // offset (8: i32 + 4 pad → 8-aligned `[N x ptr]`), the SAME for any
+            // A struct-GEP into `%ClassVData` field 2 (N4: field 1 is now
+            // `mDestroy`) — LLVM computes the padded offset (16: i32 + 4 pad +
+            // ptr → 8-aligned `[N x ptr]`), the SAME for any
             // N, so this canonical-type GEP reaches every class's vtable base.
             // Never a hand-rolled byte offset.
             InstKind::VtableBase { hdr } => {
                 let h = self.as_ptr(self.value_of(hdr, results, llvm_fn)?);
                 self.builder
-                    .build_struct_gep(self.classvdata_ty, h, 1, "vtbl")
+                    .build_struct_gep(self.classvdata_ty, h, 2, "vtbl")
                     .ok()
                     .map(Into::into)
             }
@@ -1231,6 +1243,18 @@ impl<'ctx> Codegen<'ctx, '_> {
                         .build_load(self.ctx.i32_type(), slot, "mtype")
                         .unwrap(),
                 )
+            }
+            // N4: the destroy thunk — `obj.$header` → `%ClassVData` field 1.
+            InstKind::LoadDestroy { obj } => {
+                let o = self.as_ptr(self.value_of(obj, results, llvm_fn)?);
+                let ptr_ty = self.ctx.ptr_type(AddressSpace::default());
+                let hdr = self.builder.build_load(ptr_ty, o, "hdr").unwrap();
+                let hdrp = self.as_ptr(hdr);
+                let slot = self
+                    .builder
+                    .build_struct_gep(self.classvdata_ty, hdrp, 1, "mdestroyp")
+                    .ok()?;
+                Some(self.builder.build_load(ptr_ty, slot, "mdestroy").unwrap())
             }
             InstKind::ElemAddr { base, elem, index } => {
                 let basep = self.as_ptr(self.value_of(base, results, llvm_fn)?);
@@ -1915,21 +1939,22 @@ mod tests {
         // (a) The canonical %ClassVData GEP type leads with i32, then the
         // pointer array — the type-id word FIRST.
         assert!(
-            ir.contains("%ClassVData = type { i32, [0 x ptr] }"),
-            "canonical ClassVData GEP type must be {{ i32, [0 x ptr] }}:\n{ir}"
+            ir.contains("%ClassVData = type { i32, ptr, [0 x ptr] }"),
+            "canonical ClassVData GEP type must be {{ i32, ptr, [0 x ptr] }}:\n{ir}"
         );
-        // (a) The emitted per-class global is `{ i32, [2 x ptr] }` (N = 2).
+        // (a) The emitted per-class global is `{ i32, ptr, [2 x ptr] }` (N = 2;
+        // N4's `mDestroy` is null here — `C` has no `C.$destroy`).
         assert!(
-            ir.contains("@\"C.$cvdata\" = constant { i32, [2 x ptr] }"),
-            "ClassVData global must have shape {{ i32, [2 x ptr] }}:\n{ir}"
+            ir.contains("@\"C.$cvdata\" = constant { i32, ptr, [2 x ptr] } { i32 0, ptr null,"),
+            "ClassVData global must have shape {{ i32, ptr, [2 x ptr] }}:\n{ir}"
         );
-        // (b) Dispatch GEPs FIELD 1 of %ClassVData (i32 0, i32 1) — the vtable
-        // base, past the mType word. A field-0 GEP here would be the slot-shift.
-        // (LLVM may print the GEP `inbounds`/`inbounds nuw`; match on the type +
-        // the field-1 index pair, which together pin the struct-GEP into field 1.)
+        // (b) Dispatch GEPs FIELD 2 of %ClassVData (i32 0, i32 2) — the vtable
+        // base, past the mType word and mDestroy. A field-0/1 GEP here would be
+        // the slot-shift. (LLVM may print the GEP `inbounds`/`inbounds nuw`;
+        // match on the type + the index pair.)
         assert!(
-            ir.contains("%ClassVData, ptr %load, i32 0, i32 1"),
-            "dispatch must struct-GEP %ClassVData field 1 (i32 0, i32 1):\n{ir}"
+            ir.contains("%ClassVData, ptr %load, i32 0, i32 2"),
+            "dispatch must struct-GEP %ClassVData field 2 (i32 0, i32 2):\n{ir}"
         );
     }
 

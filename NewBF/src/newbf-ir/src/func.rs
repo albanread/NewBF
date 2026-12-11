@@ -242,6 +242,12 @@ impl FunctionBuilder {
         self.emit(InstKind::LoadTypeId { obj }, IrType::I32, None)
     }
 
+    /// N4: the destroy thunk from an object's `$header` (`%ClassVData` field
+    /// 1, a `ptr`, `null` when the class has no destructor). Result `Ptr`.
+    pub fn load_destroy(&mut self, obj: Value) -> Value {
+        self.emit(InstKind::LoadDestroy { obj }, IrType::Ptr, None)
+    }
+
     pub fn phi(&mut self, incomings: Vec<(BlockId, Value)>, ty: IrType) -> Value {
         self.emit(InstKind::Phi { incomings }, ty, None)
     }
