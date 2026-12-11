@@ -1,4 +1,4 @@
-**Totals: 16/78 files compiled; 14/14 `[Test]` methods passed** (the total counts only files that compiled).
+**Totals: 17/78 files compiled; 14/14 `[Test]` methods passed** (the total counts only files that compiled).
 
 | file | compiled? | passed / total | first diagnostic |
 |---|---|---|---|
@@ -72,7 +72,7 @@
 | Threads.bf | no | 0 / 0 | Threads.bf:13: error: no method 'Start' matching these arguments on 'thread' (in 'Threads.TestJoinAfterJoined') |
 | TrackedAlloc.bf | yes | 0 / 0 |  |
 | Tuples.bf | no | 0 / 0 | Tuples.bf:93: parse error: expected ':' in conditional expression |
-| TypeLookup.bf | no | 0 / 0 | TypeLookup.bf:28: error: cannot assign to 'cc.mClassB_C': not a storable place (in 'TypeLookup.ClassA.Hey') |
+| TypeLookup.bf | yes | 0 / 0 |  |
 | TypeNames.bf | no | 0 / 0 | TypeNames.bf:32: error: undefined value reaches code: cmp eq is undef:i64 (in 'TypeNames.TestNames') |
 | TypedAllocatorMixins.bf | no | 0 / 0 | TypedAllocatorMixins.bf:110: error: this pointer allocation is not supported (only 'new T[n]*') (in 'TypedAllocatorMixins.TestLifetime') |
 | Unions.bf | no | 0 / 0 | Unions.bf:64: error: cannot assign to 'ud.mInt32': not a storable place (in 'Unions.TestBasics') |

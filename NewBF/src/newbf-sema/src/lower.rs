@@ -136,6 +136,7 @@ enum ScopeAlloc {
 const CLOSURE_ENV_MAGIC: i128 = 0x4E42_4643_4C4F_5355;
 
 fn struct_kind(td: &TypeDecl) -> Option<StructKind> {
+    let _sg = crate::scope::enter_decl(td);
     match td.kind {
         TypeKind::Struct => Some(StructKind::Value),
         TypeKind::Class => Some(StructKind::Ref),
@@ -163,7 +164,7 @@ struct EnumMethod {
 #[derive(Default)]
 struct StructTable {
     /// N12: methods of plain int-backed enums, by enum simple name.
-    enum_methods: HashMap<String, Vec<EnumMethod>>,
+    enum_methods: crate::scope::NameMap<Vec<EnumMethod>>,
     /// The well-known `$Func` value-struct id (`{ code: Ptr, target: Ptr }`),
     /// registered FIRST in [`StructTable::build`] so it is genuinely
     /// `StructId(0)`. A function value in a *closure-carrying* position (param /
@@ -173,7 +174,7 @@ struct StructTable {
     /// unset `func_struct` would silently be `StructId(0)`. Registering `$Func`
     /// first makes `StructId(0)` genuinely `$Func`; `build` asserts this.
     func_struct: StructId,
-    by_name: HashMap<String, StructId>,
+    by_name: crate::scope::NameMap<StructId>,
     kinds: Vec<StructKind>,
     defs: Vec<StructDef>,
     /// Per-id mangled-name prefix (`"C."` / `"Outer.Inner."`) — matches the
@@ -255,7 +256,7 @@ struct StructTable {
     /// Int-backed enums: enum name -> (case name -> value). An enum type lowers to
     /// `int32`; `Enum.Case` is the constant. Only enums whose cases ALL lack a
     /// payload land here; a payload-bearing enum is a tagged-union struct instead.
-    enums: HashMap<String, HashMap<String, i64>>,
+    enums: crate::scope::NameMap<HashMap<String, i64>>,
     /// N8: member name (method / field / property) → the int-backed enum its
     /// type names, across every user type; `None` when same-named members
     /// disagree (the name then gives no hint).
@@ -277,7 +278,7 @@ struct StructTable {
     /// Payload (tagged-union) enums — `enum Opt { Some(int32), None }`: the enum
     /// name -> the value-struct id backing it (`{$disc:i32, $p0, $p1, …}`). The
     /// enum type lowers to `Struct(id)`; a case constructs/matches that struct.
-    payload_enums: HashMap<String, StructId>,
+    payload_enums: crate::scope::NameMap<StructId>,
     /// Per payload-enum struct id: its cases in declaration order, each
     /// `(case name, discriminant, that case's payload field types)`. Drives
     /// construction (store disc + payload) and `match` (test disc, bind payload).
@@ -578,6 +579,8 @@ impl StructTable {
         // at splice time (MX-T3). Done once up front; the index is stable for the
         // collection pass below.
         t.srcs = files.iter().map(|f| f.src.to_string()).collect();
+        // N15: index every type's full nested name (the scoped resolver).
+        crate::scope::build(files.iter().map(|f| (&f.unit.items[..], f.src)));
         // 1. Register every non-generic type's name/id, and int-backed enums.
         for f in files {
             register_struct_names(&f.unit.items, "", f.src, &mut t);
@@ -923,6 +926,8 @@ fn index_generic_decls<'a>(items: &'a [Item], src: &'a str, out: &mut GenericDec
 /// N13: generic types nested in a type (`class Outer { class Gen<T> {} }`)
 /// are indexed by their simple name, as top-level ones are.
 fn index_nested_generic_decls<'a>(td: &'a TypeDecl, src: &'a str, out: &mut GenericDecls<'a>) {
+    let _sg = crate::scope::enter_decl(td);
+    let _sg = crate::scope::enter_decl(td);
     for m in &td.members {
         if let Member::Nested(n) = m {
             if !n.generic_params.is_empty()
@@ -1063,7 +1068,8 @@ fn index_generic_methods<'a>(
                 // The enclosing type's registered id (None for an unregistered
                 // type — e.g. a generic *template* or interface, which has no
                 // concrete owner here; its decls still land in the None bucket).
-                let owner = t.by_name.get(td.name.text(src)).copied();
+                let owner = t.by_name.raw(&crate::scope::reg_name(td, src)).copied();
+                let _sg = crate::scope::enter_decl(td);
                 for m in &td.members {
                     if let Member::Method {
                         name,
@@ -1120,6 +1126,7 @@ fn index_gmethods_on_monos<'a>(
         let Some(&(td, td_src)) = generics.get(&(gen_name.clone(), env.len())) else {
             continue;
         };
+        let _sg = crate::scope::enter_decl(td);
         for m in &td.members {
             if let Member::Method {
                 name,
@@ -1235,6 +1242,8 @@ fn register_tuples(items: &[Item], src: &str, t: &mut StructTable) {
 }
 
 fn register_tuples_in_type(td: &TypeDecl, src: &str, t: &mut StructTable) {
+    let _sg = crate::scope::enter_decl(td);
+    let _sg = crate::scope::enter_decl(td);
     for m in &td.members {
         match m {
             Member::Field { ty, .. } => register_tuple_type(ty, src, t),
@@ -1799,14 +1808,16 @@ fn collect_iface_own_type(
     own: &mut IfaceOwn,
     bases: &mut IfaceLinks,
 ) {
+    let _sg = crate::scope::enter_decl(td);
     if td.kind == TypeKind::Interface
         && td.generic_params.is_empty()
-        && let Some(&id) = t.by_name.get(td.name.text(src))
+        && let Some(&id) = t.by_name.raw(&crate::scope::reg_name(td, src))
     {
         let (bvec, slots) = iface_own_slots(td, id, src, t, &[]);
         bases.insert(id, bvec);
         own.insert(id, slots);
     }
+    let _sg = crate::scope::enter_decl(td);
     for m in &td.members {
         if let Member::Nested(n) = m {
             collect_iface_own_type(n, src, t, own, bases);
@@ -1824,6 +1835,7 @@ fn iface_base_ids(
     t: &StructTable,
     env: &[(String, IrType)],
 ) -> Vec<StructId> {
+    let _sg = crate::scope::enter_decl(td);
     let mut bvec = Vec::new();
     for b in &td.bases {
         if let IrType::Ref(bid) = lower_ty_env(b, src, t, env)
@@ -1852,9 +1864,11 @@ fn iface_own_slots(
     t: &StructTable,
     env: &[(String, IrType)],
 ) -> (Vec<StructId>, Vec<(String, MethodSig, Option<String>)>) {
+    let _sg = crate::scope::enter_decl(td);
     // Base interfaces (`interface IB : IA`): only interface-kind bases.
     let bvec = iface_base_ids(td, id, src, t, env);
     let mut slots: Vec<(String, MethodSig, Option<String>)> = Vec::new();
+    let _sg = crate::scope::enter_decl(td);
     for m in &td.members {
         if let Member::Method {
             return_ty,
@@ -2013,6 +2027,7 @@ fn class_iface_flat(
     env: &[(String, IrType)],
     links: &IfaceLinks,
 ) -> Vec<StructId> {
+    let _sg = crate::scope::enter_decl(td);
     let mut flat: Vec<StructId> = Vec::new();
     for b in &td.bases {
         if let IrType::Ref(bid) = lower_ty_env(b, src, t, env)
@@ -2039,9 +2054,10 @@ fn collect_iface_links(items: &[Item], src: &str, t: &StructTable, links: &mut I
 }
 
 fn collect_iface_links_type(td: &TypeDecl, src: &str, t: &StructTable, links: &mut IfaceLinks) {
+    let _sg = crate::scope::enter_decl(td);
     if td.kind == TypeKind::Interface
         && td.generic_params.is_empty()
-        && let Some(&id) = t.by_name.get(td.name.text(src))
+        && let Some(&id) = t.by_name.raw(&crate::scope::reg_name(td, src))
     {
         let mut bvec = Vec::new();
         for b in &td.bases {
@@ -2055,6 +2071,7 @@ fn collect_iface_links_type(td: &TypeDecl, src: &str, t: &StructTable, links: &m
         }
         links.insert(id, bvec);
     }
+    let _sg = crate::scope::enter_decl(td);
     for m in &td.members {
         if let Member::Nested(n) = m {
             collect_iface_links_type(n, src, t, links);
@@ -2075,14 +2092,16 @@ fn collect_iface_bases_items(items: &[Item], src: &str, t: &mut StructTable, lin
 }
 
 fn collect_iface_bases_type(td: &TypeDecl, src: &str, t: &mut StructTable, links: &IfaceLinks) {
+    let _sg = crate::scope::enter_decl(td);
     // Only classes get itable slots: value structs (boxing out of scope) and
     // interfaces themselves are skipped.
     if td.kind == TypeKind::Class
         && td.generic_params.is_empty()
-        && let Some(&id) = t.by_name.get(td.name.text(src))
+        && let Some(&id) = t.by_name.raw(&crate::scope::reg_name(td, src))
     {
         t.iface_bases[id.0 as usize] = class_iface_flat(td, id, src, t, &[], links);
     }
+    let _sg = crate::scope::enter_decl(td);
     for m in &td.members {
         if let Member::Nested(n) = m {
             collect_iface_bases_type(n, src, t, links);
@@ -2519,7 +2538,7 @@ fn collect_insts_items<'a>(
                 // Owner identity for bare same-class generic-method calls inside
                 // this type's bodies: the registered id of the enclosing type
                 // (`None` for an unregistered type — e.g. a generic template).
-                let cur_owner = t.by_name.get(td.name.text(src)).copied();
+                let cur_owner = t.by_name.raw(&crate::scope::reg_name(td, src)).copied();
                 collect_insts_type(td, src, generics, gmethods, t, seen, monos, env, cur_owner);
             }
             _ => {}
@@ -2539,12 +2558,14 @@ fn collect_insts_type<'a>(
     env: &[(String, IrType)],
     cur_owner: Option<StructId>,
 ) {
+    let _sg = crate::scope::enter_decl(td);
     // GI-T1 (Seam B): a type-arg-bearing base (`class ClassD : IFaceD<int16>`)
     // requests its monomorph here, in pass 1, so the interface mono id exists
     // before the member fill and the `monos2.is_empty()` fixpoint holds.
     for b in &td.bases {
         use_in_type(b, src, generics, gmethods, t, seen, monos, env);
     }
+    let _sg = crate::scope::enter_decl(td);
     for m in &td.members {
         match m {
             Member::Field { ty, .. } => {
@@ -2604,7 +2625,7 @@ fn collect_insts_type<'a>(
             }
             Member::Nested(n) => {
                 // A nested type is its own enclosing owner for its bodies.
-                let nested_owner = t.by_name.get(n.name.text(src)).copied();
+                let nested_owner = t.by_name.raw(&crate::scope::reg_name(n, src)).copied();
                 collect_insts_type(
                     n,
                     src,
@@ -3293,6 +3314,7 @@ fn register_struct_names(items: &[Item], prefix: &str, src: &str, t: &mut Struct
 }
 
 fn register_type_struct(td: &TypeDecl, prefix: &str, src: &str, t: &mut StructTable) {
+    let _sg = crate::scope::enter_decl(td);
     let new_prefix = format!("{prefix}{}.", td.name.text(src));
     // Register non-generic value `struct`s (inline), `class`es (referenced), and
     // `interface`s (pointer-like, no layout — itables.md §4/§5 T1); generics
@@ -3302,8 +3324,8 @@ fn register_type_struct(td: &TypeDecl, prefix: &str, src: &str, t: &mut StructTa
     if let Some(kind) = struct_kind(td)
         && td.generic_params.is_empty()
     {
-        let name = td.name.text(src).to_string();
-        if !t.by_name.contains_key(&name) {
+        let name = crate::scope::reg_name(td, src);
+        if !t.by_name.raw(&name).is_some() {
             let id = StructId(t.defs.len() as u32);
             t.defs.push(StructDef {
                 name: name.clone(),
@@ -3339,6 +3361,7 @@ fn register_type_struct(td: &TypeDecl, prefix: &str, src: &str, t: &mut StructTa
             t.by_name.insert(name, id);
         }
     }
+    let _sg = crate::scope::enter_decl(td);
     for m in &td.members {
         if let Member::Nested(n) = m {
             register_type_struct(n, &new_prefix, src, t);
@@ -3350,6 +3373,8 @@ fn register_type_struct(td: &TypeDecl, prefix: &str, src: &str, t: &mut StructTa
 /// (see `StructTable::field_fn_sigs`).
 fn register_field_fn_sigs(items: &[Item], src: &str, t: &mut StructTable) {
     fn walk_type(td: &TypeDecl, src: &str, t: &mut StructTable) {
+        let _sg = crate::scope::enter_decl(td);
+        let _sg = crate::scope::enter_decl(td);
         for m in &td.members {
             match m {
                 Member::Field { name, ty: ty @ AstType::Function { is_delegate: false, .. }, .. } => {
@@ -3422,6 +3447,8 @@ fn register_member_enums(items: &[Item], src: &str, t: &mut StructTable) {
         None
     }
     fn walk_type(td: &TypeDecl, src: &str, t: &mut StructTable) {
+        let _sg = crate::scope::enter_decl(td);
+        let _sg = crate::scope::enter_decl(td);
         for m in &td.members {
             let (name, ty) = match m {
                 Member::Method { name, return_ty, .. } => (name, return_ty),
@@ -3494,6 +3521,7 @@ fn register_enums(items: &[Item], src: &str, t: &mut StructTable) {
 /// Whether any case of an `enum` carries a payload (`Some(int32)`), making it a
 /// tagged union rather than a plain int-backed enum.
 fn enum_has_payload(td: &TypeDecl) -> bool {
+    let _sg = crate::scope::enter_decl(td);
     td.members
         .iter()
         .any(|m| matches!(m, Member::EnumCase { payload, .. } if !payload.is_empty()))
@@ -3544,14 +3572,16 @@ fn is_default_expr(e: &Expr, src: &str) -> bool {
 }
 
 fn register_enum_type(td: &TypeDecl, src: &str, t: &mut StructTable) {
+    let _sg = crate::scope::enter_decl(td);
     // Record EVERY enum's case→value table (the int-backed view). A payload-bearing
     // enum may *also* be reclassified as a tagged-union struct by
     // `register_payload_enums` (which takes precedence in type resolution and
     // construction); this int-backed entry is the fallback for enums whose payload
     // we can't yet lay out — e.g. heterogeneous cases like `A(int), B(float)`.
     if td.kind == TypeKind::Enum {
-        let enum_name = td.name.text(src).to_string();
+        let enum_name = crate::scope::reg_name(td, src);
         let mut next: i64 = 0;
+        let _sg = crate::scope::enter_decl(td);
         for m in &td.members {
             if let Member::EnumCase { name, value, .. } = m {
                 // An explicit `= <int literal>` sets the value and reseeds the
@@ -3594,6 +3624,7 @@ fn register_enum_type(td: &TypeDecl, src: &str, t: &mut StructTable) {
         }
     }
     // Enums can be declared as nested types too.
+    let _sg = crate::scope::enter_decl(td);
     for m in &td.members {
         if let Member::Nested(n) = m {
             register_enum_type(n, src, t);
@@ -3629,6 +3660,7 @@ fn register_payload_enums(items: &[Item], src: &str, t: &mut StructTable) {
 /// and the generic monomorphization path (`index_generic_decls` /
 /// `register_payload_enum_mono`).
 fn enum_is_layoutable(td: &TypeDecl) -> bool {
+    let _sg = crate::scope::enter_decl(td);
     td.bases.is_empty()
         && td.members.iter().all(|m| match m {
             Member::EnumCase { .. } | Member::Method { .. } => true,
@@ -3690,19 +3722,21 @@ fn payload_enum_slots(cases: &[(String, i64, Vec<IrType>)]) -> Option<Vec<IrType
 }
 
 fn register_payload_enum_type(td: &TypeDecl, src: &str, t: &mut StructTable) {
+    let _sg = crate::scope::enter_decl(td);
     if td.kind == TypeKind::Enum
         && enum_has_payload(td)
         && enum_is_layoutable(td)
         && td.generic_params.is_empty()
-        && !t.by_name.contains_key(td.name.text(src))
+        && !t.by_name.raw(&crate::scope::reg_name(td, src)).is_some()
     {
-        let enum_name = td.name.text(src).to_string();
+        let enum_name = crate::scope::reg_name(td, src);
         // Collect cases as (name, discriminant, payload field IR types). Discriminants
         // number sequentially from 0; an explicit `= <int>` reseeds the counter
         // (mirroring the int-backed path).
         let mut cases: Vec<(String, i64, Vec<IrType>)> = Vec::new();
         let mut decl_tys: Vec<(i64, Vec<String>)> = Vec::new();
         let mut next: i64 = 0;
+        let _sg = crate::scope::enter_decl(td);
         for m in &td.members {
             if let Member::EnumCase {
                 name,
@@ -3782,6 +3816,7 @@ fn register_payload_enum_type(td: &TypeDecl, src: &str, t: &mut StructTable) {
             }
         }
     }
+    let _sg = crate::scope::enter_decl(td);
     for m in &td.members {
         if let Member::Nested(n) = m {
             register_payload_enum_type(n, src, t);
@@ -3801,6 +3836,7 @@ fn register_payload_enum_mono(
     env: TyEnv,
     t: &mut StructTable,
 ) {
+    let _sg = crate::scope::enter_decl(td);
     // `enum_is_layoutable` (not `enum_is_simple`) so a method/property-bearing
     // generic payload enum (MX-T4.5 `Result<T,E>` with `Unwrap`) still gets its
     // `{$disc, $p0…}` tagged-union layout + `enum_cases` + `payload_enums` entry
@@ -3812,6 +3848,7 @@ fn register_payload_enum_mono(
     // Collect cases (payload types resolved through the mono env).
     let mut cases: Vec<(String, i64, Vec<IrType>)> = Vec::new();
     let mut next: i64 = 0;
+    let _sg = crate::scope::enter_decl(td);
     for m in &td.members {
         if let Member::EnumCase {
             name,
@@ -3893,6 +3930,7 @@ fn fill_fields_at(
     src: &str,
     t: &mut StructTable,
 ) {
+    let _sg = crate::scope::enter_decl(td);
     let mut fields = Vec::new();
     let mut elems: Vec<Option<IrType>> = Vec::new();
     if matches!(kind, StructKind::Ref) {
@@ -3914,6 +3952,7 @@ fn fill_fields_at(
         elems.push(None);
         t.prim_backed.insert(id, p);
     }
+    let _sg = crate::scope::enter_decl(td);
     for m in &td.members {
         if let Member::Field {
             ty,
@@ -4013,6 +4052,7 @@ fn fill_fields_at(
     // compiler-synthesized backing field `{Name}$prop`; the `$` keeps it out
     // of the user namespace. An all-computed property (every accessor has a
     // body) needs no storage and is skipped. Statics aren't in the layout.
+    let _sg = crate::scope::enter_decl(td);
     for m in &td.members {
         if let Member::Property {
             ty,
@@ -4063,6 +4103,7 @@ fn fill_members_at(
     t: &mut StructTable,
     fill_layout: bool,
 ) {
+    let _sg = crate::scope::enter_decl(td);
     if fill_layout {
         fill_fields_at(td, id, kind, env, src, t);
 
@@ -4093,6 +4134,7 @@ fn fill_members_at(
     // Constructors (one per distinct arity → `$ctorN`), a destructor, and the
     // this-aware method table for call resolution. The implicit `this` is a
     // reference to the instance body.
+    let _sg = crate::scope::enter_decl(td);
     for m in &td.members {
         match m {
             Member::Constructor { span, .. } if is_init_block(*span, src) => {}
@@ -4396,6 +4438,7 @@ fn fill_members_at(
 ///   member signature is **not** double-added; a legitimate `override`/`new` (a
 ///   distinct symbol/slot) still composes normally.
 fn fill_extension_at(td: &TypeDecl, id: StructId, kind: StructKind, src: &str, t: &mut StructTable) {
+    let _sg = crate::scope::enter_decl(td);
     append_extension_fields(td, id, kind, src, t);
     // Append ctors / methods / virtuals / property accessors. `fill_layout =
     // false` skips `fill_fields_at` (we just appended the layout) and the
@@ -4414,7 +4457,9 @@ fn append_extension_fields(
     src: &str,
     t: &mut StructTable,
 ) {
+    let _sg = crate::scope::enter_decl(td);
     let env: TyEnv = &[];
+    let _sg = crate::scope::enter_decl(td);
     for m in &td.members {
         if let Member::Field {
             ty,
@@ -4498,6 +4543,7 @@ fn append_extension_fields(
     }
     // Auto-property (a body-less accessor) backing field `{Name}$prop`, same rule
     // as `fill_fields_at`: skip statics and all-computed properties.
+    let _sg = crate::scope::enter_decl(td);
     for m in &td.members {
         if let Member::Property {
             ty,
@@ -4528,13 +4574,15 @@ fn append_extension_fields(
 }
 
 fn fill_type_struct(td: &TypeDecl, src: &str, t: &mut StructTable) {
+    let _sg = crate::scope::enter_decl(td);
     // N12: a plain int-backed enum's methods.
     if td.kind == TypeKind::Enum
         && td.generic_params.is_empty()
-        && !t.payload_enums.contains_key(td.name.text(src))
+        && !t.payload_enums.raw(&crate::scope::reg_name(td, src)).is_some()
     {
-        let en = td.name.text(src).to_string();
+        let en = crate::scope::reg_name(td, src);
         let mut ms = Vec::new();
+        let _sg = crate::scope::enter_decl(td);
         for m in &td.members {
             if let Member::Method { return_ty, name, params, modifiers, generic_params, .. } = m
                 && generic_params.is_empty()
@@ -4571,13 +4619,14 @@ fn fill_type_struct(td: &TypeDecl, src: &str, t: &mut StructTable) {
     // resolves to `None` and is skipped, exactly as before this task.
     if td.kind == TypeKind::Extension {
         if td.generic_params.is_empty()
-            && let Some(&id) = t.by_name.get(td.name.text(src))
+            && let Some(&id) = t.by_name.raw(&crate::scope::reg_name(td, src))
         {
             let kind = t.kinds[id.0 as usize];
             if !matches!(kind, StructKind::Interface) {
                 fill_extension_at(td, id, kind, src, t);
             }
         }
+        let _sg = crate::scope::enter_decl(td);
         for m in &td.members {
             if let Member::Nested(n) = m {
                 fill_type_struct(n, src, t);
@@ -4588,18 +4637,19 @@ fn fill_type_struct(td: &TypeDecl, src: &str, t: &mut StructTable) {
     let kind = struct_kind(td)
         .filter(|k| !matches!(k, StructKind::Interface))
         .filter(|_| td.generic_params.is_empty());
-    let id = kind.and_then(|_| t.by_name.get(td.name.text(src)).copied());
+    let id = kind.and_then(|_| t.by_name.raw(&crate::scope::reg_name(td, src)).copied());
     if let (Some(kind), Some(id)) = (kind, id) {
         fill_members_at(td, id, kind, &[], src, t, true);
     } else if td.kind == TypeKind::Enum
         && td.generic_params.is_empty()
-        && let Some(&id) = t.payload_enums.get(td.name.text(src))
+        && let Some(&id) = t.payload_enums.raw(&crate::scope::reg_name(td, src))
     {
         // A reclassified payload enum: register its methods so `obj.Method()`
         // resolves. Its tagged-union field layout already exists (built in
         // `register_payload_enums`), so don't refill it (`fill_layout = false`).
         fill_members_at(td, id, StructKind::Value, &[], src, t, false);
     }
+    let _sg = crate::scope::enter_decl(td);
     for m in &td.members {
         if let Member::Nested(n) = m {
             fill_type_struct(n, src, t);
@@ -4638,6 +4688,7 @@ fn collect_lambdas<'a>(
             } => collect_lambdas(body, src, structs, emits, inline),
             Item::Type(td) => {
                 let (e0, i0) = (emits.len(), inline.len());
+                let _sg = crate::scope::enter_decl(td);
                 for m in &td.members {
                     let body = match m {
                         Member::Method {
@@ -4658,7 +4709,7 @@ fn collect_lambdas<'a>(
                         collect_lambdas_stmt(s, src, structs, emits, inline);
                     }
                 }
-                let owner = td.name.text(src).to_string();
+                let owner = crate::scope::reg_name(td, src);
                 let names: Vec<String> = emits[e0..]
                     .iter()
                     .map(|e| e.0.clone())
@@ -4998,6 +5049,7 @@ fn collect_local_fns<'a>(
                 body: Some(body), ..
             } => collect_local_fns(body, src, structs, emits),
             Item::Type(td) => {
+                let _sg = crate::scope::enter_decl(td);
                 for m in &td.members {
                     let body = match m {
                         Member::Method {
@@ -5106,13 +5158,15 @@ fn collect_mixins(items: &[Item], prefix: &str, src_file: usize, src: &str, t: &
 /// mixins (owner = this type's id), local mixins inside its method bodies (owner
 /// = None), and recursively its nested types.
 fn collect_mixins_type(td: &TypeDecl, prefix: &str, src_file: usize, src: &str, t: &mut StructTable) {
+    let _sg = crate::scope::enter_decl(td);
     let new_prefix = format!("{prefix}{}.", td.name.text(src));
     // The declaring type's id, if it is a registered (non-generic) type. A
     // member mixin on a generic type (uninstantiated) or an unregistered type
     // gets `owner = None` — still collected, just owner-less (MX-T3 gates
     // generic mixins anyway). Resolving by simple name matches how the rest of
     // collection keys non-generic types.
-    let owner = t.by_name.get(td.name.text(src)).copied();
+    let owner = t.by_name.raw(&crate::scope::reg_name(td, src)).copied();
+    let _sg = crate::scope::enter_decl(td);
     for m in &td.members {
         match m {
             Member::Mixin {
@@ -6485,8 +6539,10 @@ fn has_coroutine_attr(attrs: &[Attribute], src: &str) -> bool {
 }
 
 fn collect_type_generator_edits(td: &TypeDecl, owner: &str, src: &str, cx: &mut GenCx, edits: &mut Vec<SrcEdit>) {
+    let _sg = crate::scope::enter_decl(td);
     // Pre-order (an outer type's initializers before its nested types').
     collect_static_init_edit(td, owner, src, cx, edits);
+    let _sg = crate::scope::enter_decl(td);
     for m in &td.members {
         match m {
             Member::Method {
@@ -6635,6 +6691,7 @@ fn is_literal_init(e: &Expr) -> bool {
 /// declaration order, inserted before its closing brace. The body is ordinary
 /// source, so names resolve in the type's own scope.
 fn collect_static_init_edit(td: &TypeDecl, owner: &str, src: &str, cx: &mut GenCx, edits: &mut Vec<SrcEdit>) {
+    let _sg = crate::scope::enter_decl(td);
     // N7: generic types too — every monomorph gets its own copy of the
     // method (and of the statics it assigns), emitted only when the type is
     // instantiated; `inject_static_inits` calls each copy.
@@ -6643,6 +6700,7 @@ fn collect_static_init_edit(td: &TypeDecl, owner: &str, src: &str, cx: &mut GenC
         return;
     }
     let mut body = String::new();
+    let _sg = crate::scope::enter_decl(td);
     for m in &td.members {
         if let Member::Field { modifiers, name, init: Some(e), is_event: false, .. } = m
             && modifiers.iter().any(|(mo, _)| matches!(mo, Modifier::Static | Modifier::Const))
@@ -8085,6 +8143,7 @@ fn lower_type(
     structs: &StructTable,
     m: &mut Module,
 ) {
+    let _sg = crate::scope::enter_decl(td);
     // A generic *template* is never lowered directly — only its monomorphs
     // (driven from `structs.monos` in `lower_program`) are.
     if !td.generic_params.is_empty() {
@@ -8103,7 +8162,7 @@ fn lower_type(
     // lookup falls back to the `{prefix}{name}` form, reconciling with the slot
     // symbol. A bare sibling call inside a default body routes to interface
     // dispatch on `this`, handled in the bare-call path.)
-    let owner_id = structs.by_name.get(td.name.text(src)).copied();
+    let owner_id = structs.by_name.raw(&crate::scope::reg_name(td, src)).copied();
     lower_type_at(td, owner_id, &new_prefix, &[], src, file_name, structs, m);
 }
 
@@ -8121,6 +8180,7 @@ fn lower_type_at(
     structs: &StructTable,
     m: &mut Module,
 ) {
+    let _sg = crate::scope::enter_decl(td);
     let new_prefix = prefix;
     // The type's own method table (this-aware, built in the pre-pass) resolves
     // same-type bare calls; an empty map covers unregistered types (interfaces).
@@ -8173,6 +8233,7 @@ fn lower_type_at(
         // N12: then the initializer blocks `this { … }`, in order.
         let mut stmts = stmts;
         if td.kind != TypeKind::Extension {
+            let _sg = crate::scope::enter_decl(td);
             for m in &td.members {
                 if let Member::Constructor { span, body: MethodBody::Block(b), .. } = m
                     && is_init_block(*span, src)
@@ -8344,8 +8405,7 @@ fn lower_type_at(
                 if owner_id.is_none()
                     && td.kind == TypeKind::Enum
                     && let Some(em) = structs
-                        .enum_methods
-                        .get(td.name.text(src))
+                        .enum_methods.raw(&crate::scope::reg_name(td, src))
                         .and_then(|v| v.iter().find(|e| e.name == name.text(src) && e.params == explicit))
                 {
                     full_name = em.sym.clone();
@@ -16705,6 +16765,11 @@ impl<'a> Lowerer<'a> {
                 .get(s.text(src))
                 .or_else(|| prim_struct_name(s.text(src)).and_then(|n| self.structs.by_name.get(n)))
                 .copied(),
+            // N15: a nested type named by its path, `Outer.Inner.M()`.
+            Expr::Member { .. } => crate::scope::expr_path(base, src)
+                .filter(|p| self.lookup(&p[0]).is_none())
+                .and_then(|p| crate::scope::rn_path(&p))
+                .and_then(|n| self.structs.by_name.raw(&n).copied()),
             _ => None,
         }) {
             if let Some(sig) = self.structs.methods[id.0 as usize]
@@ -18407,6 +18472,7 @@ fn primitive(name: &str) -> IrType {
 /// N9: the symbol suffix of an extension's field-initializer method, unique per
 /// extension declaration (its name's file and offset).
 fn ext_finit_suffix(td: &TypeDecl) -> String {
+    let _sg = crate::scope::enter_decl(td);
     format!("$finit$x{}_{}", td.name.file.0, td.name.lo)
 }
 

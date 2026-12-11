@@ -27,6 +27,7 @@ mod model;
 mod ownership;
 mod report;
 mod resolve;
+mod scope;
 
 pub use api::{ApiImport, ResolvedApi, discover_extern_methods, resolve_apis};
 pub use build::SourceFile;
