@@ -12,9 +12,9 @@
 | Cascades.bf | no | 0 / 0 | Cascades.bf:53: error: the name 'b' does not exist in the current context (in 'Cascades.TestBasics') |
 | Comptime.bf | no | 0 / 0 | Comptime.bf:48: error: no method 'EmitTypeBody' matching these arguments on 'Compiler' (in 'Comptime.IFaceAAttribute.ApplyToType') |
 | ConstEval.bf | no | 0 / 0 | ConstEval.bf:115: error: the name 'Add10' does not exist in the current context (an outside symbol needs an 'extern' with '[LinkName]') (in 'ConstEval.MethodA') |
-| ConstExprs.bf | no | 0 / 0 | ConstExprs.bf:107: error: no method 'GetVal' matching these arguments on 'cb' (in 'ConstExprs.TestBasics') |
-| ConstraintReification.bf | no | 0 / 0 | ConstraintReification.bf:47: error: no method 'Get' matching these arguments on 'Dispatch<int32>' (in 'ConstraintReification.TestReification') |
-| Constraints.bf | no | 0 / 0 | Constraints.bf:167: error: no method 'Get' matching these arguments on 'node' (in 'Constraints.TestCRTPChain') |
+| ConstExprs.bf | no | 0 / 0 | ConstExprs.bf:120: error: no enum has a case named '.CONST' (in 'ConstExprs.TestBasics') |
+| ConstraintReification.bf | no | 0 / 0 | ConstraintReification.bf:39: error: undefined value reaches code: cmp sge is undef:i64 (in 'ConstraintReification.GetRuntimeType') |
+| Constraints.bf | no | 0 / 0 | Constraints.bf:178: error: cannot infer the type arguments of generic method 'Method3' from these arguments; write them explicitly ('Method3<…>(…)') (in 'Constr |
 | CrashCatcher.bf | yes | 0 / 0 |  |
 | CustomObjectAlloc.bf | no | 0 / 0 | CustomObjectAlloc.bf:23: error: the name 'GuardSize' does not exist in the current context (in 'CustomObjectAlloc.ObjAllocator.AllocObject') |
 | Defaults.bf | no | 0 / 0 | Defaults.bf:43: error: undefined value reaches code: sitofp is undef:i64 (in 'Defaults.CheckBasics') |
@@ -29,7 +29,7 @@
 | FuncRefs.bf | no | 0 / 0 | FuncRefs.bf:85: error: no method 'Dispose' matching these arguments on '_' (in 'FuncRefs.TestA.$fdtormEvt') |
 | Functions.bf | no | 0 / 0 | Functions.bf:46: error: cannot infer the type arguments of generic method 'CallBound' from these arguments; write them explicitly ('CallBound<…>(…)') (in 'Funct |
 | Generics.bf | no | 0 / 0 | Generics.bf:129: error: cannot infer the type arguments of generic method 'CallGenericDelegate' from these arguments; write them explicitly ('CallGenericDelegat |
-| Generics2.bf | no | 0 / 0 | Generics2.bf:193: error: cannot assign to 'a.test': not a storable place (in 'Generics2.GenClassMethodB') |
+| Generics2.bf | no | 0 / 0 | Generics2.bf:235: error: cannot infer the type arguments of generic method 'SequenceEquals' from these arguments; write them explicitly ('SequenceEquals<…>(…)') |
 | Globals.bf | no | 0 / 0 | Globals.bf:19: error: no method 'EmitTypeBody' matching these arguments on 'Compiler' (in '{.Generate') |
 | Helper.bf | yes | 0 / 0 |  |
 | Indexers.bf | no | 0 / 0 | Indexers.bf:155: error: cannot assign to 'sa[3, 4, 5]': not a storable place (in 'Indexers.TestBasics') |

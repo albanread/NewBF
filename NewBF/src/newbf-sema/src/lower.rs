@@ -897,8 +897,27 @@ fn index_generic_decls<'a>(items: &'a [Item], src: &'a str, out: &mut GenericDec
                 // intended single-canonical-Result reconciliation).
                 out.entry((td.name.text(src).to_string(), td.generic_params.len()))
                     .or_insert((td, src));
+                index_nested_generic_decls(td, src, out);
             }
+            Item::Type(td) => index_nested_generic_decls(td, src, out),
             _ => {}
+        }
+    }
+}
+
+/// N13: generic types nested in a type (`class Outer { class Gen<T> {} }`)
+/// are indexed by their simple name, as top-level ones are.
+fn index_nested_generic_decls<'a>(td: &'a TypeDecl, src: &'a str, out: &mut GenericDecls<'a>) {
+    for m in &td.members {
+        if let Member::Nested(n) = m {
+            if !n.generic_params.is_empty()
+                && (struct_kind(n).is_some()
+                    || (n.kind == TypeKind::Enum && enum_has_payload(n) && enum_is_layoutable(n)))
+            {
+                out.entry((n.name.text(src).to_string(), n.generic_params.len()))
+                    .or_insert((n, src));
+            }
+            index_nested_generic_decls(n, src, out);
         }
     }
 }
