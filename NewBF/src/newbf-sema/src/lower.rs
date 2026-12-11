@@ -3125,6 +3125,7 @@ fn enum_case_const(e: &Expr, src: &str, cases: Option<&HashMap<String, i64>>) ->
         Expr::Paren { inner, .. } => ev(inner)?,
         Expr::Cast { operand, .. } => ev(operand)?,
         Expr::Ident(s) => *cases?.get(s.text(src))?,
+        Expr::Member { base, name, .. } if name.text(src) == "Underlying" => ev(base)?,
         Expr::Unary { op: UnOp::Neg, operand, .. } => ev(operand)?.wrapping_neg(),
         Expr::Unary { op: UnOp::Pos, operand, .. } => ev(operand)?,
         Expr::Unary { op: UnOp::BitNot, operand, .. } => !ev(operand)?,
