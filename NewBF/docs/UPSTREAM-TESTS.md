@@ -52,7 +52,7 @@
 | Numerics.bf | no | 0 / 0 | Numerics.bf:18: error: the name 'bool4' does not exist in the current context (in 'Numerics.TestNativeVectors') |
 | Objects.bf | yes | 2 / 2 |  |
 | Opaques.bf | yes | 1 / 1 |  |
-| Operators.bf | no | 0 / 0 | Operators.bf:216: error: cannot assign to 'lhs.a': not a storable place (in 'Operators.StructG.operator+') |
+| Operators.bf | no | 0 / 0 | Operators.bf:358: error: this initializer's object has no type NewBF can resolve here (in 'Operators.StructJ.operator explicit$i8') |
 | Params.bf | no | 0 / 0 | Params.bf:20: error: no method 'GetGenericArgType' matching these arguments on 'methodInfo' (in 'Params.StringFormatAttribute.OnMethodInit') |
 | Precedence.bf | yes | 1 / 1 |  |
 | Program.bf | yes | 0 / 0 |  |
@@ -67,7 +67,7 @@
 | Spaceship.bf | yes | 1 / 1 |  |
 | Strings.bf | no | 0 / 0 | Strings.bf:26: error: no method 'ToConstNativeW' matching these arguments on '"Test"' (in 'Strings.TestBasics') |
 | StructInit.bf | yes | 0 / 0 |  |
-| Structs.bf | no | 0 / 0 | Structs.bf:211: error: cannot assign to 'sm.a': not a storable place (in 'Structs.TestBasics') |
+| Structs.bf | no | 0 / 0 | Structs.bf:225: error: cannot take the address of this expression (in 'Structs.TestBasics') |
 | Switches.bf | no | 0 / 0 | Switches.bf:200: error: the name 'fallthrough' does not exist in the current context (in 'Switches.NestedBreakAssign') |
 | Threads.bf | no | 0 / 0 | Threads.bf:13: error: no method 'Start' matching these arguments on 'thread' (in 'Threads.TestJoinAfterJoined') |
 | TrackedAlloc.bf | yes | 0 / 0 |  |

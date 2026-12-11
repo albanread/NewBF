@@ -75,6 +75,9 @@ struct Parser<'a> {
     hoisted_items: Vec<Item>,
     /// N14: the generic params of each enclosing type being parsed.
     generic_stack: Vec<Vec<GenericParam>>,
+    /// N15: the params of a primary constructor `: this(int a)`, taken by
+    /// `base_list` for `type_decl`.
+    primary_params: Option<Vec<Param>>,
     /// N12: parsing a field initializer, whose `new T() ~ …` is the
     /// FIELD's destructor, not an allocation destructor.
     in_field_init: bool,
@@ -122,6 +125,7 @@ impl<'a> Parser<'a> {
             extra_members: Vec::new(),
             hoisted_items: Vec::new(),
             generic_stack: Vec::new(),
+            primary_params: None,
             in_field_init: false,
             saw_trailing_mut: None,
             trivia,
@@ -2849,7 +2853,9 @@ impl<'a> Parser<'a> {
             Vec::new()
         };
         let constraints = self.where_clauses();
-        // Bodyless / forward declaration: `struct StructB;`.
+        let mut primary = self.primary_params.take();
+        // Bodyless / forward declaration: `struct StructB;` (or a primary
+        // constructor alone: `class Box : this(int v);`).
         if self.eat(TokenKind::Semicolon) {
             return TypeDecl {
                 span: self.finish(lo),
@@ -2860,7 +2866,7 @@ impl<'a> Parser<'a> {
                 generic_params,
                 bases,
                 constraints,
-                members: Vec::new(),
+                members: primary.take().map(|pp| primary_ctor_members(pp, name)).unwrap_or_default(),
             };
         }
         let members = if self.eat(TokenKind::LBrace) {
@@ -2874,6 +2880,10 @@ impl<'a> Parser<'a> {
         };
         // Consume `}` (members() stops at `}` but does not consume it).
         self.expect(TokenKind::RBrace, "`}` to close type body");
+        let mut members = members;
+        if let Some(pp) = primary.take() {
+            members.splice(0..0, primary_ctor_members(pp, name));
+        }
         TypeDecl {
             span: self.finish(lo),
             attributes,
@@ -3046,7 +3056,7 @@ impl<'a> Parser<'a> {
             // Consume it (params become the type's fields) and continue.
             if self.at_kw(Keyword::This) && self.nth_kind(1) == TokenKind::LParen {
                 self.bump(); // this
-                let _ = self.params();
+                self.primary_params = Some(self.params());
             } else {
                 bases.push(self.ty());
             }
@@ -4177,6 +4187,7 @@ impl<'a> Parser<'a> {
             extra_members: Vec::new(),
             hoisted_items: Vec::new(),
             generic_stack: Vec::new(),
+            primary_params: None,
             in_field_init: false,
             saw_trailing_mut: None,
             trivia: Vec::new(),
@@ -4595,4 +4606,50 @@ fn is_name_path(e: &Expr) -> bool {
         Expr::Member { base, conditional: false, .. } => is_name_path(base),
         _ => false,
     }
+}
+
+/// N15: a primary constructor `struct S : this(int a, int b)` declares a
+/// public field per parameter and a constructor assigning them.
+fn primary_ctor_members(params: Vec<Param>, at: Span) -> Vec<Member> {
+    let mut out = Vec::new();
+    let mut stmts = Vec::new();
+    for p in &params {
+        let Some(name) = p.name else { continue };
+        out.push(Member::Field {
+            span: p.span,
+            attributes: Vec::new(),
+            modifiers: vec![(Modifier::Public, p.span)],
+            ty: p.ty.clone(),
+            name,
+            init: None,
+            is_using: false,
+            is_event: false,
+            dtor: None,
+        });
+        stmts.push(Stmt::Expr {
+            span: p.span,
+            expr: Expr::Assign {
+                span: p.span,
+                op: AssignOp::Assign,
+                target: Box::new(Expr::Member {
+                    span: p.span,
+                    base: Box::new(Expr::This(p.span)),
+                    name,
+                    conditional: false,
+                }),
+                value: Box::new(Expr::Ident(name)),
+            },
+        });
+    }
+    let span = params.first().map(|p| p.span).unwrap_or(at);
+    out.push(Member::Constructor {
+        span,
+        attributes: Vec::new(),
+        modifiers: vec![(Modifier::Public, span)],
+        generic_params: Vec::new(),
+        params,
+        constraints: Vec::new(),
+        body: MethodBody::Block(Stmt::Block { span, stmts }),
+    });
+    out
 }
