@@ -220,6 +220,11 @@ impl OrcJit {
             "newbf_console_write",
             newbf_runtime::newbf_console_write as *const () as usize,
         )?;
+        // N7: the corlib's runtime seam beyond console output (number text,
+        // console input, files) — every OS call stays inside newbf-runtime.
+        for (name, addr) in newbf_runtime::corlib_seam_symbols() {
+            jit_obj.add_absolute_symbol(name, addr)?;
+        }
         jit_obj.add_absolute_symbol(
             "newbf_install_crash_handler",
             newbf_runtime::newbf_install_crash_handler as *const () as usize,

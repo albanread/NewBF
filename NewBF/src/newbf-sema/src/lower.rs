@@ -5884,6 +5884,25 @@ fn collect_type_generator_edits(td: &TypeDecl, owner: &str, src: &str, cx: &mut 
     }
 }
 
+/// N7: the corlib struct behind a primitive keyword (`int32.Parse` is
+/// `Int32.Parse`), as upstream names them.
+fn prim_struct_name(kw: &str) -> Option<&'static str> {
+    Some(match kw {
+        "int8" => "Int8",
+        "uint8" => "UInt8",
+        "int16" => "Int16",
+        "uint16" => "UInt16",
+        "int32" => "Int32",
+        "uint32" => "UInt32",
+        "int64" | "int" | "intptr" => "Int64",
+        "uint64" | "uint" | "uintptr" => "UInt64",
+        "float" => "Float",
+        "double" => "Double",
+        "bool" => "Boolean",
+        _ => return None,
+    })
+}
+
 /// N6: `A.B.C` as text when `e` is a pure dotted identifier path.
 fn dotted_path(e: &Expr, src: &str) -> Option<String> {
     match e {
@@ -10056,8 +10075,17 @@ impl<'a> Lowerer<'a> {
     }
 
     fn binary(&mut self, op: AstBin, lhs: &Expr, rhs: &Expr, src: &str) -> (Value, IrType) {
-        let (l, lt) = self.expr(lhs, src);
-        let (r, rt) = self.expr(rhs, src);
+        let (l, mut lt) = self.expr(lhs, src);
+        let (r, mut rt) = self.expr(rhs, src);
+        // N7: an integer literal takes a 64-bit unsigned operand's type
+        // (`x % 10` on a `uint64` is `urem`, not a signed `srem` of i64).
+        let is_lit = |e: &Expr| matches!(strip_parens(e), Expr::Int(_));
+        let u64t = IrType::Int { bits: 64, signed: false };
+        if rt == u64t && lt == IrType::I64 && is_lit(lhs) {
+            lt = u64t;
+        } else if lt == u64t && rt == IrType::I64 && is_lit(rhs) {
+            rt = u64t;
+        }
         // Operator overloading: when an operand is a user type (`struct`/`class`)
         // and it (or the other operand's type) defines a static `operator <sym>`
         // taking both operands, call it. Scalars skip this and take the kernel
@@ -11903,8 +11931,9 @@ impl<'a> Lowerer<'a> {
         // MS-T7: a `params T[]` pack is compiler-synthesized (no user `new`), so
         // it carries no named site.
         let arr = self.alloc_array(Value::int(rest.len() as i128, IrType::I64), elem, None);
+        let fmt_arg = matches!(elem, IrType::Struct(id) if self.structs.prefixes[id.0 as usize] == "FormatArg.");
         for (i, (v, t)) in rest.into_iter().enumerate() {
-            let cv = self.coerce(v, t, elem);
+            let cv = if fmt_arg { self.make_format_arg(v, t, elem) } else { self.coerce(v, t, elem) };
             let ep = self
                 .fb
                 .elem_addr(arr.clone(), elem, Value::int(i as i128, IrType::I64));
@@ -11912,6 +11941,113 @@ impl<'a> Lowerer<'a> {
         }
         out.push(arr);
         out
+    }
+
+    /// N7: wrap one `params FormatArg[]` argument (the corlib's formatting
+    /// variant, `String.AppendF` / `Console.WriteLine(fmt, …)`): a number,
+    /// bool or char keeps its value and kind; a `String` is passed by
+    /// reference; any other class or struct is rendered NOW through its own
+    /// `ToString(String)` (virtual when it has a slot) — or its type name when
+    /// it has none — into a fresh `String` the formatter deletes (`mOwned`).
+    /// `char8` and `uint8` are one IR type, so an 8-bit unsigned value
+    /// formats as a character.
+    fn make_format_arg(&mut self, v: Value, t: IrType, elem: IrType) -> Value {
+        let IrType::Struct(fid) = elem else { return undef(elem) };
+        let string_id = self.structs.by_name.get("String").copied();
+        let slot = self.fb.alloca(elem);
+        let set = |lw: &mut Self, name: &str, val: Value| {
+            if let Some(i) = lw.structs.defs[fid.0 as usize].fields.iter().position(|f| f.name == name) {
+                let a = lw.fb.field_addr(slot.clone(), fid, i as u32);
+                lw.fb.store(a, val);
+            }
+        };
+        set(self, "mInt", Value::int(0, IrType::I64));
+        set(self, "mFloat", Value::float(0.0, IrType::F64));
+        set(self, "mStr", Value::Const(Const::Null));
+        set(self, "mCStr", Value::Const(Const::Null));
+        set(self, "mOwned", Value::bool(false));
+        let kind = |k: i128| Value::int(k, IrType::I32);
+        match t {
+            IrType::Int { bits: 8, signed: false } => {
+                set(self, "mKind", kind(4));
+                let w = self.coerce(v, t, IrType::I64);
+                set(self, "mInt", w);
+            }
+            IrType::Int { bits, signed } => {
+                set(self, "mKind", kind(if signed { 0 } else { 1 }));
+                set(self, "mBits", Value::int(bits as i128, IrType::I32));
+                let w = self.coerce(v, t, IrType::I64);
+                set(self, "mInt", w);
+            }
+            IrType::Float { bits } => {
+                set(self, "mKind", kind(2));
+                set(self, "mBits", Value::int(bits as i128, IrType::I32));
+                let w = self.coerce(v, t, IrType::F64);
+                set(self, "mFloat", w);
+            }
+            IrType::Bool => {
+                set(self, "mKind", kind(3));
+                let w = self.coerce(v, t, IrType::I64);
+                set(self, "mInt", w);
+            }
+            IrType::Ref(id) if Some(id) == string_id => {
+                set(self, "mKind", kind(5));
+                set(self, "mStr", v);
+            }
+            IrType::Ref(id) | IrType::Struct(id) if string_id.is_some() => {
+                let sid = string_id.unwrap();
+                let out = self.construct_string(Value::str(String::new()));
+                let sig = self.structs.methods[id.0 as usize]
+                    .get("ToString")
+                    .and_then(|c| pick_overload(c, &[IrType::Ref(sid)], true))
+                    .filter(|m| m.is_instance)
+                    .cloned();
+                match sig {
+                    Some(sig) => {
+                        let recv = if let IrType::Struct(_) = t {
+                            let tmp = self.fb.alloca(t);
+                            self.fb.store(tmp.clone(), v);
+                            tmp
+                        } else {
+                            v
+                        };
+                        let args = vec![recv.clone(), out.clone()];
+                        if matches!(t, IrType::Ref(_))
+                            && let Some(&vs) = self.structs.vslots[id.0 as usize].get("ToString")
+                        {
+                            let vtbl = self.load_vtable_base(recv);
+                            let sp = self.fb.elem_addr(vtbl, IrType::Ptr, Value::int(vs as i128, IrType::I64));
+                            let fnptr = self.fb.load(sp, IrType::Ptr);
+                            self.fb.call_indirect(fnptr, args, IrType::Void);
+                        } else {
+                            self.fb.call(sig.full_name, args, IrType::Void);
+                        }
+                    }
+                    None => {
+                        let name = self.structs.prefixes[id.0 as usize].trim_end_matches('.').to_string();
+                        if let Some(app) = self.structs.methods[sid.0 as usize]
+                            .get("Append")
+                            .and_then(|c| pick_overload(c, &[IrType::Ptr], true))
+                            .cloned()
+                        {
+                            self.fb.call(app.full_name, vec![out.clone(), Value::str(name)], IrType::Void);
+                        }
+                    }
+                }
+                set(self, "mKind", kind(5));
+                set(self, "mStr", out);
+                set(self, "mOwned", Value::bool(true));
+            }
+            // A string literal (`char8*`, NUL-terminated).
+            IrType::Ptr => {
+                set(self, "mKind", kind(7));
+                set(self, "mCStr", v);
+            }
+            _ => {
+                set(self, "mKind", kind(6));
+            }
+        }
+        self.fb.load(slot, elem)
     }
 
     /// `new T[n]` → an `n`-element heap array (elements indeterminate).
@@ -13518,7 +13654,12 @@ impl<'a> Lowerer<'a> {
         // type (not a local) — or (N6) a generic instantiation `Box<int32>`,
         // whose monomorph is the owner. `members: false` keeps only statics.
         if let Some(id) = self.generic_type_base(base, src).or_else(|| match base {
-            Expr::Ident(s) if self.lookup(s.text(src)).is_none() => self.structs.by_name.get(s.text(src)).copied(),
+            Expr::Ident(s) if self.lookup(s.text(src)).is_none() => self
+                .structs
+                .by_name
+                .get(s.text(src))
+                .or_else(|| prim_struct_name(s.text(src)).and_then(|n| self.structs.by_name.get(n)))
+                .copied(),
             _ => None,
         }) {
             if let Some(sig) = self.structs.methods[id.0 as usize]
@@ -17512,5 +17653,13 @@ mod tests {
             vec![IrType::I32, IrType::Ptr, IrType::I32],
             "marker signature must be void(i32, ptr, i32)"
         );
+    }
+}
+
+/// N7: `e` without any wrapping parentheses.
+fn strip_parens(e: &Expr) -> &Expr {
+    match e {
+        Expr::Paren { inner, .. } => strip_parens(inner),
+        other => other,
     }
 }

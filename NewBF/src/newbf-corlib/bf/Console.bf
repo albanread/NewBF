@@ -46,4 +46,33 @@ class Console {
 			delete f;
 		}
 	}
+
+	// N7: composite formatting (Format.bf), upstream's `Write(fmt, args)`.
+	public static void Write(String fmt, params FormatArg[] args) {
+		String s = new String();
+		NumberFormat.AppendFormat(s, fmt, args);
+		Console.Write(s);
+		delete s;
+	}
+	public static void WriteLine(String fmt, params FormatArg[] args) {
+		String s = new String();
+		NumberFormat.AppendFormat(s, fmt, args);
+		Console.WriteLine(s);
+		delete s;
+	}
+
+	[LinkName("newbf_console_read_byte")]
+	static extern int32 ReadByte();
+
+	// N7: upstream `Console.ReadLine(String strBuffer)`: append one line of
+	// standard input (without its `\n` / `\r\n`); `.Err` at end of input.
+	public static Result<bool> ReadLine(String strBuffer) {
+		int32 c = Console.ReadByte();
+		if (c < 0) { return .Err; }
+		while (c >= 0 && c != 10) {
+			if (c != 13) { strBuffer.Append((char8)c); }
+			c = Console.ReadByte();
+		}
+		return .Ok(true);
+	}
 }

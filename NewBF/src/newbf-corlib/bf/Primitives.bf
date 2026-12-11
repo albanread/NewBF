@@ -7,54 +7,184 @@
 // (they are the same 64-bit IR type).
 
 struct Int8 {
+	public static void ToString(int8 self, String outStr) { NumberFormat.FormatInt(outStr, (int64)self, false, 8, ""); }
+	public static void ToString(int8 self, String outStr, String format) { NumberFormat.FormatInt(outStr, (int64)self, false, 8, format); }
+	public static Result<int8, ParseError> Parse(String s) {
+		int64 v = 0;
+		switch (NumberFormat.ParseInt(s, true, out v)) {
+		case 0:
+		if (v < -128 || v > 127) { return .Err(.Overflow); }
+			return .Ok((int8)v);
+		case 1: return .Err(.NoValue);
+		case 2: return .Err(.InvalidChar);
+		default: return .Err(.Overflow);
+		}
+	}
 	public static int GetHashCode(int8 self) { return (int)self; }
 	public static bool Equals(int8 self, int8 other) { return self == other; }
 }
 
 struct UInt8 {
+	public static void ToString(uint8 self, String outStr) { NumberFormat.FormatInt(outStr, (int64)self, true, 8, ""); }
+	public static void ToString(uint8 self, String outStr, String format) { NumberFormat.FormatInt(outStr, (int64)self, true, 8, format); }
+	public static Result<uint8, ParseError> Parse(String s) {
+		int64 v = 0;
+		switch (NumberFormat.ParseInt(s, false, out v)) {
+		case 0:
+		if (v > 255) { return .Err(.Overflow); }
+			return .Ok((uint8)v);
+		case 1: return .Err(.NoValue);
+		case 2: return .Err(.InvalidChar);
+		default: return .Err(.Overflow);
+		}
+	}
 	public static int GetHashCode(uint8 self) { return (int)self; }
 	public static bool Equals(uint8 self, uint8 other) { return self == other; }
 }
 
 struct Int16 {
+	public static void ToString(int16 self, String outStr) { NumberFormat.FormatInt(outStr, (int64)self, false, 16, ""); }
+	public static void ToString(int16 self, String outStr, String format) { NumberFormat.FormatInt(outStr, (int64)self, false, 16, format); }
+	public static Result<int16, ParseError> Parse(String s) {
+		int64 v = 0;
+		switch (NumberFormat.ParseInt(s, true, out v)) {
+		case 0:
+		if (v < -32768 || v > 32767) { return .Err(.Overflow); }
+			return .Ok((int16)v);
+		case 1: return .Err(.NoValue);
+		case 2: return .Err(.InvalidChar);
+		default: return .Err(.Overflow);
+		}
+	}
 	public static int GetHashCode(int16 self) { return (int)self; }
 	public static bool Equals(int16 self, int16 other) { return self == other; }
 }
 
 struct UInt16 {
+	public static void ToString(uint16 self, String outStr) { NumberFormat.FormatInt(outStr, (int64)self, true, 16, ""); }
+	public static void ToString(uint16 self, String outStr, String format) { NumberFormat.FormatInt(outStr, (int64)self, true, 16, format); }
+	public static Result<uint16, ParseError> Parse(String s) {
+		int64 v = 0;
+		switch (NumberFormat.ParseInt(s, false, out v)) {
+		case 0:
+		if (v > 65535) { return .Err(.Overflow); }
+			return .Ok((uint16)v);
+		case 1: return .Err(.NoValue);
+		case 2: return .Err(.InvalidChar);
+		default: return .Err(.Overflow);
+		}
+	}
 	public static int GetHashCode(uint16 self) { return (int)self; }
 	public static bool Equals(uint16 self, uint16 other) { return self == other; }
 }
 
 struct Int32 {
+	public static void ToString(int32 self, String outStr) { NumberFormat.FormatInt(outStr, (int64)self, false, 32, ""); }
+	public static void ToString(int32 self, String outStr, String format) { NumberFormat.FormatInt(outStr, (int64)self, false, 32, format); }
+	public static Result<int32, ParseError> Parse(String s) {
+		int64 v = 0;
+		switch (NumberFormat.ParseInt(s, true, out v)) {
+		case 0:
+		if (v < -2147483648 || v > 2147483647) { return .Err(.Overflow); }
+			return .Ok((int32)v);
+		case 1: return .Err(.NoValue);
+		case 2: return .Err(.InvalidChar);
+		default: return .Err(.Overflow);
+		}
+	}
 	public static int GetHashCode(int32 self) { return (int)self; }
 	public static bool Equals(int32 self, int32 other) { return self == other; }
 }
 
 struct UInt32 {
+	public static void ToString(uint32 self, String outStr) { NumberFormat.FormatInt(outStr, (int64)self, true, 32, ""); }
+	public static void ToString(uint32 self, String outStr, String format) { NumberFormat.FormatInt(outStr, (int64)self, true, 32, format); }
+	public static Result<uint32, ParseError> Parse(String s) {
+		int64 v = 0;
+		switch (NumberFormat.ParseInt(s, false, out v)) {
+		case 0:
+		if (v > 4294967295) { return .Err(.Overflow); }
+			return .Ok((uint32)v);
+		case 1: return .Err(.NoValue);
+		case 2: return .Err(.InvalidChar);
+		default: return .Err(.Overflow);
+		}
+	}
 	public static int GetHashCode(uint32 self) { return (int)self; }
 	public static bool Equals(uint32 self, uint32 other) { return self == other; }
 }
 
 struct Int64 {
+	public static void ToString(int64 self, String outStr) { NumberFormat.FormatInt(outStr, (int64)self, false, 64, ""); }
+	public static void ToString(int64 self, String outStr, String format) { NumberFormat.FormatInt(outStr, (int64)self, false, 64, format); }
+	public static Result<int64, ParseError> Parse(String s) {
+		int64 v = 0;
+		switch (NumberFormat.ParseInt(s, true, out v)) {
+		case 0:
+			return .Ok((int64)v);
+		case 1: return .Err(.NoValue);
+		case 2: return .Err(.InvalidChar);
+		default: return .Err(.Overflow);
+		}
+	}
 	public static int GetHashCode(int64 self) { return (int)self; }
 	public static bool Equals(int64 self, int64 other) { return self == other; }
 }
 
 struct UInt64 {
+	public static void ToString(uint64 self, String outStr) { NumberFormat.FormatInt(outStr, (int64)self, true, 64, ""); }
+	public static void ToString(uint64 self, String outStr, String format) { NumberFormat.FormatInt(outStr, (int64)self, true, 64, format); }
+	public static Result<uint64, ParseError> Parse(String s) {
+		int64 v = 0;
+		switch (NumberFormat.ParseInt(s, false, out v)) {
+		case 0:
+			return .Ok((uint64)v);
+		case 1: return .Err(.NoValue);
+		case 2: return .Err(.InvalidChar);
+		default: return .Err(.Overflow);
+		}
+	}
 	public static int GetHashCode(uint64 self) { return (int)self; }
 	public static bool Equals(uint64 self, uint64 other) { return self == other; }
 }
 
 struct Float {
+	public static void ToString(float self, String outStr) { NumberFormat.FormatFloat(outStr, (double)self, 32, ""); }
+	public static void ToString(float self, String outStr, String format) { NumberFormat.FormatFloat(outStr, (double)self, 32, format); }
+	public static Result<float, ParseError> Parse(String s) {
+		double v = 0;
+		if (!NumberFormat.ParseFloat(s, out v)) { return .Err(.InvalidChar); }
+		return .Ok((float)v);
+	}
 	public static int GetHashCode(float self) { return (int)self ^ (int)(self * 65536.0f); }
 	public static bool Equals(float self, float other) { return self == other; }
 }
 struct Double {
+	public static void ToString(double self, String outStr) { NumberFormat.FormatFloat(outStr, (double)self, 64, ""); }
+	public static void ToString(double self, String outStr, String format) { NumberFormat.FormatFloat(outStr, (double)self, 64, format); }
+	public static Result<double, ParseError> Parse(String s) {
+		double v = 0;
+		if (!NumberFormat.ParseFloat(s, out v)) { return .Err(.InvalidChar); }
+		return .Ok((double)v);
+	}
 	public static int GetHashCode(double self) { return (int)self ^ (int)(self * 65536.0); }
 	public static bool Equals(double self, double other) { return self == other; }
 }
 struct Boolean {
+	public static void ToString(bool self, String outStr) { outStr.Append(self); }
+	public static Result<bool, ParseError> Parse(String s) {
+		if (s.Equals("true", true)) { return .Ok(true); }
+		if (s.Equals("false", true)) { return .Ok(false); }
+		return .Err(.InvalidChar);
+	}
 	public static int GetHashCode(bool self) { if (self) { return 1; } return 0; }
 	public static bool Equals(bool self, bool other) { return self == other; }
+}
+
+// Upstream's integer ParseError (`case NoValue, Overflow, InvalidChar(pos)`;
+// here InvalidChar carries no position).
+enum ParseError {
+	case NoValue;
+	case Overflow;
+	case InvalidChar;
 }

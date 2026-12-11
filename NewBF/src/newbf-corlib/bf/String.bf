@@ -22,6 +22,8 @@ class String {
 	public ~this() { Internal.Free(this.mPtr); }
 
 	public int Length() { return this.mLength; }
+	// N7: upstream's `Length` is a property; NewBF keeps the method beside it.
+	public int Length { get { return this.mLength; } }
 	public char8 CharAt(int i) { return this.mPtr[i]; }
 	// Indexer: `s[i]` is the i-th char (read-only). Assumes a valid index.
 	public char8 this[int i] { get { return this.mPtr[i]; } }
@@ -272,5 +274,60 @@ class String {
 		Internal.Free(this.mPtr);
 		this.mPtr = nb;
 		this.mCapacity = nc;
+	}
+
+	// ---- N7: upstream-shaped helpers -----------------------------------
+	// Empty the string (keeps the buffer).
+	public void Clear() {
+		this.mLength = 0;
+		this.mPtr[0] = (char8)0;
+	}
+	// Append `this` to `outStr` (the ToString every formatter calls).
+	public void ToString(String outStr) { outStr.Append(this); }
+	public bool Contains(String needle) { return this.IndexOf(needle) >= 0; }
+	// In place: every occurrence of `find` becomes `replace` (upstream's
+	// `Replace(StringView, StringView)`).
+	public void Replace(String find, String replace) {
+		if (find.Length() == 0) { return; }
+		String r = new String();
+		int i = 0;
+		while (i < this.mLength) {
+			bool hit = i + find.Length() <= this.mLength;
+			for (int k = 0; hit && k < find.Length(); k++) {
+				if (this.mPtr[i + k] != find.CharAt(k)) { hit = false; }
+			}
+			if (hit) {
+				r.Append(replace);
+				i = i + find.Length();
+			} else {
+				r.Append(this.mPtr[i]);
+				i = i + 1;
+			}
+		}
+		this.Clear();
+		this.Append(r);
+		delete r;
+	}
+	// Upstream `AppendF`: composite formatting (Format.bf).
+	public void AppendF(String fmt, params FormatArg[] args) {
+		NumberFormat.AppendFormat(this, fmt, args);
+	}
+	// A new String (the caller owns it) holding the formatted text.
+	public static String Format(String fmt, params FormatArg[] args) {
+		String s = new String();
+		NumberFormat.AppendFormat(s, fmt, args);
+		return s;
+	}
+	public bool Equals(String other, bool ignoreCase) {
+		if (!ignoreCase) { return this.Equals(other); }
+		if (this.mLength != other.Length()) { return false; }
+		for (int i = 0; i < this.mLength; i++) {
+			if (String.Lower(this.mPtr[i]) != String.Lower(other.CharAt(i))) { return false; }
+		}
+		return true;
+	}
+	static char8 Lower(char8 c) {
+		if (c >= 'A' && c <= 'Z') { return (char8)((int)c + 32); }
+		return c;
 	}
 }

@@ -271,3 +271,85 @@ unsafe fn libc_errno() -> *mut i32 {
         libc::__errno_location()
     }
 }
+
+// ──────────────────────────────────────────────────────────────────── //
+// N7: number text and console input                                    //
+// ──────────────────────────────────────────────────────────────────── //
+//
+// Pure Rust (no OS call): the corlib's float ToString / Parse go through
+// these so the shortest round-trip rendering and correct rounding come from
+// one place. Integer formatting is plain Beef in the corlib.
+
+/// Render `v` into `buf` (capacity `cap`): `prec < 0` is the shortest text
+/// that round-trips (`1`, `0.1`, `1e+300` as `1e300`), `prec >= 0` is fixed
+/// with `prec` decimals. Returns the byte length written (truncated to `cap`).
+///
+/// # Safety
+/// `buf` must point to `cap` writable bytes (or `cap <= 0`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn newbf_f64_format(v: f64, prec: i32, buf: *mut u8, cap: i32) -> i32 {
+    if buf.is_null() || cap <= 0 {
+        return 0;
+    }
+    let s = if v.is_nan() {
+        "NaN".to_string()
+    } else if v.is_infinite() {
+        if v > 0.0 { "Infinity".to_string() } else { "-Infinity".to_string() }
+    } else if prec >= 0 {
+        format!("{:.*}", prec as usize, v)
+    } else if v != 0.0 && (v.abs() >= 1e16 || v.abs() < 1e-5) {
+        format!("{v:e}").replace("e", "E")
+    } else {
+        format!("{v}")
+    };
+    let n = s.len().min(cap as usize);
+    unsafe { core::ptr::copy_nonoverlapping(s.as_ptr(), buf, n) };
+    n as i32
+}
+
+/// Parse `len` bytes at `p` (trimmed of ASCII whitespace) as a float into
+/// `*out`. Returns 1 on success, 0 on malformed text.
+///
+/// # Safety
+/// `p` must point to `len` readable bytes; `out` must be writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn newbf_f64_parse(p: *const u8, len: i32, out: *mut f64) -> i32 {
+    if p.is_null() || len < 0 || out.is_null() {
+        return 0;
+    }
+    let bytes = unsafe { core::slice::from_raw_parts(p, len as usize) };
+    match core::str::from_utf8(bytes).ok().map(str::trim).and_then(|s| s.parse::<f64>().ok()) {
+        Some(v) => {
+            unsafe { *out = v };
+            1
+        }
+        None => 0,
+    }
+}
+
+/// Read one byte from standard input: `0..=255`, or `-1` at end of input
+/// (or on a read error). Buffered (one process-wide stdin buffer).
+#[unsafe(no_mangle)]
+pub extern "C" fn newbf_console_read_byte() -> i32 {
+    use std::io::Read;
+    let mut b = [0u8; 1];
+    loop {
+        match std::io::stdin().lock().read(&mut b) {
+            Ok(0) => return -1,
+            Ok(_) => return b[0] as i32,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return -1,
+        }
+    }
+}
+
+/// N7: `(symbol, address)` for every runtime function the corlib calls
+/// beyond `newbf_console_write`, so a JIT host binds them all as absolute
+/// symbols in one loop (AOT links them from the staticlib).
+pub fn corlib_seam_symbols() -> Vec<(&'static str, usize)> {
+    vec![
+        ("newbf_f64_format", newbf_f64_format as *const () as usize),
+        ("newbf_f64_parse", newbf_f64_parse as *const () as usize),
+        ("newbf_console_read_byte", newbf_console_read_byte as *const () as usize),
+    ]
+}

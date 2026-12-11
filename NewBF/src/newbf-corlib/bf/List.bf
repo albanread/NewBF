@@ -24,6 +24,8 @@ class List<T> : IEnumerable<T> {
 	public ~this() { Internal.Free(this.mItems); }
 
 	public int Count() { return this.mCount; }
+	// N7: upstream's `Count` is a property; NewBF keeps the method beside it.
+	public int Count { get { return this.mCount; } }
 	public T Get(int i) { return this.mItems[i]; }
 
 	// A by-value cursor over this list's buffer: GetEnumerator copies the buffer
