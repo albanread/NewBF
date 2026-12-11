@@ -320,7 +320,7 @@ mod tests {
     /// check the exit code is 7. This proves (a) the Type/registry constants
     /// serialize into the object's `.rodata` and (b) the in-module accessor links
     /// in AOT with NO Rust runtime symbol (the design's verified fix).
-    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[cfg(any(all(windows, target_arch = "x86_64"), unix))]
     #[test]
     fn aot_metadata_accessor_links_and_runs() {
         use super::{emit_object, link_executable};
@@ -363,8 +363,7 @@ mod tests {
 
         let dir = std::env::temp_dir();
         let pidn = std::process::id();
-        let obj = dir.join(format!("newbf_aotmeta_{pidn}.obj"));
-        let exe = dir.join(format!("newbf_aotmeta_{pidn}.exe"));
+        let (obj, exe) = temp_obj_exe(&format!("newbf_aotmeta_{pidn}"));
 
         emit_object(&m, &obj).expect("emit object");
         link_executable(&[&obj], &exe, &[]).expect("link exe");
@@ -386,12 +385,29 @@ mod tests {
         // IMAGE_FILE_MACHINE_AMD64 = 0x8664, little-endian → bytes 64 86.
         #[cfg(all(windows, target_arch = "x86_64"))]
         assert_eq!(&obj[..2], &[0x64, 0x86], "not an x64 COFF object");
+        // Mach-O 64 (MH_MAGIC_64, little-endian) on Apple; ELF elsewhere on unix.
+        #[cfg(target_vendor = "apple")]
+        assert_eq!(&obj[..4], &[0xcf, 0xfa, 0xed, 0xfe], "not a Mach-O 64 object");
+        #[cfg(all(unix, not(target_vendor = "apple")))]
+        assert_eq!(&obj[..4], b"\x7fELF", "not an ELF object");
+    }
+
+    /// Per-test temp `<stem>.{obj,o}` + executable paths for the host.
+    #[cfg(any(all(windows, target_arch = "x86_64"), unix))]
+    fn temp_obj_exe(stem: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        let dir = std::env::temp_dir();
+        let obj = dir.join(format!("{stem}.{}", super::obj_extension()));
+        let exe = match super::exe_extension() {
+            "" => dir.join(stem),
+            ext => dir.join(format!("{stem}.{ext}")),
+        };
+        (obj, exe)
     }
 
     /// End-to-end AOT: emit an object for `i32 main() => 42`, link it into a
     /// real `.exe`, run it, and check the exit code — the AOT analog of the
     /// JIT's `jit_executes_add`.
-    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[cfg(any(all(windows, target_arch = "x86_64"), unix))]
     #[test]
     fn links_and_runs_an_exe() {
         use super::{emit_object, link_executable};
@@ -406,8 +422,7 @@ mod tests {
         // Per-process-unique temp paths so parallel test binaries don't clash.
         let dir = std::env::temp_dir();
         let pid = std::process::id();
-        let obj = dir.join(format!("newbf_aot_{pid}.obj"));
-        let exe = dir.join(format!("newbf_aot_{pid}.exe"));
+        let (obj, exe) = temp_obj_exe(&format!("newbf_aot_{pid}"));
 
         emit_object(&m, &obj).expect("emit object");
         link_executable(&[&obj], &exe, &[]).expect("link exe");
@@ -424,6 +439,7 @@ mod tests {
     /// resolves through the IAT, no `dllimport` needed. The program returns 7
     /// iff the call yielded a (always-nonzero) pid, so exit code 7 proves the
     /// Win32 call executed in the shipped binary.
+    // Truly Windows-only: calls a kernel32 export through an import lib.
     #[cfg(all(windows, target_arch = "x86_64"))]
     #[test]
     fn aot_calls_a_real_win32_function() {
@@ -465,6 +481,8 @@ mod tests {
     /// End-to-end symbolication: link with `/MAP`, then resolve our own `main`
     /// from the real `.map` — the names-our-own-code path that the in-box
     /// dbghelp can't do. Proves the whole loop: emit → link → .map → name.
+    // Truly Windows-only: parses link.exe's `/MAP` format (the POSIX link
+    // writes no map; symbolication there is a later step).
     #[cfg(all(windows, target_arch = "x86_64"))]
     #[test]
     fn map_names_our_own_function() {

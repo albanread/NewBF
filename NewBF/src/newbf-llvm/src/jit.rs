@@ -441,6 +441,7 @@ mod tests {
     /// oracle's signature and resolved via the ORC process search generator,
     /// and confirm it returns this very process's id. This is the JIT half of
     /// "call the Windows API directly" — no thunk table, no AddGlobalMapping.
+    // Truly Windows-only (kernel32); `jit_calls_a_libc_function` is the POSIX twin.
     #[cfg(windows)]
     #[test]
     fn jit_calls_a_real_win32_function() {
@@ -458,10 +459,29 @@ mod tests {
         assert_eq!(pid(), std::process::id());
     }
 
+    /// POSIX twin of `jit_calls_a_real_win32_function`: JIT'd code calls libc's
+    /// `getpid` resolved through the ORC process search generator.
+    #[cfg(unix)]
+    #[test]
+    fn jit_calls_a_libc_function() {
+        let mut m = IrModule::new("jit_libc");
+        m.declare_extern("getpid", vec![], IrType::I32);
+        let mut f = FunctionBuilder::new("pid", vec![], IrType::I32);
+        let r = f.call("getpid", vec![], IrType::I32);
+        f.ret(Some(r));
+        m.add_function(f.finish());
+
+        let jit = OrcJit::from_ir(&m).expect("jit builds");
+        let addr = jit.lookup("pid").expect("pid resolves");
+        let pid: extern "C" fn() -> i32 = unsafe { std::mem::transmute(addr) };
+        assert_eq!(pid() as u32, std::process::id());
+    }
+
     /// Read the OS millisecond timer twice through JIT'd code, with a sleep
     /// between — the second read must have advanced. A *live, changing* value
     /// (unlike a constant pid) proves the JIT'd Win32 call really executes the
     /// kernel32 function each time, not a cached/constant-folded result.
+    // Truly Windows-only: kernel32 GetTickCount.
     #[cfg(windows)]
     #[test]
     fn jit_reads_the_millisecond_timer() {
@@ -496,6 +516,7 @@ mod tests {
     /// in JIT'd `VirtualAlloc` pages (the precondition for symbolicated stack
     /// dumps). `debugtrap` (int3, 1 byte) is resumable, so the handler steps
     /// over it and the function returns normally — no process abort.
+    // Truly Windows-only: Vectored Exception Handler + x64 CONTEXT layout.
     #[cfg(windows)]
     #[test]
     fn debugtrap_in_jit_code_delivers_seh() {

@@ -856,6 +856,7 @@ mod tests {
     /// The backtrace resolves frames to names. The debug test binary has a
     /// PDB, so SymFromAddr names this crate's frames; their (mangled) symbols
     /// embed the identifiers, so the test fn / crate name appears.
+    // Truly Windows-only: DbgHelp symbolication.
     #[cfg(windows)]
     #[test]
     fn backtrace_resolves_named_frames() {
@@ -917,6 +918,7 @@ mod tests {
         assert_eq!(snap.total_allocs, 2);
     }
 
+    // Truly Windows-only: SEH exception codes.
     #[cfg(windows)]
     #[test]
     fn exception_names_known() {
