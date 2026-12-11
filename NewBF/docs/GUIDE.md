@@ -1,0 +1,147 @@
+# A newcomer's guide to NewBF
+
+NewBF compiles Beef with Rust and LLVM. This guide covers what Beef code it
+runs today and what it does not do yet. Every example below is cut from a
+program in `beef-tests/run-corpus/`. Each of those programs runs on every
+`cargo test` under the JIT, and again ahead of time (AOT) to check that both
+give the same result, so the examples cannot quietly go stale. The file name
+is given with each example: read the whole program there.
+
+## Running a program
+
+```sh
+cd NewBF
+export LLVM_SYS_221_PREFIX=/opt/homebrew/opt/llvm@22
+cargo build -j 8 --workspace --offline
+./target/debug/newbf-driver compile prog.bf -o prog && ./prog; echo $?
+```
+
+`Program.Main` returns an `int32`, and that value becomes the exit code. A
+corpus program states the value it should return in its first line, in the
+form `// expect: N`.
+
+**The rule NewBF keeps:** when it cannot compile a program correctly, it
+reports an error with `file:line` and writes no output. A parse error, an
+unresolved name or method, an ambiguous `.Case`, or a generic call it
+cannot infer stops the compile. It never builds a binary from a partial
+parse. If you get a wrong value, a dropped member or a link error with no
+diagnostic, that is a bug: please add a corpus program that shows it.
+
+## What works
+
+**Console, strings, formatting** (`hello_console.bf`, `string_interp.bf`,
+`string_format_parse.bf`):
+
+```beef
+String s = "Hello, world!";
+Console.WriteLine(s);
+int32 n = s.Length();
+```
+
+**Classes, structs, constructors, destructors, inheritance, virtuals,
+interfaces, properties, indexers, operators.** See `ctor_*`, `dtor_chain`,
+`virtual_poly`, `iface_*`, `auto_property`, `indexer` and
+`operator_overload`. A value struct can be constructed by calling its type
+name, as upstream allows (`struct_call_ctor.bf`):
+
+```beef
+Pt p = Pt(1, 2);
+if (Dot(Pt(2, 3), Pt(4, 5)) != 23) { bad += 2; }
+if (Pt(3, 4).Sum() != 7) { bad += 8; }
+```
+
+A field initializer runs when the object is constructed, even when it is not
+a constant (`field_array_init.bf`):
+
+```beef
+class Grid {
+	public int32[] mItems = new int32[3];
+}
+```
+
+**Enums, simple and with payloads.** A bare `.Case` resolves against the
+enum it is used as: a return type, the other side of `==`, a declared local
+or an assignment target (`enum_dot_target.bf`, `intopt_match.bf`):
+
+```beef
+static Fe ErrOf(int32 c) {
+	if (c == 1) { return .NotFound; }
+	...
+if (ErrOf(2) != .AccessDenied) { bad += 2; }
+```
+
+**Generics.** NewBF supports generic types (`List<T>`, `Dictionary<K, V>`,
+`HashSet<T>`, `Result<T, E>`, and your own), generic interfaces with
+constraints, and generic methods. Type arguments are inferred from the
+arguments, as upstream does (`generic_infer.bf`, `list_generic.bf`):
+
+```beef
+static T Pick<T>(bool first, T a, T b) { return first ? a : b; }
+if (Pick(true, 3, 4) != 3) { bad += 1; }
+Swap(ref x, ref y);
+double d = Util.Max(2.5, (double)x);
+```
+
+**Results, mixins, `Try!`** (`result_try_ok.bf`):
+
+```beef
+int32 a = Try!(MakeOk(40));
+return .Ok(a + b);
+```
+
+**Lambdas, closures, function pointers, delegates, events.** See
+`closure_*`, `lambda_*`, `function_pointer`, `generic_delegates` and
+`event_*`. A `function` stored in a field can be called directly
+(`field_fn_call.bf`):
+
+```beef
+public function int32(int32, int32) mOp;
+o.mOp = Program.Add;
+if (o.mOp(2, 3) != 5) { bad += 1; }
+```
+
+**Memory**: `new`/`delete`, `scope` (freed at the end of its block on every
+exit path), `defer`, destructors on value structs. Tests run under a memory
+guard that catches use-after-free and double free (`scope_*`,
+`struct_local_dtor_*`, `defer_*`).
+
+**Control flow**: `switch` with `case .X(let v) when …`, `if (x case
+.Some(let v))`, `foreach` over arrays, ranges, `List` and your own
+enumerators, `yield` iterators (`lazy_*`, `yield_*`), local functions.
+
+**Comptime and reflection**: `[Comptime]` evaluation, `EmitTypeBody`
+generators, `typeof`, field and method reflection (`comptime_*`,
+`reflect_*`).
+
+**Files** (`file_io_temp.bf`): `File.ReadAllText`/`WriteAllText`/`Exists`/
+`Delete`, `Directory.*`, `StreamReader`, `StreamWriter`, and `Path.GetTempPath`.
+These calls return `Result<bool, FileError>`.
+
+## Not yet (write it another way, or expect a diagnostic)
+
+- **Keywords cannot be names.** Beef reserves every keyword, so `bool
+  append` is an error. Upstream's corlib writes `doAppend`.
+- **`Result<void, E>`** is not supported: use `Result<bool, E>`.
+- **Inference of generic type arguments** reads only simple arguments:
+  literals, locals and parameters, `var` locals initialized from those,
+  `ref`/`out`, and casts. For anything more complex, write
+  `M<int32>(…)`. A type argument that appears in no parameter (`R Make<R>()`)
+  must always be written out.
+- **A bare `.Case`** where no target enum is known, and whose name belongs
+  to more than one enum (for example the payload of `case .Err(let e)` when
+  `e`'s enum shares its case names with another enum), is an "ambiguous"
+  error. Write it qualified: `FileError.NotFound`.
+- **Strings**: `Trim`, `ToUpper`, `ToLower` and `Replace(char8, char8)`
+  return a new string. Upstream changes the string in place, and that form
+  is not available yet. `Split` returns a `String[]` rather than an
+  enumerator.
+- **`for (var (k, v) in dict)`** tuple decomposition is not supported:
+  iterate the key/value pairs instead.
+- **Static fields** hold scalars, pointers and references only. A static
+  struct or array of structs cannot be indexed and stored through yet
+  (`sArr[1].y = 42` is a diagnostic).
+- A non-constant initializer on a field declared in an `extension` does
+  not run yet.
+- **Targets**: macOS arm64 (the JIT and AOT) and Windows x64. Static Linux
+  musl binaries for ROSLIN are the goal. See `PLAN.md` and the journals in
+  `docs/journals/` for the current state.

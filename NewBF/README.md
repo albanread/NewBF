@@ -18,6 +18,9 @@ The authoritative planning docs live one directory up, at the project root:
 - [`../PLAN.md`](../PLAN.md) — the language survey and 12-phase plan.
 - [`../SPRINTS.md`](../SPRINTS.md) — the two-week sprint schedule.
 
+New to NewBF? Start with [`docs/GUIDE.md`](docs/GUIDE.md): the Beef it runs
+today, with examples from the run corpus, and what it does not do yet.
+
 Per-crate notes are in [`docs/`](docs): memory model, IR, comptime,
 reflection, and the phase-report convention.
 

@@ -40,3 +40,7 @@ that's expensive to re-derive and invisible in a diff.
   initializers, `Inner.sX`, statics in lambdas, `List<struct>`);
   GetHashCode/Equals, hashed Dictionary, HashSet; composite formatting,
   ToString/Parse, ReadLine; System.IO through the runtime seam.
+- [2026-12-11-8](2026-12-11-8.md) — N8: target-typed bare `.Case`, keyword
+  names as one diagnostic and parse errors failing `compile`, `Pt(1, 2)`,
+  generic method type inference, `function` fields, non-constant field
+  initializers; `docs/GUIDE.md`.
