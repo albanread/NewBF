@@ -1230,6 +1230,27 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// N8: a reserved keyword where a name belongs (`bool append`, `int32
+    /// scope;`). Beef reserves every keyword (upstream's corlib writes
+    /// `doAppend`), so this is an error — but one that names the keyword and
+    /// consumes it as the name when a name-terminator (`follow`) comes next,
+    /// so the rest of the declaration and of the type still parses rather than
+    /// cascading into "expected `)`" and dropped members. `None` (nothing
+    /// consumed, no error) when the current token isn't such a keyword.
+    fn keyword_as_name(&mut self, what: &str, follow: &[TokenKind]) -> Option<Span> {
+        let TokenKind::Keyword(k) = self.kind() else {
+            return None;
+        };
+        if !follow.contains(&self.nth_kind(1)) {
+            return None;
+        }
+        self.error(&format!(
+            "`{}` is a keyword and cannot be used as {what}; rename it",
+            k.as_str()
+        ));
+        Some(self.bump().span)
+    }
+
     fn expect_ident_span(&mut self, what: &str) -> Span {
         let span = self.cur().span;
         // Accept a verbatim/ordinary identifier; also tolerate a keyword
@@ -1237,6 +1258,18 @@ impl<'a> Parser<'a> {
         if matches!(self.kind(), TokenKind::Ident) {
             self.bump();
             span
+        } else if let Some(s) = self.keyword_as_name(
+            what,
+            &[
+                TokenKind::Semicolon,
+                TokenKind::Assign,
+                TokenKind::Comma,
+                TokenKind::RParen,
+                TokenKind::LParen,
+                TokenKind::LBrace,
+            ],
+        ) {
+            s
         } else {
             self.error(&format!("expected {what}"));
             span
@@ -3067,6 +3100,8 @@ impl<'a> Parser<'a> {
             out.push(self.member(kind));
             out.append(&mut self.extra_members);
             if self.pos == before {
+                // N8: never skip a token of a type body silently.
+                self.error("unexpected token in a type body");
                 self.bump();
             }
         }
@@ -3416,6 +3451,11 @@ impl<'a> Parser<'a> {
             }
         } else if self.at(TokenKind::Ident) {
             self.bump().span
+        } else if let Some(s) = self.keyword_as_name(
+            "a member name",
+            &[TokenKind::Semicolon, TokenKind::Assign, TokenKind::LParen, TokenKind::LBrace],
+        ) {
+            s
         } else {
             self.error("expected member name");
             self.skip_to_member_boundary();
@@ -3767,7 +3807,7 @@ impl<'a> Parser<'a> {
         let name = if self.at(TokenKind::Ident) || self.at_kw(Keyword::This) {
             Some(self.bump().span)
         } else {
-            None
+            self.keyword_as_name("a parameter name", &[TokenKind::Comma, TokenKind::RParen, TokenKind::Assign])
         };
         let default = if self.eat(TokenKind::Assign) {
             Some(self.expr())
@@ -4332,6 +4372,35 @@ class Vec2 {
             }
             other => panic!("expected Expr::MixinCall, got {other:?}"),
         }
+    }
+
+    /// N8: a keyword used as a parameter / field name (`bool append`) is ONE
+    /// diagnostic naming the keyword — and the rest of the type's members still
+    /// parse (it used to cascade and drop every later member).
+    #[test]
+    fn keyword_as_name_is_one_diagnostic_and_keeps_later_members() {
+        let src = "class C {\n\
+                   \tvoid F(int32 a, bool append) { }\n\
+                   \tint32 scope;\n\
+                   \tvoid G() { }\n\
+                   \tvoid H() { }\n\
+                   }";
+        let (unit, diags) = parse_file(src, FileId(0));
+        assert_eq!(diags.len(), 2, "{diags:?}");
+        assert!(diags[0].message.contains("`append` is a keyword"), "{diags:?}");
+        assert!(diags[1].message.contains("`scope` is a keyword"), "{diags:?}");
+        let Item::Type(td) = &unit.items[0] else {
+            panic!("expected a type declaration");
+        };
+        let names: Vec<&str> = td
+            .members
+            .iter()
+            .filter_map(|m| match m {
+                Member::Method { name, .. } | Member::Field { name, .. } => Some(name.text(src)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(names, ["F", "scope", "G", "H"]);
     }
 
     /// MX-T1: a member `mixin` declaration parses to `Member::Mixin` (no longer a

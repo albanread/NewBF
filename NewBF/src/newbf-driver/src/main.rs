@@ -440,8 +440,19 @@ fn compile(input: &str, output: Option<&str>) {
     let mut parse_diags = 0usize;
     for (i, src) in srcs.iter().enumerate() {
         let (unit, diags) = newbf_parser::parse_file(src, newbf_lexer::FileId(i as u32));
+        // N8: a parse error fails the compile, each reported at file:line:col
+        // — a recovered parse may have dropped members, and a binary built
+        // from it would silently lack them.
+        for d in &diags {
+            let (line, col) = line_col(src, d.span.lo as usize);
+            eprintln!("{}:{line}:{col}: error: {}", paths[i].display(), d.message);
+        }
         parse_diags += diags.len();
         units.push(unit);
+    }
+    if parse_diags > 0 {
+        eprintln!("compile: {parse_diags} parse error(s); no output written");
+        std::process::exit(1);
     }
     let files: Vec<newbf_sema::SourceFile<'_>> = srcs
         .iter()
@@ -533,12 +544,6 @@ fn compile(input: &str, output: Option<&str>) {
     }
     let _ = std::fs::remove_file(&obj);
 
-    if parse_diags > 0 {
-        eprintln!(
-            "(note: {parse_diags} parse diagnostics across {} files)",
-            paths.len()
-        );
-    }
     if !import_libs.is_empty() {
         eprintln!(
             "(linked {} Win32 import lib(s): {})",
@@ -637,4 +642,12 @@ fn symbolicate_cmd(
             std::process::exit(1);
         }
     }
+}
+
+/// 1-based (line, column) of byte offset `lo` in `src`.
+fn line_col(src: &str, lo: usize) -> (usize, usize) {
+    let before = src.get(..lo.min(src.len())).unwrap_or("");
+    let line = before.matches('\n').count() + 1;
+    let col = before.len() - before.rfind('\n').map_or(0, |p| p + 1) + 1;
+    (line, col)
 }
