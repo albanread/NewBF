@@ -26,9 +26,9 @@
 | Extensions.bf | no | 0 / 0 | Extensions.bf:336: error: no method 'ToRawData' matching these arguments on 'intSpan' (in 'Extensions.TestBasics') |
 | FileHandles.bf | yes | 0 / 0 |  |
 | Floats.bf | no | 0 / 0 | Floats.bf:117: error: no method 'ToString' matching these arguments on 'value' (in 'Floats.RoundTripTest') |
-| FuncRefs.bf | no | 0 / 0 | FuncRefs.bf:92: error: cannot infer the type arguments of generic method 'DoIt' from these arguments; write them explicitly ('DoIt<…>(…)') (in 'FuncRefs.TestA.s |
+| FuncRefs.bf | no | 0 / 0 | FuncRefs.bf:100: error: no method 'Add' matching these arguments on 'mEvt' (in 'FuncRefs.TestA.set_Vec') |
 | Functions.bf | no | 0 / 0 | Functions.bf:216: error: no method 'Invoke' matching these arguments on 'func' (in 'Functions.Zoop.TestDefer') |
-| Generics.bf | no | 0 / 0 | Generics.bf:129: error: cannot infer the type arguments of generic method 'CallGenericDelegate' from these arguments; write them explicitly ('CallGenericDelegat |
+| Generics.bf | no | 0 / 0 | Generics.bf:460: error: no 'Add' method takes this initializer entry (in 'Generics.TestBasics') |
 | Generics2.bf | no | 0 / 0 | Generics2.bf:235: error: cannot infer the type arguments of generic method 'SequenceEquals' from these arguments; write them explicitly ('SequenceEquals<…>(…)') |
 | Globals.bf | no | 0 / 0 | Globals.bf:19: error: no method 'EmitTypeBody' matching these arguments on 'Compiler' (in 'OtherEmit.{.Generate') |
 | Helper.bf | yes | 0 / 0 |  |
@@ -37,7 +37,7 @@
 | Interfaces.bf | no | 0 / 0 | Interfaces.bf:136: error: the name 'HitboxValue' does not exist in the current context (in 'Interfaces.IHitbox.get_Hitbox') |
 | Interop.bf | no | 0 / 0 | Interop.bf:458: error: no method 'MethodA2' matching these arguments on 'sa0' (in 'Interop.TestBasics') |
 | Ints.bf | no | 0 / 0 | Ints.bf:74: error: no method 'Parse' matching these arguments on 'int64' (in 'Ints.Int64ParseTest') |
-| LambdaCaptureMarking.bf | no | 0 / 0 | LambdaCaptureMarking.bf:60: error: cannot infer the type arguments of generic method 'Wrap' from these arguments; write them explicitly ('Wrap<…>(…)') (in 'Lamb |
+| LambdaCaptureMarking.bf | no | 0 / 0 | LambdaCaptureMarking.bf:76: error: cannot resolve 'invoke = new () => { holder.mAction(); }': NewBF found no member, method or value for it (in 'LambdaCaptureMa |
 | Lambdas.bf | no | 0 / 0 | Lambdas.bf:157: parse error: expected an expression |
 | LocalFunctions.bf | no | 0 / 0 | LocalFunctions.bf:386: error: undefined value reaches code: add is undef:i64 (in 'LocalFunctions.Counter3.Get') |
 | Lookups.bf | no | 0 / 0 | Lookups.bf:16: error: the name 'global' does not exist in the current context (in '{.Main') |

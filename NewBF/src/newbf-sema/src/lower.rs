@@ -1040,6 +1040,10 @@ struct GenShape {
     /// a generic type naming it as an argument (`Dictionary<K, V> d`):
     /// `(parameter index, generic type name, argument position)`.
     nested: Vec<Option<(usize, String, usize)>>,
+    /// N22: per type parameter, a value parameter of a `delegate`/`function`
+    /// type naming it as a parameter type (`delegate void(T v) dlg`):
+    /// `(parameter index, position in the function type's parameters)`.
+    fn_from: Vec<Option<(usize, usize)>>,
     /// N17: the type parameters' names, and per parameter of a `function`/
     /// `delegate` type its parameter type texts and whether it is a delegate
     /// (so `=> M` passed there is decided by that type).
@@ -1088,6 +1092,20 @@ fn gen_shapes_of(gmethods: &GenMethodDecls) -> HashMap<String, Vec<GenShape>> {
                     })
                 })
                 .collect();
+            let fn_from = generic_params
+                .iter()
+                .map(|gp| {
+                    let g = gp.name.text(src);
+                    params.iter().enumerate().find_map(|(pi, p)| match &p.ty {
+                        AstType::Function { params: fps, .. } => fps
+                            .iter()
+                            .position(|t| matches!(t, AstType::Path { segments: s2, .. }
+                                if s2.len() == 1 && s2[0].args.is_empty() && s2[0].name.text(src) == g))
+                            .map(|k| (pi, k)),
+                        _ => None,
+                    })
+                })
+                .collect();
             let gnames = generic_params.iter().map(|gp| gp.name.text(src).to_string()).collect();
             let fn_params = params
                 .iter()
@@ -1102,6 +1120,7 @@ fn gen_shapes_of(gmethods: &GenMethodDecls) -> HashMap<String, Vec<GenShape>> {
                 arity: params.len(),
                 from,
                 nested,
+                fn_from,
                 gnames,
                 fn_params,
             });
@@ -1176,9 +1195,21 @@ fn infer_targs(
             .iter()
             .enumerate()
             .map(|(gi, ix)| match ix {
+                // N22: a lambda passed for a bare `F` (`where F : delegate
+                // void()`): every delegate/function value is the one `$Func`.
+                Some(ix) if matches!(lambda_core(&args[*ix]), Expr::Lambda { .. }) => {
+                    Some(IrType::Struct(t.func_struct))
+                }
                 Some(ix) => infer_arg_ty(&args[*ix], src, t, env, lookup),
                 // N21: `Dictionary<K, V> d` given a `Dictionary<int, float>`
                 // or a class derived from one: K and V from its type arguments.
+                // N22: `delegate void(T v) dlg` given a delegate local whose
+                // declared signature is known: T from its parameter type.
+                None if g.fn_from.get(gi).is_some_and(|f| f.is_some()) => {
+                    let (pi, k) = g.fn_from[gi]?;
+                    let Expr::Ident(n) = strip_parens(&args[pi]) else { return None };
+                    lookup(&format!("{}\u{0}{k}", n.text(src)))
+                }
                 None => {
                     let (pi, gname, pos) = g.nested.get(gi)?.as_ref()?;
                     let mut cur = match infer_arg_ty(&args[*pi], src, t, env, lookup)? {
@@ -2693,11 +2724,16 @@ fn record_method_inst_tys<'a>(
         modifiers,
         attributes,
         body,
+        constraints,
         ..
     } = member
     else {
         return;
     };
+    // N22: a bare `F` param constrained `where F : delegate void()` is
+    // signed as that delegate type (same `$Func` IR type, callable sig).
+    let params_fc = fn_constrained_params(params, constraints, mdecl_src);
+    let params: &[AstParam] = &params_fc;
     if modifiers
         .iter()
         .any(|(mo, _)| matches!(mo, Modifier::Virtual | Modifier::Override))
@@ -3070,6 +3106,13 @@ fn collect_insts_stmt<'a>(
                 // are deliberately *not* recorded — a receiver they back is a
                 // diagnosed shape, never silently mis-owned (doc §3.4).
                 locals.push((name.text(src).to_string(), lower_ty_env(ty, src, t, env)));
+                // N22: a delegate/function local's parameter types, keyed
+                // `name\0k`, for `delegate void(T v)` inference.
+                if let Some((_, ptys)) = local_fn_sig_ty(ty, src, t, env) {
+                    for (k, pt) in ptys.into_iter().enumerate() {
+                        locals.push((format!("{}\u{0}{k}", name.text(src)), pt));
+                    }
+                }
             } else if let Some(e) = init {
                 // N8: a `var`/`let` local whose initializer the shallow
                 // inference typing can type (a literal, another local, a
@@ -3416,6 +3459,26 @@ fn collect_insts_expr<'a>(
                 collect_insts_expr(
                     elem, src, generics, gmethods, t, seen, monos, env, cur_owner, locals,
                 );
+            }
+        }
+        // N22: `(int32)Method3(d)` and `name: M(x)` demand the call's monomorph
+        // like a bare `M(x)` does (the lowerer lowers the operand either way).
+        Expr::Cast { ty, operand, .. } => {
+            use_in_type(ty, src, generics, gmethods, t, seen, monos, env);
+            collect_insts_expr(
+                operand, src, generics, gmethods, t, seen, monos, env, cur_owner, locals,
+            );
+        }
+        Expr::Named { value, .. } => collect_insts_expr(
+            value, src, generics, gmethods, t, seen, monos, env, cur_owner, locals,
+        ),
+        Expr::Interp { parts, .. } => {
+            for part in parts {
+                if let newbf_parser::InterpPart::Hole(h) = part {
+                    collect_insts_expr(
+                        h, src, generics, gmethods, t, seen, monos, env, cur_owner, locals,
+                    );
+                }
             }
         }
         _ => {}
@@ -7805,9 +7868,13 @@ pub fn lower_program(files: &[SourceFile<'_>], _program: &Program) -> Module {
             params,
             body,
             modifiers,
+            constraints,
             ..
         } = member
         {
+            // N22: `F action` with `where F : delegate void()` is callable.
+            let params_fc = fn_constrained_params(params, constraints, mdecl_src);
+            let params: &[AstParam] = &params_fc;
             // FV-T3: keep the emitted return type in lockstep with the recorded
             // generic-method sig (`record_method_inst` uses `lower_value_ty`), so
             // a `function`-returning generic method's ret is `$Func` on both sides.
@@ -10842,6 +10909,10 @@ impl<'a> Lowerer<'a> {
             let lookup = |n: &str| {
                 if n == "this" {
                     return this_ty;
+                }
+                if let Some((base, k)) = n.split_once('\u{0}') {
+                    let k: usize = k.parse().ok()?;
+                    return self.fn_sigs.get(base).and_then(|(_, p)| p.get(k).copied());
                 }
                 self.lookup(n).map(|(_, ty)| ty)
             };
@@ -20833,6 +20904,56 @@ fn param_ir_ty(p: &AstParam, src: &str, structs: &StructTable, env: TyEnv) -> Ir
         // recorded `MethodSig.params` (the call-site coercion target) `Func$`.
         lower_value_ty(&p.ty, src, structs, env)
     }
+}
+
+
+
+/// N22: a local's declared `delegate R(P)` / `function R(P)` (or named
+/// delegate) type's `(ret, param types)`, as the body lowerer records them.
+fn local_fn_sig_ty(ty: &AstType, src: &str, structs: &StructTable, env: TyEnv) -> Option<(IrType, Vec<IrType>)> {
+    match ty {
+        AstType::Function { return_ty, params: fps, .. } => Some((
+            lower_value_ty(return_ty, src, structs, env),
+            fps.iter().map(|t| fn_param_ty(t, src, structs, env)).collect(),
+        )),
+        _ => delegate_sig_of(ty, src, structs, env),
+    }
+}
+
+/// N22: `params` with each bare type-parameter type that a `where F :
+/// delegate R(P)` / `function R(P)` clause constrains replaced by that
+/// function type. Both lower to `$Func`, so the IR type is unchanged, but
+/// the parameter becomes callable (`action()`) and target-types a lambda.
+fn fn_constrained_params<'p>(
+    params: &'p [AstParam],
+    constraints: &[newbf_parser::WhereClause],
+    src: &str,
+) -> std::borrow::Cow<'p, [AstParam]> {
+    let fn_of = |p: &AstParam| -> Option<AstType> {
+        let AstType::Path { segments, .. } = &p.ty else { return None };
+        if segments.len() != 1 || !segments[0].args.is_empty() {
+            return None;
+        }
+        let g = segments[0].name.text(src);
+        constraints
+            .iter()
+            .filter(|w| w.name.text(src) == g)
+            .flat_map(|w| w.constraints.iter())
+            .find(|c| matches!(c, AstType::Function { .. }))
+            .cloned()
+    };
+    if !params.iter().any(|p| fn_of(p).is_some()) {
+        return std::borrow::Cow::Borrowed(params);
+    }
+    std::borrow::Cow::Owned(
+        params
+            .iter()
+            .map(|p| match fn_of(p) {
+                Some(ty) => AstParam { ty, ..p.clone() },
+                None => p.clone(),
+            })
+            .collect(),
+    )
 }
 
 /// FV-T6b: the *inner* Beef function signature `(ret, ptys)` of a by-value
