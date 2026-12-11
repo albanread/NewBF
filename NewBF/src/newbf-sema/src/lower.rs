@@ -7398,7 +7398,6 @@ pub fn lower_program(files: &[SourceFile<'_>], _program: &Program) -> Module {
     // lambda (so captures and the `$self`-leading ABI are identical). An inline
     // lambda that was never reached as a typed call arg has no recorded sig — it
     // emits paramless (a degenerate but well-typed body; it is never called).
-    let inline_sigs = structs.inline_lambda_sigs.borrow().clone();
     for (name, pspans, body, lsrc) in &inline_lambda_emits {
         if lam_done.contains(name) || !(final_pass || structs.lambda_captures.borrow().contains_key(name)) {
             continue;
@@ -7409,7 +7408,9 @@ pub fn lower_program(files: &[SourceFile<'_>], _program: &Program) -> Module {
             Stmt::Expr { expr, .. } => MethodBody::Expr(expr.clone()),
             other => MethodBody::Block(other.clone()),
         };
-        let (ret, ptys) = inline_sigs.get(name).cloned().unwrap_or((IrType::Void, vec![]));
+        // N17: read fresh: an earlier lambda's body in this pass may have
+        // just recorded this one's signature.
+        let (ret, ptys) = structs.inline_lambda_sigs.borrow().get(name).cloned().unwrap_or((IrType::Void, vec![]));
         // Pair each lambda param name with the resolved callee param type. If the
         // arity disagrees (a malformed call), zip stops at the shorter — the call
         // site won't have produced a usable value either way.
@@ -12332,6 +12333,13 @@ impl<'a> Lowerer<'a> {
                 self.caps_stmt(body, src, &mut inner, seen, caps);
             }
             Expr::Named { value, .. } => self.caps_expr(value, src, bound, seen, caps),
+            Expr::Interp { parts, .. } => {
+                for p in parts {
+                    if let InterpPart::Hole(h) = p {
+                        self.caps_expr(h, src, bound, seen, caps);
+                    }
+                }
+            }
             Expr::Tuple { elems, .. } => {
                 for a in elems {
                     self.caps_expr(a, src, bound, seen, caps);
