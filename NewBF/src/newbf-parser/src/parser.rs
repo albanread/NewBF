@@ -368,7 +368,24 @@ impl<'a> Parser<'a> {
         // Paramless / inferred-param lambda: `=> expr` / `=> { … }`
         // (also the operand of `scope => …`).
         if self.at(TokenKind::FatArrow) {
-            return self.lambda_body(lo, Vec::new());
+            // N9: `=> Add` / `=> Math.Sqrt` (no parameters, a bare name or a
+            // dotted path, not under `scope`/`new`) is a method reference: it
+            // means the method group itself, target-typed by the `function`
+            // it is assigned or passed to.
+            let after_alloc = self.pos > 0
+                && matches!(
+                    self.toks[self.pos - 1].kind,
+                    TokenKind::Keyword(Keyword::Scope | Keyword::New) | TokenKind::Colon
+                );
+            let lam = self.lambda_body(lo, Vec::new());
+            if !after_alloc
+                && let Expr::Lambda { body, .. } = &lam
+                && let Stmt::Expr { expr, .. } = &**body
+                && is_name_path(expr)
+            {
+                return expr.clone();
+            }
+            return lam;
         }
         if let Some(op) = self.peek_unary_op() {
             self.bump();
@@ -4446,5 +4463,14 @@ class Vec2 {
             }
             other => panic!("expected Stmt::MixinDecl, got {other:?}"),
         }
+    }
+}
+
+/// N9: a bare name or a dotted path of names (`Add`, `Math.Sqrt`).
+fn is_name_path(e: &Expr) -> bool {
+    match e {
+        Expr::Ident(_) => true,
+        Expr::Member { base, conditional: false, .. } => is_name_path(base),
+        _ => false,
     }
 }

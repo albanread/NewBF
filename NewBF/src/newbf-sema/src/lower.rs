@@ -10193,10 +10193,13 @@ impl<'a> Lowerer<'a> {
                         let a = self.fb.global_addr(sym);
                         (self.fb.load(a, ty), ty)
                     }
-                    None => {
-                        self.unresolved_name(*s, src);
-                        (undef(IrType::I64), IrType::I64)
-                    }
+                    None => match self.bare_method_ref(s.text(src)) {
+                        Some(r) => r,
+                        None => {
+                            self.unresolved_name(*s, src);
+                            (undef(IrType::I64), IrType::I64)
+                        }
+                    },
                 },
             },
             Expr::This(_) => match self.this_slot.clone() {
@@ -12099,9 +12102,42 @@ impl<'a> Lowerer<'a> {
             let tyname = s.text(src);
             if self.lookup(tyname).is_none()
                 && let Some(&id) = self.structs.by_name.get(tyname)
-                && let Some(sig) = self.structs.methods[id.0 as usize]
-                    .get(name)
-                    .and_then(|c| c.iter().find(|s| !s.is_instance))
+            {
+                return self.static_method_ref(id, name);
+            }
+        }
+        None
+    }
+
+    /// N9: a bare `Add` used as a value inside a type (or a nested type) whose
+    /// chain of bases / enclosing types has a static method `Add` → its ref.
+    fn bare_method_ref(&mut self, name: &str) -> Option<(Value, IrType)> {
+        let start = self.cur_type?;
+        let mut outer = Some(start);
+        while let Some(o) = outer {
+            let mut cur = Some(o);
+            while let Some(id) = cur {
+                if let Some(r) = self.static_method_ref(id, name) {
+                    return Some(r);
+                }
+                cur = self.structs.bases[id.0 as usize];
+            }
+            let p = self.structs.prefixes[o.0 as usize].trim_end_matches('.').to_string();
+            outer = p.rfind('.').and_then(|cut| {
+                let parent = &p[..cut];
+                (0..self.structs.prefixes.len())
+                    .find(|&i| self.structs.prefixes[i].trim_end_matches('.') == parent)
+                    .map(|i| StructId(i as u32))
+            });
+        }
+        None
+    }
+
+    fn static_method_ref(&mut self, id: StructId, name: &str) -> Option<(Value, IrType)> {
+        {
+            if let Some(sig) = self.structs.methods[id.0 as usize]
+                .get(name)
+                .and_then(|c| c.iter().find(|s| !s.is_instance))
             {
                 // FV-T4: a static method `Type.M` has no `$self` param, so calling
                 // it through the uniform `code(target, args…)` convention would
@@ -13597,6 +13633,12 @@ impl<'a> Lowerer<'a> {
                 let sym = format!("{}$finit", self.structs.prefixes[cid.0 as usize]);
                 self.fb.call(sym, vec![obj.clone()], IrType::Void);
             }
+            if let Some(exts) = self.structs.field_init_ext.get(&cid) {
+                for (suffix, _) in exts {
+                    let sym = format!("{}{}", self.structs.prefixes[cid.0 as usize], suffix);
+                    self.fb.call(sym, vec![obj.clone()], IrType::Void);
+                }
+            }
         }
     }
 
@@ -13756,12 +13798,6 @@ impl<'a> Lowerer<'a> {
                 if let Some(sig) = pick_overload(cands, &[vt], true).cloned() {
                     let arg = self.coerce(v, vt, sig.params[1]);
                     self.fb.call(sig.full_name, vec![obj.clone(), arg], sig.ret);
-                }
-            }
-            if let Some(exts) = self.structs.field_init_ext.get(&cid) {
-                for (suffix, _) in exts {
-                    let sym = format!("{}{}", self.structs.prefixes[cid.0 as usize], suffix);
-                    self.fb.call(sym, vec![obj.clone()], IrType::Void);
                 }
             }
         }
