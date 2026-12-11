@@ -114,6 +114,14 @@ enum ScopeAlloc {
         full_name: String,
         via_load: bool,
     },
+    /// N5: a value-struct LOCAL whose type has a `~this()` (or holds fields
+    /// that need destroying, R-DE4). `addr` is the local's stack slot; cleanup
+    /// calls the struct's destructor on it, then destroys its fields — no free.
+    /// A local declaration is a statement of its block, so it dominates every
+    /// later exit edge of that frame (no slot/null-guard needed); an exit edge
+    /// taken before the declaration ran never sees the entry (frames are
+    /// filled as lowering proceeds).
+    StructDtor { addr: Value, id: StructId },
 }
 
 fn struct_kind(td: &TypeDecl) -> Option<StructKind> {
@@ -7581,6 +7589,12 @@ impl<'a> Lowerer<'a> {
                 };
                 self.fb.call(full_name, vec![this_v], IrType::Void);
             }
+            ScopeAlloc::StructDtor { addr, id } => {
+                if let Some(d) = self.structs.dtor_of(*id) {
+                    self.fb.call(d, vec![addr.clone()], IrType::Void);
+                }
+                emit_field_dtors(&mut self.fb, self.structs, addr.clone(), *id, 0);
+            }
         }
     }
 
@@ -8051,12 +8065,21 @@ impl<'a> Lowerer<'a> {
                 {
                     match last {
                         ScopeAlloc::Direct { bind_slot, .. }
-                        | ScopeAlloc::Slot { bind_slot, .. } => *bind_slot = Some(slot),
+                        | ScopeAlloc::Slot { bind_slot, .. } => *bind_slot = Some(slot.clone()),
                         // A `foreach` Dispose hook is never produced by a `scope
                         // T()` initializer, so this arm is unreachable on this
                         // path; leave it untouched (no bind_slot to tag).
-                        ScopeAlloc::DisposeHook { .. } => {}
+                        ScopeAlloc::DisposeHook { .. } | ScopeAlloc::StructDtor { .. } => {}
                     }
+                }
+                // N5: a value-struct local with a destructor (or fields that need
+                // one) is destroyed at the end of its block, on every exit edge.
+                if init.is_some()
+                    && let IrType::Struct(sid) = slot_ty
+                    && self.value_struct_needs_dtor(sid)
+                    && let Some((_, frame)) = self.scope_allocs.last_mut()
+                {
+                    frame.push(ScopeAlloc::StructDtor { addr: slot.clone(), id: sid });
                 }
                 if let Some(t) = ty {
                     self.note_enum_local(name.text(src), t, src);
@@ -12010,7 +12033,7 @@ impl<'a> Lowerer<'a> {
                     }
                     // A `foreach` Dispose hook has no bind_slot — never matches a
                     // `delete x` de-registration.
-                    ScopeAlloc::DisposeHook { .. } => None,
+                    ScopeAlloc::DisposeHook { .. } | ScopeAlloc::StructDtor { .. } => None,
                 };
                 if slot == Some(bind_slot) {
                     found = Some((fi, ei));
@@ -12026,7 +12049,7 @@ impl<'a> Lowerer<'a> {
                     self.fb.store(slot, Value::Const(Const::Null));
                 }
                 // Unreachable: a Dispose hook never has a matching bind_slot.
-                ScopeAlloc::DisposeHook { .. } => {}
+                ScopeAlloc::DisposeHook { .. } | ScopeAlloc::StructDtor { .. } => {}
             }
         }
     }
@@ -12059,6 +12082,19 @@ impl<'a> Lowerer<'a> {
         // R-DE4: then the value-struct fields (an event's buffer, …).
         emit_field_dtors(&mut self.fb, self.structs, v.clone(), id, 0);
         self.fb.call("newbf_free", vec![v], IrType::Void);
+    }
+
+    /// N5: whether a local of value-struct type `sid` must be destroyed at
+    /// scope exit: a value struct (not `$Func`, not the corlib `Multicast`)
+    /// with its own `~this()` or with fields that need destroying.
+    fn value_struct_needs_dtor(&self, sid: StructId) -> bool {
+        if sid == self.structs.func_struct
+            || !matches!(self.structs.kinds.get(sid.0 as usize), Some(StructKind::Value))
+            || multicast_layout(self.structs).is_some_and(|(m, _)| m == sid)
+        {
+            return false;
+        }
+        self.structs.dtor_of(sid).is_some() || has_field_dtors(self.structs, sid)
     }
 
     /// Whether any class derives (directly or not) from `id`.
