@@ -19172,7 +19172,22 @@ impl<'a> Lowerer<'a> {
             self.fb.store(slot, rhs.clone());
             return (rhs, ty);
         }
-        let (rhs, rhs_ty) = self.expr(value, src);
+        // N19: `obj.P = .(…)` on a property: target-type the value by the
+        // setter's parameter (the owner resolved without emitting code).
+        let set_ty = match target {
+            Expr::Member { base, name, .. } if matches!(op, AssignOp::Assign) => {
+                let lookup = |n: &str| self.lookup(n).map(|(_, ty)| ty);
+                instance_recv_owner(base, src, &lookup, self.cur_type, self.env, self.structs).and_then(|o| {
+                    let c = self.structs.methods[o.0 as usize].get(&format!("set_{}", name.text(src)))?;
+                    (c.len() == 1).then(|| c[0].params.last().copied()).flatten()
+                })
+            }
+            _ => None,
+        };
+        let (rhs, rhs_ty) = match set_ty.and_then(|t| self.lower_arg_targeted(t, value, src)) {
+            Some(r) => r,
+            None => self.expr(value, src),
+        };
         // Resolve the target to a place (local slot or struct field). The
         // stored value takes the place's type so later loads stay consistent.
         if let Some((slot, ty)) = self.lvalue(target, src) {
