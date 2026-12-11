@@ -1,4 +1,10 @@
-//! Win64 SEH unwind-registration memory manager for the ORC JIT.
+//! Win64 SEH unwind-registration memory manager for the ORC JIT (RTDyld).
+//!
+//! Platforms: on Windows this is *the* JIT memory manager. On POSIX the JIT
+//! defaults to LLJIT's JITLink layer (which registers `__eh_frame` and Mach-O
+//! compact unwind itself); this RTDyld manager remains as the
+//! `NEWBF_JIT_RTDYLD=1` fallback, over mmap (`PROT_NONE` reserve) →
+//! mprotect RW on commit → mprotect RX + I-cache flush on finalize.
 //!
 //! Ported from NewM2 (`newm2-llvm/jit_mm.rs`, itself from NCL), adapted from
 //! MCJIT's `LLVMCreateSimpleMCJITMemoryManager` to ORC's

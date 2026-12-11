@@ -114,6 +114,18 @@ impl OrcJit {
     /// Lower `ir` to LLVM, JIT it under ORC + RTDyld with SEH registration,
     /// and return a handle whose symbols can be looked up and called.
     pub fn from_ir(ir: &IrModule) -> Result<OrcJit, String> {
+        let rtdyld = cfg!(windows)
+            || std::env::var_os("NEWBF_JIT_RTDYLD").is_some_and(|v| !v.is_empty() && v != "0");
+        Self::from_ir_with(ir, rtdyld)
+    }
+
+    /// As [`Self::from_ir`], forcing the RTDyld object layer over `jit_mm`
+    /// (the Windows path; on POSIX a fallback to JITLink).
+    pub fn from_ir_rtdyld(ir: &IrModule) -> Result<OrcJit, String> {
+        Self::from_ir_with(ir, true)
+    }
+
+    fn from_ir_with(ir: &IrModule, use_rtdyld: bool) -> Result<OrcJit, String> {
         init_target();
 
         // Build the module with inkwell, then transfer ownership of both the
@@ -126,20 +138,33 @@ impl OrcJit {
         std::mem::forget(module);
         std::mem::forget(ctx);
 
-        // Fresh SEH memory-manager context, threaded to the layer factory.
-        let mm_ctx = jit_mm::new_context();
-
         let builder = unsafe { LLVMOrcCreateLLJITBuilder() };
-        unsafe {
-            LLVMOrcLLJITBuilderSetObjectLinkingLayerCreator(builder, obj_layer_creator, mm_ctx);
-        }
+
+        // Object linking layer. Windows: RTDyld + our SEH memory manager
+        // (registers `.pdata`). POSIX: LLJIT's default — JITLink, with its own
+        // MAP_JIT-aware memory manager and unwind registration (`__eh_frame`
+        // *and* Mach-O `__compact_unwind`, which RTDyld cannot register, so a
+        // panic could not unwind through JIT'd frames on Apple arm64). The
+        // RTDyld path stays selectable on POSIX (`NEWBF_JIT_RTDYLD=1`, or
+        // `from_ir_rtdyld`) as a fallback, over `jit_mm`'s mmap/mprotect MM.
+        let mm_ctx = if use_rtdyld {
+            let mm_ctx = jit_mm::new_context();
+            unsafe {
+                LLVMOrcLLJITBuilderSetObjectLinkingLayerCreator(builder, obj_layer_creator, mm_ctx);
+            }
+            mm_ctx
+        } else {
+            std::ptr::null_mut()
+        };
 
         let mut jit: LLVMOrcLLJITRef = std::ptr::null_mut();
         let err = unsafe { LLVMOrcCreateLLJIT(&mut jit, builder) };
         if !err.is_null() {
             // CreateLLJIT consumes the builder even on failure. The layer
             // factory never ran, so free the orphaned MM context.
-            jit_mm::notify_terminating(mm_ctx);
+            if !mm_ctx.is_null() {
+                jit_mm::notify_terminating(mm_ctx);
+            }
             return Err(format!("LLJIT creation failed: {}", take_error(err)));
         }
 
@@ -457,6 +482,51 @@ mod tests {
         let addr = jit.lookup("pid").expect("pid resolves");
         let pid: extern "C" fn() -> u32 = unsafe { std::mem::transmute(addr) };
         assert_eq!(pid(), std::process::id());
+    }
+
+    /// A Rust panic raised in a host helper unwinds *through* a JIT'd frame
+    /// back to `catch_unwind`. That needs the JIT'd code's unwind info
+    /// registered with the platform unwinder (`.pdata` via
+    /// `RtlAddFunctionTable` on Windows, `__eh_frame` via `__register_frame`
+    /// on POSIX); without it the unwinder finds no FDE and aborts the process.
+    #[test]
+    fn panic_unwinds_through_jit_frames() {
+        extern "C-unwind" fn host_panics() -> i32 {
+            panic!("raised in a host helper");
+        }
+        let mut m = IrModule::new("jit_unwind");
+        m.declare_extern("host_panics", vec![], IrType::I32);
+        let mut f = FunctionBuilder::new("calls_host", vec![], IrType::I32);
+        let r = f.call("host_panics", vec![], IrType::I32);
+        f.ret(Some(r));
+        m.add_function(f.finish());
+
+        let jit = OrcJit::from_ir(&m).expect("jit builds");
+        jit.add_absolute_symbol("host_panics", host_panics as *const () as usize)
+            .expect("absolute symbol defines");
+        let addr = jit.lookup("calls_host").expect("calls_host resolves");
+        let run: extern "C-unwind" fn() -> i32 = unsafe { std::mem::transmute(addr) };
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        let caught = std::panic::catch_unwind(|| run());
+        std::panic::set_hook(prev);
+        assert!(caught.is_err(), "the panic must reach catch_unwind through the JIT frame");
+    }
+
+    /// The RTDyld object layer over `jit_mm` (the Windows path) still links
+    /// and runs code on POSIX: mmap'd, mprotect'd RX pages, I-cache flushed.
+    #[test]
+    fn rtdyld_layer_runs_code() {
+        let mut f = FunctionBuilder::new("twice", vec![Param { name: None, ty: IrType::I64 }], IrType::I64);
+        let a = f.param(0);
+        let r = f.bin(BinOp::Add, a.clone(), a, IrType::I64);
+        f.ret(Some(r));
+        let mut m = IrModule::new("rtdyld");
+        m.add_function(f.finish());
+        let jit = OrcJit::from_ir_rtdyld(&m).expect("rtdyld jit builds");
+        let addr = jit.lookup("twice").expect("twice resolves");
+        let twice: extern "C" fn(i64) -> i64 = unsafe { std::mem::transmute(addr) };
+        assert_eq!(twice(21), 42);
     }
 
     /// POSIX twin of `jit_calls_a_real_win32_function`: JIT'd code calls libc's

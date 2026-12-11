@@ -361,7 +361,6 @@ mod tests {
         f.ret(Some(sz));
         m.add_function(f.finish());
 
-        let dir = std::env::temp_dir();
         let pidn = std::process::id();
         let (obj, exe) = temp_obj_exe(&format!("newbf_aotmeta_{pidn}"));
 
@@ -420,7 +419,6 @@ mod tests {
         m.add_function(f.finish());
 
         // Per-process-unique temp paths so parallel test binaries don't clash.
-        let dir = std::env::temp_dir();
         let pid = std::process::id();
         let (obj, exe) = temp_obj_exe(&format!("newbf_aot_{pid}"));
 
