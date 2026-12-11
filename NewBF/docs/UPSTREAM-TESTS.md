@@ -18,7 +18,7 @@
 | CrashCatcher.bf | yes | 0 / 0 |  |
 | CustomObjectAlloc.bf | no | 0 / 0 | CustomObjectAlloc.bf:23: error: no method 'StdMalloc' matching these arguments on 'Internal' (in 'CustomObjectAlloc.ObjAllocator.AllocObject') |
 | Defaults.bf | no | 0 / 0 | Defaults.bf:43: error: undefined value reaches code: sitofp is undef:i64 (in 'Defaults.CheckBasics') |
-| Delegates.bf | no | 0 / 0 | Delegates.bf:204: error: no method 'GetHashCode' matching these arguments on 'act' (in 'Delegates.TestBasics') |
+| Delegates.bf | no | 0 / 0 | :194: error: the name 'j' does not exist in the current context (in '$lambda16') |
 | EmittedInterfaces.bf | no | 0 / 0 | EmittedInterfaces.bf:17: error: no method 'EmitAddInterface' matching these arguments on 'Compiler' (in 'EmittedInterfaces.WidgetAttribute.ApplyToType') |
 | Enums.bf | no | 0 / 0 | Enums.bf:327: error: undefined value reaches code: inttoptr is undef:i64 (in 'Enums.TestCrepr') |
 | Expressions.bf | no | 0 / 0 | Expressions.bf:15: error: the name '{ |
@@ -39,7 +39,7 @@
 | Ints.bf | no | 0 / 0 | Ints.bf:74: error: no method 'Parse' matching these arguments on 'int64' (in 'Ints.Int64ParseTest') |
 | LambdaCaptureMarking.bf | no | 0 / 0 | LambdaCaptureMarking.bf:60: error: cannot infer the type arguments of generic method 'Wrap' from these arguments; write them explicitly ('Wrap<…>(…)') (in 'Lamb |
 | Lambdas.bf | no | 0 / 0 | Lambdas.bf:157: parse error: expected an expression |
-| LocalFunctions.bf | no | 0 / 0 | LocalFunctions.bf:367: error: the name 'LocalA' does not exist in the current context (in 'LocalFunctions.TestL') |
+| LocalFunctions.bf | no | 0 / 0 | :82: error: the name 'FuncA' does not exist in the current context (an outside symbol needs an 'extern' with '[LinkName]') (in '$lambda1') |
 | Lookups.bf | no | 0 / 0 | Lookups.bf:16: error: the name 'global' does not exist in the current context (in '{.Main') |
 | Loops.bf | no | 0 / 0 | Loops.bf:115: error: operator '...' is not supported on these operands (in 'Loops.TestBasics') |
 | MathIntrinsics.bf | no | 0 / 0 | MathIntrinsics.bf:72: error: undefined value reaches code: sub is undef:i64 (in 'MathIntrinsics.TestFusedRounding') |

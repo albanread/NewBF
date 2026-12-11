@@ -11685,6 +11685,23 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// N16: `=> LocalFn` (a local function named as a value): a `$Func` whose
+    /// code is the local function and whose target is its env, untagged (the
+    /// target is not a closure env the delegate owns: `delete` and `Dispose`
+    /// leave it, and the declaring block frees it).
+    fn local_fn_ref(&mut self, name: Span, src: &str) -> Option<(Value, IrType)> {
+        let n = name.text(src);
+        let (sym, _, _, slot) = self.local_fns.get(n).cloned()?;
+        if self.lf_by_name.get(n).is_some_and(|c| c.len() > 1) {
+            self.diag_at(name, src, &format!("`{n}` names overloaded local functions; cannot take one as a value"));
+        }
+        self.note_local_fn_call(&sym);
+        let env = self.local_fn_env(slot);
+        let code = self.fb.global_addr(sym);
+        let fv = self.build_func_value(code, env);
+        Some((fv, IrType::Struct(self.structs.func_struct)))
+    }
+
     /// N16: a local function's env, read from its slot when it is called.
     fn local_fn_env(&mut self, slot: Value) -> Value {
         if matches!(slot, Value::Const(Const::Null)) {
@@ -11926,7 +11943,8 @@ impl<'a> Lowerer<'a> {
         let ok = match expr {
             Expr::Ident(n) => {
                 let n = n.text(src);
-                self.lookup(n).is_none() && self.bare_member(n).is_none() && has(self.cur_type, n)
+                self.lookup(n).is_none()
+                    && (self.local_fns.contains_key(n) || (self.bare_member(n).is_none() && has(self.cur_type, n)))
             }
             Expr::Member { base, name, conditional: false, .. } => {
                 has(self.expr_struct_id(&**base, src), name.text(src))
@@ -12076,7 +12094,7 @@ impl<'a> Lowerer<'a> {
                         let a = self.fb.global_addr(sym);
                         (self.fb.load(a, ty), ty)
                     }
-                    None => match self.bare_method_ref(s.text(src)) {
+                    None => match self.local_fn_ref(*s, src).or_else(|| self.bare_method_ref(s.text(src))) {
                         Some(r) => r,
                         None => {
                             self.unresolved_name(*s, src);
@@ -12128,6 +12146,20 @@ impl<'a> Lowerer<'a> {
             Expr::Call { span, callee, args } => {
                 if let Some(r) = self.gen_local_fn_call(callee, args, src) {
                     return r;
+                }
+                // N16: `dlg.GetHashCode()` of a delegate / `function` value is
+                // its code address, as upstream's `Delegate.GetHashCode`
+                // (`(int)mFuncPtr`): two closures of one lambda hash alike.
+                if let Expr::Member { base, name, conditional: false, .. } = &**callee
+                    && name.text(src) == "GetHashCode"
+                    && args.is_empty()
+                    && let Expr::Ident(b) = strip_parens(base)
+                    && let Some((slot, IrType::Struct(fid))) = self.lookup(b.text(src))
+                    && fid == self.structs.func_struct
+                {
+                    let a = self.fb.field_addr(slot, fid, 0);
+                    let code = self.fb.load(a, IrType::Ptr);
+                    return (self.fb.cast(CastKind::PtrToInt, code, IrType::I64), IrType::I64);
                 }
                 // N14: `Enum.GetMaxValue<E>()`, `GetMinValue<E>()` and
                 // `GetCount<E>()` of an int-backed enum are constants.
