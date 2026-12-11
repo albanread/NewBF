@@ -1,4 +1,4 @@
-**Totals: 13/78 files compiled; 9/9 `[Test]` methods passed** (the total counts only files that compiled).
+**Totals: 14/78 files compiled; 12/12 `[Test]` methods passed** (the total counts only files that compiled).
 
 | file | compiled? | passed / total | first diagnostic |
 |---|---|---|---|
@@ -48,7 +48,7 @@
 | MethodSelection.bf | no | 0 / 0 | MethodSelection.bf:135: error: the name 'LibA' does not exist in the current context (in 'MethodSelection.TestBasics') |
 | Mixins.bf | no | 0 / 0 | Mixins.bf:182: error: no method 'MixA' matching these arguments on 'mc' (in 'Mixins.TestBasics') |
 | NullConditional.bf | no | 0 / 0 | NullConditional.bf:82: error: the name 'i' does not exist in the current context (in 'NullConditional.TestBasic') |
-| Nullable.bf | no | 0 / 0 | Nullable.bf:123: error: the name 'val' does not exist in the current context (in 'Nullable.TestOperators') |
+| Nullable.bf | yes | 3 / 3 |  |
 | Numerics.bf | no | 0 / 0 | Numerics.bf:18: error: the name 'bool4' does not exist in the current context (in 'Numerics.TestNativeVectors') |
 | Objects.bf | yes | 2 / 2 |  |
 | Opaques.bf | yes | 1 / 1 |  |

@@ -7056,6 +7056,16 @@ fn fn_param_ty(t: &AstType, src: &str, structs: &StructTable, env: TyEnv) -> IrT
     if is_ref_fn_param(t, src) { IrType::Ptr } else { lower_value_ty(t, src, structs, env) }
 }
 
+/// N13: a side-effect-free name path: `a`, `this`, `a.b.c`.
+fn is_plain_path(e: &Expr) -> bool {
+    match e {
+        Expr::Ident(_) | Expr::This(_) => true,
+        Expr::Member { base, conditional: false, .. } => is_plain_path(base),
+        Expr::Paren { inner, .. } => is_plain_path(inner),
+        _ => false,
+    }
+}
+
 /// N13: whether `T?` of this IR type is a `Nullable<T>` (a value type).
 fn nullable_wraps(t: IrType) -> bool {
     !matches!(t, IrType::Ptr | IrType::Ref(_) | IrType::Void)
@@ -13370,6 +13380,17 @@ impl<'a> Lowerer<'a> {
     /// to `false` and binds nothing.
     fn case_test(&mut self, lhs: &Expr, pat: &Expr, src: &str) -> (Value, IrType) {
         let (sv, st) = self.expr(lhs, src);
+        // N13: `n case .Ok(let v)` on a `Nullable<E>` matches only a present
+        // value.
+        if let Some(inner) = nullable_inner(self.structs, st) {
+            let (has, val) = self.nullable_parts(sv, st);
+            let (m, _) = self.case_test_val(lhs, val, inner, pat, src);
+            return (self.fb.bin(IrBin::And, has, m, IrType::Bool), IrType::Bool);
+        }
+        self.case_test_val(lhs, sv, st, pat, src)
+    }
+
+    fn case_test_val(&mut self, lhs: &Expr, sv: Value, st: IrType, pat: &Expr, src: &str) -> (Value, IrType) {
         // The scrutinee may be the enum *value* (a local/field, `Struct(id)`) or a
         // *pointer* to it (`this` inside an enum method, `Ref(id)`). Resolve both
         // to (enum id, address-of-body): spill a value into a slot; a pointer is
@@ -16782,6 +16803,25 @@ impl<'a> Lowerer<'a> {
     }
 
     fn assign(&mut self, op: AssignOp, target: &Expr, value: &Expr, src: &str) -> (Value, IrType) {
+        // N13: `a?.F = v` does nothing (the value is not evaluated) when `a`
+        // is null. The base is read twice, so only a plain name or field path.
+        if let Expr::Member { span, base, name, conditional: true } = target
+            && is_plain_path(base)
+        {
+            let (bv, bt) = self.expr(base, src);
+            if bt.is_pointer() || matches!(bt, IrType::Ref(_)) {
+                let set_b = self.fb.create_block("ncs.set");
+                let join_b = self.fb.create_block("ncs.join");
+                let nonnull = self.fb.cmp(CmpPred::Ne, bv, Value::Const(Const::Null));
+                self.fb.cond_br(nonnull, set_b, join_b);
+                self.switch(set_b);
+                let plain = Expr::Member { span: *span, base: base.clone(), name: *name, conditional: false };
+                let _ = self.assign(op, &plain, value, src);
+                self.fb.br(join_b);
+                self.switch(join_b);
+                return (Value::Const(Const::Undef(IrType::Void)), IrType::Void);
+            }
+        }
         // N4: `Prop = v` by bare name inside the type means `this.Prop = v`.
         if let Expr::Ident(s) = target
             && matches!(self.bare_member(s.text(src)), Some(BareName::Property))

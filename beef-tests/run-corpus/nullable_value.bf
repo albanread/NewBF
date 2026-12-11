@@ -46,6 +46,11 @@ class Program {
 		if (iNull != 123) { bad += 32768; }
 		int k = (int)iNull;
 		if (k != 123) { bad += 65536; }
+		Result<int32> ir = .Ok(234);
+		Result<int32>? irn = ir;
+		if (irn case .Ok(let val)) { if (val != 234) { bad += 0x20000; } } else { bad += 0x40000; }
+		irn = null;
+		if (irn case .Ok(let val2)) { bad += 0x80000; }
 		return (bad & 0xFF) | ((bad >> 8) & 0xFF) | (bad >> 16); // non-zero iff bad is
 	}
 }
