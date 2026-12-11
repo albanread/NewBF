@@ -9403,6 +9403,9 @@ struct Lowerer<'a> {
     lf_declared: HashSet<String>,
     /// N16: the local functions of one name in scope (overloads).
     lf_by_name: HashMap<String, Vec<(String, IrType, Vec<IrType>, Value)>>,
+    /// N16: the `function`/`delegate` type a local's initializer `=> M` is
+    /// assigned to: (the name's span, param types, is a delegate).
+    want_fn: Option<(Span, Vec<IrType>, bool)>,
     lf_early: HashSet<String>,
     /// N13: a local function's delegate/`function` return signature, so a
     /// `var` initialized by calling it is callable by name.
@@ -9520,6 +9523,7 @@ impl<'a> Lowerer<'a> {
             gen_local_fns: HashMap::new(),
             lf_declared: HashSet::new(),
             lf_by_name: HashMap::new(),
+            want_fn: None,
             lf_early: HashSet::new(),
             local_fn_ret_sigs: HashMap::new(),
             scope_allocs: vec![(BlockId(0), Vec::new())],
@@ -10383,6 +10387,15 @@ impl<'a> Lowerer<'a> {
                 }
             }
             Stmt::Local { ty, name, init, .. } => {
+                // N16: `function int(B this, float) m = => GetA;`: the target
+                // type decides what an instance method name means.
+                self.want_fn = None;
+                if let Some(AstType::Function { params, is_delegate, .. }) = ty
+                    && let Some(Expr::Ident(n)) = init.as_ref().map(strip_parens)
+                {
+                    let ptys = params.iter().map(|p| fn_param_ty(p, src, self.structs, self.env)).collect();
+                    self.want_fn = Some((*n, ptys, *is_delegate));
+                }
                 // N14: `ref T x = ref place;` binds `x` to the place's address
                 // (no copy): reads and writes go through to `place`.
                 if let Some(Expr::Prefix { kw: PrefixKw::Ref, operand, .. }) = init
@@ -11702,6 +11715,76 @@ impl<'a> Lowerer<'a> {
         Some((fv, IrType::Struct(self.structs.func_struct)))
     }
 
+    /// N16: `=> M` naming an instance method of this type (or a base),
+    /// decided by the `function`/`delegate` type it is assigned to: a
+    /// `function` with one more param, whose first is a class this type
+    /// derives from, is the method unbound (`function int(T this, float)`);
+    /// a `delegate` of the same arity is the method bound to `this`. Anything
+    /// else is left unresolved (an error). An unbound virtual method is an
+    /// error: the thunk would not dispatch.
+    fn instance_method_ref(&mut self, name: Span, src: &str) -> Option<(Value, IrType)> {
+        let (at, want, is_delegate) = self.want_fn.clone()?;
+        if at != name {
+            return None;
+        }
+        let n = name.text(src);
+        let mut cur = self.cur_type;
+        while let Some(id) = cur {
+            let sig = self.structs.methods[id.0 as usize]
+                .get(n)
+                .and_then(|c| c.iter().find(|s| s.is_instance && s.variadic.is_none()))
+                .cloned();
+            if let Some(sig) = sig {
+                // An instance method's `params` lead with its `this`.
+                let explicit = sig.params.len().saturating_sub(1);
+                if is_delegate && want.len() == explicit {
+                    // The bound thunk calls the method it names (no dispatch).
+                    if self.structs.vslots[id.0 as usize].contains_key(n) {
+                        self.diag_at(name, src, &format!("`{n}` is virtual: a reference to it is not supported yet"));
+                        return Some((undef(IrType::Ptr), IrType::Ptr));
+                    }
+                    return self.try_bound_method_ref(&Expr::This(name), n, src);
+                }
+                let recv_ok = |t: &IrType| {
+                    let IrType::Ref(mut r) = *t else { return false };
+                    loop {
+                        if r == id {
+                            return true;
+                        }
+                        match self.structs.bases[r.0 as usize] {
+                            Some(b) => r = b,
+                            None => return false,
+                        }
+                    }
+                };
+                if !is_delegate && want.len() == explicit + 1 && recv_ok(&want[0]) {
+                    if self.structs.vslots[id.0 as usize].contains_key(n) {
+                        self.diag_at(name, src, &format!("`{n}` is virtual: an unbound reference to it is not supported yet"));
+                        return Some((undef(IrType::Ptr), IrType::Ptr));
+                    }
+                    let thunk_sym = format!("$mrefu${}", sig.full_name);
+                    let mut params = vec![want[0]];
+                    params.extend(sig.params.iter().skip(1).copied());
+                    self.structs
+                        .method_ref_thunks
+                        .borrow_mut()
+                        .entry(thunk_sym.clone())
+                        .or_insert_with(|| MethodRefThunk {
+                            thunk_sym: thunk_sym.clone(),
+                            callee: sig.full_name.clone(),
+                            ret: sig.ret,
+                            params,
+                            bound: false,
+                        });
+                    return Some((self.fb.global_addr(thunk_sym), IrType::Ptr));
+                }
+                return None;
+            }
+            cur = self.structs.bases[id.0 as usize];
+        }
+        None
+    }
+
     /// N16: a local function's env, read from its slot when it is called.
     fn local_fn_env(&mut self, slot: Value) -> Value {
         if matches!(slot, Value::Const(Const::Null)) {
@@ -12094,7 +12177,11 @@ impl<'a> Lowerer<'a> {
                         let a = self.fb.global_addr(sym);
                         (self.fb.load(a, ty), ty)
                     }
-                    None => match self.local_fn_ref(*s, src).or_else(|| self.bare_method_ref(s.text(src))) {
+                    None => match self
+                        .local_fn_ref(*s, src)
+                        .or_else(|| self.bare_method_ref(s.text(src)))
+                        .or_else(|| self.instance_method_ref(*s, src))
+                    {
                         Some(r) => r,
                         None => {
                             self.unresolved_name(*s, src);
