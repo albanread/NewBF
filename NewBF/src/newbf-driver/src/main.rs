@@ -502,6 +502,11 @@ fn compile(input: &str, output: Option<&str>) {
         .collect();
     import_libs.sort();
     import_libs.dedup();
+    // Win32 import libs only mean something to link.exe; a POSIX link resolves
+    // `[LinkName]` externs from libc / the runtime staticlib instead.
+    if !cfg!(windows) {
+        import_libs.clear();
+    }
 
     // Emit the C `main` entry stub forwarding to the Beef entry point.
     add_main_stub(&mut module);
