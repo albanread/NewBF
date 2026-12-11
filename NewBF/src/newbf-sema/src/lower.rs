@@ -158,6 +158,10 @@ struct StructTable {
     /// distinct arity (overloaded by argument count), and the destructor
     /// symbol, for wiring `new`/`delete`.
     ctors: Vec<Vec<MethodSig>>,
+    /// N9: each constructor declaration (owner, file, offset) → its symbol, so
+    /// a re-registered declaration is not added twice and its definition
+    /// lowers under the symbol its callers use.
+    ctor_decls: HashMap<(StructId, u32, u32), String>,
     dtors: Vec<Option<String>>,
     /// Per-id method table (name → signature, this-aware), for resolving
     /// `obj.Method()` and same-type bare calls. First declaration wins.
@@ -748,6 +752,22 @@ impl StructTable {
 
     /// The constructor of `id` taking `arity` explicit args (its `params`
     /// include the leading `this`, so it has `arity + 1` entries).
+    /// N9: among the ctors of `id` taking `tys.len()` args, the one whose
+    /// parameter types fit `tys` best (ties keep the first declared).
+    fn ctor_for_tys(&self, id: StructId, tys: &[IrType]) -> Option<MethodSig> {
+        let mut best: Option<(&MethodSig, u32)> = None;
+        for c in &self.ctors[id.0 as usize] {
+            if c.params.len() != tys.len() + 1 {
+                continue;
+            }
+            let score: u32 = c.params[1..].iter().zip(tys).map(|(f, a)| type_affinity(*f, *a)).sum();
+            if best.is_none_or(|(_, b)| score > b) {
+                best = Some((c, score));
+            }
+        }
+        best.map(|(c, _)| c.clone())
+    }
+
     fn ctor_for(&self, id: StructId, arity: usize) -> Option<MethodSig> {
         self.ctors[id.0 as usize]
             .iter()
@@ -3835,17 +3855,26 @@ fn fill_members_at(
     // reference to the instance body.
     for m in &td.members {
         match m {
-            Member::Constructor { params, .. } => {
+            Member::Constructor { params, span, .. } => {
                 let arity = params.len();
-                if t.ctors[id.0 as usize]
-                    .iter()
-                    .all(|c| c.params.len() != arity + 1)
-                {
-                    let mut ps = vec![IrType::Ref(id)];
-                    for p in params {
-                        ps.push(lower_ty_env(&p.ty, src, t, env));
-                    }
-                    let full_name = format!("{}$ctor{arity}", t.prefixes[id.0 as usize]);
+                let mut ps = vec![IrType::Ref(id)];
+                for p in params {
+                    ps.push(lower_ty_env(&p.ty, src, t, env));
+                }
+                // N9: overloaded by parameter types too. The first ctor of an
+                // arity is `$ctor{N}`; the k-th more of that arity `$ctor{N}_{k}`.
+                let key = (id, span.file.0, span.lo);
+                if !t.ctor_decls.contains_key(&key) {
+                    let k = t.ctors[id.0 as usize]
+                        .iter()
+                        .filter(|c| c.params.len() == arity + 1)
+                        .count();
+                    let full_name = if k == 0 {
+                        format!("{}$ctor{arity}", t.prefixes[id.0 as usize])
+                    } else {
+                        format!("{}$ctor{arity}_{k}", t.prefixes[id.0 as usize])
+                    };
+                    t.ctor_decls.insert(key, full_name.clone());
                     t.ctors[id.0 as usize].push(MethodSig {
                         full_name,
                         ret: IrType::Void,
@@ -7777,10 +7806,16 @@ fn lower_type_at(
             // Constructors/destructors lower like instance methods with a
             // leading `this` (a reference to the body); `new`/`delete` call
             // them by the `$ctor`/`$dtor` mangled names recorded in the table.
-            Member::Constructor { params, body, .. } => {
+            Member::Constructor { params, body, span, .. } => {
                 if let Some(id) = owner_id {
-                    // Overloaded by arity: `$ctor{N}` matches what `new` calls.
-                    let full_name = format!("{new_prefix}$ctor{}", params.len());
+                    // N9: the symbol registered for this declaration.
+                    // (Only its `$ctor…` suffix: a nested type of a generic
+                    // lowers once per instantiation, under that prefix.)
+                    let full_name = structs
+                        .ctor_decls
+                        .get(&(id, span.file.0, span.lo))
+                        .and_then(|n| n.rfind("$ctor").map(|i| format!("{new_prefix}{}", &n[i..])))
+                        .unwrap_or_else(|| format!("{new_prefix}$ctor{}", params.len()));
                     let this = Some(IrType::Ref(id));
                     if let Some(func) = lower_method(
                         full_name,
@@ -11008,6 +11043,29 @@ impl<'a> Lowerer<'a> {
                 let r = self.coerce_bool(r, rt);
                 (self.fb.bin(IrBin::Or, l, r, IrType::Bool), IrType::Bool)
             }
+            // N9: `s == "lit"` / `"lit" != s` on a String compares the contents
+            // (it used to compare the String's address with the literal's).
+            AstBin::Eq | AstBin::Ne
+                if (matches!(lt, IrType::Ref(_)) && matches!(strip_parens(rhs), Expr::Str(_)))
+                    || (matches!(rt, IrType::Ref(_)) && matches!(strip_parens(lhs), Expr::Str(_))) =>
+            {
+                let ((sv, sty, lit), lv) =
+                    if matches!(lt, IrType::Ref(_)) { ((l, lt, rhs), r) } else { ((r, rt, lhs), l) };
+                let IrType::Ref(id) = sty else { unreachable!() };
+                let Expr::Str(ls) = strip_parens(lit) else { unreachable!() };
+                let n = decode_string_literal(ls.text(src)).len();
+                let sym = self.structs.methods[id.0 as usize]
+                    .get("EqualsChars")
+                    .and_then(|c| c.first())
+                    .map(|m| m.full_name.clone());
+                let Some(sym) = sym else {
+                    self.diag_at(*ls, src, "this type cannot be compared with a string literal");
+                    return (undef(IrType::Bool), IrType::Bool);
+                };
+                let res = self.fb.call(sym, vec![sv, lv, Value::int(n as i128, IrType::I64)], IrType::Bool);
+                let res = if matches!(op, AstBin::Ne) { self.fb.cmp(CmpPred::Eq, res, Value::bool(false)) } else { res };
+                (res, IrType::Bool)
+            }
             AstBin::Eq | AstBin::Ne
                 if matches!(lt, IrType::Ref(_)) && matches!(rt, IrType::Ref(_)) =>
             {
@@ -13366,10 +13424,14 @@ impl<'a> Lowerer<'a> {
                     call_args.extend(self.finish_args(&formal, None, partial, args, src));
                     self.fb.call(ctor.full_name, call_args, IrType::Void);
                 }
-            } else if let Some(ctor) = self.structs.ctor_for(id, args.len()) {
+            } else if self.structs.ctor_for(id, args.len()).is_some() {
+                // N9: lower the arguments, then pick the same-arity ctor whose
+                // parameter types fit them best.
+                let vals: Vec<(Value, IrType)> = args.iter().map(|a| self.expr(a, src)).collect();
+                let tys: Vec<IrType> = vals.iter().map(|(_, t)| *t).collect();
+                let ctor = self.structs.ctor_for_tys(id, &tys).expect("an arity match exists");
                 let mut call_args = vec![p.clone()];
-                for (i, a) in args.iter().enumerate() {
-                    let (v, t) = self.expr(a, src);
+                for (i, (v, t)) in vals.into_iter().enumerate() {
                     let pt = ctor.params.get(i + 1).copied().unwrap_or(t);
                     call_args.push(self.coerce(v, t, pt));
                 }
@@ -13836,10 +13898,14 @@ impl<'a> Lowerer<'a> {
                 call_args.extend(self.finish_args(&formal, None, partial, args, src));
                 self.fb.call(ctor.full_name, call_args, IrType::Void);
             }
-        } else if let Some(ctor) = self.structs.ctor_for(id, args.len()) {
+        } else if self.structs.ctor_for(id, args.len()).is_some() {
+            // N9: lower the arguments, then pick the same-arity ctor whose
+            // parameter types fit them best.
+            let vals: Vec<(Value, IrType)> = args.iter().map(|a| self.expr(a, src)).collect();
+            let tys: Vec<IrType> = vals.iter().map(|(_, t)| *t).collect();
+            let ctor = self.structs.ctor_for_tys(id, &tys).expect("an arity match exists");
             let mut call_args = vec![slot.clone()];
-            for (i, a) in args.iter().enumerate() {
-                let (v, t) = self.expr(a, src);
+            for (i, (v, t)) in vals.into_iter().enumerate() {
                 let pt = ctor.params.get(i + 1).copied().unwrap_or(t);
                 call_args.push(self.coerce(v, t, pt));
             }

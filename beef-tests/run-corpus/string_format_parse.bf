@@ -54,12 +54,14 @@ class Program {
 		if (Double.Parse("2.25").Value != 2.25) { sBad += 1; }
 
 		String t = scope String("  Hello, World  ");
-		String tr = t.Trim();
+		String tr = new String(t);
+		tr.Trim();
 		Check(tr, "Hello, World");
 		if (!tr.Contains("lo, W") || tr.Contains("xyz") || !tr.StartsWith("Hell")) { sBad += 1; }
 		tr.Replace("World", "Beef");
 		Check(tr, "Hello, Beef");
-		String up = tr.ToUpper();
+		String up = new String(tr);
+		up.ToUpper();
 		Check(up, "HELLO, BEEF");
 		String[] parts = tr.Split(',');
 		Check(parts[1], " Beef");

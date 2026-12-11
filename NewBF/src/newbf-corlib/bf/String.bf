@@ -19,6 +19,14 @@ class String {
 		Internal.MemCpy(this.mPtr, s, n);
 		this.mLength = n;
 	}
+	// N9: a copy of another String (upstream's `scope String(s)`).
+	public this(String s) {
+		int n = s.mLength;
+		this.mCapacity = n + 1;
+		this.mPtr = Internal.Malloc(this.mCapacity);
+		Internal.MemCpy(this.mPtr, s.mPtr, n);
+		this.mLength = n;
+	}
 	public ~this() { Internal.Free(this.mPtr); }
 
 	public int Length() { return this.mLength; }
@@ -51,6 +59,15 @@ class String {
 		if (this.mLength != other.Length()) { return false; }
 		for (int i = 0; i < this.mLength; i++) {
 			if (this.mPtr[i] != other.CharAt(i)) { return false; }
+		}
+		return true;
+	}
+
+	// N9: equality with `n` raw chars (`s == "lit"` lowers to this).
+	public bool EqualsChars(char8* p, int n) {
+		if (this.mLength != n) { return false; }
+		for (int i = 0; i < n; i++) {
+			if (this.mPtr[i] != p[i]) { return false; }
 		}
 		return true;
 	}
@@ -121,46 +138,39 @@ class String {
 		return -1;
 	}
 
-	// A new String with ASCII letters upper-/lower-cased; other bytes pass through.
-	public String ToUpper() {
-		String r = new String();
+	// N9: in place, as upstream: ASCII letters upper-/lower-cased; other bytes
+	// pass through.
+	public void ToUpper() {
 		for (int32 i = 0; i < this.mLength; i++) {
 			char8 c = this.mPtr[i];
-			if (c >= 'a' && c <= 'z') { c = c - 32; }
-			r.Append(c);
+			if (c >= 'a' && c <= 'z') { this.mPtr[i] = c - 32; }
 		}
-		return r;
 	}
-	public String ToLower() {
-		String r = new String();
+	public void ToLower() {
 		for (int32 i = 0; i < this.mLength; i++) {
 			char8 c = this.mPtr[i];
-			if (c >= 'A' && c <= 'Z') { c = c + 32; }
-			r.Append(c);
+			if (c >= 'A' && c <= 'Z') { this.mPtr[i] = c + 32; }
 		}
-		return r;
 	}
 
 	static bool IsWs(char8 c) {
 		return c == ' ' || c == '\t' || c == '\n' || c == '\r';
 	}
-	// A new String with leading and/or trailing ASCII whitespace removed.
-	public String Trim() {
-		int32 lo = 0;
-		while (lo < this.mLength && String.IsWs(this.mPtr[lo])) { lo = lo + 1; }
-		int32 hi = this.mLength;
-		while (hi > lo && String.IsWs(this.mPtr[hi - 1])) { hi = hi - 1; }
-		return this.Substring(lo, hi - lo);
+	// N9: in place, as upstream: leading and/or trailing ASCII whitespace
+	// removed.
+	public void Trim() {
+		this.TrimEnd();
+		this.TrimStart();
 	}
-	public String TrimStart() {
-		int32 lo = 0;
+	public void TrimStart() {
+		int lo = 0;
 		while (lo < this.mLength && String.IsWs(this.mPtr[lo])) { lo = lo + 1; }
-		return this.Substring(lo, this.mLength - lo);
+		if (lo == 0) { return; }
+		for (int i = lo; i < this.mLength; i++) { this.mPtr[i - lo] = this.mPtr[i]; }
+		this.mLength = this.mLength - lo;
 	}
-	public String TrimEnd() {
-		int32 hi = this.mLength;
-		while (hi > 0 && String.IsWs(this.mPtr[hi - 1])) { hi = hi - 1; }
-		return this.Substring(0, hi);
+	public void TrimEnd() {
+		while (this.mLength > 0 && String.IsWs(this.mPtr[this.mLength - 1])) { this.mLength = this.mLength - 1; }
 	}
 
 	// Split into substrings on each occurrence of `sep`. Always returns
