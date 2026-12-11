@@ -5308,6 +5308,7 @@ const ATTR_BUILTIN_MARKERS: &[&str] = &[
     "AlwaysInclude",
     "Comptime",
     "EmitGenerator",
+    "Coroutine",
     "Intrinsic",
     "LinkName",
 ];
@@ -5620,30 +5621,114 @@ fn apply_edits(src: &str, mut edits: Vec<SrcEdit>) -> String {
 /// nested types so a generator in `Outer.Inner` is reached). A yield-bearing
 /// method whose return type is NOT `List<E>` is LEFT ALONE — its raw `yield`
 /// flows to the lowering diagnostic arm (a user error, not a panic).
-fn collect_file_generator_edits(items: &[Item], src: &str, edits: &mut Vec<SrcEdit>) {
+fn collect_file_generator_edits(items: &[Item], src: &str, cx: &mut GenCx, edits: &mut Vec<SrcEdit>) {
     for item in items {
         match item {
             Item::Namespace { body: Some(body), .. } => {
-                collect_file_generator_edits(body, src, edits);
+                collect_file_generator_edits(body, src, cx, edits);
             }
-            Item::Type(td) => collect_type_generator_edits(&td.members, src, edits),
+            Item::Type(td) => {
+                let owner = td.name.text(src).to_string();
+                collect_type_generator_edits(td, &owner, src, cx, edits)
+            }
             _ => {}
         }
     }
 }
 
-fn collect_type_generator_edits(members: &[Member], src: &str, edits: &mut Vec<SrcEdit>) {
-    for m in members {
+/// Per-file state of the generator rewrite: the file index (for unique
+/// enumerator names), a counter, and the synthesized enumerator declarations
+/// to append at end of file (IL-T2a edit iii).
+const LAZY_STAGE: u32 = 1;
+
+struct GenCx {
+    file: usize,
+    next: usize,
+    appended: String,
+}
+
+/// IL-T0: whether a member carries the `[Coroutine]` marker (lazy generator).
+fn has_coroutine_attr(attrs: &[Attribute], src: &str) -> bool {
+    attrs.iter().any(|a| attr_simple_name(a, src) == Some("Coroutine"))
+}
+
+fn collect_type_generator_edits(td: &TypeDecl, owner: &str, src: &str, cx: &mut GenCx, edits: &mut Vec<SrcEdit>) {
+    for m in &td.members {
         match m {
-            Member::Method { return_ty, body, .. } => {
+            Member::Method {
+                attributes,
+                modifiers,
+                return_ty,
+                name,
+                generic_params,
+                params,
+                body,
+                ..
+            } => {
                 if let MethodBody::Block(b) = body
                     && stmt_contains_yield(b)
                     && let Some(list_ty) = generator_list_ty_text(return_ty, src)
                 {
+                    if has_coroutine_attr(attributes, src) {
+                        // IL-T2: the lazy path. Any shape the transform does not
+                        // support falls back to eager with a note on stderr.
+                        let elem = match return_ty {
+                            AstType::Path { segments, .. } => segments.last().map(|s| s.args[0].span().text(src)),
+                            _ => None,
+                        };
+                        let shape = crate::coroutine::classify_generator_shape(b);
+                        let res = if let crate::coroutine::Shape::Unsupported(why) = shape {
+                            Err(why)
+                        } else if LAZY_STAGE < 2 || (LAZY_STAGE < 3 && shape != crate::coroutine::Shape::StraightLine) {
+                            // Staged landing: this shape's synthesis is not enabled yet.
+                            collect_generator_edits(body, list_ty, src, edits);
+                            continue;
+                        } else if !generic_params.is_empty() || !td.generic_params.is_empty() {
+                            Err("a generic generator or owner type (v1 enumerators are non-generic)".to_string())
+                        } else {
+                            let sname = format!("__Gen{}_{}", cx.file, cx.next);
+                            crate::coroutine::lower_coroutine(
+                                src,
+                                owner,
+                                &td.members,
+                                &sname,
+                                elem.unwrap_or("int"),
+                                params,
+                                modifiers.iter().any(|(m, _)| *m == Modifier::Static),
+                                body,
+                            )
+                        };
+                        match res {
+                            Ok(l) => {
+                                cx.next += 1;
+                                let bspan = b.span();
+                                edits.push(SrcEdit {
+                                    lo: bspan.lo as usize,
+                                    hi: bspan.hi as usize,
+                                    text: l.body,
+                                });
+                                let rspan = return_ty.span();
+                                edits.push(SrcEdit {
+                                    lo: rspan.lo as usize,
+                                    hi: rspan.hi as usize,
+                                    text: l.ret_ty,
+                                });
+                                cx.appended.push_str(&l.decl);
+                                continue;
+                            }
+                            Err(why) => eprintln!(
+                                "note: [Coroutine] generator `{owner}.{}` falls back to the eager List path: {why}",
+                                name.text(src)
+                            ),
+                        }
+                    }
                     collect_generator_edits(body, list_ty, src, edits);
                 }
             }
-            Member::Nested(td) => collect_type_generator_edits(&td.members, src, edits),
+            Member::Nested(inner) => {
+                let o = format!("{owner}.{}", inner.name.text(src));
+                collect_type_generator_edits(inner, &o, src, cx, edits)
+            }
             _ => {}
         }
     }
@@ -5665,7 +5750,21 @@ fn rewrite_generators(inputs: &[(&str, &CompUnit)]) -> Vec<(usize, String, CompU
     let mut out = Vec::new();
     for (i, (src, unit)) in inputs.iter().enumerate() {
         let mut edits: Vec<SrcEdit> = Vec::new();
-        collect_file_generator_edits(&unit.items, src, &mut edits);
+        let mut cx = GenCx {
+            file: i,
+            next: 0,
+            appended: String::new(),
+        };
+        collect_file_generator_edits(&unit.items, src, &mut cx, &mut edits);
+        if !cx.appended.is_empty() {
+            // IL-T2a edit (iii): the synthesized enumerators, appended as
+            // top-level types (nested generic/struct types are member-blind).
+            edits.push(SrcEdit {
+                lo: src.len(),
+                hi: src.len(),
+                text: cx.appended,
+            });
+        }
         if edits.is_empty() {
             continue; // no generator in this input — leave it untouched.
         }

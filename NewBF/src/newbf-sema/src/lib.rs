@@ -20,6 +20,7 @@
 mod api;
 mod build;
 mod constraints;
+mod coroutine;
 mod intern;
 mod lower;
 mod model;
