@@ -1135,34 +1135,47 @@ fn index_generic_methods<'a>(
             Item::Namespace {
                 body: Some(body), ..
             } => index_generic_methods(body, src, t, out),
-            Item::Type(td) => {
-                // The enclosing type's registered id (None for an unregistered
-                // type — e.g. a generic *template* or interface, which has no
-                // concrete owner here; its decls still land in the None bucket).
-                let owner = t.by_name.raw(&crate::scope::reg_name(td, src)).copied();
-                let _sg = crate::scope::enter_decl(td);
-                for m in &td.members {
-                    if let Member::Method {
-                        name,
-                        generic_params,
-                        ..
-                    } = m
-                        && !generic_params.is_empty()
-                    {
-                        let nm = name.text(src).to_string();
-                        // Owner-keyed entry: same-class and qualified calls find
-                        // the decl under the precise owner, fixing §107 collisions.
-                        if let Some(owner) = owner {
-                            out.entry((Some(owner), nm.clone()))
-                                .or_default()
-                                .push((m, src));
-                        }
-                        // Retained None bucket: bare cross-class static calls.
-                        out.entry((None, nm)).or_default().push((m, src));
-                    }
-                }
-            }
+            Item::Type(td) => index_type_generic_methods(td, src, t, out),
             _ => {}
+        }
+    }
+}
+
+/// The generic methods of `td` and (N19) of every type nested in it: a
+/// `recv.M<T>()` on an `Outer.Inner` receiver needs `Inner`'s `M` indexed
+/// under `Inner`'s id.
+fn index_type_generic_methods<'a>(
+    td: &'a TypeDecl,
+    src: &'a str,
+    t: &StructTable,
+    out: &mut GenMethodDecls<'a>,
+) {
+    // The enclosing type's registered id (None for an unregistered
+    // type — e.g. a generic *template* or interface, which has no
+    // concrete owner here; its decls still land in the None bucket).
+    let owner = t.by_name.raw(&crate::scope::reg_name(td, src)).copied();
+    let _sg = crate::scope::enter_decl(td);
+    for m in &td.members {
+        if let Member::Method {
+            name,
+            generic_params,
+            ..
+        } = m
+            && !generic_params.is_empty()
+        {
+            let nm = name.text(src).to_string();
+            // Owner-keyed entry: same-class and qualified calls find
+            // the decl under the precise owner, fixing §107 collisions.
+            if let Some(owner) = owner {
+                out.entry((Some(owner), nm.clone()))
+                    .or_default()
+                    .push((m, src));
+            }
+            // Retained None bucket: bare cross-class static calls.
+            out.entry((None, nm)).or_default().push((m, src));
+        }
+        if let Member::Nested(n) = m {
+            index_type_generic_methods(n, src, t, out);
         }
     }
 }
@@ -7194,6 +7207,16 @@ fn rewrite_generators(inputs: &[(&str, &CompUnit)]) -> Vec<(usize, String, CompU
     out
 }
 
+/// N19: a local function's body as a method body. The parser wraps `=> e` as
+/// a bare `Stmt::Expr`; it is an expression body, so `e` is target-typed by
+/// the return type (`Triple Make() => .(1, 2, 3)`) as a method's is.
+fn local_fn_body(body: &Stmt) -> MethodBody {
+    match body {
+        Stmt::Expr { expr, .. } => MethodBody::Expr(expr.clone()),
+        other => MethodBody::Block(other.clone()),
+    }
+}
+
 pub fn lower_program(files: &[SourceFile<'_>], _program: &Program) -> Module {
     LOWER_DIAGS.with(|d| d.borrow_mut().clear());
     // Prepend the corlib prelude as source — parsed, then composed at the AST
@@ -7270,6 +7293,14 @@ pub fn lower_program(files: &[SourceFile<'_>], _program: &Program) -> Module {
     }
 
     let mut m = Module::new("program");
+    // N19: the file of each source text, for a diagnostic raised where the
+    // lowerer was not told its file name (local fns, generic monomorphs).
+    SRC_NAMES.with(|n| {
+        *n.borrow_mut() = all
+            .iter()
+            .map(|f| (f.src.as_ptr() as usize, f.src.len(), f.name.to_string()))
+            .collect()
+    });
     let mut structs = StructTable::build(&all);
     // Collect anonymous lambdas (paramless, target-typed) before lowering: each
     // gets a `$lambdaN` symbol recorded by span (so `Expr::Lambda` lowers to its
@@ -7544,7 +7575,7 @@ pub fn lower_program(files: &[SourceFile<'_>], _program: &Program) -> Module {
         }
         lf_done.insert(sym.clone());
         progress = true;
-        let mb = MethodBody::Block((*body).clone());
+        let mb = local_fn_body(body);
         let empty: HashMap<String, Vec<MethodSig>> = HashMap::new();
         let caps = structs.local_fn_caps.borrow().get(sym).cloned().unwrap_or_default();
         let lname = structs
@@ -7611,7 +7642,7 @@ pub fn lower_program(files: &[SourceFile<'_>], _program: &Program) -> Module {
             Some(o) => o,
             None => structs.lambda_owner.get(&base).and_then(|o| structs.by_name.get(o)).copied(),
         };
-        let mb = MethodBody::Block((*body).clone());
+        let mb = local_fn_body(body);
         let empty: HashMap<String, Vec<MethodSig>> = HashMap::new();
         if let Some(func) = lower_method(
             isym.clone(),
@@ -7661,7 +7692,7 @@ pub fn lower_program(files: &[SourceFile<'_>], _program: &Program) -> Module {
             .map(|(k, _)| k.text(lsrc).to_string())
             .unwrap_or_default();
         LOCALFN_SETUP.with(|c| *c.borrow_mut() = Some((lname, vsym.clone(), ret, ptys, caps)));
-        let mb = MethodBody::Block((*body).clone());
+        let mb = local_fn_body(body);
         let empty: HashMap<String, Vec<MethodSig>> = HashMap::new();
         if let Some(func) = lower_method(
             vsym.clone(),
@@ -8537,6 +8568,8 @@ thread_local! {
     /// moves it into `Module::diagnostics` on exit. Thread-local, so parallel
     /// test threads never mix their messages.
     static LOWER_DIAGS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// N19: `(start, len, file name)` of each source text being lowered.
+    static SRC_NAMES: std::cell::RefCell<Vec<(usize, usize, String)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// N10: the source text of each parameter's default value, if any.
@@ -9581,7 +9614,7 @@ fn lower_method(
             // a `return` is (`=> (.)x`, `=> .Ok(v)`).
             let ret_ty = lw.ret_ty;
             let (v, t) = if ret_ty == IrType::Void {
-                None
+                Some(lw.expr_discarded(expr, src))
             } else {
                 lw.lower_arg_targeted(ret_ty, expr, src)
             }
@@ -9707,7 +9740,7 @@ fn emit_closure(
             // a `return` is (`=> (.)x`, `=> .Ok(v)`).
             let ret_ty = lw.ret_ty;
             let (v, t) = if ret_ty == IrType::Void {
-                None
+                Some(lw.expr_discarded(expr, src))
             } else {
                 lw.lower_arg_targeted(ret_ty, expr, src)
             }
@@ -10229,11 +10262,19 @@ impl<'a> Lowerer<'a> {
     /// N8: a lowering diagnostic at `s`'s line (`file:line: error: msg (in fn)`).
     fn diag_at(&self, s: Span, src: &str, msg: &str) {
         let line = src.get(..s.lo as usize).map_or(0, |p| p.matches('\n').count() + 1);
-        let msg = format!(
-            "{}:{line}: error: {msg} (in `{}`)",
-            self.file_name,
-            self.fb.name()
-        );
+        let file = if self.file_name.is_empty() {
+            let at = src.as_ptr() as usize;
+            SRC_NAMES.with(|n| {
+                n.borrow()
+                    .iter()
+                    .find(|(p, l, _)| *p == at && *l == src.len())
+                    .map(|(_, _, name)| name.clone())
+                    .unwrap_or_default()
+            })
+        } else {
+            self.file_name.clone()
+        };
+        let msg = format!("{file}:{line}: error: {msg} (in `{}`)", self.fb.name());
         LOWER_DIAGS.with(|d| d.borrow_mut().push(msg));
     }
 
@@ -10669,6 +10710,11 @@ impl<'a> Lowerer<'a> {
     /// monos, an enum, a generic param in scope) rather than a value — such a
     /// name reaching a value position is a type-qualified form some branch did
     /// not claim (`Type.Method` as a method reference, …), not an unknown name.
+    /// N19: `e` is a bare name that names a type and no local.
+    fn is_type_name_expr(&self, e: &Expr, src: &str) -> bool {
+        matches!(strip_parens(e), Expr::Ident(n) if self.lookup(n.text(src)).is_none() && self.names_a_type(n.text(src)))
+    }
+
     fn names_a_type(&self, name: &str) -> bool {
         self.structs.by_name.contains_key(name)
             || self.structs.enums.contains_key(name)
@@ -10853,7 +10899,7 @@ impl<'a> Lowerer<'a> {
                 {
                     // Expanded in statement position; nothing more to do.
                 } else {
-                    self.expr(expr, src);
+                    self.expr_discarded(expr, src);
                 }
             }
             Stmt::Empty(_) => {}
@@ -12644,6 +12690,32 @@ impl<'a> Lowerer<'a> {
                 frame.push(ScopeAlloc::RawSlot { slot, bind_slot: None });
             }
         }
+    }
+
+    /// N19: no silent defaults. An expression whose value is discarded (an
+    /// expression statement, a `void` expression body) and that lowers to
+    /// `undef` with no diagnostic is a lookup that failed quietly: a call that
+    /// resolved to nothing, so the program would build and the call never
+    /// run. The undef lint covers an `undef` that is used; this covers one
+    /// that is not. (Checked here and not in `expr` itself: several callers
+    /// lower an operand once untargeted, see `undef`, and retry it targeted.)
+    fn expr_discarded(&mut self, e: &Expr, src: &str) -> (Value, IrType) {
+        let before = LOWER_DIAGS.with(|d| d.borrow().len());
+        let r = self.expr(e, src);
+        if let Value::Const(Const::Undef(t)) = &r.0
+            && *t != IrType::Void
+            && !matches!(e, Expr::Ident(q) if q.text(src) == "?")
+            && LOWER_DIAGS.with(|d| d.borrow().len()) == before
+        {
+            let text = src.get(e.span().lo as usize..e.span().hi as usize).unwrap_or("");
+            let text: String = text.chars().take(60).collect();
+            self.diag_at(
+                e.span(),
+                src,
+                &format!("cannot resolve `{}`: NewBF found no member, method or value for it", text.trim()),
+            );
+        }
+        r
     }
 
     fn expr(&mut self, e: &Expr, src: &str) -> (Value, IrType) {
@@ -15958,6 +16030,11 @@ impl<'a> Lowerer<'a> {
             // it never lands here.
             Some(_) => None,
             None => {
+                // N19: a type name (`Program.Twice`) or a `ref x` (`(ref v).M`)
+                // is not a value; the caller resolves it another way.
+                if self.is_type_name_expr(base, src) || matches!(strip_parens(base), Expr::Prefix { kw: PrefixKw::Ref, .. }) {
+                    return None;
+                }
                 // Non-lvalue base (e.g. `new C().x`): a reference rvalue is
                 // itself the body pointer. Also covers an interface-typed rvalue
                 // (e.g. a method returning `IShape`) — its `Ref(iface_id)` flows
@@ -18613,6 +18690,9 @@ impl<'a> Lowerer<'a> {
                 }
                 _ => None,
             };
+        }
+        if self.is_type_name_expr(base, src) {
+            return None;
         }
         let (rv, rt) = self.expr(base, src);
         let sname = match rt {

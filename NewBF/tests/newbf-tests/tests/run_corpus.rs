@@ -286,3 +286,31 @@ fn member_declaration_in_initializer_is_a_diagnostic() {
         "expected an initializer diagnostic, got {all:?}"
     );
 }
+
+/// N19: no silent defaults. A call that resolves to nothing used to lower to
+/// an `undef` that the undef lint never saw when the value was discarded (an
+/// expression statement): the program compiled and the call never ran. An
+/// expression that lowers to `undef` with no diagnostic is now one itself.
+#[test]
+fn discarded_unresolved_call_is_a_diagnostic() {
+    let src = "class Box { public T Get<T>(T x) { return x; } }\n\
+               class Program {\n\
+               \tstatic Box Make() { return new Box(); }\n\
+               \tpublic static int32 Main() {\n\
+               \t\tMake().Get<int32>(5);\n\
+               \t\treturn 0;\n\
+               \t}\n\
+               }\n";
+    let (unit, pdiags) = parse_file(src, FileId(0));
+    assert!(pdiags.is_empty(), "parse diagnostics: {pdiags:?}");
+    let files = [SourceFile {
+        file: FileId(0),
+        src,
+        unit: &unit,
+        name: "discarded.bf",
+    }];
+    let (_module, emit) = newbf_comptime::run_emission(&files).expect("emission returns Ok");
+    assert_eq!(emit.diagnostics.len(), 1, "{:?}", emit.diagnostics);
+    let d = &emit.diagnostics[0];
+    assert!(d.contains("discarded.bf:5") && d.contains("Make().Get<int32>(5)"), "{d}");
+}
