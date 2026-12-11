@@ -18,6 +18,7 @@
 //! `BfSystem.cpp`, `BfModule.cpp`.
 
 mod api;
+mod bitfield;
 mod build;
 mod constraints;
 mod coroutine;

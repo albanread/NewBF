@@ -7175,8 +7175,16 @@ fn rewrite_generators(inputs: &[(&str, &CompUnit)]) -> Vec<(usize, String, CompU
     // Fresh FileIds for re-parsed generator files, well above the prelude band
     // (10_000+) and the user band so spans never collide with an existing file.
     let mut out = Vec::new();
+    // N19: `[Bitfield]` properties are spliced in by the same rewrite.
+    let mut enum_ranges = HashMap::new();
+    for (src, unit) in inputs {
+        crate::bitfield::collect_enum_ranges(&unit.items, src, &mut enum_ranges);
+    }
     for (i, (src, unit)) in inputs.iter().enumerate() {
         let mut edits: Vec<SrcEdit> = Vec::new();
+        let mut bf: Vec<(usize, String)> = Vec::new();
+        crate::bitfield::bitfield_edits(&unit.items, src, &enum_ranges, &mut bf);
+        edits.extend(bf.into_iter().map(|(at, text)| SrcEdit { lo: at, hi: at, text }));
         let mut cx = GenCx {
             file: i,
             next: 0,
@@ -10710,6 +10718,16 @@ impl<'a> Lowerer<'a> {
     /// monos, an enum, a generic param in scope) rather than a value — such a
     /// name reaching a value position is a type-qualified form some branch did
     /// not claim (`Type.Method` as a method reference, …), not an unknown name.
+    /// N19: `e` is a type name or a dotted path rooted at one (`Outer.Inner`),
+    /// not a value (its root is no local).
+    fn names_type_path(&self, e: &Expr, src: &str) -> bool {
+        match strip_parens(e) {
+            Expr::Ident(_) => self.is_type_name_expr(e, src),
+            Expr::Member { base, .. } => self.names_type_path(base, src),
+            _ => false,
+        }
+    }
+
     /// N19: `e` is a bare name that names a type and no local.
     fn is_type_name_expr(&self, e: &Expr, src: &str) -> bool {
         matches!(strip_parens(e), Expr::Ident(n) if self.lookup(n.text(src)).is_none() && self.names_a_type(n.text(src)))
@@ -15777,6 +15795,16 @@ impl<'a> Lowerer<'a> {
     /// as `lower_method_call` does — so value-struct receivers pass an address,
     /// not an aggregate value.
     fn try_property_get(&mut self, base: &Expr, name: &str, src: &str) -> Option<(Value, IrType)> {
+        // N19: `Type.X` on a static property: `Type.get_X()`.
+        if self.names_type_path(base, src)
+            && let Some(owner) = qualified_gen_owner(base, src, self.structs)
+            && let Some(getter) = self.structs.methods[owner.0 as usize]
+                .get(&format!("get_{name}"))
+                .and_then(|c| c.iter().find(|g| !g.is_instance && g.params.is_empty()))
+                .cloned()
+        {
+            return Some((self.fb.call(getter.full_name, Vec::new(), getter.ret), getter.ret));
+        }
         let (body_ptr, owner) = self.struct_base(base, src)?;
         let getter = self.structs.methods[owner.0 as usize]
             .get(&format!("get_{name}"))
@@ -19020,8 +19048,19 @@ impl<'a> Lowerer<'a> {
             }
         }
         // N12: as in the eager path, an unresolved bare call is a diagnostic.
-        if let Some(Expr::Ident(s)) = callee {
-            self.diag_at(*s, src, &unknown_call_msg(name, self.methods.contains_key(name)));
+        // N19: so is any other callee shape: never a silent `0`.
+        match callee {
+            Some(Expr::Ident(s)) => {
+                self.diag_at(*s, src, &unknown_call_msg(name, self.methods.contains_key(name)))
+            }
+            Some(c) => self.diag_at(c.span(), src, &format!("no method `{name}` matching these arguments")),
+            None => {
+                let msg = format!("no method `{name}` matching these arguments");
+                match args.first().map(|a| a.span()).or(self.fb.cur_span()) {
+                    Some(sp) => self.diag_at(sp, src, &msg),
+                    None => LOWER_DIAGS.with(|d| d.borrow_mut().push(format!("error: {msg} (in `{}`)", self.fb.name()))),
+                }
+            }
         }
         (zero_of(IrType::I64), IrType::I64)
     }
@@ -19151,6 +19190,21 @@ impl<'a> Lowerer<'a> {
             let val = self.coerce(rhs, rhs_ty, pty);
             self.fb
                 .call(setter.full_name, vec![body_ptr, val.clone()], IrType::Void);
+            return (val, pty);
+        }
+        // N19: `Type.X = v` on a static property: `Type.set_X(v)`.
+        if matches!(op, AssignOp::Assign)
+            && let Expr::Member { base, name, .. } = target
+            && self.names_type_path(base, src)
+            && let Some(owner) = qualified_gen_owner(base, src, self.structs)
+            && let Some(setter) = self.structs.methods[owner.0 as usize]
+                .get(&format!("set_{}", name.text(src)))
+                .and_then(|cands| cands.iter().find(|c| !c.is_instance && c.params.len() == 1))
+                .cloned()
+        {
+            let pty = setter.params[0];
+            let val = self.coerce(rhs, rhs_ty, pty);
+            self.fb.call(setter.full_name, vec![val.clone()], IrType::Void);
             return (val, pty);
         }
         // Compound assignment on a property: `obj.X op= v` lowers to
