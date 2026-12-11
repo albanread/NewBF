@@ -184,6 +184,27 @@ method writes through to the caller local it is given (`local_mixin.bf`).
 `typeof(T).Size` (`typeof_size.bf`). A primary constructor
 `struct S : this(int a, int b)` declares its fields (`primary_ctor.bf`).
 
+Since N16: a block's local functions are in scope from its start, so one
+may call a sibling declared after it, and two may recurse into each other
+(`local_fn_forward.bf`). Generic local functions work, with written or
+inferred type arguments, and overloads of one name are chosen by arity,
+then exact argument types (`local_fn_generic.bf`):
+
+```beef
+int FuncT<T>() { return sizeof(T) * 1000 + GetIt() + a; }
+if (FuncT<int8>() != 1098) { bad += 1; }
+int GetIt(int8 val) { return a + val; }
+int GetIt(int16 val) { return b + val; }
+```
+
+A local function in a method of a nested type sees its type's fields and
+methods (`local_fn_nested_type.bf`); a mixin may declare one
+(`mixin_local_fn.bf`). `=> LocalA` / `scope => LocalB` makes a delegate of a
+local function (`local_fn_ref.bf`); `dlg.GetHashCode()` is its code address
+(`delegate_hash.bf`). `function int(B this, float) m = => GetA;` is an
+instance method unbound, `delegate int(float) d = => GetA;` bound to `this`
+(`method_ref_unbound.bf`).
+
 **Control flow**: `switch` with `case .X(let v) when …`, `if (x case
 .Some(let v))`, `foreach` over arrays, ranges, `List` and your own
 enumerators, `yield` iterators (`lazy_*`, `yield_*`), local functions.
@@ -255,9 +276,14 @@ the ROSLIN table.
   each call, so it should be a constant or a static name.
 - **Struct inheritance** is not supported. `T?` of a class is plain `T`.
   Lifted `/` and `%` on nullables are not supported.
-- **Local functions** are visible only after their declaration (upstream
-  lets a local function call one declared later), and generic local
-  functions are not supported.
+- **Local functions** that capture locals must be declared before the
+  first call reaches them (directly or through a sibling): otherwise their
+  captures would not exist yet, and NewBF reports an error. Local functions
+  inside a lambda are not collected yet. A local function cannot be taken as
+  a value when its name is overloaded.
+- **`=> M` of an instance method** is decided only for a local's
+  initializer, not yet for an argument; a virtual method cannot be
+  referenced that way yet (an error).
 - **Enums** are stored as `int32` whatever their declared underlying type
   (`enum E : uint8` is 4 bytes, and so is `typeof(E).Size`).
 - **A call to an unknown name is an error**, also on Windows. Declare a C
