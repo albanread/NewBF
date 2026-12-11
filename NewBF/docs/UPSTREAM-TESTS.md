@@ -18,7 +18,7 @@
 | CrashCatcher.bf | yes | 0 / 0 |  |
 | CustomObjectAlloc.bf | no | 0 / 0 | CustomObjectAlloc.bf:23: error: no method 'StdMalloc' matching these arguments on 'Internal' (in 'CustomObjectAlloc.ObjAllocator.AllocObject') |
 | Defaults.bf | no | 0 / 0 | Defaults.bf:43: error: undefined value reaches code: sitofp is undef:i64 (in 'Defaults.CheckBasics') |
-| Delegates.bf | no | 0 / 0 | Delegates.bf:135: error: undefined value reaches code: stored value is undef:%s0 (in 'Delegates.TestBasics') |
+| Delegates.bf | no | 0 / 0 | Delegates.bf:278: error: undefined value reaches code: stored value is undef:ptr (in 'Delegates.TestCasting') |
 | EmittedInterfaces.bf | no | 0 / 0 | EmittedInterfaces.bf:17: error: no method 'EmitAddInterface' matching these arguments on 'Compiler' (in 'EmittedInterfaces.WidgetAttribute.ApplyToType') |
 | Enums.bf | no | 0 / 0 | Enums.bf:327: error: undefined value reaches code: inttoptr is undef:i64 (in 'Enums.TestCrepr') |
 | Expressions.bf | no | 0 / 0 | Expressions.bf:15: error: the name '{ |
@@ -27,7 +27,7 @@
 | FileHandles.bf | yes | 0 / 0 |  |
 | Floats.bf | no | 0 / 0 | Floats.bf:117: error: no method 'ToString' matching these arguments on 'value' (in 'Floats.RoundTripTest') |
 | FuncRefs.bf | no | 0 / 0 | FuncRefs.bf:92: error: the name 'DoIt' does not exist in the current context (an outside symbol needs an 'extern' with '[LinkName]') (in 'FuncRefs.TestA.set_Vec |
-| Functions.bf | no | 0 / 0 | Functions.bf:156: error: the name 'GetA3' does not exist in the current context (in 'Functions.StructB.Test') |
+| Functions.bf | no | 0 / 0 | Functions.bf:216: error: no method 'Invoke' matching these arguments on 'func' (in 'Functions.Zoop.TestDefer') |
 | Generics.bf | no | 0 / 0 | Generics.bf:129: error: cannot infer the type arguments of generic method 'CallGenericDelegate' from these arguments; write them explicitly ('CallGenericDelegat |
 | Generics2.bf | no | 0 / 0 | Generics2.bf:235: error: cannot infer the type arguments of generic method 'SequenceEquals' from these arguments; write them explicitly ('SequenceEquals<…>(…)') |
 | Globals.bf | no | 0 / 0 | Globals.bf:19: error: no method 'EmitTypeBody' matching these arguments on 'Compiler' (in '{.Generate') |
