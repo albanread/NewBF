@@ -11121,6 +11121,13 @@ impl<'a> Lowerer<'a> {
                 self.diag_at(operand.span(), src, "cannot take the address of this expression");
                 return (undef(IrType::Ptr), IrType::Ptr);
             }
+            // N11: `*p` loads the pointee (`*((float*)&x)` included).
+            UnOp::Deref => {
+                if let Some(elem) = self.ptr_elem_of(operand, src) {
+                    let (v, _) = self.expr(operand, src);
+                    return (self.fb.load(v, elem), elem);
+                }
+            }
             _ => {}
         }
         let (v, t) = self.expr(operand, src);
@@ -11249,8 +11256,27 @@ impl<'a> Lowerer<'a> {
         let is_dot = |e: &Expr| matches!(strip_parens(e), Expr::DotIdent { .. });
         let lhint = if is_dot(lhs) { self.enum_hint_for(rhs, lhs, src) } else { None };
         let rhint = if is_dot(rhs) { self.enum_hint_for(lhs, rhs, src) } else { None };
-        let (l, mut lt) = self.expr_enum_hinted(lhs, lhint.as_deref(), src);
-        let (r, mut rt) = self.expr_enum_hinted(rhs, rhint.as_deref(), src);
+        // N11: a `(.)x` operand takes the other operand's type.
+        let infer_cast = |e: &Expr| match strip_parens(e) {
+            Expr::Cast { ty: AstType::Var(_), operand, .. } => Some(operand.clone()),
+            _ => None,
+        };
+        let (l, mut lt, r, mut rt);
+        match (infer_cast(lhs), infer_cast(rhs)) {
+            (Some(lop), None) => {
+                let (v, vt) = self.expr(&lop, src);
+                (r, rt) = self.expr_enum_hinted(rhs, rhint.as_deref(), src);
+                (l, lt) = (self.coerce(v, vt, rt), rt);
+            }
+            (None, Some(_)) => {
+                (l, lt) = self.expr_enum_hinted(lhs, lhint.as_deref(), src);
+                (r, rt) = self.lower_arg_targeted(lt, rhs, src).unwrap_or_else(|| self.expr(rhs, src));
+            }
+            _ => {
+                (l, lt) = self.expr_enum_hinted(lhs, lhint.as_deref(), src);
+                (r, rt) = self.expr_enum_hinted(rhs, rhint.as_deref(), src);
+            }
+        }
         // N7: an integer literal takes a 64-bit unsigned operand's type
         // (`x % 10` on a `uint64` is `urem`, not a signed `srem` of i64).
         let is_lit = |e: &Expr| matches!(strip_parens(e), Expr::Int(_));
@@ -11618,7 +11644,7 @@ impl<'a> Lowerer<'a> {
                         slot
                     }
                 };
-                let (iv, it) = self.expr(&args[0], src);
+                let (iv, it) = self.index_value(&args[0], src);
                 let iv = self.coerce(iv, it, IrType::I64);
                 Some((self.fb.elem_addr(addr, elem, iv), elem))
             }
@@ -11626,7 +11652,7 @@ impl<'a> Lowerer<'a> {
                 let elem = self.ptr_elem_of(base, src)?;
                 let idx_expr = args.first()?;
                 let (basev, _bt) = self.expr(base, src);
-                let (iv, it) = self.expr(idx_expr, src);
+                let (iv, it) = self.index_value(idx_expr, src);
                 let iv = self.coerce(iv, it, IrType::I64);
                 Some((self.fb.elem_addr(basev, elem, iv), elem))
             }
@@ -12843,6 +12869,16 @@ impl<'a> Lowerer<'a> {
         None
     }
 
+    /// N11: an index expression; `arr[(.)n]` casts `n` to `int`.
+    fn index_value(&mut self, e: &Expr, src: &str) -> (Value, IrType) {
+        if matches!(strip_parens(e), Expr::Cast { ty: AstType::Var(_), .. })
+            && let Some(r) = self.lower_arg_targeted(IrType::I64, e, src)
+        {
+            return r;
+        }
+        self.expr(e, src)
+    }
+
     /// N11: a fixed-size array value from its elements (`.(1, 2)`); a tuple
     /// element `(1, 2)` initializes a nested array.
     fn lower_sized_init(&mut self, target: IrType, args: &[Expr], at: &Expr, src: &str) -> (Value, IrType) {
@@ -13169,6 +13205,13 @@ impl<'a> Lowerer<'a> {
     fn ptr_elem_of(&self, e: &Expr, src: &str) -> Option<IrType> {
         match e {
             Expr::Paren { inner, .. } => self.ptr_elem_of(inner, src),
+            // N11: `(float*)p` points at a `float` (`*((float*)&x) = v`).
+            Expr::Cast { ty: AstType::Pointer { inner, .. }, .. } => {
+                match lower_ty_env(inner, src, self.structs, self.env) {
+                    IrType::Void => Some(IrType::U8),
+                    t => Some(t),
+                }
+            }
             Expr::Ident(s) => self.lookup_elem(s.text(src)).or_else(|| {
                 // N9: a bare static of the enclosing type (or a base/outer).
                 if self.lookup(s.text(src)).is_some() {
