@@ -125,6 +125,14 @@ decomposes entries (`foreach_tuple_dict.bf`), `case .Err(let e)` keeps the
 enum of `Result<T, MyErr>` (`payload_binding_enum.bf`), and `a <=> b` works
 on numbers (`spaceship_op.bf`).
 
+Since N11: extension methods (`static int Sum(this Pt p)`, `this ref Pt`;
+`extension_method_this.bf`), fixed-size arrays (`float[2] mF;`, `a.Count`,
+`int[3][2] g = .((1, 2), (3, 4), (5, 6));`; `sized_array.bf`), `new .(5)` /
+`scope .()` for a typed target (`new_dot_target.bf`), `struct Meters : int32`
+(`struct_prim_backed.bf`), `obj.Prop++` and `base.Prop`
+(`property_incdec_base.bf`), `a + (.)x` and `arr[(.)k]`
+(`infer_cast_context.bf`), and `Math.Sqrt`/`Internal.MemSet`.
+
 **Control flow**: `switch` with `case .X(let v) when …`, `if (x case
 .Some(let v))`, `foreach` over arrays, ranges, `List` and your own
 enumerators, `yield` iterators (`lazy_*`, `yield_*`), local functions.
@@ -163,6 +171,9 @@ These calls return `Result<bool, FileError>`.
 - **Default parameter values** (`F(int a, int b = 5)`, then `F(1)`) work for
   methods and constructors. The default is re-read from its source text at
   each call, so it should be a constant or a static name.
+- **Field destructors** (`int mA = 0 ~ Log(5);`, `~ delete _`) are parsed
+  and dropped: they do not run yet. Multi-dimensional arrays (`T[,]`) and
+  struct inheritance are not supported.
 - **Targets**: macOS arm64 (the JIT and AOT) and Windows x64. Static Linux
   musl binaries for ROSLIN are the goal. See `PLAN.md` and the journals in
   `docs/journals/` for the current state.
