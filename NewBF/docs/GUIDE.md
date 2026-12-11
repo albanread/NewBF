@@ -157,6 +157,21 @@ types each element (`array_dot_init_this_call.bf`). Generic types nested in
 a type work (`nested_generic_class.bf`), and so do `(&x).f` and `this in T`
 (`addr_member_this_in.bf`).
 
+Since N14: `delete` of a delegate frees the closure env it owns (never a
+bound method's object), and a `scope` lambda's env is freed at the end of
+its scope; the memory guard names a leaked closure's lambda
+(`delegate_delete.bf`). Local functions use the enclosing method's locals
+by reference, also when nested or recursive (`local_fn_captures.bf`).
+`ref T x = ref arr[0];` (`ref_local.bf`), a delegate type declared in a
+generic class (`ClassB<int8>.DelegateB`; `nested_delegate_type.bf`),
+`Enum.GetMaxValue<E>()`/`GetMinValue`/`GetCount`, enum case values that
+are constant expressions (`-2`, `1 << L.Underlying`; `enum_max_value.bf`),
+`e.HasFlag(.B | .C)` and `e.Underlying` (`enum_has_flag.bf`),
+`(1..<10).Reversed` (`range_reversed.bf`), `Show(this)` inference and
+generic calls in `=> expr` bodies (`infer_from_this.bf`), `const` fields
+without `static` (`class_const_field.bf`). `&&` and `||` now short-circuit
+(`short_circuit.bf`); before N14 they evaluated both sides.
+
 **Control flow**: `switch` with `case .X(let v) when …`, `if (x case
 .Some(let v))`, `foreach` over arrays, ranges, `List` and your own
 enumerators, `yield` iterators (`lazy_*`, `yield_*`), local functions.
@@ -228,9 +243,11 @@ the ROSLIN table.
   each call, so it should be a constant or a static name.
 - **Struct inheritance** is not supported. `T?` of a class is plain `T`.
   Lifted `/` and `%` on nullables are not supported.
-- **`delete` of a delegate** frees nothing yet: a closure env made by
-  `new [&] () => …` leaks.
-- **Local functions** cannot use the enclosing method's locals yet.
+- **Local functions** are visible only after their declaration (upstream
+  lets a local function call one declared later), and generic local
+  functions are not supported.
+- **Two nested types with the same simple name** (`A.ClassC` and
+  `B.ClassC`) are not told apart: types are keyed by simple name.
 - **A call to an unknown name is an error**, also on Windows. Declare a C
   function with `[LinkName("sym")] static extern …` (see "C symbols the
   corlib links").
