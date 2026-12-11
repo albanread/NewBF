@@ -172,6 +172,18 @@ generic calls in `=> expr` bodies (`infer_from_this.bf`), `const` fields
 without `static` (`class_const_field.bf`). `&&` and `||` now short-circuit
 (`short_circuit.bf`); before N14 they evaluated both sides.
 
+Since N15: two nested types may share a simple name (`A.ClassC` and
+`B.ClassC`, nested enums too); a type name resolves from the current type
+outward — its nested types, its bases' non-private ones, the enclosing
+type's, then the top level (`type_lookup_scoped.bf`). Dotted type paths
+work (`Outer.Inner.Pt p`, `System.String s`; `type_path_qualified.bf`).
+`Event<D>` is a local or field type, and `Dispose()` frees the closures it
+holds (`event_type_dispose.bf`); a lambda that names a member captures
+`this`; `scope => obj.Method` is a method reference. A mixin declared in a
+method writes through to the caller local it is given (`local_mixin.bf`).
+`typeof(T).Size` (`typeof_size.bf`). A primary constructor
+`struct S : this(int a, int b)` declares its fields (`primary_ctor.bf`).
+
 **Control flow**: `switch` with `case .X(let v) when …`, `if (x case
 .Some(let v))`, `foreach` over arrays, ranges, `List` and your own
 enumerators, `yield` iterators (`lazy_*`, `yield_*`), local functions.
@@ -246,8 +258,8 @@ the ROSLIN table.
 - **Local functions** are visible only after their declaration (upstream
   lets a local function call one declared later), and generic local
   functions are not supported.
-- **Two nested types with the same simple name** (`A.ClassC` and
-  `B.ClassC`) are not told apart: types are keyed by simple name.
+- **Enums** are stored as `int32` whatever their declared underlying type
+  (`enum E : uint8` is 4 bytes, and so is `typeof(E).Size`).
 - **A call to an unknown name is an error**, also on Windows. Declare a C
   function with `[LinkName("sym")] static extern …` (see "C symbols the
   corlib links").
