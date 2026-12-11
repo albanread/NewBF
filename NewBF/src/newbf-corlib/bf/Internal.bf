@@ -5,6 +5,13 @@ class Internal {
 	[LinkName("malloc")] public static extern void* Malloc(int size);
 	[LinkName("free")] public static extern void Free(void* ptr);
 	[LinkName("memcpy")] public static extern void* MemCpy(void* dest, void* src, int n);
+	[LinkName("memmove")] public static extern void* MemMove(void* dest, void* src, int n);
+	[LinkName("memset")] static extern void* c_memset(void* dest, int32 val, int n);
+	[LinkName("memcmp")] static extern int32 c_memcmp(void* a, void* b, int n);
+	// Upstream's signatures: `MemSet(void* addr, uint8 val, int length)` and
+	// `MemCmp(void*, void*, int) -> int` (unsigned byte order, as C's memcmp).
+	public static void MemSet(void* addr, uint8 val, int length) { if (length > 0) { c_memset(addr, (int32)val, length); } }
+	public static int MemCmp(void* a, void* b, int length) { if (length <= 0) { return 0; } return (int)c_memcmp(a, b, length); }
 
 	// NUL-terminated byte compare of two C-strings (`char8*`). Returns true iff
 	// both run the same bytes up to and including the terminating 0. This is the
