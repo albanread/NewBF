@@ -30,21 +30,44 @@ fn init_native_target() {
     });
 }
 
-/// A `TargetMachine` for the host, plus its triple.
+/// The AOT target triple: `NEWBF_TARGET` when set (the cross-compile hook —
+/// e.g. `aarch64-unknown-linux-musl` / `x86_64-unknown-linux-musl` for ROSLIN,
+/// linked by `zig cc` via `NEWBF_CC`), else the host's.
+fn aot_triple() -> TargetTriple {
+    match std::env::var("NEWBF_TARGET") {
+        Ok(t) if !t.trim().is_empty() => {
+            // A foreign triple needs its backend registered, not just the host's.
+            let cfg = InitializationConfig::default();
+            Target::initialize_x86(&cfg);
+            Target::initialize_aarch64(&cfg);
+            TargetTriple::create(t.trim())
+        }
+        _ => TargetMachine::get_default_triple(),
+    }
+}
+
+/// A `TargetMachine` for the AOT target (the host unless `NEWBF_TARGET`),
+/// plus its triple. Position-independent code off Windows: macOS requires PIE
+/// executables and static-PIE is the musl default too.
 fn host_target_machine() -> Result<(TargetMachine, TargetTriple), String> {
     init_native_target();
-    let triple = TargetMachine::get_default_triple();
+    let triple = aot_triple();
     let target = Target::from_triple(&triple).map_err(|e| e.to_string())?;
+    let reloc = if triple.as_str().to_string_lossy().contains("windows") {
+        RelocMode::Default
+    } else {
+        RelocMode::PIC
+    };
     let tm = target
         .create_target_machine(
             &triple,
             "generic",
             "",
             OptimizationLevel::Default,
-            RelocMode::Default,
+            reloc,
             CodeModel::Default,
         )
-        .ok_or_else(|| "failed to create host target machine".to_string())?;
+        .ok_or_else(|| format!("failed to create a target machine for {triple}"))?;
     Ok((tm, triple))
 }
 
@@ -96,6 +119,7 @@ const RUNTIME_LIB_DIR: &str = env!("NEWBF_RUNTIME_LIB_DIR");
 /// `std` the runtime uses (HashMap, atomics, stderr, VirtualAlloc) drags in the
 /// usual Win32 import libs, added to the link set below. CRT init is preserved:
 /// `/ENTRY:mainCRTStartup` is unchanged; the guard arms via `.CRT$XCU`.
+#[cfg(windows)]
 pub fn link_executable(
     objects: &[&Path],
     output: &Path,
@@ -167,6 +191,97 @@ pub fn link_executable(
             String::from_utf8_lossy(&out.stderr)
         ))
     }
+}
+
+/// POSIX link: drive a C compiler driver over `objects` + the `newbf-runtime`
+/// staticlib into an executable at `output`. The C runtime's own startup runs
+/// the `main` our codegen emits; the guard bootstrap runs before it from
+/// `@llvm.global_ctors` (`__mod_init_func` on Mach-O, `.init_array` on ELF).
+///
+/// The hooks, so ROSLIN's Linux builds need no code change:
+///   * `NEWBF_CC` — the driver command, whitespace-split (default `cc`). For
+///     ROSLIN: `NEWBF_CC="zig cc -target aarch64-linux-musl"` (or
+///     `x86_64-linux-musl`), with `NEWBF_TARGET` naming the same triple for
+///     the object and `NEWBF_RUNTIME_LIB` the runtime built for it
+///     (`cargo build -p newbf-runtime --target aarch64-unknown-linux-musl`).
+///   * `NEWBF_STATIC=1` — link with `-static` (implied for a `*-musl` target
+///     or a musl-hosted compiler).
+///   * `NEWBF_RUNTIME_LIB` — path to `libnewbf_runtime.a` (default: the one
+///     cargo built beside this compiler).
+///
+/// `extra_libs` are Win32 import libs on Windows; here a bare name `foo` (no
+/// `.lib`) is passed as `-lfoo` and `.lib` names are ignored.
+#[cfg(unix)]
+pub fn link_executable(
+    objects: &[&Path],
+    output: &Path,
+    extra_libs: &[&str],
+) -> Result<(), String> {
+    use std::process::Command;
+
+    let cc_line = std::env::var("NEWBF_CC").unwrap_or_default();
+    let mut parts: Vec<String> = cc_line.split_whitespace().map(str::to_string).collect();
+    if parts.is_empty() {
+        parts.push("cc".to_string());
+    }
+    let mut cmd = Command::new(&parts[0]);
+    cmd.args(&parts[1..]);
+
+    let target = std::env::var("NEWBF_TARGET").unwrap_or_default();
+    let musl = target.contains("musl") || cc_line.contains("musl") || cfg!(target_env = "musl");
+    let want_static =
+        musl || std::env::var("NEWBF_STATIC").is_ok_and(|v| !v.is_empty() && v != "0");
+    let apple = if target.is_empty() { cfg!(target_vendor = "apple") } else { target.contains("apple") };
+
+    for obj in objects {
+        cmd.arg(obj);
+    }
+    let runtime = std::env::var("NEWBF_RUNTIME_LIB")
+        .unwrap_or_else(|_| format!("{RUNTIME_LIB_DIR}/libnewbf_runtime.a"));
+    cmd.arg(&runtime);
+    cmd.arg("-o").arg(output);
+    if want_static {
+        cmd.arg("-static");
+    }
+    // What Rust's `std` (inside the runtime staticlib) needs from the system,
+    // per `rustc --print native-static-libs`.
+    if apple {
+        cmd.args(["-liconv", "-lm"]);
+    } else if musl {
+        cmd.args(["-lc"]);
+    } else {
+        cmd.args(["-lpthread", "-ldl", "-lm", "-lc"]);
+    }
+    for lib in extra_libs {
+        if !lib.ends_with(".lib") && !lib.is_empty() {
+            cmd.arg(format!("-l{lib}"));
+        }
+    }
+    let out = cmd
+        .output()
+        .map_err(|e| format!("failed to invoke linker `{}`: {e}", parts.join(" ")))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "linker `{}` failed ({}):\nstdout: {}\nstderr: {}",
+            parts.join(" "),
+            out.status,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        ))
+    }
+}
+
+/// The platform's executable file name for `stem` (`.exe` on Windows, bare
+/// elsewhere), and the object-file extension the AOT path writes.
+pub fn exe_extension() -> &'static str {
+    if cfg!(windows) { "exe" } else { "" }
+}
+
+/// Object-file extension for the host (`obj` on Windows, `o` elsewhere).
+pub fn obj_extension() -> &'static str {
+    if cfg!(windows) { "obj" } else { "o" }
 }
 
 #[cfg(test)]

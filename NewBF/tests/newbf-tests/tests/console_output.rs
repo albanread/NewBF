@@ -4,6 +4,10 @@
 //! JIT run (the same handle the JIT'd `WriteFile` resolves via `GetStdHandle`),
 //! then reads it back and asserts the text. WriteFile is unbuffered, so there's
 //! no flush to coordinate.
+// Truly Windows-only: it redirects the process's STD_OUTPUT_HANDLE through a
+// Win32 pipe (SetStdHandle/CreatePipe). On POSIX the same property — exact
+// bytes Console writes — is asserted by `aot_parity.rs`
+// (`aot_matches_jit_across_run_corpus` compares captured JIT and AOT stdout).
 #![cfg(windows)]
 
 use std::ffi::c_void;

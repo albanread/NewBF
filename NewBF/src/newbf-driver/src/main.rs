@@ -508,9 +508,14 @@ fn compile(input: &str, output: Option<&str>) {
 
     let exe = match output {
         Some(o) => std::path::PathBuf::from(o),
-        None => std::path::Path::new(input).with_extension("exe"),
+        None => std::path::Path::new(input).with_extension(newbf_llvm::exe_extension()),
     };
-    let obj = exe.with_extension("obj");
+    // `prog` → `prog.o`; `prog.exe` → `prog.obj` (never clobbers the exe).
+    let obj = std::path::PathBuf::from(format!(
+        "{}.{}",
+        exe.with_extension("").display(),
+        newbf_llvm::obj_extension()
+    ));
 
     if let Err(e) = newbf_llvm::emit_object(&module, &obj) {
         eprintln!("compile: emitting object failed: {e}");

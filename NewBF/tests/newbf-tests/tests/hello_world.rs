@@ -3,7 +3,7 @@
 //! printed. Exercises string-literal lowering (→ a constant global) + a CRT
 //! call through the full AOT path (lower → object → entry stub → link → run).
 
-#![cfg(all(windows, target_arch = "x86_64"))]
+#![cfg(any(all(windows, target_arch = "x86_64"), unix))]
 
 use newbf_ir::{FunctionBuilder, IrType, Module as IrModule, Value};
 use newbf_lexer::FileId;
@@ -56,8 +56,11 @@ fn compiles_a_hello_world_that_prints() {
 
     let dir = std::env::temp_dir();
     let pid = std::process::id();
-    let obj = dir.join(format!("newbf_hello_{pid}.obj"));
-    let exe = dir.join(format!("newbf_hello_{pid}.exe"));
+    let obj = dir.join(format!("newbf_hello_{pid}.{}", newbf_llvm::obj_extension()));
+    let exe = match newbf_llvm::exe_extension() {
+        "" => dir.join(format!("newbf_hello_{pid}")),
+        ext => dir.join(format!("newbf_hello_{pid}.{ext}")),
+    };
 
     newbf_llvm::emit_object(&module, &obj).expect("emit object");
     newbf_llvm::link_executable(&[obj.as_path()], &exe, &[]).expect("link exe");

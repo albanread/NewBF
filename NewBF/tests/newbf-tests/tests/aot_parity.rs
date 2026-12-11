@@ -28,7 +28,7 @@
 //!     crash): the runtime staticlib link + bootstrap do NOT break a correct
 //!     program (CRT init preserved; balanced new/delete runs to completion).
 
-#![cfg(all(windows, target_arch = "x86_64"))]
+#![cfg(any(all(windows, target_arch = "x86_64"), unix))]
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -82,8 +82,7 @@ fn compile_and_run_aot(file: &str) -> i32 {
     let dir = std::env::temp_dir();
     let pid = std::process::id();
     let stem = file.replace('.', "_");
-    let obj = dir.join(format!("newbf_aotpar_{pid}_{stem}.obj"));
-    let exe = dir.join(format!("newbf_aotpar_{pid}_{stem}.exe"));
+    let (obj, exe) = temp_paths(&dir, &format!("newbf_aotpar_{pid}_{stem}"));
 
     emit_object(&module, &obj).expect("emit object");
     link_executable(&[&obj], &exe, &[]).expect("link exe");
@@ -91,13 +90,12 @@ fn compile_and_run_aot(file: &str) -> i32 {
     let status = Command::new(&exe)
         .status()
         .unwrap_or_else(|e| panic!("{file}: run {}: {e}", exe.display()));
-    let code = status
-        .code()
+    let code = portable_code(&status)
         .unwrap_or_else(|| panic!("{file}: child terminated without an exit code: {status:?}"));
 
     let _ = std::fs::remove_file(&obj);
     let _ = std::fs::remove_file(&exe);
-    let _ = std::fs::remove_file(exe.with_extension("exe.map"));
+    let _ = std::fs::remove_file(format!("{}.map", exe.display()));
     code
 }
 
@@ -176,4 +174,125 @@ fn no_leak_balanced_aot_exits_clean() {
     );
     assert_ne!(code, GUARD_ABORT, "no_leak_balanced must not abort");
     assert_ne!(code, ACCESS_VIOLATION, "no_leak_balanced must not fault");
+}
+
+/// `<stem>.obj`/`<stem>.exe` on Windows, `<stem>.o`/`<stem>` on POSIX.
+fn temp_paths(dir: &std::path::Path, stem: &str) -> (PathBuf, PathBuf) {
+    let obj = dir.join(format!("{stem}.{}", newbf_llvm::obj_extension()));
+    let exe = match newbf_llvm::exe_extension() {
+        "" => dir.join(stem),
+        ext => dir.join(format!("{stem}.{ext}")),
+    };
+    (obj, exe)
+}
+
+/// The child's outcome as a Windows-style code: the exit status on Windows; on
+/// POSIX a SIGSEGV/SIGBUS death maps to [`ACCESS_VIOLATION`] and SIGABRT to
+/// [`GUARD_ABORT`] (the POSIX guard dies by signal, see `guard_corpus.rs`).
+fn portable_code(status: &std::process::ExitStatus) -> Option<i32> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt as _;
+        #[cfg(target_vendor = "apple")]
+        const SIGBUS: i32 = 10;
+        #[cfg(not(target_vendor = "apple"))]
+        const SIGBUS: i32 = 7;
+        match status.signal() {
+            Some(11) => return Some(ACCESS_VIOLATION),
+            Some(s) if s == SIGBUS => return Some(ACCESS_VIOLATION),
+            Some(6) => return Some(GUARD_ABORT),
+            Some(_) => return None,
+            None => {}
+        }
+    }
+    status.code()
+}
+
+fn run_corpus_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../beef-tests/run-corpus")
+}
+
+/// **AOT ≡ JIT across the whole run corpus.** Each program is compiled to a
+/// native executable (object + runtime staticlib + the platform linker) and
+/// run; it must exit with its `// expect: N` value (low 8 bits on POSIX, where
+/// an exit status is a byte) and print exactly what the same program prints
+/// when JIT-run by `guard_runner` (same Stomp guard, same corlib). This is the
+/// "an AOT program prints what its JIT run printed" gate, on every host.
+#[test]
+fn aot_matches_jit_across_run_corpus() {
+    let dir = run_corpus_dir();
+    let mut paths: Vec<PathBuf> = std::fs::read_dir(&dir)
+        .unwrap_or_else(|e| panic!("read {}: {e}", dir.display()))
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|x| x.to_str()) == Some("bf"))
+        .collect();
+    paths.sort();
+    assert!(!paths.is_empty());
+
+    let tmp = std::env::temp_dir();
+    let pid = std::process::id();
+    let runner = env!("CARGO_BIN_EXE_guard_runner");
+    let mut failures = Vec::new();
+    for path in &paths {
+        let name = path.file_name().unwrap().to_string_lossy().to_string();
+        let src = std::fs::read_to_string(path).unwrap();
+        let expect: i32 = src
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("// expect:").and_then(|n| n.trim().parse().ok()))
+            .unwrap_or_else(|| panic!("{name}: missing `// expect: N`"));
+
+        // JIT run (child process, so its stdout is capturable on every OS).
+        let jit = Command::new(runner).arg("run").arg(path).output().expect("spawn guard_runner");
+        if !jit.status.success() {
+            failures.push(format!("{name}: JIT run failed: {:?}", jit.status));
+            continue;
+        }
+
+        // AOT build + run.
+        let (unit, pdiags) = parse_file(&src, FileId(0));
+        assert!(pdiags.is_empty(), "{name}: parse diagnostics: {pdiags:?}");
+        let files = [SourceFile { file: FileId(0), src: &src, unit: &unit, name: &name }];
+        let (mut module, _emit) =
+            newbf_comptime::run_emission(&files).expect("comptime emission succeeds");
+        newbf_comptime::fold_comptime(&mut module).expect("comptime fold succeeds");
+        add_main_stub(&mut module);
+        let stem = format!("newbf_aotcorpus_{pid}_{}", name.replace('.', "_"));
+        let (obj, exe) = temp_paths(&tmp, &stem);
+        if let Err(e) = emit_object(&module, &obj) {
+            failures.push(format!("{name}: emit object: {e}"));
+            continue;
+        }
+        if let Err(e) = link_executable(&[&obj], &exe, &[]) {
+            failures.push(format!("{name}: link: {e}"));
+            let _ = std::fs::remove_file(&obj);
+            continue;
+        }
+        let aot = Command::new(&exe).output().expect("run AOT exe");
+        let _ = std::fs::remove_file(&obj);
+        let _ = std::fs::remove_file(&exe);
+        let _ = std::fs::remove_file(format!("{}.map", exe.display()));
+
+        let want = if cfg!(windows) { Some(expect) } else { Some(expect & 0xFF) };
+        if aot.status.code() != want {
+            failures.push(format!(
+                "{name}: AOT exit {:?}, expected {want:?}; stderr: {}",
+                aot.status,
+                String::from_utf8_lossy(&aot.stderr)
+            ));
+        }
+        if aot.stdout != jit.stdout {
+            failures.push(format!(
+                "{name}: AOT stdout {:?} != JIT stdout {:?}",
+                String::from_utf8_lossy(&aot.stdout),
+                String::from_utf8_lossy(&jit.stdout)
+            ));
+        }
+    }
+    eprintln!(
+        "aot-parity: {}/{} run-corpus programs AOT-built with JIT-identical output",
+        paths.len() - failures.len(),
+        paths.len()
+    );
+    assert!(failures.is_empty(), "{} AOT/JIT mismatches:\n{}", failures.len(), failures.join("\n"));
 }
