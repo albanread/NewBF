@@ -168,6 +168,9 @@ struct StructTable {
     /// Per-id method table, keyed by name → all same-name overloads. Resolution
     /// picks among them by argument type (see [`pick_overload`]).
     methods: Vec<HashMap<String, Vec<MethodSig>>>,
+    /// N11: extension methods (`static R M(this T self, …)` / `this ref T`),
+    /// by name: (signature, the receiver's value type, whether it is by ref).
+    ext_methods: HashMap<String, Vec<(MethodSig, IrType, bool)>>,
     /// Per-id, per-field pointer element type (parallel to `defs[id].fields`):
     /// `Some` for a `T*` field, so `obj.field[i]` knows the element.
     field_elems: Vec<Vec<Option<IrType>>>,
@@ -3979,6 +3982,18 @@ fn fill_members_at(
                     param_fn_sigs: fn_param_sigs,
                     defaults: param_default_texts(params, src),
                 };
+                // N11: a static method whose first parameter is `this T` is
+                // also callable as `recv.M(…)` on a `T` receiver.
+                if !is_instance
+                    && let Some(p0) = params.first()
+                    && let Some((m @ (ParamModifier::This | ParamModifier::ThisRef), _)) = p0.modifier
+                {
+                    let recv_ty = lower_value_ty(&p0.ty, src, t, env);
+                    let list = t.ext_methods.entry(nm.clone()).or_default();
+                    if !list.iter().any(|(s, _, _)| s.full_name == sig.full_name) {
+                        list.push((sig.clone(), recv_ty, m == ParamModifier::ThisRef));
+                    }
+                }
                 // A `virtual`/`override`/`abstract` instance method occupies a
                 // vtable slot; record it (in declaration order) for layout. A
                 // body-having one supplies the impl; an `abstract` one reserves
@@ -7247,8 +7262,12 @@ struct MethodSig {
 /// `Named` to its value (§5.1 / §10).
 // TA-1 lands this classifier as the feature foundation; TA-3 wires its first
 // production caller — the `has_pending` fork at the head of `lower_method_call`.
-fn arg_is_pending(e: &Expr, _src: &str) -> bool {
+fn arg_is_pending(e: &Expr, src: &str) -> bool {
     match e {
+        // N11: bare `default` and `(.)x` take the formal's type.
+        Expr::Ident(s) if s.text(src) == "default" => true,
+        Expr::Cast { ty: AstType::Var(_), .. } => true,
+        Expr::Prefix { kw: PrefixKw::New | PrefixKw::Scope, operand, .. } => is_dot_new_operand(operand, src),
         // bare `.Case`
         Expr::DotIdent { .. } => true,
         // `.{ … }` (a `DotIdent`-based initializer; `new T() { … }` / `Type { … }`
@@ -7279,6 +7298,10 @@ enum PendingKind<'a> {
     Ctor,
     Initializer,
     EnumCase(&'a str),
+    /// N11: bare `default` or a `(.)x` cast — takes any formal type.
+    Any,
+    /// N11: `new .(…)` / `scope .(…)` — takes a class formal.
+    NewDot,
 }
 
 /// A classified argument slot for shape-gated resolution (§3.1): a `Concrete`
@@ -7312,6 +7335,11 @@ fn is_dot_init_base(base: &Expr) -> bool {
 
 fn pending_kind<'a>(e: &'a Expr, src: &'a str) -> Option<PendingKind<'a>> {
     match e {
+        Expr::Ident(s) if s.text(src) == "default" => Some(PendingKind::Any),
+        Expr::Cast { ty: AstType::Var(_), .. } => Some(PendingKind::Any),
+        Expr::Prefix { kw: PrefixKw::New | PrefixKw::Scope, operand, .. } if is_dot_new_operand(operand, src) => {
+            Some(PendingKind::NewDot)
+        }
         // bare `.Case`
         Expr::DotIdent { name, .. } => Some(PendingKind::EnumCase(name.text(src))),
         // `.{ … }` (DotIdent base only)
@@ -7348,6 +7376,10 @@ fn pending_shape_compatible(kind: PendingKind, f: IrType, structs: &StructTable)
         // `.(args)`: a value-struct ctor shorthand — only a value `Struct(id)`.
         // A `Ref` (class), int/float/ptr/void all disqualify.
         PendingKind::Ctor => matches!(f, IrType::Struct(_)),
+        PendingKind::Any => true,
+        PendingKind::NewDot => {
+            matches!(f, IrType::Ref(id) if matches!(structs.kinds.get(id.0 as usize), Some(StructKind::Ref)))
+        }
         // `.{ … }`: first slice only constructs against a value `Struct(id)`
         // (the `Ref(id)` class-init is the §10 follow-up; keep `Struct` only).
         PendingKind::Initializer => matches!(f, IrType::Struct(_)),
@@ -8406,6 +8438,8 @@ struct Lowerer<'a> {
     /// N10: the element type of the last `&place` lowered, so `var p = &s;`
     /// knows `p` points to `s`'s type.
     last_addr_elem: Option<IrType>,
+    /// N11: the class a target-typed `new .(…)` / `scope .(…)` constructs.
+    new_target: Option<StructId>,
     /// The enclosing type being lowered (the owner of the current method/ctor/
     /// dtor), for *both* static and instance contexts — distinct from
     /// `this_slot`, which governs whether to prepend a `this`. Threaded from
@@ -8524,6 +8558,7 @@ impl<'a> Lowerer<'a> {
             loops: Vec::new(),
             this_slot: None,
             last_addr_elem: None,
+            new_target: None,
             cur_type,
             env,
             fn_sigs: HashMap::new(),
@@ -10771,7 +10806,8 @@ impl<'a> Lowerer<'a> {
                         .methods
                         .get(name)
                         .and_then(|cands| pick_overload_dflt(cands, &arg_tys, false))
-                        .cloned();
+                        .cloned()
+                        .or_else(|| self.outer_static_sig(name, &arg_tys));
                     if let Some(sig) = resolved {
                         let given = arg_vals.len();
                         // Same-type call (incl. recursion). A `params T[]` callee
@@ -10843,8 +10879,33 @@ impl<'a> Lowerer<'a> {
             Expr::Prefix {
                 kw: PrefixKw::New,
                 operand,
+                span,
                 ..
-            } => self.lower_new(operand, src),
+            } => {
+                // N11: `new T[n]*` is a raw block of `n` elements with no
+                // length header (upstream's pointer allocation); `delete p`
+                // frees it as it is. The parser keeps the `*` only in the span.
+                let tail = src
+                    .get(operand.span().hi as usize..span.hi as usize)
+                    .unwrap_or("");
+                if tail.trim_start().starts_with('*')
+                    && let Expr::Index { base, args, .. } = &**operand
+                    && let Some(len) = args.first()
+                    && let Some(elem) = self.array_elem_ty(base, src)
+                {
+                    let (lv, lt) = self.expr(len, src);
+                    let n = self.coerce(lv, lt, IrType::I64);
+                    let esz = self.size_of_ty(elem);
+                    let bytes = self.fb.bin(IrBin::Mul, n, esz, IrType::I64);
+                    let p = self.heap_alloc(bytes, AllocKind::Raw, IrType::Ptr, Some((len.span(), src)));
+                    return (p, IrType::Ptr);
+                }
+                if tail.trim_start().starts_with('*') {
+                    self.diag_at(*span, src, "this pointer allocation is not supported (only `new T[n]*`)");
+                    return (undef(IrType::Ptr), IrType::Ptr);
+                }
+                self.lower_new(operand, src)
+            }
             // `scope T(args)` — allocate with the enclosing block's lifetime:
             // heap-allocate like `new` (ctor + field defaults run), then register
             // the instance for an automatic dtor+free at scope exit, so it's
@@ -11775,6 +11836,18 @@ impl<'a> Lowerer<'a> {
         if is_default_expr(e, src) {
             return Some((zero_of(target), target));
         }
+        // N11: `new .(…)` / `scope .(…)` / `new .() { … }` construct the target
+        // class.
+        if let IrType::Ref(id) = target
+            && matches!(self.structs.kinds[id.0 as usize], StructKind::Ref)
+            && let Expr::Prefix { kw: PrefixKw::New | PrefixKw::Scope, operand, .. } = strip_parens(e)
+            && is_dot_new_operand(operand, src)
+        {
+            self.new_target = Some(id);
+            let r = self.expr(e, src);
+            self.new_target = None;
+            return Some(r);
+        }
         // N10: `(.)x` casts to the target type.
         if let Expr::Cast { ty: AstType::Var(_), operand, .. } = strip_parens(e) {
             let (v, vt) = self
@@ -12652,6 +12725,34 @@ impl<'a> Lowerer<'a> {
             while let Some(id) = cur {
                 if let Some(r) = self.static_method_ref(id, name) {
                     return Some(r);
+                }
+                cur = self.structs.bases[id.0 as usize];
+            }
+            let p = self.structs.prefixes[o.0 as usize].trim_end_matches('.').to_string();
+            outer = p.rfind('.').and_then(|cut| {
+                let parent = &p[..cut];
+                (0..self.structs.prefixes.len())
+                    .find(|&i| self.structs.prefixes[i].trim_end_matches('.') == parent)
+                    .map(|i| StructId(i as u32))
+            });
+        }
+        None
+    }
+
+    /// N11: a bare call `Log(5)` inside a nested type (or its bases) to a
+    /// static method of an enclosing type.
+    fn outer_static_sig(&self, name: &str, arg_tys: &[IrType]) -> Option<MethodSig> {
+        let start = self.cur_type?;
+        let mut outer = Some(start);
+        while let Some(o) = outer {
+            let mut cur = Some(o);
+            while let Some(id) = cur {
+                if let Some(sig) = self.structs.methods[id.0 as usize]
+                    .get(name)
+                    .and_then(|c| pick_overload_dflt(c, arg_tys, false))
+                    .filter(|s| !s.is_instance)
+                {
+                    return Some(sig.clone());
                 }
                 cur = self.structs.bases[id.0 as usize];
             }
@@ -13678,7 +13779,8 @@ impl<'a> Lowerer<'a> {
         {
             return self.lower_array_new_init(elem, sz.first(), values, src);
         }
-        if let Some(id) = self.new_class_id(operand, src) {
+        let dot_target = if is_dot_new_operand(operand, src) { self.new_target.take() } else { None };
+        if let Some(id) = dot_target.or_else(|| self.new_class_id(operand, src)) {
             let size = self.fb.size_of(id);
             // MS-T7: a user-written `new T(…)` — name the site at the `new`
             // operand's span (the enclosing function comes from `self.fb`).
@@ -15251,6 +15353,9 @@ impl<'a> Lowerer<'a> {
         if let Some(r) = self.lower_builtin_receiver_call(base, mname, &arg_vals, src) {
             return r;
         }
+        if let Some(r) = self.try_extension_call(base, mname, &arg_vals, src) {
+            return r;
+        }
         // N8: `o.mOp(a, b)` / `Type.sOp(a)` — no method of that name, but a
         // `function R(P)` field: load the code pointer and call through it.
         // (Only for a place-like receiver, which loading again can't change.)
@@ -15286,6 +15391,65 @@ impl<'a> Lowerer<'a> {
         );
         LOWER_DIAGS.with(|d| d.borrow_mut().push(msg));
         (undef(IrType::I64), IrType::I64)
+    }
+
+    /// N11: `recv.M(args)` where `M` is an extension method
+    /// (`static R M(this T self, …)`). The receiver's type must be `T`; a
+    /// `this ref T` takes the receiver's address, and a `T*` receiver passes
+    /// its pointer (Beef dereferences a pointer receiver).
+    fn try_extension_call(
+        &mut self,
+        base: &Expr,
+        mname: &str,
+        arg_vals: &[(Value, IrType)],
+        src: &str,
+    ) -> Option<(Value, IrType)> {
+        let cands = self.structs.ext_methods.get(mname)?.clone();
+        // The receiver as a place (its address and value type), if it is one.
+        let place = self.lvalue(base, src);
+        let pointee = self.ptr_elem_of(base, src);
+        let arg_tys: Vec<IrType> = arg_vals.iter().map(|(_, t)| *t).collect();
+        for (sig, recv_ty, by_ref) in cands {
+            let mut tys = vec![if by_ref { IrType::Ptr } else { recv_ty }];
+            tys.extend(arg_tys.iter().copied());
+            if pick_overload_dflt(std::slice::from_ref(&sig), &tys, false).is_none() {
+                continue;
+            }
+            let recv = if by_ref {
+                match &place {
+                    Some((addr, ty)) if *ty == recv_ty => addr.clone(),
+                    Some((addr, IrType::Ptr)) if pointee == Some(recv_ty) => {
+                        self.fb.load(addr.clone(), IrType::Ptr)
+                    }
+                    _ => continue,
+                }
+            } else {
+                match &place {
+                    Some((addr, ty)) if *ty == recv_ty => self.fb.load(addr.clone(), recv_ty),
+                    Some((addr, IrType::Ptr)) if pointee == Some(recv_ty) => {
+                        let p = self.fb.load(addr.clone(), IrType::Ptr);
+                        self.fb.load(p, recv_ty)
+                    }
+                    Some(_) => continue,
+                    None => {
+                        let (v, t) = self.expr(base, src);
+                        if t != recv_ty {
+                            continue;
+                        }
+                        v
+                    }
+                }
+            };
+            let mut call_args = vec![recv];
+            for (i, (v, t)) in arg_vals.iter().cloned().enumerate() {
+                let pt = sig.params.get(i + 1).copied().unwrap_or(t);
+                call_args.push(self.coerce(v, t, pt));
+            }
+            self.append_defaults(&sig, arg_vals.len() + 1, &mut call_args);
+            let r = self.fb.call(sig.full_name.clone(), call_args, sig.ret);
+            return Some((r, sig.ret));
+        }
+        None
     }
 
     /// N7: methods on a receiver that has no method table of its own.
@@ -16167,6 +16331,18 @@ fn generic_new_parts<'a>(e: &'a Expr, src: &'a str) -> Option<(&'a str, &'a [Ast
     }
 }
 
+/// N11: `.(args)` or `.() { … }` — a `new`/`scope` operand whose class comes
+/// from the target type.
+fn is_dot_new_operand(e: &Expr, src: &str) -> bool {
+    match e {
+        Expr::Call { callee, .. } => {
+            matches!(&**callee, Expr::DotIdent { name, .. } if name.text(src) == ".")
+        }
+        Expr::Initializer { base, .. } => is_dot_new_operand(base, src),
+        _ => false,
+    }
+}
+
 fn ctor_class_name<'s>(e: &Expr, src: &'s str) -> Option<&'s str> {
     match e {
         Expr::Ident(s) => Some(s.text(src)),
@@ -16351,7 +16527,7 @@ type TyEnv<'a> = &'a [(String, IrType)];
 fn is_by_ref(p: &AstParam) -> bool {
     matches!(
         p.modifier,
-        Some((ParamModifier::Ref | ParamModifier::Out, _))
+        Some((ParamModifier::Ref | ParamModifier::Out | ParamModifier::ThisRef, _))
     )
 }
 

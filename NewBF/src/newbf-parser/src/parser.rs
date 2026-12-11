@@ -3847,11 +3847,18 @@ impl<'a> Parser<'a> {
         let attributes = self.attributes();
         // A param can carry several modifiers, e.g. `this ref StructA`.
         // We keep the first for the AST and consume the rest.
-        let modifier = self.peek_param_modifier().map(|m| {
+        let mut modifier = self.peek_param_modifier().map(|m| {
             let span = self.cur().span;
             self.bump();
             (m, span)
         });
+        // N11: `this ref T` keeps both (the receiver is passed by reference).
+        if let Some((ParamModifier::This, sp)) = modifier
+            && self.peek_param_modifier() == Some(ParamModifier::Ref)
+        {
+            self.bump();
+            modifier = Some((ParamModifier::ThisRef, sp));
+        }
         while self.peek_param_modifier().is_some()
             || matches!(
                 self.kind(),

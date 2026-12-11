@@ -1011,6 +1011,9 @@ pub enum ParamModifier {
     Params,
     In,
     This, // first-parameter `this` for extension methods
+    /// N11: `this ref T` — an extension method that takes its receiver by
+    /// reference (it can modify a value-struct receiver).
+    ThisRef,
 }
 
 impl ParamModifier {
@@ -1022,6 +1025,7 @@ impl ParamModifier {
             ParamModifier::Params => "params",
             ParamModifier::In => "in",
             ParamModifier::This => "this",
+            ParamModifier::ThisRef => "this ref",
         }
     }
 }
