@@ -10,6 +10,11 @@
 namespace System
 {
 	delegate void Action();
+	// N15: upstream's EventHandler.bf / EventArgs.bf (same copyright).
+	delegate void EventHandler(Object sender, EventArgs e);
+	class EventArgs
+	{
+	}
 	delegate void Action<T>(T arg);
 	delegate void Action<T1, T2>(T1 arg1, T2 arg2);
 	delegate void Action<T1, T2, T3>(T1 arg1, T2 arg2, T3 arg3);
