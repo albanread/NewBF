@@ -82,51 +82,82 @@ pub fn note_free(addr: usize) {
 // costs the name, never correctness.
 
 const QRING: usize = 256;
-static QRING_NEXT: AtomicUsize = AtomicUsize::new(0);
-static QRING_BASE: [AtomicUsize; QRING] = [const { AtomicUsize::new(0) }; QRING];
-static QRING_LEN: [AtomicUsize; QRING] = [const { AtomicUsize::new(0) }; QRING];
-/// `site_id + 1`; 0 = no recorded site.
-static QRING_SITE: [AtomicU32; QRING] = [const { AtomicU32::new(0) }; QRING];
+
+/// The ring itself. One global instance ([`QUARANTINE`]) serves the guard and
+/// the fault handler; tests build their own so concurrently running guard
+/// tests (which publish and clear ranges) cannot disturb them.
+struct QRing {
+    next: AtomicUsize,
+    base: [AtomicUsize; QRING],
+    len: [AtomicUsize; QRING],
+    /// `site_id + 1`; 0 = no recorded site.
+    site: [AtomicU32; QRING],
+}
+
+impl QRing {
+    const fn new() -> Self {
+        Self {
+            next: AtomicUsize::new(0),
+            base: [const { AtomicUsize::new(0) }; QRING],
+            len: [const { AtomicUsize::new(0) }; QRING],
+            site: [const { AtomicU32::new(0) }; QRING],
+        }
+    }
+
+    fn note(&self, base: usize, bytes: usize, site: Option<u32>) {
+        let i = self.next.fetch_add(1, Ordering::Relaxed) % QRING;
+        self.len[i].store(0, Ordering::Relaxed);
+        self.base[i].store(base, Ordering::Relaxed);
+        self.site[i].store(site.map_or(0, |s| s.wrapping_add(1)), Ordering::Relaxed);
+        self.len[i].store(bytes, Ordering::Release);
+    }
+
+    fn clear(&self) {
+        for l in &self.len {
+            l.store(0, Ordering::Release);
+        }
+    }
+
+    /// If `addr` lies in a recently quarantined range, return
+    /// `(range base, Some(site_id) | None)`. Signal-safe.
+    fn containing(&self, addr: usize) -> Option<(usize, Option<u32>)> {
+        for i in 0..QRING {
+            let len = self.len[i].load(Ordering::Acquire);
+            if len == 0 {
+                continue;
+            }
+            let base = self.base[i].load(Ordering::Relaxed);
+            if addr >= base && addr - base < len {
+                let site = self.site[i].load(Ordering::Relaxed);
+                return Some((base, site.checked_sub(1)));
+            }
+        }
+        None
+    }
+}
+
+static QUARANTINE: QRing = QRing::new();
 
 /// Record a quarantined range `[base, base+bytes)` freed from an allocation
 /// made at `site` (memory guard → fault handler).
 pub(crate) fn note_quarantined(base: usize, bytes: usize, site: Option<u32>) {
-    let i = QRING_NEXT.fetch_add(1, Ordering::Relaxed) % QRING;
-    QRING_LEN[i].store(0, Ordering::Relaxed);
-    QRING_BASE[i].store(base, Ordering::Relaxed);
-    QRING_SITE[i].store(site.map_or(0, |s| s.wrapping_add(1)), Ordering::Relaxed);
-    QRING_LEN[i].store(bytes, Ordering::Release);
+    QUARANTINE.note(base, bytes, site);
 }
 
 /// Forget every quarantined range (the guard released them on reset).
 pub(crate) fn clear_quarantined() {
-    for i in 0..QRING {
-        QRING_LEN[i].store(0, Ordering::Release);
-    }
-}
-
-/// If `addr` lies in a recently quarantined range, return
-/// `(range base, Some(site_id) | None)`. Signal-safe.
-fn quarantined_containing(addr: usize) -> Option<(usize, Option<u32>)> {
-    for i in 0..QRING {
-        let len = QRING_LEN[i].load(Ordering::Acquire);
-        if len == 0 {
-            continue;
-        }
-        let base = QRING_BASE[i].load(Ordering::Relaxed);
-        if addr >= base && addr - base < len {
-            let site = QRING_SITE[i].load(Ordering::Relaxed);
-            return Some((base, site.checked_sub(1)));
-        }
-    }
-    None
+    QUARANTINE.clear();
 }
 
 /// Describe a faulting data address for the dump: a use-after-free (naming the
 /// allocation site when known) or nothing. Signal-safe.
 fn write_fault_target<const N: usize>(ctx: &mut StackBuf<N>, addr: usize) {
+    write_fault_target_in(&QUARANTINE, ctx, addr);
+}
+
+fn write_fault_target_in<const N: usize>(ring: &QRing, ctx: &mut StackBuf<N>, addr: usize) {
     use core::fmt::Write as _;
-    if let Some((_base, site)) = quarantined_containing(addr) {
+    if let Some((_base, site)) = ring.containing(addr) {
         let _ = write!(ctx, "\n  use-after-free       : {addr:#018x} is in a freed (quarantined) object");
         if let Some(site) = site {
             let _ = write!(ctx, "\n  allocated at         : ");
@@ -830,13 +861,16 @@ mod tests {
     #[test]
     fn quarantine_ring_finds_the_freed_range_and_its_site() {
         // Fake, never-dereferenced addresses far from any real mapping.
+        // Its own ring: the guard tests running in parallel publish into and
+        // clear the global one (that made this test flaky).
+        let ring = QRing::new();
         let base = 0x7e00_0000_0000usize;
-        note_quarantined(base, 0x4000, Some(3));
-        assert_eq!(quarantined_containing(base + 0x18), Some((base, Some(3))));
-        assert_eq!(quarantined_containing(base + 0x3fff), Some((base, Some(3))));
-        assert_eq!(quarantined_containing(base + 0x4000), None);
+        ring.note(base, 0x4000, Some(3));
+        assert_eq!(ring.containing(base + 0x18), Some((base, Some(3))));
+        assert_eq!(ring.containing(base + 0x3fff), Some((base, Some(3))));
+        assert_eq!(ring.containing(base + 0x4000), None);
         let mut b = StackBuf::<256>::new();
-        write_fault_target(&mut b, base + 8);
+        write_fault_target_in(&ring, &mut b, base + 8);
         assert!(b.as_str().contains("use-after-free"), "{}", b.as_str());
         assert!(b.as_str().contains("allocated at"), "{}", b.as_str());
     }
