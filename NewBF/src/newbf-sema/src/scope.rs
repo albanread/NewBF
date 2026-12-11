@@ -237,11 +237,6 @@ pub(crate) fn rn(name: &str) -> Cow<'_, str> {
     })
 }
 
-/// Whether `name` is a simple name declared more than once.
-pub(crate) fn clashes(name: &str) -> bool {
-    SCOPES.with(|c| c.borrow().clash.contains(name))
-}
-
 /// Pops the scope pushed by [`enter_decl`] / [`enter`] when dropped.
 pub(crate) struct ScopeGuard(bool);
 

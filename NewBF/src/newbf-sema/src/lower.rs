@@ -315,6 +315,9 @@ struct StructTable {
     /// symbol it was emitted as. `lower_program` collects + emits each
     /// `function R() f = () => …` lambda; `Expr::Lambda` lowers to its address.
     lambda_names: HashMap<Span, String>,
+    /// N15: lambdas (`scope => obj.M`) lowered as method references instead;
+    /// they are not emitted.
+    method_ref_lambdas: RefCell<HashSet<String>>,
     /// Closure captures per lambda symbol (`$lambdaN`): the outer locals a lambda
     /// body references, as `(name, type)` in environment order. Filled at the
     /// lambda-creation site (where the enclosing scope is live) via interior
@@ -3289,16 +3292,31 @@ fn event_field_ty(m: &Member, id: StructId, src: &str, t: &mut StructTable, _env
     let Member::Field {
         ty,
         name,
-        is_event: true,
+        is_event,
         ..
     } = m
     else {
         return None;
     };
-    let sig = delegate_sig_of(ty, src, t, _env)?;
+    // N15: a field of type `Event<D>` is an event of delegate `D`.
+    let dty = if *is_event { ty } else { event_inner_ty(ty, src)? };
+    let sig = delegate_sig_of(dty, src, t, _env)?;
     let mid = *t.by_name.get("Multicast")?;
     t.events.insert((id, name.text(src).to_string()), sig);
     Some(IrType::Struct(mid))
+}
+
+/// N15: `D` of an `Event<D>` type (corlib has no `Event<T>` struct: it is the
+/// same `Multicast` an `event` member is).
+fn event_inner_ty<'a>(ty: &'a AstType, src: &str) -> Option<&'a AstType> {
+    match ty {
+        AstType::Path { segments, .. }
+            if segments.len() == 1 && segments[0].name.text(src) == "Event" && segments[0].args.len() == 1 =>
+        {
+            Some(&segments[0].args[0])
+        }
+        _ => None,
+    }
 }
 
 fn register_struct_names(items: &[Item], prefix: &str, src: &str, t: &mut StructTable) {
@@ -6987,6 +7005,9 @@ pub fn lower_program(files: &[SourceFile<'_>], _program: &Program) -> Module {
             .get(name)
             .cloned()
             .unwrap_or_default();
+        if structs.method_ref_lambdas.borrow().contains(name.as_str()) {
+            continue;
+        }
         if let Some(func) = emit_closure(
             name,
             ret,
@@ -7615,6 +7636,43 @@ fn emit_multicast_fns(structs: &StructTable, m: &mut Module) {
     let done = fb.create_block("md.done");
     fb.cond_br(had, free_b, done);
     fb.switch_to(free_b);
+    // N15: each subscriber whose target is a closure env (low bit set: the
+    // target is env + 1) is owned by the event: free it, as upstream's
+    // `Event.Dispose` deletes its delegates. A bound method's object is kept.
+    let i_slot = fb.alloca(i64t);
+    fb.store(i_slot.clone(), int(0));
+    let pc0 = fb.field_addr(this.clone(), mid, fc);
+    let n = fb.load(pc0, i64t);
+    let head = fb.create_block("md.head");
+    let body = fb.create_block("md.body");
+    let chk = fb.create_block("md.chk");
+    let fenv = fb.create_block("md.fenv");
+    let next = fb.create_block("md.next");
+    let fbuf = fb.create_block("md.fbuf");
+    fb.br(head);
+    fb.switch_to(head);
+    let iv = fb.load(i_slot.clone(), i64t);
+    let more = fb.cmp(CmpPred::Slt, iv.clone(), n);
+    fb.cond_br(more, body, fbuf);
+    fb.switch_to(body);
+    let entry = fb.elem_addr(items.clone(), func, iv.clone());
+    let ta = fb.field_addr(entry, fid, 1);
+    let target = fb.load(ta, IrType::Ptr);
+    let ti = fb.cast(CastKind::PtrToInt, target.clone(), i64t);
+    let bit = fb.bin(IrBin::And, ti, int(1), i64t);
+    let is_env = fb.cmp(CmpPred::Ne, bit, int(0));
+    fb.cond_br(is_env, chk, next);
+    fb.switch_to(chk);
+    fb.br(fenv);
+    fb.switch_to(fenv);
+    let env = fb.elem_addr(target, IrType::U8, int(-1));
+    fb.call("newbf_free", vec![env], IrType::Void);
+    fb.br(next);
+    fb.switch_to(next);
+    let inext = fb.bin(IrBin::Add, iv, int(1), i64t);
+    fb.store(i_slot, inext);
+    fb.br(head);
+    fb.switch_to(fbuf);
     fb.call("newbf_free", vec![items], IrType::Void);
     fb.br(done);
     fb.switch_to(done);
@@ -8834,6 +8892,11 @@ fn lower_method(
             let fty = structs.defs[id.0 as usize].fields[fi as usize].ty;
             let fa = lw.fb.field_addr(Value::Param(0), id, fi);
             lw.bind("_", fa, fty, None);
+            // N15: `~ _.Dispose()` of an event field.
+            let fname = structs.defs[id.0 as usize].fields[fi as usize].name.clone();
+            if let Some(sig) = structs.events.get(&(id, fname)) {
+                lw.event_locals.insert("_".to_string(), sig.clone());
+            }
         }
     }
 
@@ -8979,7 +9042,12 @@ fn emit_closure(
     // code pointer (the code pointer lives in the `Func$.code` field at the
     // producer, FV-T3). A non-capturing lambda has an empty `caps`, so this loop
     // is a no-op and `$self` (a `null` target) is never dereferenced.
-    let self_env = Value::Param(0);
+    // N15: the target is the env + 1 (see the closure's construction).
+    let self_env = if caps.is_empty() {
+        Value::Param(0)
+    } else {
+        lw.fb.elem_addr(Value::Param(0), IrType::U8, Value::int(-1, IrType::I64))
+    };
     let by_ref = structs.lambda_by_ref.borrow().contains(name);
     for (i, (n, t)) in caps.iter().enumerate() {
         // N14: word 0 of the env is `CLOSURE_ENV_MAGIC`.
@@ -8990,6 +9058,11 @@ fn emit_closure(
         );
         // N13: a `[&]` env slot holds the enclosing local's address.
         let addr = if by_ref { lw.fb.load(addr, IrType::Ptr) } else { addr };
+        // N15: a captured `this` (the body names `this` or a member).
+        if n == "this" {
+            lw.this_slot = Some((addr, *t));
+            continue;
+        }
         lw.bind(n, addr, *t, None);
     }
     // The lambda's params follow `$self` (param indices offset by 1).
@@ -9126,6 +9199,8 @@ struct Lowerer<'a> {
     /// recovers it — letting a bare `.Case` pattern in `switch (x)` resolve
     /// against `x`'s enum (the scrutinee determines the enum, as Beef requires).
     enum_locals: HashMap<String, String>,
+    /// N15: locals of type `Event<D>`, with `D`'s signature.
+    event_locals: HashMap<String, (IrType, Vec<IrType>)>,
     /// N13: per argument, the int-backed enum its parameter declares (set
     /// just before `finish_args`, which takes it).
     arg_enum_hints: Vec<Option<String>>,
@@ -9218,6 +9293,7 @@ impl<'a> Lowerer<'a> {
             local_fn_ret_sigs: HashMap::new(),
             scope_allocs: vec![(BlockId(0), Vec::new())],
             enum_locals: HashMap::new(),
+            event_locals: HashMap::new(),
             arg_enum_hints: Vec::new(),
             enum_arg_locals: HashMap::new(),
             payload_cands: HashMap::new(),
@@ -9338,6 +9414,14 @@ impl<'a> Lowerer<'a> {
     /// If `ty` names an int-backed `enum`, remember that `name` has that enum
     /// type — so a bare `.Case` pattern in `switch (name)` can resolve against it.
     fn note_enum_local(&mut self, name: &str, ty: &AstType, src: &str) {
+        match event_inner_ty(ty, src).and_then(|d| delegate_sig_of(d, src, self.structs, self.env)) {
+            Some(sig) => {
+                self.event_locals.insert(name.to_string(), sig);
+            }
+            None => {
+                self.event_locals.remove(name);
+            }
+        }
         if let AstType::Path { segments, .. } = ty
             && let Some(seg) = segments.last()
         {
@@ -9763,6 +9847,12 @@ impl<'a> Lowerer<'a> {
     /// (`obj.N`, `this.N`, or a bare `N` inside the type), walking the declaring
     /// type's bases (a derived class's flattened layout carries base events).
     fn event_sig(&self, target: &Expr, src: &str) -> Option<(IrType, Vec<IrType>)> {
+        if let Expr::Ident(s) = target
+            && let Some(sig) = self.event_locals.get(s.text(src))
+            && self.lookup(s.text(src)).is_some()
+        {
+            return Some(sig.clone());
+        }
         if self.structs.events.is_empty() {
             return None;
         }
@@ -9831,8 +9921,19 @@ impl<'a> Lowerer<'a> {
         args: &[Expr],
         src: &str,
     ) -> Option<(Value, IrType)> {
-        if self.structs.events.is_empty() {
+        if self.structs.events.is_empty() && self.event_locals.is_empty() {
             return None;
+        }
+        // N15: `e.Dispose()` of an event frees its subscribers' closures and
+        // its buffer.
+        if let Expr::Member { base, name, .. } = callee
+            && name.text(src) == "Dispose"
+            && args.is_empty()
+            && self.event_sig(base, src).is_some()
+        {
+            let (slot, _) = self.lvalue(base, src)?;
+            self.fb.call("Multicast.Dispose", vec![slot], IrType::Void);
+            return Some((Value::Const(Const::Undef(IrType::Void)), IrType::Void));
         }
         let (place, (ret, ptys)) = match callee {
             Expr::Member { base, name, .. } if name.text(src) == "Invoke" => {
@@ -11186,6 +11287,16 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// N15: a lambda that names `this` or an instance member captures `this`.
+    fn caps_this(&self, seen: &mut HashSet<String>, caps: &mut Vec<(String, Value, IrType)>) {
+        if let Some((slot, ty)) = self.this_slot.clone()
+            && matches!(ty, IrType::Ref(_))
+            && seen.insert("this".to_string())
+        {
+            caps.push(("this".to_string(), slot, ty));
+        }
+    }
+
     fn caps_expr(
         &self,
         e: &Expr,
@@ -11203,8 +11314,15 @@ impl<'a> Lowerer<'a> {
                 {
                     seen.insert(n.to_string());
                     caps.push((n.to_string(), slot, ty));
+                } else if !bound.contains(n)
+                    && self.lookup(n).is_none()
+                    && (matches!(self.bare_member(n), Some(BareName::Field | BareName::Property))
+                        || self.cur_type.is_some_and(|id| self.structs.methods[id.0 as usize].contains_key(n)))
+                {
+                    self.caps_this(seen, caps);
                 }
             }
+            Expr::This(_) => self.caps_this(seen, caps),
             Expr::Paren { inner, .. } => self.caps_expr(inner, src, bound, seen, caps),
             Expr::Unary { operand, .. }
             | Expr::Prefix { operand, .. }
@@ -11250,7 +11368,45 @@ impl<'a> Lowerer<'a> {
 
     // ── expressions ───────────────────────────────────────────────────────
 
+    /// N15: `scope => obj.Method` / `new => Method` (no parameters, a name
+    /// that is a method): a method reference, as without `scope`/`new` — a
+    /// bound reference needs no allocation (its target is the object).
+    fn alloc_method_ref<'e>(&self, e: &'e Expr, src: &str) -> Option<&'e Expr> {
+        let Expr::Prefix { kw: PrefixKw::New | PrefixKw::Scope, operand, .. } = e else { return None };
+        let Expr::Lambda { params, body, .. } = &**operand else { return None };
+        let Stmt::Expr { expr, .. } = &**body else { return None };
+        if !params.is_empty() {
+            return None;
+        }
+        let has = |mut id: Option<StructId>, n: &str| {
+            while let Some(i) = id {
+                if self.structs.methods[i.0 as usize].contains_key(n) {
+                    return true;
+                }
+                id = self.structs.bases[i.0 as usize];
+            }
+            false
+        };
+        let ok = match expr {
+            Expr::Ident(n) => {
+                let n = n.text(src);
+                self.lookup(n).is_none() && self.bare_member(n).is_none() && has(self.cur_type, n)
+            }
+            Expr::Member { base, name, conditional: false, .. } => {
+                has(self.expr_struct_id(&**base, src), name.text(src))
+            }
+            _ => false,
+        };
+        if ok && let Some(n) = self.structs.lambda_names.get(&operand.span()) {
+            self.structs.method_ref_lambdas.borrow_mut().insert(n.clone());
+        }
+        ok.then_some(expr)
+    }
+
     fn expr(&mut self, e: &Expr, src: &str) -> (Value, IrType) {
+        if let Some(inner) = self.alloc_method_ref(e, src) {
+            return self.expr(inner, src);
+        }
         match e {
             Expr::Int(s) => (Value::int(parse_int(s.text(src)), IrType::I64), IrType::I64),
             Expr::Float(s) => (
@@ -11344,7 +11500,11 @@ impl<'a> Lowerer<'a> {
                 // `Func$ {code = global_addr($lambdaN), target = env}`, built in a
                 // fresh alloca co-located with the captures (SSA-dominance safe,
                 // §5.6) and returned as the loaded value-struct.
-                let fv = self.build_func_value(code, env);
+                // N15: the `$Func` target is the env + 1 (low bit set): a
+                // closure env is told from a bound method's object without
+                // reading either (the object may already be deleted).
+                let tagged = self.fb.elem_addr(env, IrType::U8, Value::int(1, IrType::I64));
+                let fv = self.build_func_value(code, tagged);
                 (fv, IrType::Struct(self.structs.func_struct))
             }
             Expr::Paren { inner, .. } => self.expr(inner, src),
@@ -12992,6 +13152,9 @@ impl<'a> Lowerer<'a> {
         e: &Expr,
         src: &str,
     ) -> Option<(Value, IrType)> {
+        if let Some(inner) = self.alloc_method_ref(e, src) {
+            return self.lower_arg_targeted(target, inner, src).or_else(|| Some(self.expr(inner, src)));
+        }
         // MX-T3: a value-yielding mixin call in a TARGET-typed position
         // (`int32 a = Double!(15)`, `return .Ok(Try!(…))`, a typed call arg) —
         // splice with `target` so the result slot is sized/target-typed correctly
@@ -15500,17 +15663,16 @@ impl<'a> Lowerer<'a> {
             self.fb.store(tmp.clone(), v);
             let taddr = self.fb.field_addr(tmp, fid, 1);
             let target = self.fb.load(taddr, IrType::Ptr);
-            let is_set = self.fb.cmp(CmpPred::Ne, target.clone(), Value::Const(Const::Null));
-            let chk_b = self.fb.create_block("dlg.chk");
+            // N15: an env target has its low bit set (env + 1).
+            let ti = self.fb.cast(CastKind::PtrToInt, target.clone(), IrType::I64);
+            let bit = self.fb.bin(IrBin::And, ti, Value::int(1, IrType::I64), IrType::I64);
+            let is_env = self.fb.cmp(CmpPred::Ne, bit, Value::int(0, IrType::I64));
             let free_b = self.fb.create_block("dlg.free");
             let join_b = self.fb.create_block("dlg.join");
-            self.fb.cond_br(is_set, chk_b, join_b);
-            self.fb.switch_to(chk_b);
-            let w = self.fb.load(target.clone(), IrType::I64);
-            let is_env = self.fb.cmp(CmpPred::Eq, w, Value::int(CLOSURE_ENV_MAGIC, IrType::I64));
             self.fb.cond_br(is_env, free_b, join_b);
             self.fb.switch_to(free_b);
-            self.fb.call("newbf_free", vec![target], IrType::Void);
+            let env = self.fb.elem_addr(target, IrType::U8, Value::int(-1, IrType::I64));
+            self.fb.call("newbf_free", vec![env], IrType::Void);
             self.fb.br(join_b);
             self.fb.switch_to(join_b);
             if let Expr::Ident(s) = operand
@@ -18406,7 +18568,15 @@ fn lower_ty_env(ty: &AstType, src: &str, structs: &StructTable, env: TyEnv) -> I
                 .map(|a| lower_ty_env(a, src, structs, env))
                 .collect();
             let mangled = mangle_generic(name, &args);
-            structs.ty_of(&mangled).unwrap_or(IrType::Ptr)
+            if let Some(t) = structs.ty_of(&mangled) {
+                return t;
+            }
+            if event_inner_ty(ty, src).is_some()
+                && let Some(&mid) = structs.by_name.raw("Multicast")
+            {
+                return IrType::Struct(mid);
+            }
+            IrType::Ptr
         }
         AstType::Pointer { .. } => IrType::Ptr,
         // N11: a fixed-size array `T[N]` is its synthesized value struct.

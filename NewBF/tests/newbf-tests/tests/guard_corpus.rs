@@ -222,3 +222,12 @@ fn closure_leak_is_reported_with_its_site() {
         "closure_leak: the report should name the lambda's site, got: {err}"
     );
 }
+
+/// N15: `event_dispose_balanced.bf` — `Dispose` of an event (a local
+/// `Event<D>`, a field's `~ _.Dispose()`, an `event` member on delete) frees
+/// its subscribers' closure envs and its buffer: the ledger ends at zero.
+#[test]
+fn event_dispose_balanced_exits_clean_with_zero_live() {
+    let (code, err) = run_child_captured("leakcheck", "event_dispose_balanced.bf");
+    assert_eq!(code, 0, "event_dispose_balanced: expected clean exit, got {code}: {err}");
+}

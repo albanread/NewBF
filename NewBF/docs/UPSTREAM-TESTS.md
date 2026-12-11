@@ -26,7 +26,7 @@
 | Extensions.bf | no | 0 / 0 | Extensions.bf:336: error: no method 'ToRawData' matching these arguments on 'intSpan' (in 'Extensions.TestBasics') |
 | FileHandles.bf | yes | 0 / 0 |  |
 | Floats.bf | no | 0 / 0 | Floats.bf:117: error: no method 'ToString' matching these arguments on 'value' (in 'Floats.RoundTripTest') |
-| FuncRefs.bf | no | 0 / 0 | FuncRefs.bf:85: error: no method 'Dispose' matching these arguments on '_' (in 'FuncRefs.TestA.$fdtormEvt') |
+| FuncRefs.bf | no | 0 / 0 | FuncRefs.bf:92: error: the name 'DoIt' does not exist in the current context (an outside symbol needs an 'extern' with '[LinkName]') (in 'FuncRefs.TestA.set_Vec |
 | Functions.bf | no | 0 / 0 | Functions.bf:46: error: the name 'GetA' does not exist in the current context (in 'Functions.ClassC.BindInherited') |
 | Generics.bf | no | 0 / 0 | Generics.bf:129: error: cannot infer the type arguments of generic method 'CallGenericDelegate' from these arguments; write them explicitly ('CallGenericDelegat |
 | Generics2.bf | no | 0 / 0 | Generics2.bf:235: error: cannot infer the type arguments of generic method 'SequenceEquals' from these arguments; write them explicitly ('SequenceEquals<…>(…)') |
