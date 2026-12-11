@@ -259,6 +259,9 @@ struct StructTable {
     /// mutability, and read back when the lambda body is emitted. Empty (or
     /// absent) ⇒ a non-capturing lambda (a bare function pointer).
     lambda_captures: RefCell<HashMap<String, Vec<(String, IrType)>>>,
+    /// N7: the type whose method body holds each `$lambdaN`, so the lambda's
+    /// body resolves that type's bare statics (`(v) => { sSeen += v; }`).
+    lambda_owner: HashMap<String, String>,
     /// FV-T6b: resolved inner signature `(ret, ptys)` for each INLINE-arg lambda
     /// symbol (`$lambdaN`). An inline lambda (`xs.Map<int32>(x => x*10)`) has no
     /// declared `function`-typed local to supply its param types; they come from
@@ -3935,6 +3938,7 @@ fn collect_lambdas<'a>(
                 body: Some(body), ..
             } => collect_lambdas(body, src, structs, emits, inline),
             Item::Type(td) => {
+                let (e0, i0) = (emits.len(), inline.len());
                 for m in &td.members {
                     let body = match m {
                         Member::Method {
@@ -3954,6 +3958,15 @@ fn collect_lambdas<'a>(
                     if let Some(s) = body {
                         collect_lambdas_stmt(s, src, structs, emits, inline);
                     }
+                }
+                let owner = td.name.text(src).to_string();
+                let names: Vec<String> = emits[e0..]
+                    .iter()
+                    .map(|e| e.0.clone())
+                    .chain(inline[i0..].iter().map(|e| e.0.clone()))
+                    .collect();
+                for n in names {
+                    structs.lambda_owner.insert(n, owner.clone());
                 }
             }
             _ => {}
@@ -5900,7 +5913,11 @@ fn is_literal_init(e: &Expr) -> bool {
 /// declaration order, inserted before its closing brace. The body is ordinary
 /// source, so names resolve in the type's own scope.
 fn collect_static_init_edit(td: &TypeDecl, owner: &str, src: &str, cx: &mut GenCx, edits: &mut Vec<SrcEdit>) {
-    if !td.generic_params.is_empty() || owner.contains('<') || !matches!(td.kind, TypeKind::Class | TypeKind::Struct) {
+    // N7: generic types too — every monomorph gets its own copy of the
+    // method (and of the statics it assigns), emitted only when the type is
+    // instantiated; `inject_static_inits` calls each copy.
+    let _ = owner;
+    if !matches!(td.kind, TypeKind::Class | TypeKind::Struct) {
         return;
     }
     let mut body = String::new();
@@ -7695,7 +7712,8 @@ fn emit_closure(
     // MS-T7: closure bodies have no user source file name; their `new`s (if any)
     // are named `<$lambdaN> @ :line` — best-effort, and the line is `0` because we
     // pass no per-alloc span from inside a closure body's `new` lowering yet.
-    let mut lw = Lowerer::new(fb, ret, &empty, structs, &[], None, "", alloc_sites);
+    let owner = structs.lambda_owner.get(name).and_then(|o| structs.by_name.get(o)).copied();
+    let mut lw = Lowerer::new(fb, ret, &empty, structs, &[], owner, "", alloc_sites);
 
     // Captures: bind each name to its env address `$self[i]`. The env (the
     // `target`) now holds ONLY captures — slot 0 is the first capture, not a
@@ -10255,9 +10273,25 @@ impl<'a> Lowerer<'a> {
                 };
                 if let Some(sym) = static_sym
                     && self.lookup(sym.split('.').next().unwrap_or("")).is_none()
-                    && let Some(&ty) = self.structs.statics.get(&sym)
                 {
-                    return Some((self.fb.global_addr(sym), ty));
+                    if let Some(&ty) = self.structs.statics.get(&sym) {
+                        return Some((self.fb.global_addr(sym), ty));
+                    }
+                    // N7: `Inner.sX` from inside `A` (or a sibling nested
+                    // type): the path is relative to an enclosing type.
+                    if let Some(id) = self.cur_type {
+                        let mut prefix = self.structs.prefixes[id.0 as usize].clone();
+                        loop {
+                            let cand = format!("{prefix}{sym}");
+                            if let Some(&ty) = self.structs.statics.get(&cand) {
+                                return Some((self.fb.global_addr(cand), ty));
+                            }
+                            match prefix.trim_end_matches('.').rfind('.') {
+                                Some(cut) => prefix.truncate(cut + 1),
+                                None => break,
+                            }
+                        }
+                    }
                 }
                 let (body_ptr, id) = self.struct_base(base, src)?;
                 let fname = name.text(src);
@@ -11668,10 +11702,16 @@ impl<'a> Lowerer<'a> {
                 // (e.g. a method returning `IShape`) — its `Ref(iface_id)` flows
                 // straight through as the body pointer.
                 let (v, t) = self.expr(base, src);
-                if let IrType::Ref(id) = t {
-                    Some((v, id))
-                } else {
-                    None
+                match t {
+                    IrType::Ref(id) => Some((v, id)),
+                    // N7: a value-struct rvalue (`xs[1].y`, `MakePt().x`):
+                    // spill it to a temporary so its fields are addressable.
+                    IrType::Struct(id) if id != self.structs.func_struct => {
+                        let slot = self.fb.alloca(t);
+                        self.fb.store(slot.clone(), v);
+                        Some((slot, id))
+                    }
+                    _ => None,
                 }
             }
         }
@@ -14021,8 +14061,31 @@ impl<'a> Lowerer<'a> {
                 }
             }
         }
-        // Unsupported lvalue (index/deref/…) — not lowered yet.
+        // N7: an assignment target that resolved to no place is an error —
+        // never silently dropped.
+        self.unassignable(target, src);
         (rhs, rhs_ty)
+    }
+
+    /// N7: diagnose an assignment / `++` / `--` target that is not a place
+    /// this lowerer can store to (an unresolved name, or a form not lowered).
+    fn unassignable(&mut self, target: &Expr, src: &str) {
+        if let Expr::Ident(s) = target {
+            if matches!(s.text(src), "default" | "?") || self.names_a_type(s.text(src)) {
+                return;
+            }
+            self.unresolved_name(*s, src);
+            return;
+        }
+        let sp = target.span();
+        let line = src.get(..sp.lo as usize).map_or(0, |p| p.matches('\n').count() + 1);
+        let text = src.get(sp.lo as usize..sp.hi as usize).unwrap_or("?");
+        let msg = format!(
+            "{}:{line}: error: cannot assign to `{text}`: not a storable place (in `{}`)",
+            self.file_name,
+            self.fb.name()
+        );
+        LOWER_DIAGS.with(|d| d.borrow_mut().push(msg));
     }
 
     /// Lower `++`/`--` against a local lvalue: load, add/sub one, store. `pre`
@@ -14041,6 +14104,7 @@ impl<'a> Lowerer<'a> {
             self.fb.store(slot, next.clone());
             return (if pre { next } else { cur }, ty);
         }
+        self.unassignable(operand, src);
         self.expr(operand, src)
     }
 

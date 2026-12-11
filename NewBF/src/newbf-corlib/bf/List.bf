@@ -3,8 +3,8 @@
 // Monomorphized per element type; the buffer is a raw T* indexed with T's
 // stride, so List<int32> steps by 4 bytes and List<int> by 8 — the element
 // type flows from the monomorph env into the typed-pointer machinery. v1
-// over-allocates 8 bytes per slot (the max scalar width) pending a sizeof(T)
-// operator; growth copies element-by-element through the typed pointer, so no
+// sizes each slot by sizeof(T) (N7: a value struct wider than 8 bytes
+// overran the old fixed 8-byte slots); growth copies element-by-element through the typed pointer, so no
 // byte-level memcpy (and no sizeof) is needed for the copy.
 // N3: `List<T> : IEnumerable<T>` (the upstream relationship). Its own
 // `GetEnumerator()` stays the by-value `ListEnumerator<T>` (and `foreach` over a
@@ -18,7 +18,7 @@ class List<T> : IEnumerable<T> {
 
 	public this() {
 		this.mCap = 4;
-		this.mItems = Internal.Malloc(this.mCap * 8);
+		this.mItems = Internal.Malloc(this.mCap * sizeof(T));
 		this.mCount = 0;
 	}
 	public ~this() { Internal.Free(this.mItems); }
@@ -147,7 +147,7 @@ class List<T> : IEnumerable<T> {
 
 	void Grow() {
 		int nc = this.mCap * 2;
-		T* nb = Internal.Malloc(nc * 8);
+		T* nb = Internal.Malloc(nc * sizeof(T));
 		for (int i = 0; i < this.mCount; i++) {
 			nb[i] = this.mItems[i];
 		}
