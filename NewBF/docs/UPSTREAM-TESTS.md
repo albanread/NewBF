@@ -1,6 +1,6 @@
 # NewBF against upstream Beef's own language tests
 
-Generated 2026-12-11 at commit 60575bf (N11) by
+Generated 2026-12-11 at commit c7fc5ea (N12) by
 `cargo run -p newbf-tests --bin upstream_tests -- $NEWBF_UPSTREAM docs/UPSTREAM-TESTS.md`,
 where `NEWBF_UPSTREAM` is upstream's `IDEHelper/Tests/src` (78 files of `[Test]`
 methods; they are read from the upstream checkout and never copied here).
@@ -10,7 +10,7 @@ Each file is compiled alone with NewBF's corlib and a minimal `Test` shim
 method runs under the JIT in a child process. "first diagnostic" is the first
 error that stopped the compile, or the tests that crashed or hung.
 
-**Totals: 13/78 files compiled; 7/9 `[Test]` methods passed** (the total counts only files that compiled).
+**Totals: 13/78 files compiled; 8/9 `[Test]` methods passed** (the total counts only files that compiled).
 
 | file | compiled? | passed / total | first diagnostic |
 |---|---|---|---|
@@ -38,7 +38,7 @@ error that stopped the compile, or the tests that crashed or hung.
 | Extensions.bf | no | 0 / 0 | Extensions.bf:336: error: no method 'ToRawData' matching these arguments on 'intSpan' (in 'Extensions.TestBasics') |
 | FileHandles.bf | yes | 0 / 0 |  |
 | Floats.bf | no | 0 / 0 | Floats.bf:117: error: no method 'ToString' matching these arguments on 'value' (in 'Floats.RoundTripTest') |
-| FuncRefs.bf | no | 0 / 0 | FuncRefs.bf:100: error: no method 'Add' matching these arguments on 'mEvt' (in 'FuncRefs.TestA.set_Vec') |
+| FuncRefs.bf | no | 0 / 0 | FuncRefs.bf:85: error: no method 'Dispose' matching these arguments on '_' (in 'FuncRefs.TestA.$fdtormEvt') |
 | Functions.bf | no | 0 / 0 | Functions.bf:46: error: cannot infer the type arguments of generic method 'CallBound' from these arguments; write them explicitly ('CallBound<…>(…)') (in 'Funct |
 | Generics.bf | no | 0 / 0 | Generics.bf:129: error: cannot infer the type arguments of generic method 'CallGenericDelegate' from these arguments; write them explicitly ('CallGenericDelegat |
 | Generics2.bf | no | 0 / 0 | Generics2.bf:193: error: cannot assign to 'a.test': not a storable place (in 'Generics2.GenClassMethodB') |
@@ -62,7 +62,7 @@ error that stopped the compile, or the tests that crashed or hung.
 | NullConditional.bf | no | 0 / 0 | NullConditional.bf:82: error: the name 'i' does not exist in the current context (in 'NullConditional.TestBasic') |
 | Nullable.bf | no | 0 / 0 | Nullable.bf:58: error: no method 'TryGetValue' matching these arguments on 'intn' (in 'Nullable.TestPrimitives') |
 | Numerics.bf | no | 0 / 0 | Numerics.bf:18: error: the name 'bool4' does not exist in the current context (in 'Numerics.TestNativeVectors') |
-| Objects.bf | yes | 0 / 2 |  |
+| Objects.bf | yes | 1 / 2 |  |
 | Opaques.bf | yes | 1 / 1 |  |
 | Operators.bf | no | 0 / 0 | Operators.bf:60: error: the name 'ZERO_FLAG_BYTE_POSITION' does not exist in the current context (in 'Operators.FlagsRegister.operator uint8') |
 | Params.bf | no | 0 / 0 | Params.bf:20: error: no method 'GetGenericArgType' matching these arguments on 'methodInfo' (in 'Params.StringFormatAttribute.OnMethodInit') |

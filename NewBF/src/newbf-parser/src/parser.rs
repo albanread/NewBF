@@ -69,6 +69,9 @@ struct Parser<'a> {
     /// each a full `Member::Field` (same type/modifiers/attributes), drained
     /// by the member loop right after the first declarator.
     extra_members: Vec<Member>,
+    /// N12: parsing a field initializer, whose `new T() ~ …` is the
+    /// FIELD's destructor, not an allocation destructor.
+    in_field_init: bool,
 }
 
 /// Snapshot of parser state used by speculative parses.
@@ -109,6 +112,7 @@ impl<'a> Parser<'a> {
             splits: Vec::new(),
             suppress_init: false,
             extra_members: Vec::new(),
+            in_field_init: false,
             trivia,
         }
     }
@@ -438,7 +442,7 @@ impl<'a> Parser<'a> {
                 // Allocation destructor: `scope T() ~ delete _;`,
                 // `scope [&]() => {…} ~ { b++ };` — runs on scope exit. Block
                 // or expression form; consumed for now.
-                if self.eat(TokenKind::Tilde) {
+                if !self.in_field_init && self.eat(TokenKind::Tilde) {
                     if self.at(TokenKind::LBrace) {
                         self.skip_balanced(TokenKind::LBrace, TokenKind::RBrace);
                     } else {
@@ -3407,6 +3411,7 @@ impl<'a> Parser<'a> {
                 init: None,
                 is_using,
                 is_event: true,
+                dtor: None,
             };
         }
 
@@ -3429,6 +3434,7 @@ impl<'a> Parser<'a> {
                 init: None,
                 is_using,
                 is_event: false,
+                dtor: None,
             };
         }
 
@@ -3653,27 +3659,37 @@ impl<'a> Parser<'a> {
             }
             _ => {
                 let init = if self.eat(TokenKind::Assign) {
-                    Some(self.expr())
+                    let was = std::mem::replace(&mut self.in_field_init, true);
+                    let e = self.expr();
+                    self.in_field_init = was;
+                    Some(e)
                 } else {
                     None
                 };
                 // Beef field destructor: `= new T() ~ delete _;` — `~`
                 // introduces a destructor that runs when the field is
                 // reclaimed. It may be a block (`~ { … }`), carry a guard
-                // (`~ if (onHeap) delete _;`), or be a bare expression. We
-                // consume it for coverage, leaving the field's `;` in place.
-                if self.eat(TokenKind::Tilde) {
+                // (`~ if (onHeap) delete _;`), or be a bare expression. N12:
+                // kept as a statement, leaving the field's `;` in place.
+                let dtor = if self.at(TokenKind::Tilde) {
+                    let tlo = self.start();
+                    self.bump();
                     if self.at(TokenKind::LBrace) {
-                        self.skip_balanced(TokenKind::LBrace, TokenKind::RBrace);
+                        Some(Box::new(self.block()))
+                    } else if self.eat_kw(Keyword::If) {
+                        self.expect(TokenKind::LParen, "`(` after `if`");
+                        let cond = self.expr();
+                        self.expect(TokenKind::RParen, "`)` after if-condition");
+                        let e = self.expr();
+                        let then = Box::new(Stmt::Expr { span: e.span(), expr: e });
+                        Some(Box::new(Stmt::If { span: self.finish(tlo), cond, then, els: None }))
                     } else {
-                        if self.eat_kw(Keyword::If) {
-                            self.expect(TokenKind::LParen, "`(` after `if`");
-                            let _ = self.expr();
-                            self.expect(TokenKind::RParen, "`)` after if-condition");
-                        }
-                        let _ = self.expr();
+                        let e = self.expr();
+                        Some(Box::new(Stmt::Expr { span: e.span(), expr: e }))
                     }
-                }
+                } else {
+                    None
+                };
                 // Multiple declarators: `int a, b = 2, c;` — every name is a
                 // field of the same type/modifiers (N6); the extras are queued
                 // for the member loop.
@@ -3694,6 +3710,7 @@ impl<'a> Parser<'a> {
                         init: einit,
                         is_using,
                         is_event: false,
+                        dtor: None,
                     });
                 }
                 self.extra_members.extend(extras);
@@ -3707,6 +3724,7 @@ impl<'a> Parser<'a> {
                     init,
                     is_using,
                     is_event: false,
+                    dtor,
                 }
             }
         }
@@ -4106,6 +4124,7 @@ impl<'a> Parser<'a> {
             splits: Vec::new(),
             suppress_init: false,
             extra_members: Vec::new(),
+            in_field_init: false,
             trivia: Vec::new(),
         };
         let e = sub.expr();

@@ -3963,6 +3963,13 @@ fn fill_members_at(
             Member::Destructor { .. } => {
                 t.dtors[id.0 as usize] = Some(format!("{}$dtor", t.prefixes[id.0 as usize]));
             }
+            // N12: a field destructor gives the type a `$dtor` (synthesized
+            // when it declares no `~this()`).
+            Member::Field { dtor: Some(_), modifiers, .. }
+                if !modifiers.iter().any(|(mo, _)| matches!(mo, Modifier::Static | Modifier::Const)) =>
+            {
+                t.dtors[id.0 as usize] = Some(format!("{}$dtor", t.prefixes[id.0 as usize]));
+            }
             Member::Method {
                 return_ty,
                 name,
@@ -6939,17 +6946,33 @@ fn lint_undefs(all: &[SourceFile], m: &mut Module) {
 /// last (inheritance composes a base dtor into a derived that declares none,
 /// so one symbol can repeat down the chain).
 fn dtor_chain(structs: &StructTable, id: StructId) -> Vec<String> {
-    let mut seen: Vec<String> = Vec::new();
-    let mut cur = Some(id);
-    while let Some(cid) = cur {
-        if let Some(dtor) = structs.dtor_of(cid)
-            && !seen.contains(&dtor)
-        {
-            seen.push(dtor);
-        }
-        cur = structs.bases[cid.0 as usize];
+    // N12: every `$dtor` ends by running its field destructors and then its
+    // base's destructor (`dtor_exit_calls`), as upstream does, so only the
+    // most-derived one is called here.
+    structs.dtor_of(id).into_iter().collect()
+}
+
+/// N12: what a destructor of type `id` runs at each exit, before its
+/// method-scope `defer::`/`scope::` cleanup (upstream's order): its own field
+/// destructors in reverse declaration order, then the base class's
+/// destructor. `fdtors` are the field-destructor symbols in declaration order.
+fn dtor_exit_calls(structs: &StructTable, id: StructId, fdtors: &[String]) -> Vec<String> {
+    let mut v: Vec<String> = fdtors.iter().rev().cloned().collect();
+    let own = structs.dtor_of(id);
+    if let Some(b) = structs.bases[id.0 as usize]
+        && let Some(bd) = structs.dtor_of(b)
+        && Some(&bd) != own.as_ref()
+    {
+        v.push(bd);
     }
-    seen
+    v
+}
+
+thread_local! {
+    /// N12: set just before `lower_method` lowers a destructor or a field
+    /// destructor, taken by it: the calls (on `this`) to run at every exit
+    /// of the body, and the field `_` names (index in the layout).
+    static DTOR_SETUP: std::cell::RefCell<Option<(Vec<String>, Option<u32>)>> = const { std::cell::RefCell::new(None) };
 }
 
 /// N4 (R-DE4): whether a value of type `ty` held in a field needs destroying:
@@ -7840,6 +7863,72 @@ fn lower_type_at(
             }
         }
     }
+    // N12: each field destructor `~ stmt` lowers as `{prefix}$fdtor{name}(this)`
+    // with `_` naming the field; the type's `$dtor` calls them on exit (one is
+    // synthesized here when the type declares no `~this()`).
+    let mut fdtors: Vec<String> = Vec::new();
+    if let Some(id) = owner_id {
+        for member in &td.members {
+            let Member::Field { name, dtor: Some(body), modifiers, .. } = member else { continue };
+            if modifiers.iter().any(|(mo, _)| matches!(mo, Modifier::Static | Modifier::Const)) {
+                continue;
+            }
+            let nm = name.text(src);
+            let Some(fi) = structs.defs[id.0 as usize].fields.iter().rposition(|f| f.name == nm) else {
+                continue;
+            };
+            let full_name = format!("{new_prefix}$fdtor{nm}");
+            DTOR_SETUP.with(|d| *d.borrow_mut() = Some((Vec::new(), Some(fi as u32))));
+            let mb = MethodBody::Block((**body).clone());
+            if let Some(func) = lower_method(
+                full_name.clone(),
+                IrType::Void,
+                &[],
+                &mb,
+                src,
+                sigs,
+                structs,
+                Some(IrType::Ref(id)),
+                env,
+                &[],
+                owner_id,
+                None,
+                None,
+                None,
+                file_name,
+                &mut m.alloc_sites,
+            ) {
+                m.add_function(func);
+                fdtors.push(full_name);
+            }
+        }
+        let has_dtor = td.members.iter().any(|m| matches!(m, Member::Destructor { .. }));
+        if !fdtors.is_empty() && !has_dtor {
+            let calls = dtor_exit_calls(structs, id, &fdtors);
+            DTOR_SETUP.with(|d| *d.borrow_mut() = Some((calls, None)));
+            let empty = MethodBody::Block(Stmt::Block { span: td.name, stmts: Vec::new() });
+            if let Some(func) = lower_method(
+                format!("{new_prefix}$dtor"),
+                IrType::Void,
+                &[],
+                &empty,
+                src,
+                sigs,
+                structs,
+                Some(IrType::Ref(id)),
+                env,
+                &[],
+                owner_id,
+                None,
+                None,
+                None,
+                file_name,
+                &mut m.alloc_sites,
+            ) {
+                m.add_function(func);
+            }
+        }
+    }
     for member in &td.members {
         match member {
             Member::Method {
@@ -8040,6 +8129,8 @@ fn lower_type_at(
                 if let Some(id) = owner_id {
                     let full_name = format!("{new_prefix}$dtor");
                     let this = Some(IrType::Ref(id));
+                    let calls = dtor_exit_calls(structs, id, &fdtors);
+                    DTOR_SETUP.with(|d| *d.borrow_mut() = Some((calls, None)));
                     if let Some(func) = lower_method(
                         full_name,
                         IrType::Void,
@@ -8290,6 +8381,17 @@ fn lower_method(
         lw.fb.store(slot.clone(), Value::Param(0));
         lw.this_slot = Some((slot, t));
     }
+    // N12: a destructor's exit calls, a field destructor's `_`.
+    if let Some((calls, field)) = DTOR_SETUP.with(|d| d.borrow_mut().take()) {
+        lw.dtor_exit = calls;
+        lw.dtor_exit_depth = lw.defers.len() + 1;
+        if let (Some(fi), Some(id)) = (field, cur_type) {
+            lw.scopes.push(HashMap::new());
+            let fty = structs.defs[id.0 as usize].fields[fi as usize].ty;
+            let fa = lw.fb.field_addr(Value::Param(0), id, fi);
+            lw.bind("_", fa, fty, None);
+        }
+    }
 
     // Make parameters addressable: spill each into a stack slot at entry so
     // reads are `load`s and assignments just `store` (LLVM mem2reg cleans up).
@@ -8504,6 +8606,12 @@ struct Lowerer<'a> {
     /// The `this` slot in an instance method / ctor / dtor: a stack slot
     /// holding the `Ref` to the instance body. `None` in static contexts.
     this_slot: Option<(Value, IrType)>,
+    /// N12: a destructor's exit calls (field destructors, then the base
+    /// destructor), each `f(this)`, run at every `return` and at the end of
+    /// the body, before the method-scope cleanup; `dtor_exit_depth` is the
+    /// `defers` depth of the body block.
+    dtor_exit: Vec<String>,
+    dtor_exit_depth: usize,
     /// N10: the element type of the last `&place` lowered, so `var p = &s;`
     /// knows `p` points to `s`'s type.
     last_addr_elem: Option<IrType>,
@@ -8530,7 +8638,9 @@ struct Lowerer<'a> {
     /// Per-block stacks of `defer`red statement bodies (cloned). A block runs its
     /// own in reverse on normal exit; a `return` runs every pending scope's, all
     /// in reverse (LIFO), before the `ret`. Parallel to `scopes`.
-    defers: Vec<Vec<Stmt>>,
+    /// Each `defer` with the `scope_allocs` (frame, count) when it was
+    /// queued, so the cleanup interleaves it with `scope` frees (N12).
+    defers: Vec<Vec<(Stmt, (usize, usize))>>,
     /// In-scope local (nested) functions: name → (emitted symbol, return type,
     /// parameter types). A bare call to one lowers to a direct call to its symbol.
     local_fns: HashMap<String, (String, IrType, Vec<IrType>)>,
@@ -8626,6 +8736,8 @@ impl<'a> Lowerer<'a> {
             structs,
             loops: Vec::new(),
             this_slot: None,
+            dtor_exit: Vec::new(),
+            dtor_exit_depth: 0,
             last_addr_elem: None,
             new_target: None,
             cur_type,
@@ -8717,12 +8829,6 @@ impl<'a> Lowerer<'a> {
                 self.free_scope_alloc(a);
             }
         }
-    }
-
-    /// Free every open frame's `scope`-allocated instances — innermost first,
-    /// reverse within each — before a `return` unwinds the function.
-    fn free_all_scopes(&mut self) {
-        self.free_scopes_down_to(0);
     }
 
     /// Free the `scope`-allocated instances of every frame from the top down to
@@ -9310,6 +9416,13 @@ impl<'a> Lowerer<'a> {
     }
 
     /// Ensure the current (fall-through) block has a terminator.
+    /// N12: run a destructor's exit calls (see `dtor_exit`).
+    fn emit_dtor_exit(&mut self) {
+        for f in self.dtor_exit.clone() {
+            self.fb.call(f, vec![Value::Param(0)], IrType::Void);
+        }
+    }
+
     fn finish_ret(&mut self) {
         if !self.terminated {
             let v = if self.ret_ty == IrType::Void {
@@ -9347,8 +9460,12 @@ impl<'a> Lowerer<'a> {
                 // then free its `scope` allocations. If a `return`/`break` already
                 // terminated the block, it ran its own cleanup, so skip here.
                 if !self.terminated {
-                    self.run_block_defers(src);
-                    self.free_scope_top();
+                    if self.defers.len() == self.dtor_exit_depth {
+                        self.emit_dtor_exit();
+                    }
+                    let defs = self.defers.last().cloned().unwrap_or_default();
+                    let from = self.scope_allocs.len().saturating_sub(1);
+                    self.run_cleanups(defs, from, src);
                 }
                 self.scope_allocs.pop();
                 self.defers.pop();
@@ -9550,8 +9667,9 @@ impl<'a> Lowerer<'a> {
                 // The return value is captured (above) *before* `defer`s run, so a
                 // deferred mutation can't change it — then unwind every pending
                 // defer (LIFO) and free every open scope allocation before `ret`.
-                self.run_all_defers(src);
-                self.free_all_scopes();
+                self.emit_dtor_exit();
+                let defs: Vec<_> = self.defers.iter().flatten().cloned().collect();
+                self.run_cleanups(defs, 0, src);
                 self.ret(v);
             }
             Stmt::If {
@@ -10246,8 +10364,12 @@ impl<'a> Lowerer<'a> {
             // exit (in reverse declaration order). The body is cloned so it can be
             // lowered later when the scope closes (or a `return` unwinds it).
             Stmt::Defer { body, .. } => {
+                let mark = (
+                    self.scope_allocs.len().saturating_sub(1),
+                    self.scope_allocs.last().map_or(0, |f| f.1.len()),
+                );
                 if let Some(scope) = self.defers.last_mut() {
-                    scope.push((**body).clone());
+                    scope.push(((**body).clone(), mark));
                 }
             }
             // A local (nested) function: its body is emitted separately (the
@@ -10302,32 +10424,34 @@ impl<'a> Lowerer<'a> {
     /// Run the current block's `defer`s in reverse declaration order (LIFO). The
     /// block's variable scope is still live, so the deferred code can still see
     /// its locals.
-    fn run_block_defers(&mut self, src: &str) {
-        let pending: Vec<Stmt> = match self.defers.last() {
-            Some(scope) => scope.iter().rev().cloned().collect(),
-            None => return,
-        };
-        for s in &pending {
-            self.stmt(s, src);
-            if self.terminated {
-                break;
+    /// Run queued `defer`s and free the `scope` allocations of frames
+    /// `from..` in reverse order of registration (upstream's order: in
+    /// `defer:: A(); scope:: B();` the `B` object goes first). `defs` are in
+    /// registration order. Stops when a deferred statement terminates.
+    fn run_cleanups(&mut self, defs: Vec<(Stmt, (usize, usize))>, from: usize, src: &str) {
+        enum Ev {
+            Defer(Stmt),
+            Alloc(ScopeAlloc),
+        }
+        let mut evs: Vec<((usize, usize, usize), Ev)> = Vec::new();
+        for (k, (st, (fi, c))) in defs.into_iter().enumerate() {
+            evs.push(((fi, 2 * c, k), Ev::Defer(st)));
+        }
+        for fi in from..self.scope_allocs.len() {
+            for (i, a) in self.scope_allocs[fi].1.iter().enumerate() {
+                evs.push(((fi, 2 * i + 1, 0), Ev::Alloc(a.clone())));
             }
         }
-    }
-
-    /// Run *every* pending `defer` across all open scopes before a `return` —
-    /// innermost scope first, and within each scope reverse declaration order.
-    fn run_all_defers(&mut self, src: &str) {
-        let pending: Vec<Stmt> = self
-            .defers
-            .iter()
-            .rev()
-            .flat_map(|scope| scope.iter().rev().cloned())
-            .collect();
-        for s in &pending {
-            self.stmt(s, src);
-            if self.terminated {
-                return;
+        evs.sort_by(|x, y| y.0.cmp(&x.0));
+        for (_, ev) in evs {
+            match ev {
+                Ev::Defer(st) => {
+                    self.stmt(&st, src);
+                    if self.terminated {
+                        return;
+                    }
+                }
+                Ev::Alloc(a) => self.free_scope_alloc(&a),
             }
         }
     }

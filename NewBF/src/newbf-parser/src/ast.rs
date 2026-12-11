@@ -877,6 +877,10 @@ pub enum Member {
         /// a `Field` (its backing store IS a field, of the corlib `Multicast`
         /// type) so every field walk sees it; `ty` is the delegate type.
         is_event: bool,
+        /// N12: the field destructor `~ stmt` (`int mA = 0 ~ Log(5);`,
+        /// `~ delete _`, `~ { … }`): runs when the owning object is destroyed,
+        /// with `_` naming the field.
+        dtor: Option<Box<Stmt>>,
     },
     /// `Type name<G…>(params) where … { body }` — block or expression body.
     Method {
