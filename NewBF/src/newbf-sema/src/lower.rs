@@ -8403,6 +8403,9 @@ struct Lowerer<'a> {
     /// The `this` slot in an instance method / ctor / dtor: a stack slot
     /// holding the `Ref` to the instance body. `None` in static contexts.
     this_slot: Option<(Value, IrType)>,
+    /// N10: the element type of the last `&place` lowered, so `var p = &s;`
+    /// knows `p` points to `s`'s type.
+    last_addr_elem: Option<IrType>,
     /// The enclosing type being lowered (the owner of the current method/ctor/
     /// dtor), for *both* static and instance contexts — distinct from
     /// `this_slot`, which governs whether to prepend a `this`. Threaded from
@@ -8520,6 +8523,7 @@ impl<'a> Lowerer<'a> {
             structs,
             loops: Vec::new(),
             this_slot: None,
+            last_addr_elem: None,
             cur_type,
             env,
             fn_sigs: HashMap::new(),
@@ -9336,7 +9340,13 @@ impl<'a> Lowerer<'a> {
                 // resolving `T` through the monomorph env.
                 let elem = ty
                     .as_ref()
-                    .and_then(|t| pointer_elem_env(t, src, self.structs, self.env));
+                    .and_then(|t| pointer_elem_env(t, src, self.structs, self.env))
+                    .or_else(|| match init {
+                        Some(Expr::Unary { op: UnOp::AddrOf, .. }) if ty.as_ref().is_none_or(|t| matches!(t, AstType::Var(_))) => {
+                            self.last_addr_elem.take()
+                        }
+                        _ => None,
+                    });
                 self.bind(name.text(src), slot.clone(), slot_ty, elem);
                 // MS-T4: if this local was initialized from a `scope T()` and the
                 // scope lowering pushed a new tracking entry onto the top frame,
@@ -10968,6 +10978,15 @@ impl<'a> Lowerer<'a> {
         match op {
             UnOp::PreInc => return self.incdec(operand, 1, true, src),
             UnOp::PreDec => return self.incdec(operand, -1, true, src),
+            // N10: `&place` is the place's address (it lowered to `undef`).
+            UnOp::AddrOf => {
+                if let Some((addr, elem)) = self.lvalue(operand, src) {
+                    self.last_addr_elem = Some(elem);
+                    return (addr, IrType::Ptr);
+                }
+                self.diag_at(operand.span(), src, "cannot take the address of this expression");
+                return (undef(IrType::Ptr), IrType::Ptr);
+            }
             _ => {}
         }
         let (v, t) = self.expr(operand, src);
@@ -11422,7 +11441,14 @@ impl<'a> Lowerer<'a> {
                         }
                     }
                 }
-                let (body_ptr, id) = self.struct_base(base, src)?;
+                // N10: a `T*` to a struct auto-dereferences (`p.mA = 5`).
+                let (body_ptr, id) = match self.struct_base(base, src) {
+                    Some(r) => r,
+                    None => match self.ptr_elem_of(base, src)? {
+                        IrType::Struct(id) => (self.expr(base, src).0, id),
+                        _ => return None,
+                    },
+                };
                 let fname = name.text(src);
                 // Copy index + field type out, ending the `defs` borrow before
                 // the `&mut self` field-address emit.
