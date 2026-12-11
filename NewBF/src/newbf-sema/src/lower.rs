@@ -556,6 +556,9 @@ struct MethodRefThunk {
     /// `true` for a bound instance method ref: the thunk forwards `$self` as the
     /// method's leading `this`. `false` for a static ref (drops `$self`).
     bound: bool,
+    /// N17: the method's vtable slot when it is virtual: the thunk calls
+    /// through the receiver's vtable, so an override runs.
+    vslot: Option<usize>,
 }
 
 /// Composite resolution key for a generic-method monomorph:
@@ -993,6 +996,11 @@ type GenMethodDecls<'a> = HashMap<(Option<StructId>, String), Vec<(&'a Member, &
 struct GenShape {
     arity: usize,
     from: Vec<Option<usize>>,
+    /// N17: the type parameters' names, and per parameter of a `function`/
+    /// `delegate` type its parameter type texts and whether it is a delegate
+    /// (so `=> M` passed there is decided by that type).
+    gnames: Vec<String>,
+    fn_params: Vec<Option<(Vec<String>, bool)>>,
 }
 
 fn gen_shapes_of(gmethods: &GenMethodDecls) -> HashMap<String, Vec<GenShape>> {
@@ -1019,9 +1027,21 @@ fn gen_shapes_of(gmethods: &GenMethodDecls) -> HashMap<String, Vec<GenShape>> {
                     })
                 })
                 .collect();
+            let gnames = generic_params.iter().map(|gp| gp.name.text(src).to_string()).collect();
+            let fn_params = params
+                .iter()
+                .map(|p| match &p.ty {
+                    AstType::Function { params: fps, is_delegate, .. } => {
+                        Some((fps.iter().map(|t| t.span().text(src).trim().to_string()).collect(), *is_delegate))
+                    }
+                    _ => None,
+                })
+                .collect();
             out.entry(name.clone()).or_default().push(GenShape {
                 arity: params.len(),
                 from,
+                gnames,
+                fn_params,
             });
         }
     }
@@ -8133,7 +8153,18 @@ fn emit_method_ref_thunk(thunk: &MethodRefThunk) -> Function {
         args.push(Value::Param(0));
     }
     args.extend((0..thunk.params.len()).map(|i| Value::Param((i + 1) as u32)));
-    let r = fb.call(thunk.callee.clone(), args, thunk.ret);
+    let r = match thunk.vslot {
+        Some(slot) if !args.is_empty() => {
+            let recv = args[0].clone();
+            let hdr_addr = fb.elem_addr(recv, IrType::Ptr, Value::int(0, IrType::I64));
+            let hdr = fb.load(hdr_addr, IrType::Ptr);
+            let vtbl = fb.vtable_base(hdr);
+            let slotp = fb.elem_addr(vtbl, IrType::Ptr, Value::int(slot as i128, IrType::I64));
+            let fnptr = fb.load(slotp, IrType::Ptr);
+            fb.call_indirect(fnptr, args, thunk.ret)
+        }
+        _ => fb.call(thunk.callee.clone(), args, thunk.ret),
+    };
     if thunk.ret == IrType::Void {
         fb.ret(None);
     } else {
@@ -10203,6 +10234,34 @@ impl<'a> Lowerer<'a> {
             };
             infer_targs(name, args, src, self.structs, self.env, &lookup)
         };
+        // N17: `=> M` passed for a `function`/`delegate` parameter is decided
+        // by that parameter's type, with the inferred type arguments bound.
+        if let Some(tys) = &inferred
+            && let Some(shape) = self.structs.gen_shapes.get(name).and_then(|v| {
+                let c: Vec<&GenShape> = v.iter().filter(|g| g.arity == args.len()).collect();
+                (c.len() == 1).then(|| c[0].clone())
+            })
+        {
+            for (i, a) in args.iter().enumerate() {
+                if let Expr::Ident(n) = strip_parens(a)
+                    && self.lookup(n.text(src)).is_none()
+                    && let Some(Some((ptexts, is_delegate))) = shape.fn_params.get(i)
+                {
+                    let ptys: Vec<IrType> = ptexts
+                        .iter()
+                        .map(|t| {
+                            let t = t.strip_prefix("ref ").unwrap_or(t).trim();
+                            match shape.gnames.iter().position(|g| g == t) {
+                                Some(k) => tys.get(k).copied().unwrap_or(IrType::Ptr),
+                                None => self.structs.ty_of(t).unwrap_or_else(|| primitive(t)),
+                            }
+                        })
+                        .collect();
+                    self.want_fn = Some((*n, ptys, *is_delegate));
+                    break;
+                }
+            }
+        }
         if let Some(tys) = inferred
             && let Some(r) = self.lower_generic_call_tys(callee, name, &tys, args, src)
         {
@@ -12063,11 +12122,7 @@ impl<'a> Lowerer<'a> {
                 // An instance method's `params` lead with its `this`.
                 let explicit = sig.params.len().saturating_sub(1);
                 if is_delegate && want.len() == explicit {
-                    // The bound thunk calls the method it names (no dispatch).
-                    if self.structs.vslots[id.0 as usize].contains_key(n) {
-                        self.diag_at(name, src, &format!("`{n}` is virtual: a reference to it is not supported yet"));
-                        return Some((undef(IrType::Ptr), IrType::Ptr));
-                    }
+                    // N17: the bound thunk dispatches a virtual method.
                     return self.try_bound_method_ref(&Expr::This(name), n, src);
                 }
                 let recv_ok = |t: &IrType| {
@@ -12083,10 +12138,7 @@ impl<'a> Lowerer<'a> {
                     }
                 };
                 if !is_delegate && want.len() == explicit + 1 && recv_ok(&want[0]) {
-                    if self.structs.vslots[id.0 as usize].contains_key(n) {
-                        self.diag_at(name, src, &format!("`{n}` is virtual: an unbound reference to it is not supported yet"));
-                        return Some((undef(IrType::Ptr), IrType::Ptr));
-                    }
+                    let vslot = self.structs.vslots[id.0 as usize].get(n).copied();
                     let thunk_sym = format!("$mrefu${}", sig.full_name);
                     let mut params = vec![want[0]];
                     params.extend(sig.params.iter().skip(1).copied());
@@ -12100,6 +12152,7 @@ impl<'a> Lowerer<'a> {
                             ret: sig.ret,
                             params,
                             bound: false,
+                            vslot,
                         });
                     return Some((self.fb.global_addr(thunk_sym), IrType::Ptr));
                 }
@@ -15281,6 +15334,7 @@ impl<'a> Lowerer<'a> {
                         ret: sig.ret,
                         params: sig.params.clone(),
                         bound: false,
+                        vslot: None,
                     });
                 return Some((self.fb.global_addr(thunk_sym), IrType::Ptr));
             }
@@ -15342,6 +15396,7 @@ impl<'a> Lowerer<'a> {
                 ret: sig.ret,
                 params: explicit,
                 bound: true,
+                vslot: self.structs.vslots[owner.0 as usize].get(name).copied(),
             });
         let code = self.fb.global_addr(thunk_sym);
         let fv = self.build_func_value(code, body_ptr);
