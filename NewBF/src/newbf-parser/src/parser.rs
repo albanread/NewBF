@@ -3294,10 +3294,11 @@ impl<'a> Parser<'a> {
         // keyword (it stays an identifier everywhere else: corlib-slice uses it
         // as a parameter name), recognized only at member position and only in
         // the exact `event T N;` shape.
+        // N6: `event Action<int32> Name;` — a generic delegate event type.
         if self.at_ident_text("event")
             && self.nth_kind(1) == TokenKind::Ident
-            && self.nth_kind(2) == TokenKind::Ident
-            && self.nth_kind(3) == TokenKind::Semicolon
+            && ((self.nth_kind(2) == TokenKind::Ident && self.nth_kind(3) == TokenKind::Semicolon)
+                || self.nth_kind(2) == TokenKind::Lt)
         {
             self.bump(); // event
             let ty = self.ty();

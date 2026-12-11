@@ -238,6 +238,12 @@ struct StructTable {
     /// N4/DE-T1: named concrete (arity-0) delegate types → `(ret, params)`. A
     /// delegate-typed param/local/return lowers to `$Func` and is callable.
     delegate_sigs: HashMap<String, (IrType, Vec<IrType>)>,
+    /// N6: generic delegate templates `delegate R Name<T…>(…)`, keyed by
+    /// `(name, arity)`: the signature lowered with each type parameter bound
+    /// to a placeholder ([`delegate_tparam`]). An instantiation `Func<int32,
+    /// bool>` substitutes the placeholders ([`delegate_sig_of_env`]); since
+    /// every delegate is the one `$Func` layout, the monomorph IS its sig.
+    gen_delegate_sigs: HashMap<(String, usize), (IrType, Vec<IrType>)>,
     /// N4: `static` field symbol → its constant initializer (the global's).
     static_inits: HashMap<String, Const>,
     /// N4/DE-T2: `event` members: (declaring type, name) → the delegate's
@@ -495,6 +501,13 @@ impl StructTable {
         //     (struct_kind = None), so it won't clobber the synthetic layout.
         for f in files {
             register_payload_enums(&f.unit.items, f.src, &mut t);
+        }
+        // 1c. N6: a first delegate registration, so a generic method's
+        //     `Func<T, R>` param is a `$Func` when its monomorph sig is recorded
+        //     during instantiation collection (step 3). Step 3c re-registers once
+        //     the monomorphs exist (a delegate naming `List<int32>`).
+        for f in files {
+            register_delegates(&f.unit.items, f.src, &mut t);
         }
         // 2. Index generic declarations by name (with their owning file's src),
         //    so an instantiation can find the template and its parameter names.
@@ -2708,14 +2721,37 @@ fn instance_recv_owner(
     }
 }
 
+/// N6: the placeholder a generic delegate template binds its `i`th type
+/// parameter to (an integer width no real type has).
+fn delegate_tparam(i: usize) -> IrType {
+    IrType::Int { bits: 0xF000 + i as u16, signed: false }
+}
+
 /// N4/DE-T1: register every arity-0 `delegate R Name(params);` (top level or in
-/// a namespace) into `delegate_sigs`. Generic delegates are not registered.
+/// a namespace) into `delegate_sigs`; N6: a generic one into
+/// `gen_delegate_sigs` as a placeholder template.
 fn register_delegates(items: &[Item], src: &str, t: &mut StructTable) {
     for item in items {
         match item {
             Item::Namespace {
                 body: Some(body), ..
             } => register_delegates(body, src, t),
+            Item::Delegate {
+                return_ty,
+                name,
+                generic_params,
+                params,
+                ..
+            } if !generic_params.is_empty() => {
+                let env: Vec<(String, IrType)> = generic_params
+                    .iter()
+                    .enumerate()
+                    .map(|(i, g)| (g.name.text(src).to_string(), delegate_tparam(i)))
+                    .collect();
+                let ret = lower_value_ty(return_ty, src, t, &env);
+                let ptys = params.iter().map(|p| lower_value_ty(&p.ty, src, t, &env)).collect();
+                t.gen_delegate_sigs.insert((name.text(src).to_string(), generic_params.len()), (ret, ptys));
+            }
             Item::Delegate {
                 return_ty,
                 name,
@@ -2736,11 +2772,23 @@ fn register_delegates(items: &[Item], src: &str, t: &mut StructTable) {
     }
 }
 
-/// N4/DE-T1: the signature of a named concrete delegate type, if `ty` is one.
-fn delegate_sig_of(ty: &AstType, src: &str, structs: &StructTable) -> Option<(IrType, Vec<IrType>)> {
+/// N4/DE-T1: the signature of a named concrete delegate type, if `ty` is one;
+/// N6: or of a generic delegate instantiation (`Func<T, bool>`, its args
+/// resolved through `env`).
+fn delegate_sig_of(ty: &AstType, src: &str, structs: &StructTable, env: TyEnv) -> Option<(IrType, Vec<IrType>)> {
     match ty {
         AstType::Path { segments, .. } if segments.len() == 1 && segments[0].args.is_empty() => {
             structs.delegate_sigs.get(segments[0].name.text(src)).cloned()
+        }
+        AstType::Path { segments, .. } if segments.len() == 1 => {
+            let seg = &segments[0];
+            let (ret, ptys) = structs.gen_delegate_sigs.get(&(seg.name.text(src).to_string(), seg.args.len()))?;
+            let args: Vec<IrType> = seg.args.iter().map(|a| lower_value_ty(a, src, structs, env)).collect();
+            let subst = |t: &IrType| match t {
+                IrType::Int { bits, signed: false } if *bits >= 0xF000 => args[(*bits - 0xF000) as usize],
+                other => *other,
+            };
+            Some((subst(ret), ptys.iter().map(subst).collect()))
         }
         _ => None,
     }
@@ -2760,7 +2808,7 @@ fn event_field_ty(m: &Member, id: StructId, src: &str, t: &mut StructTable, _env
     else {
         return None;
     };
-    let sig = delegate_sig_of(ty, src, t)?;
+    let sig = delegate_sig_of(ty, src, t, _env)?;
     let mid = *t.by_name.get("Multicast")?;
     t.events.insert((id, name.text(src).to_string()), sig);
     Some(IrType::Struct(mid))
@@ -3932,6 +3980,27 @@ fn collect_lambdas_stmt<'a>(
             emits.push((name, ret, param_pairs, &**body, src));
             // The local-init lambda's BODY may itself contain inline-arg lambdas
             // (`function … f = x => xs.Map(y => y + x)`); walk it too.
+            collect_lambdas_in_body(body, src, structs, inline);
+        }
+        // N6: a lambda initializing a named-delegate local (`Func<int32, int32>
+        // f = (x) => x + 1;`, or a concrete `Op f = …`) takes its param types
+        // from the delegate signature, like the `function` arm above.
+        Stmt::Local {
+            ty: Some(dty),
+            init:
+                Some(Expr::Lambda {
+                    span,
+                    params: lparams,
+                    body,
+                }),
+            ..
+        } if delegate_sig_of(dty, src, structs, &[]).is_some_and(|(_, p)| p.len() == lparams.len()) => {
+            let (ret, ptys) = delegate_sig_of(dty, src, structs, &[]).unwrap();
+            let name = format!("$lambda{}", structs.lambda_names.len());
+            let param_pairs: Vec<(String, IrType)> =
+                lparams.iter().zip(ptys).map(|(nspan, t)| (nspan.text(src).to_string(), t)).collect();
+            structs.lambda_names.insert(*span, name.clone());
+            emits.push((name, ret, param_pairs, &**body, src));
             collect_lambdas_in_body(body, src, structs, inline);
         }
         Stmt::If { then, els, .. } => {
@@ -7520,7 +7589,7 @@ fn lower_method(
                     .map(|t| lower_value_ty(t, src, structs, env))
                     .collect();
                 lw.fn_sigs.insert(nm.text(src).to_string(), (fret, fptys));
-            } else if let Some(sig) = delegate_sig_of(&p.ty, src, structs) {
+            } else if let Some(sig) = delegate_sig_of(&p.ty, src, structs, env) {
                 // N4/DE-T1: a named-delegate param is callable like `function`.
                 lw.fn_sigs.insert(nm.text(src).to_string(), sig);
             }
@@ -8341,7 +8410,7 @@ impl<'a> Lowerer<'a> {
                         .map(|p| lower_value_ty(p, src, self.structs, self.env))
                         .collect();
                     self.fn_sigs.insert(name.text(src).to_string(), (ret, ptys));
-                } else if let Some(sig) = ty.as_ref().and_then(|t| delegate_sig_of(t, src, self.structs)) {
+                } else if let Some(sig) = ty.as_ref().and_then(|t| delegate_sig_of(t, src, self.structs, self.env)) {
                     // N4/DE-T1: a named-delegate local is callable like `function`.
                     self.fn_sigs.insert(name.text(src).to_string(), sig);
                 }
@@ -14472,7 +14541,7 @@ fn param_fn_sig(
             Some((ret, ptys))
         }
         // N4/DE-T1: a named concrete delegate param target-types a lambda arg.
-        _ => delegate_sig_of(&p.ty, src, structs),
+        _ => delegate_sig_of(&p.ty, src, structs, env),
     }
 }
 
@@ -14501,7 +14570,7 @@ fn ret_fn_sig_of_ty(ty: &AstType, src: &str, structs: &StructTable, env: TyEnv) 
             Some((ret, ptys))
         }
         // N4/DE-T1: a named concrete delegate return type.
-        _ => delegate_sig_of(ty, src, structs),
+        _ => delegate_sig_of(ty, src, structs, env),
     }
 }
 
@@ -14568,7 +14637,7 @@ fn lower_value_ty(ty: &AstType, src: &str, structs: &StructTable, env: TyEnv) ->
         return IrType::Struct(structs.func_struct);
     }
     // N4/DE-T1: a named concrete delegate aliases the same `$Func`.
-    if delegate_sig_of(ty, src, structs).is_some() {
+    if delegate_sig_of(ty, src, structs, env).is_some() {
         return IrType::Struct(structs.func_struct);
     }
     lower_ty_env(ty, src, structs, env)

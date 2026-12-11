@@ -62,6 +62,8 @@ pub fn prelude() -> &'static [(&'static str, &'static str)] {
         ("List.bf", include_str!("../bf/List.bf")),
         // N4/DE-T0: the `event` backing store (verbs hand-emitted in sema).
         ("Delegate.bf", include_str!("../bf/Delegate.bf")),
+        // N6: Action / Action<T…> / Func<…> / Predicate<T> (generic delegates).
+        ("Func.bf", include_str!("../bf/Func.bf")),
         ("Probe.bf", include_str!("../bf/Probe.bf")),
         ("Option.bf", include_str!("../bf/Option.bf")),
         // System.Result<T,E> / Result<T> — the canonical Result ADT (MX-T5,
