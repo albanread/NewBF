@@ -10026,6 +10026,14 @@ impl<'a> Lowerer<'a> {
                 {
                     frame.push(ScopeAlloc::StructDtor { addr: slot.clone(), id: sid });
                 }
+                // N14: `var x = <enum-typed expr>;` keeps the enum, so a bare
+                // `.Case` compared with `x` resolves.
+                if matches!(ty, None | Some(AstType::Var(_)))
+                    && let Some(e) = init
+                    && let Some(en) = self.enum_of_expr(e, src)
+                {
+                    self.enum_locals.insert(name.text(src).to_string(), en);
+                }
                 if let Some(t) = ty {
                     self.note_enum_local(name.text(src), t, src);
                 } else if let Some(e) = init {
