@@ -19,6 +19,7 @@
 mod func;
 mod inst;
 pub mod lint;
+pub mod sig_check;
 mod module;
 mod print;
 mod ty;

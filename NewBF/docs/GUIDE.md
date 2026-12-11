@@ -42,10 +42,13 @@ Prog.bf:12: error: undefined value reaches code: stored value is undef:i64 (in `
 **Calls through a function pointer must match the callee.** A function
 value is a bare pointer in NewBF's IR, so a callee built with a different
 signature than its caller expects (a `void` lambda read for an `int`) would
-read garbage. Since N18 the backend checks every call through a pointer
-whose callee it can resolve (in the same function, or through an inlined
-call) and refuses a mismatch, naming the caller and the callee. A debug
-build of NewBF also runs LLVM's verifier over every module.
+read garbage. Every compile follows each function address through NewBF's
+own IR (locals, `$Func` fields and copies, call arguments and results) to
+the calls through a pointer, and refuses a call whose callee has another
+signature, naming the caller and the callee (N19; it costs no measurable
+time). `NEWBF_SIG_LINT=full` adds N18's slower LLVM-side form of the check,
+which also sees through inlining. A debug build of NewBF also runs LLVM's
+verifier over every module.
 
 ## What works
 

@@ -141,8 +141,18 @@ pub fn mismatched_indirect_calls(module: &LlvmModule) -> Vec<String> {
 }
 
 /// `Err` naming every indirect call whose callee has another signature.
-pub fn check_call_signatures(module: &LlvmModule) -> Result<(), String> {
-    let hits = mismatched_indirect_calls(module);
+///
+/// N19: the check that runs on every compile is the IR one
+/// (`newbf_ir::sig_check`, linear, no LLVM work). The LLVM form above (a
+/// module clone, inlining and GVN; about 25% of a compile) runs as well when
+/// `NEWBF_SIG_LINT=full` is set, and always from [`crate::verify_module`].
+pub fn check_call_signatures(ir: &newbf_ir::Module, module: &LlvmModule, full: bool) -> Result<(), String> {
+    let mut hits = newbf_ir::sig_check::mismatched_indirect_calls(ir);
+    if full || full_check_requested() {
+        hits.extend(mismatched_indirect_calls(module));
+        hits.sort();
+        hits.dedup();
+    }
     if hits.is_empty() {
         return Ok(());
     }
@@ -155,6 +165,11 @@ pub fn check_call_signatures(module: &LlvmModule) -> Result<(), String> {
         msg.push_str(h);
     }
     Err(msg)
+}
+
+/// `NEWBF_SIG_LINT=full`: also run the LLVM form of the signature check.
+pub fn full_check_requested() -> bool {
+    std::env::var("NEWBF_SIG_LINT").is_ok_and(|v| v == "full")
 }
 
 /// Debug builds of NewBF only: LLVM's verifier over the emitted module, so a
@@ -187,10 +202,10 @@ pub fn verify_in_debug(module: &LlvmModule) -> Result<(), String> {
 /// The backend's checks before a module is compiled: no reachable `undef`
 /// (N10), no indirect call at odds with its callee (N18), and in debug the
 /// LLVM verifier.
-pub fn check_module(module: &LlvmModule) -> Result<(), String> {
+pub fn check_module(ir: &newbf_ir::Module, module: &LlvmModule) -> Result<(), String> {
     verify_in_debug(module)?;
     crate::undef_lint::check_undefs(module)?;
-    check_call_signatures(module)
+    check_call_signatures(ir, module, false)
 }
 
 #[cfg(test)]
@@ -222,18 +237,20 @@ mod tests {
     #[test]
     fn void_callee_read_for_a_value_is_an_error() {
         let ctx = Context::create();
-        let llvm = crate::emit_module(&ctx, &module(IrType::Void));
+        let ir = module(IrType::Void);
+        let llvm = crate::emit_module(&ctx, &ir);
         let hits = super::mismatched_indirect_calls(&llvm);
         assert_eq!(hits.len(), 1, "{hits:?}");
         assert!(hits[0].contains("`caller`") && hits[0].contains("`callee`"), "{hits:?}");
-        assert!(super::check_module(&llvm).is_err());
+        assert!(super::check_module(&ir, &llvm).is_err());
     }
 
     #[test]
     fn matching_callee_is_fine() {
         let ctx = Context::create();
-        let llvm = crate::emit_module(&ctx, &module(IrType::I32));
+        let ir = module(IrType::I32);
+        let llvm = crate::emit_module(&ctx, &ir);
         assert!(super::mismatched_indirect_calls(&llvm).is_empty());
-        assert!(super::check_module(&llvm).is_ok());
+        assert!(super::check_module(&ir, &llvm).is_ok());
     }
 }

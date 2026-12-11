@@ -169,7 +169,10 @@ pub fn verify_module(ir: &IrModule) -> Result<(), String> {
     // of reachable `undef`s. One with diagnostics is never built, and its
     // error-recovery placeholders are expected.
     if ir.diagnostics.is_empty() {
-        crate::sig_lint::check_module(&module)?;
+        crate::sig_lint::verify_in_debug(&module)?;
+        crate::undef_lint::check_undefs(&module)?;
+        // The full (LLVM-side) signature check too: this is the gate path.
+        crate::sig_lint::check_call_signatures(ir, &module, true)?;
     }
     Ok(())
 }
