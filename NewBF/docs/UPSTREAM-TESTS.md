@@ -39,7 +39,7 @@
 | Ints.bf | no | 0 / 0 | Ints.bf:74: error: no method 'Parse' matching these arguments on 'int64' (in 'Ints.Int64ParseTest') |
 | LambdaCaptureMarking.bf | no | 0 / 0 | LambdaCaptureMarking.bf:60: error: cannot infer the type arguments of generic method 'Wrap' from these arguments; write them explicitly ('Wrap<…>(…)') (in 'Lamb |
 | Lambdas.bf | no | 0 / 0 | Lambdas.bf:157: parse error: expected an expression |
-| LocalFunctions.bf | no | 0 / 0 | LocalFunctions.bf:254: error: the name 'MixA' does not exist in the current context (an outside symbol needs an 'extern' with '[LinkName]') (in 'LocalFunctions. |
+| LocalFunctions.bf | no | 0 / 0 | LocalFunctions.bf:367: error: the name 'LocalA' does not exist in the current context (in 'LocalFunctions.TestL') |
 | Lookups.bf | no | 0 / 0 | Lookups.bf:16: error: the name 'global' does not exist in the current context (in '{.Main') |
 | Loops.bf | no | 0 / 0 | Loops.bf:115: error: operator '...' is not supported on these operands (in 'Loops.TestBasics') |
 | MathIntrinsics.bf | no | 0 / 0 | MathIntrinsics.bf:72: error: undefined value reaches code: sub is undef:i64 (in 'MathIntrinsics.TestFusedRounding') |

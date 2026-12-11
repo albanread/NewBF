@@ -4707,41 +4707,57 @@ fn collect_lambdas<'a>(
             Item::Namespace {
                 body: Some(body), ..
             } => collect_lambdas(body, src, structs, emits, inline),
-            Item::Type(td) => {
-                let (e0, i0) = (emits.len(), inline.len());
-                let _sg = crate::scope::enter_decl(td);
-                for m in &td.members {
-                    let body = match m {
-                        Member::Method {
-                            body: MethodBody::Block(s),
-                            ..
-                        }
-                        | Member::Constructor {
-                            body: MethodBody::Block(s),
-                            ..
-                        }
-                        | Member::Destructor {
-                            body: MethodBody::Block(s),
-                            ..
-                        } => Some(s),
-                        _ => None,
-                    };
-                    if let Some(s) = body {
-                        collect_lambdas_stmt(s, src, structs, emits, inline);
-                    }
-                }
-                let owner = crate::scope::reg_name(td, src);
-                let names: Vec<String> = emits[e0..]
-                    .iter()
-                    .map(|e| e.0.clone())
-                    .chain(inline[i0..].iter().map(|e| e.0.clone()))
-                    .collect();
-                for n in names {
-                    structs.lambda_owner.insert(n, owner.clone());
-                }
-            }
+            Item::Type(td) => collect_lambdas_type(td, src, structs, emits, inline),
             _ => {}
         }
+    }
+}
+
+/// N16: one type's lambdas, and those of its (non-generic) nested types.
+fn collect_lambdas_type<'a>(
+    td: &'a TypeDecl,
+    src: &'a str,
+    structs: &mut StructTable,
+    emits: &mut Vec<LambdaEmit<'a>>,
+    inline: &mut Vec<InlineLambdaEmit<'a>>,
+) {
+    let _sg = crate::scope::enter_decl(td);
+    for m in &td.members {
+        if let Member::Nested(n) = m
+            && n.generic_params.is_empty()
+        {
+            collect_lambdas_type(n, src, structs, emits, inline);
+        }
+    }
+    let (e0, i0) = (emits.len(), inline.len());
+    for m in &td.members {
+        let body = match m {
+            Member::Method {
+                body: MethodBody::Block(s),
+                ..
+            }
+            | Member::Constructor {
+                body: MethodBody::Block(s),
+                ..
+            }
+            | Member::Destructor {
+                body: MethodBody::Block(s),
+                ..
+            } => Some(s),
+            _ => None,
+        };
+        if let Some(s) = body {
+            collect_lambdas_stmt(s, src, structs, emits, inline);
+        }
+    }
+    let owner = crate::scope::reg_name(td, src);
+    let names: Vec<String> = emits[e0..]
+        .iter()
+        .map(|e| e.0.clone())
+        .chain(inline[i0..].iter().map(|e| e.0.clone()))
+        .collect();
+    for n in names {
+        structs.lambda_owner.insert(n, owner.clone());
     }
 }
 
@@ -4878,6 +4894,43 @@ fn collect_lambdas_in_body<'a>(
 /// as a (possibly nested) call argument. Statements that only contain other
 /// statements (blocks, loops, if) recurse; statements with expressions feed
 /// them to `f` (which then walks each expression tree).
+/// N16: [`for_each_stmt_expr`], and also every expression of the local
+/// functions the statement declares (at any depth). The mixin gates use it: a
+/// local function spliced with its mixin must pass the same checks.
+fn for_each_stmt_expr_deep<'a>(stmt: &'a Stmt, f: &mut dyn FnMut(&'a Expr)) {
+    for_each_stmt_expr(stmt, f);
+    let mut bodies: Vec<&'a Stmt> = Vec::new();
+    local_fn_bodies(stmt, &mut bodies);
+    for b in bodies {
+        for_each_stmt_expr_deep(b, f);
+    }
+}
+
+/// N16: the bodies of the local functions `stmt` declares (not nested ones:
+/// [`for_each_stmt_expr_deep`] recurses).
+fn local_fn_bodies<'a>(stmt: &'a Stmt, out: &mut Vec<&'a Stmt>) {
+    match stmt {
+        Stmt::LocalFunction { body, .. } => out.push(body),
+        Stmt::Block { stmts, .. } | Stmt::Locals { decls: stmts, .. } => {
+            for s in stmts {
+                local_fn_bodies(s, out);
+            }
+        }
+        Stmt::If { then, els, .. } => {
+            local_fn_bodies(then, out);
+            if let Some(e) = els {
+                local_fn_bodies(e, out);
+            }
+        }
+        Stmt::While { body, .. }
+        | Stmt::DoWhile { body, .. }
+        | Stmt::For { body, .. }
+        | Stmt::ForEach { body, .. }
+        | Stmt::Defer { body, .. } => local_fn_bodies(body, out),
+        _ => {}
+    }
+}
+
 fn for_each_stmt_expr<'a>(stmt: &'a Stmt, f: &mut dyn FnMut(&'a Expr)) {
     match stmt {
         Stmt::Block { stmts, .. } => {
@@ -5069,30 +5122,58 @@ fn collect_local_fns<'a>(
             Item::Namespace {
                 body: Some(body), ..
             } => collect_local_fns(body, src, structs, emits),
-            Item::Type(td) => {
-                let _sg = crate::scope::enter_decl(td);
-                for m in &td.members {
-                    let body = match m {
-                        Member::Method {
-                            body: MethodBody::Block(s),
-                            ..
-                        }
-                        | Member::Constructor {
-                            body: MethodBody::Block(s),
-                            ..
-                        }
-                        | Member::Destructor {
-                            body: MethodBody::Block(s),
-                            ..
-                        } => Some(s),
-                        _ => None,
-                    };
-                    if let Some(s) = body {
-                        collect_local_fns_stmt(s, src, structs, emits);
-                    }
-                }
-            }
+            Item::Type(td) => collect_local_fns_type(td, src, structs, emits),
             _ => {}
+        }
+    }
+}
+
+/// N16: one type's local functions, and those of its (non-generic) nested types.
+fn collect_local_fns_type<'a>(
+    td: &'a TypeDecl,
+    src: &'a str,
+    structs: &mut StructTable,
+    emits: &mut Vec<LocalFnEmit<'a>>,
+) {
+    let _sg = crate::scope::enter_decl(td);
+    for m in &td.members {
+        if let Member::Nested(n) = m
+            && n.generic_params.is_empty()
+        {
+            collect_local_fns_type(n, src, structs, emits);
+        }
+    }
+    for m in &td.members {
+        let body = match m {
+            Member::Method {
+                body: MethodBody::Block(s),
+                ..
+            }
+            | Member::Constructor {
+                body: MethodBody::Block(s),
+                ..
+            }
+            | Member::Destructor {
+                body: MethodBody::Block(s),
+                ..
+            }
+            // N16: a member mixin's local functions (declared at each splice).
+            | Member::Mixin {
+                body: MethodBody::Block(s),
+                ..
+            } => Some(s),
+            _ => None,
+        };
+        let e0 = emits.len();
+        if let Some(s) = body {
+            collect_local_fns_stmt(s, src, structs, emits);
+        }
+        // N16: a local function lowers in its method's type (its
+        // fields through a captured `this`, its methods by name).
+        let owner = crate::scope::reg_name(td, src);
+        let syms: Vec<String> = emits[e0..].iter().map(|e| e.0.clone()).collect();
+        for n in syms {
+            structs.lambda_owner.insert(n, owner.clone());
         }
     }
 }
@@ -5144,8 +5225,9 @@ fn collect_local_fns_stmt<'a>(
         // functions: mixin expansion is MX-T3, where a local-fn inside a mixin
         // body is a GATED shape (`has_lambda_or_localfn`, mixins.md §6). The
         // pre-MX-T1 local mixin was a `Stmt::LocalFunction` this walker also
-        // never recursed into (it fell to the wildcard). Intentional no-op.
-        Stmt::MixinDecl { .. } => {}
+        // never recursed into (it fell to the wildcard). N16: a local mixin's
+        // local functions are collected (declared where it is spliced).
+        Stmt::MixinDecl { body, .. } => collect_local_fns_stmt(body, src, structs, emits),
         _ => {}
     }
 }
@@ -5378,15 +5460,14 @@ fn body_has_lambda_or_localfn(body: &MethodBody) -> bool {
 }
 
 fn stmt_has_lambda_or_localfn(stmt: &Stmt) -> bool {
-    // A local function anywhere in the body trips the flag directly.
-    if stmt_contains_localfn(stmt) {
-        return true;
-    }
+    // N16: a local function no longer trips the flag: mixin bodies' local
+    // functions are collected (`collect_local_fns_type`) like a method's, and
+    // the splice declares one as a method body would. Only a lambda declines.
     // A lambda anywhere in any expression position trips it too. `for_each_stmt_expr`
     // reaches every direct/nested expression of the statement tree; each is walked
     // for a (possibly nested) `Expr::Lambda`.
     let mut found = false;
-    for_each_stmt_expr(stmt, &mut |e| {
+    for_each_stmt_expr_deep(stmt, &mut |e| {
         if expr_has_lambda(e) {
             found = true;
         }
@@ -5781,7 +5862,7 @@ fn body_assigns_param(body: &MethodBody, param: &str, src: &str) -> bool {
     };
     match body {
         MethodBody::Expr(e) => check(e),
-        MethodBody::Block(s) => for_each_stmt_expr(s, check),
+        MethodBody::Block(s) => for_each_stmt_expr_deep(s, check),
         MethodBody::None => {}
     }
     writes
@@ -5855,7 +5936,7 @@ fn body_references_this(body: &MethodBody) -> bool {
     };
     match body {
         MethodBody::Expr(e) => check(e),
-        MethodBody::Block(s) => for_each_stmt_expr(s, check),
+        MethodBody::Block(s) => for_each_stmt_expr_deep(s, check),
         MethodBody::None => {}
     }
     refs
@@ -5887,7 +5968,7 @@ fn body_has_free_name(body: &MethodBody, params: &[MixinParam], body_src: &str) 
     };
     match body {
         MethodBody::Expr(e) => check(e),
-        MethodBody::Block(s) => for_each_stmt_expr(s, check),
+        MethodBody::Block(s) => for_each_stmt_expr_deep(s, check),
         MethodBody::None => {}
     }
     found
@@ -5905,6 +5986,15 @@ fn collect_body_local_names(stmt: &Stmt, src: &str, out: &mut HashSet<String>) {
     match stmt {
         Stmt::Local { name, .. } => {
             out.insert(name.text(src).to_string());
+        }
+        // N16: a local function the body declares is bound in it, and so are
+        // its params and locals (for its own body's names).
+        Stmt::LocalFunction { name, params, body, .. } => {
+            out.insert(name.text(src).to_string());
+            for p in params.iter().filter_map(|p| p.name) {
+                out.insert(p.text(src).to_string());
+            }
+            collect_body_local_names(body, src, out);
         }
         Stmt::Locals { decls, .. } => {
             for d in decls {
@@ -7044,6 +7134,7 @@ pub fn lower_program(files: &[SourceFile<'_>], _program: &Program) -> Module {
             .unwrap_or_default();
         let ptys: Vec<IrType> = params.iter().map(|p| param_ir_ty(p, lsrc, &structs, &[])).collect();
         LOCALFN_SETUP.with(|c| *c.borrow_mut() = Some((lname, sym.clone(), *ret, ptys, caps)));
+        let owner = structs.lambda_owner.get(sym).and_then(|o| structs.by_name.get(o)).copied();
         if let Some(func) = lower_method(
             sym.clone(),
             *ret,
@@ -7055,7 +7146,7 @@ pub fn lower_program(files: &[SourceFile<'_>], _program: &Program) -> Module {
             None,
             &[],
             &[],
-            None,
+            owner,
             rsig.clone(),
             None, // N8: the declared return type (an int-backed enum target-types `.Case`)
             None, // CB-T3: not an emit generator (generic-method monomorph).
@@ -8886,6 +8977,11 @@ fn lower_method(
                 if let Some((sret, sptys)) = structs.local_fn_sigs.borrow().get(ssym).cloned() {
                     lw.local_fns.insert(sname.to_string(), (ssym.to_string(), sret, sptys, addr));
                 }
+                continue;
+            }
+            // N16: a captured `this` (the body names a field or a method).
+            if n == "this" {
+                lw.this_slot = Some((addr, *t));
                 continue;
             }
             lw.bind(n, addr, *t, None);
@@ -11119,6 +11215,19 @@ impl<'a> Lowerer<'a> {
                     // function the body calls is captured as its env slot.
                     let pnames: Vec<Span> = params.iter().filter_map(|p| p.name).collect();
                     let caps = self.detect_captures(body, &pnames, src);
+                    // N16: a local function declared in a mixin is declared at
+                    // each splice, but emitted once: two splices must capture
+                    // the same shape (else one body would read the other's env).
+                    let shape: Vec<(String, IrType)> = caps.iter().map(|(n, _, t)| (n.clone(), *t)).collect();
+                    if let Some(prev) = self.structs.local_fn_caps.borrow().get(&sym)
+                        && *prev != shape
+                    {
+                        self.diag_at(
+                            *name,
+                            src,
+                            &format!("local function `{lname}` captures different names where its mixin is expanded twice; not supported"),
+                        );
+                    }
                     self.structs.local_fn_caps.borrow_mut().insert(
                         sym.clone(),
                         caps.iter().map(|(n, _, t)| (n.clone(), *t)).collect(),
@@ -13382,7 +13491,7 @@ impl<'a> Lowerer<'a> {
             // resolves only locals/params, never an implicit `this.field`), so
             // those stay declined and `Mixins.bf` stays verify-clean (R7).
             Err(MixinDecline::FreeNameInBody) => {
-                if !self.all_free_names_resolve(&def, body_src) {
+                if !self.all_free_names_resolve(&def, body_src, matches!(callee, Expr::Ident(_))) {
                     return None;
                 }
             }
@@ -13660,7 +13769,7 @@ impl<'a> Lowerer<'a> {
     /// splice can bind because it reuses the live scope. Returns `false` (decline
     /// stands) if any free name is unresolved (an owner field/static like `mA`/
     /// `sA`, or a genuinely-undefined name).
-    fn all_free_names_resolve(&self, def: &MixinDef, body_src: &str) -> bool {
+    fn all_free_names_resolve(&self, def: &MixinDef, body_src: &str, bare_callee: bool) -> bool {
         // The names bound INSIDE the body (its params + block-body locals) — the
         // same set `body_has_free_name` excludes.
         let mut bound: HashSet<String> = def.params.iter().map(|p| p.name.clone()).collect();
@@ -13671,13 +13780,37 @@ impl<'a> Lowerer<'a> {
         let mut collect = |e: &Expr| collect_free_names(e, &bound, body_src, &mut free);
         match &def.body {
             MethodBody::Expr(e) => collect(e),
-            MethodBody::Block(s) => for_each_stmt_expr(s, &mut collect),
+            MethodBody::Block(s) => for_each_stmt_expr_deep(s, &mut collect),
             MethodBody::None => {}
         }
         // Every free name must resolve as a caller local/param.
         // N15: or name a local function or a mixin (`FuncA()`, `MixB!()`).
+        // N16: or, for a bare `Mixin!()` spliced into a method of the mixin's
+        // own type (or a type derived from it), name a member of that type
+        // (`mA += 10` is `this.mA`), as it does in the mixin's own scope.
+        let own_member = |n: &str| {
+            if !bare_callee {
+                return false;
+            }
+            let Some(owner) = def.owner else { return false };
+            let mut id = self.cur_type;
+            let mut derived = false;
+            while let Some(i) = id {
+                if i == owner {
+                    derived = true;
+                    break;
+                }
+                id = self.structs.bases[i.0 as usize];
+            }
+            derived
+                && (self.bare_member(n).is_some()
+                    || self.structs.methods[owner.0 as usize].contains_key(n))
+        };
         free.iter().all(|n| {
-            self.lookup(n).is_some() || self.local_fns.contains_key(n) || self.structs.mixins.contains_key(n)
+            self.lookup(n).is_some()
+                || self.local_fns.contains_key(n)
+                || self.structs.mixins.contains_key(n)
+                || own_member(n)
         })
     }
 
@@ -20141,9 +20274,10 @@ mod tests {
 
         // --- has_lambda_or_localfn: MixB (local fn) and Lam (lambda) are gated;
         //     MixNums/MixC/GetRef are not.
+        // N16: a local fn no longer trips it (only a lambda does).
         assert!(
-            only("MixB").has_lambda_or_localfn,
-            "MixB's inner `void AddIt()` trips the local-fn gate"
+            !only("MixB").has_lambda_or_localfn,
+            "MixB's inner `void AddIt()` no longer trips the gate"
         );
         assert!(
             only("Lam").has_lambda_or_localfn,
@@ -20224,9 +20358,10 @@ mod tests {
         );
 
         // `MixB` carries a local `void AddIt()` — the lambda/local-fn gate.
+        // N16: a local function alone no longer trips the gate.
         assert!(
-            t.mixins.get("MixB").expect("MixB collected")[0].has_lambda_or_localfn,
-            "MixB has a local function"
+            !t.mixins.get("MixB").expect("MixB collected")[0].has_lambda_or_localfn,
+            "MixB's local function is not gated"
         );
 
         // `CircularMixin` is generic — and OVERLOADED (`<T>` and `<K,V>`); both
@@ -20313,12 +20448,12 @@ mod tests {
             assert_eq!(mixin_expandable(d, &s, body_src(d)), Err(MixinDecline::Generic));
         }
 
-        // --- Lambda / local-fn body → DECLINE(LambdaOrLocalFn). MixB has an
-        //     inner `void AddIt()`. (§3.8/§6)
+        // --- N16: a local fn no longer declines; MixB (an inner `void
+        //     AddIt()` writing `mA`) now declines for its free name `mA`.
         assert_eq!(
             classify("MixB", 1),
-            Err(MixinDecline::LambdaOrLocalFn),
-            "MixB's local fn → DECLINE(LambdaOrLocalFn)"
+            Err(MixinDecline::FreeNameInBody),
+            "MixB's bare `mA` → DECLINE(FreeNameInBody)"
         );
 
         // --- Lvalue-yield body → DECLINE(YieldsPlace). GetRef yields `ref a`.
