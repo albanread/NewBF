@@ -271,6 +271,12 @@ struct StructTable {
     /// `(case name, discriminant, that case's payload field types)`. Drives
     /// construction (store disc + payload) and `match` (test disc, bind payload).
     enum_cases: HashMap<StructId, Vec<(String, i64, Vec<IrType>)>>,
+    /// N13: per (payload enum, discriminant), each payload's declared type
+    /// name, so a bare `.A` payload argument resolves against its enum.
+    case_payload_tys: HashMap<(StructId, i64), Vec<String>>,
+    /// N13: per method symbol, each explicit parameter's declared type text,
+    /// so a bare `.A` argument resolves against an int-backed enum parameter.
+    param_enum_tys: HashMap<String, Vec<String>>,
     /// `static` fields → a mutable global. Key is the global symbol
     /// `{prefix}{field}` (e.g. "Counter.Total"); value is its IR type.
     statics: HashMap<String, IrType>,
@@ -3582,6 +3588,7 @@ fn register_payload_enum_type(td: &TypeDecl, src: &str, t: &mut StructTable) {
         // number sequentially from 0; an explicit `= <int>` reseeds the counter
         // (mirroring the int-backed path).
         let mut cases: Vec<(String, i64, Vec<IrType>)> = Vec::new();
+        let mut decl_tys: Vec<(i64, Vec<String>)> = Vec::new();
         let mut next: i64 = 0;
         for m in &td.members {
             if let Member::EnumCase {
@@ -3608,6 +3615,7 @@ fn register_payload_enum_type(td: &TypeDecl, src: &str, t: &mut StructTable) {
                     .map(|p| lower_ty_env(&p.ty, src, t, &[]))
                     .collect();
                 cases.push((name.text(src).to_string(), disc, ptys));
+                decl_tys.push((disc, payload.iter().map(|p| p.ty.span().text(src).to_string()).collect()));
             }
         }
         // Payload slot layout (`payload_enum_slots`): each position is the agreed
@@ -3656,6 +3664,9 @@ fn register_payload_enum_type(td: &TypeDecl, src: &str, t: &mut StructTable) {
             t.by_name.insert(enum_name.clone(), id);
             t.payload_enums.insert(enum_name, id);
             t.enum_cases.insert(id, cases);
+            for (d, tys) in decl_tys {
+                t.case_payload_tys.insert((id, d), tys);
+            }
         }
     }
     for m in &td.members {
@@ -4078,6 +4089,10 @@ fn fill_members_at(
                 let is_instance = !modifiers
                     .iter()
                     .any(|(mo, _)| matches!(mo, Modifier::Static));
+                t.param_enum_tys.insert(
+                    full_name.clone(),
+                    params.iter().map(|p| p.ty.span().text(src).to_string()).collect(),
+                );
                 let mut ps = Vec::new();
                 if is_instance {
                     ps.push(IrType::Ref(id));
@@ -7636,6 +7651,19 @@ fn pending_kind<'a>(e: &'a Expr, src: &'a str) -> Option<PendingKind<'a>> {
 ///
 /// `structs` is needed only for the enum-case set membership check; the ctor /
 /// initializer kinds gate purely on the formal being a value `Struct(_)`.
+/// N13: whether explicit parameter `k` of `c` is an int-backed enum that has
+/// the pending `.Case`'s name.
+fn int_enum_param_has_case(structs: &StructTable, c: &MethodSig, k: usize, kind: PendingKind) -> bool {
+    let PendingKind::EnumCase(case) = kind else { return false };
+    structs
+        .param_enum_tys
+        .get(&c.full_name)
+        .and_then(|v| v.get(k))
+        .filter(|n| !structs.payload_enums.contains_key(n.as_str()))
+        .and_then(|n| structs.enums.get(n.as_str()))
+        .is_some_and(|cases| cases.contains_key(case))
+}
+
 fn pending_shape_compatible(kind: PendingKind, f: IrType, structs: &StructTable) -> bool {
     match kind {
         // `.(args)`: a value-struct ctor shorthand — only a value `Struct(id)`.
@@ -7802,11 +7830,13 @@ fn pick_overload_shapes<'s>(
         // slot scores by `type_affinity`; a pending slot applies the shape gate —
         // +1 if it can target-type to `f`, otherwise the candidate is disqualified.
         let mut raw: u32 = 0;
-        for (f, s) in formal[..fixed].iter().zip(arg_shapes) {
+        for (k, (f, s)) in formal[..fixed].iter().zip(arg_shapes).enumerate() {
             raw += match s {
                 ArgShape::Concrete(a) => type_affinity(*f, *a),
                 ArgShape::Pending(kind) => {
-                    if pending_shape_compatible(*kind, *f, structs) {
+                    if pending_shape_compatible(*kind, *f, structs)
+                        || int_enum_param_has_case(structs, c, k, *kind)
+                    {
                         1
                     } else {
                         continue 'cand; // incompatible pending slot → disqualify
@@ -8887,6 +8917,9 @@ struct Lowerer<'a> {
     /// recovers it — letting a bare `.Case` pattern in `switch (x)` resolve
     /// against `x`'s enum (the scrutinee determines the enum, as Beef requires).
     enum_locals: HashMap<String, String>,
+    /// N13: per argument, the int-backed enum its parameter declares (set
+    /// just before `finish_args`, which takes it).
+    arg_enum_hints: Vec<Option<String>>,
     /// N9: locals whose type names int-backed enums among its generic
     /// arguments (`Result<int32, MyErr> r`) → those enums.
     enum_arg_locals: HashMap<String, Vec<String>>,
@@ -8975,6 +9008,7 @@ impl<'a> Lowerer<'a> {
             local_fn_ret_sigs: HashMap::new(),
             scope_allocs: vec![(BlockId(0), Vec::new())],
             enum_locals: HashMap::new(),
+            arg_enum_hints: Vec::new(),
             enum_arg_locals: HashMap::new(),
             payload_cands: HashMap::new(),
             scrut_cands: Vec::new(),
@@ -12371,7 +12405,15 @@ impl<'a> Lowerer<'a> {
                     // in the payload slot) resolves by unique case name, or is
                     // an "ambiguous" diagnostic — it used to store `undef`.
                     None if matches!(strip_parens(a), Expr::DotIdent { .. }) => {
-                        let hint = self.unique_enum_with_case(&hint_cands, a, src);
+                        // N13: the payload's declared enum first (`.EnumN(.A)`).
+                        let declared = self
+                            .structs
+                            .case_payload_tys
+                            .get(&(id, disc))
+                            .and_then(|v| v.get(i))
+                            .filter(|n| self.structs.enums.contains_key(n.as_str()) && !self.structs.payload_enums.contains_key(n.as_str()))
+                            .cloned();
+                        let hint = declared.or_else(|| self.unique_enum_with_case(&hint_cands, a, src));
                         self.expr_enum_hinted(a, hint.as_deref(), src)
                     }
                     None => {
@@ -13044,6 +13086,18 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// N13: the int-backed enum each explicit parameter of `full_name` declares.
+    fn enum_hints_of(&self, full_name: &str) -> Vec<Option<String>> {
+        self.structs.param_enum_tys.get(full_name).map_or_else(Vec::new, |v| {
+            v.iter()
+                .map(|n| {
+                    (self.structs.enums.contains_key(n.as_str()) && !self.structs.payload_enums.contains_key(n.as_str()))
+                        .then(|| n.clone())
+                })
+                .collect()
+        })
+    }
+
     fn finish_args(
         &mut self,
         formal: &[IrType],
@@ -13058,6 +13112,7 @@ impl<'a> Lowerer<'a> {
             args.len(),
             "finish_args: partial cache must be parallel to args"
         );
+        let hints = std::mem::take(&mut self.arg_enum_hints);
         // The number of fixed (non-variadic-tail) params. For a variadic method
         // the last `formal` entry is the `T[]` slot, so `fixed = formal.len() - 1`
         // and every arg past it targets `elem`. For a normal method every arg
@@ -13094,6 +13149,14 @@ impl<'a> Lowerer<'a> {
                 Some((v, t)) => (v.clone(), *t),
                 // Pending: lower NOW against the resolved param type, with the
                 // §3.4 diagnostic recovery (recover carrying the *param* type).
+                // N13: a bare `.A` for an int-backed enum parameter.
+                None if matches!(strip_parens(a), Expr::DotIdent { .. })
+                    && !matches!(param_ty, IrType::Struct(_))
+                    && let Some(Some(e)) = hints.get(i) =>
+                {
+                    let e = e.clone();
+                    self.expr_enum_hinted(a, Some(&e), src)
+                }
                 None => self.lower_arg_targeted(param_ty, a, src).unwrap_or_else(|| {
                     // No diagnostic sink in this lowerer; recover with the param
                     // type (not a silent undef(I64)) so coercion below is a no-op
@@ -13437,6 +13500,22 @@ impl<'a> Lowerer<'a> {
                 let fa = self.fb.field_addr(addr.clone(), id, (1 + j) as u32);
                 self.bind(bspan.text(src), fa, fty, None);
                 self.note_payload_cands(bspan.text(src), cands.clone());
+                // N13: a payload declared as an int-backed enum keeps it.
+                let declared = self
+                    .structs
+                    .case_payload_tys
+                    .get(&(id, disc))
+                    .and_then(|v| v.get(j))
+                    .filter(|n| self.structs.enums.contains_key(n.as_str()) && !self.structs.payload_enums.contains_key(n.as_str()))
+                    .cloned();
+                match declared {
+                    Some(e) => {
+                        self.enum_locals.insert(bspan.text(src).to_string(), e);
+                    }
+                    None => {
+                        self.enum_locals.remove(bspan.text(src));
+                    }
+                }
             }
         }
         (eq, IrType::Bool)
@@ -15979,6 +16058,7 @@ impl<'a> Lowerer<'a> {
         if args.iter().any(|a| arg_is_pending(a, src)) {
             let (partial, _shapes) = self.lower_args_phase1(args, src);
             let formal: Vec<IrType> = sig.params[leading..].to_vec();
+            self.arg_enum_hints = self.enum_hints_of(&sig.full_name);
             call_args.extend(self.finish_args(&formal, sig.variadic, partial, args, src, &sig.defaults.clone()));
         } else {
             let arg_vals: Vec<(Value, IrType)> =
@@ -16610,6 +16690,7 @@ impl<'a> Lowerer<'a> {
                     // Instance method: formal params exclude the leading `this`.
                     let formal: Vec<IrType> = sig.params[1..].to_vec();
                     let mut call_args = vec![this_v];
+                    self.arg_enum_hints = self.enum_hints_of(&sig.full_name);
                     call_args.extend(self.finish_args(&formal, sig.variadic, partial, args, src, &sig.defaults.clone()));
                     let r = self.fb.call(sig.full_name, call_args, sig.ret);
                     return (r, sig.ret);
@@ -16633,6 +16714,7 @@ impl<'a> Lowerer<'a> {
                 if let Some(sig) = sig {
                     // Static method: formals are the whole param list (no `this`).
                     let formal: Vec<IrType> = sig.params.clone();
+                    self.arg_enum_hints = self.enum_hints_of(&sig.full_name);
                     let call_args = self.finish_args(&formal, sig.variadic, partial, args, src, &sig.defaults.clone());
                     let r = self.fb.call(sig.full_name, call_args, sig.ret);
                     return (r, sig.ret);
@@ -16662,6 +16744,7 @@ impl<'a> Lowerer<'a> {
                 if sig.is_instance {
                     call_args.push(body_ptr.clone());
                 }
+                self.arg_enum_hints = self.enum_hints_of(&sig.full_name);
                 call_args.extend(self.finish_args(&formal, sig.variadic, partial, args, src, &sig.defaults.clone()));
                 // Virtual dispatch through the object's vtable when the method
                 // occupies a slot on the receiver's static type; else a direct
@@ -16776,6 +16859,7 @@ impl<'a> Lowerer<'a> {
             .cloned();
         if let Some(sig) = resolved {
             let formal: Vec<IrType> = sig.params.clone();
+            self.arg_enum_hints = self.enum_hints_of(&sig.full_name);
             let call_args = self.finish_args(&formal, sig.variadic, partial, args, src, &sig.defaults.clone());
             let r = self.fb.call(sig.full_name, call_args, sig.ret);
             return (r, sig.ret);
