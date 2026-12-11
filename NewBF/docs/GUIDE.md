@@ -399,6 +399,12 @@ if (Total(r) != 132) { bad |= 1; }
 as a delegate (`DoIt(=> mEvt)`), and a delegate-typed *field* (`Action
 mAct;`) cannot be called or given a lambda that captures `this`; use a local.
 
+`int[0]` is an empty fixed-size array (N23, `sized_zero_len.bf`). A
+`foreach` over a collection NewBF cannot iterate is an error (N23); it used
+to skip the body. That includes a fixed-size array (`int[3]`), a `params
+Span<T>` and a value of a generic type constrained to `IEnumerator<T>`: index
+a fixed-size array with `for (int i < a.Count)`.
+
 ## Not yet (write it another way, or expect a diagnostic)
 
 - **Keywords cannot be names.** Beef reserves every keyword, so `bool

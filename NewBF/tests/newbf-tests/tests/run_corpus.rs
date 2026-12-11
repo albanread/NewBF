@@ -409,3 +409,31 @@ fn typeof_non_class_runtime_compare_is_a_diagnostic() {
         emit.diagnostics
     );
 }
+
+/// N23: `foreach` over a collection NewBF cannot iterate (here a fixed-size
+/// array) is a diagnostic. It used to skip the loop body without a word.
+#[test]
+fn foreach_over_non_iterable_is_a_diagnostic() {
+    let src = "class Program {\n\
+               \tpublic static int32 Main() {\n\
+               \t\tint[3] a = .(1, 2, 3);\n\
+               \t\tint s = 0;\n\
+               \t\tfor (let v in a) { s += v; }\n\
+               \t\treturn (int32)s;\n\
+               \t}\n\
+               }\n";
+    let (unit, pdiags) = parse_file(src, FileId(0));
+    assert!(pdiags.is_empty(), "parse diagnostics: {pdiags:?}");
+    let files = [SourceFile {
+        file: FileId(0),
+        src,
+        unit: &unit,
+        name: "iter.bf",
+    }];
+    let (_module, emit) = newbf_comptime::run_emission(&files).expect("emission returns Ok");
+    assert!(
+        emit.diagnostics.iter().any(|d| d.contains("iter.bf:5") && d.contains("cannot iterate over `a`")),
+        "{:?}",
+        emit.diagnostics
+    );
+}

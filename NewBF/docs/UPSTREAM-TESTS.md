@@ -11,10 +11,10 @@
 | Boxing.bf | no | 0 / 0 | Boxing.bf:75: error: no method 'GetBoxed' matching these arguments on 'saVariant' (in 'Boxing.TestBasics') |
 | Cascades.bf | no | 0 / 0 | Cascades.bf:53: error: the name 'b' does not exist in the current context (in 'Cascades.TestBasics') |
 | Comptime.bf | no | 0 / 0 | Comptime.bf:48: error: no method 'EmitTypeBody' matching these arguments on 'Compiler' (in 'Comptime.IFaceAAttribute.ApplyToType') |
-| ConstEval.bf | no | 0 / 0 | ConstEval.bf:190: error: no method 'Assert' matching these arguments on 'Compiler' (in 'ConstEval.TestBasics') |
+| ConstEval.bf | no | 0 / 0 | ConstEval.bf:87: error: cannot iterate over 'numList.Split(',')': NewBF knows no enumerator for its type (in 'ConstEval.GetSorted') |
 | ConstExprs.bf | no | 0 / 0 | ConstExprs.bf:120: error: no enum has a case named '.CONST' (in 'ConstExprs.TestBasics') |
 | ConstraintReification.bf | no | 0 / 0 | ConstraintReification.bf:39: error: undefined value reaches code: cmp sge is undef:i64 (in 'ConstraintReification.GetRuntimeType') |
-| Constraints.bf | no | 0 / 0 | Constraints.bf:46: error: undefined value reaches code: argument 0 of 'Constraints.Method1$p' is undef:&s58 (in 'Constraints.Method3$i64f32') |
+| Constraints.bf | no | 0 / 0 | Constraints.bf:35: error: cannot iterate over 'param1': NewBF knows no enumerator for its type (in 'Constraints.Method2$pS83') |
 | CrashCatcher.bf | yes | 0 / 0 |  |
 | CustomObjectAlloc.bf | yes | 1 / 1 |  |
 | Defaults.bf | no | 0 / 0 | Defaults.bf:43: error: undefined value reaches code: sitofp is undef:i64 (in 'Defaults.CheckBasics') |
@@ -41,12 +41,12 @@
 | Lambdas.bf | no | 0 / 0 | Lambdas.bf:157: parse error: expected an expression |
 | LocalFunctions.bf | no | 0 / 0 | LocalFunctions.bf:386: error: undefined value reaches code: add is undef:i64 (in 'LocalFunctions.Counter3.Get') |
 | Lookups.bf | no | 0 / 0 | Lookups.bf:16: error: the name 'global' does not exist in the current context (in '{.Main') |
-| Loops.bf | no | 0 / 0 | Loops.bf:115: error: operator '...' is not supported on these operands (in 'Loops.TestBasics') |
+| Loops.bf | no | 0 / 0 | Loops.bf:48: error: cannot iterate over 'zeroLoop': NewBF knows no enumerator for its type (in 'Loops.TestBasics') |
 | MathIntrinsics.bf | no | 0 / 0 | MathIntrinsics.bf:72: error: undefined value reaches code: sub is undef:i64 (in 'MathIntrinsics.TestFusedRounding') |
 | MemoryIntrinsics.bf | yes | 1 / 1 |  |
-| MethodCalls.bf | no | 0 / 0 | MethodCalls.bf:286: error: cannot infer the type arguments of generic method 'AddFloats' from these arguments; write them explicitly ('AddFloats<…>(…)') (in 'Me |
+| MethodCalls.bf | no | 0 / 0 | MethodCalls.bf:140: error: cannot iterate over 'ints': NewBF knows no enumerator for its type (in 'MethodCalls.ParamsA') |
 | MethodSelection.bf | no | 0 / 0 | MethodSelection.bf:135: error: the name 'Handler' does not exist in the current context (in 'MethodSelection.TestBasics') |
-| Mixins.bf | no | 0 / 0 | Mixins.bf:182: error: no method 'MixA' matching these arguments on 'mc' (in 'Mixins.TestBasics') |
+| Mixins.bf | no | 0 / 0 | Mixins.bf:169: error: cannot iterate over 'args': NewBF knows no enumerator for its type (in 'Mixins.Accumulate') |
 | NullConditional.bf | no | 0 / 0 | NullConditional.bf:82: error: the name 'i' does not exist in the current context (in 'NullConditional.TestBasic') |
 | Nullable.bf | yes | 3 / 3 |  |
 | Numerics.bf | no | 0 / 0 | Numerics.bf:18: error: the name 'bool4' does not exist in the current context (in 'Numerics.TestNativeVectors') |

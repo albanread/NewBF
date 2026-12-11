@@ -1669,7 +1669,8 @@ fn sized_len(size: &Expr, src: &str) -> Option<u64> {
     } else {
         txt.parse().ok()?
     };
-    (n > 0 && n <= 1 << 20).then_some(n)
+    // N23: `int[0]` is an empty sized array (a struct with no fields).
+    (n <= 1 << 20).then_some(n)
 }
 
 fn register_tuple_type(ty: &AstType, src: &str, t: &mut StructTable) {
@@ -12595,9 +12596,14 @@ impl<'a> Lowerer<'a> {
                     self.scopes.pop();
                     return;
                 }
-                // else: a non-iterable collection (no Count/Get, no
-                // GetEnumerator/MoveNext/Current) degrades to a skipped body —
-                // unchanged from before IT-T1.
+                // N23: a collection NewBF cannot iterate (no Count/Get, no
+                // GetEnumerator/MoveNext/Current; a fixed-size array) is an
+                // error. It used to skip the body without a word.
+                self.diag_at(
+                    iter.span(),
+                    src,
+                    &format!("cannot iterate over `{}`: NewBF knows no enumerator for its type", iter.span().text(src)),
+                );
             }
             Stmt::Break { label, .. } => {
                 let target = match label {
