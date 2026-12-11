@@ -10016,6 +10016,29 @@ impl<'a> Lowerer<'a> {
         {
             return res;
         }
+        // N6: `e == null` / `e != null` on an event (a `Multicast` value) is
+        // its emptiness: `e.mCount == 0` (an event has no null; this is the
+        // C#-shaped surface newcomers write before raising it).
+        if matches!(op, AstBin::Eq | AstBin::Ne)
+            && let Some((mid, [_, count_ix, _])) = multicast_layout(self.structs)
+        {
+            let ev = if lt == IrType::Struct(mid) && matches!(rhs, Expr::Null(_)) {
+                Some(l.clone())
+            } else if rt == IrType::Struct(mid) && matches!(lhs, Expr::Null(_)) {
+                Some(r.clone())
+            } else {
+                None
+            };
+            if let Some(ev) = ev {
+                let slot = self.fb.alloca(IrType::Struct(mid));
+                self.fb.store(slot.clone(), ev);
+                let addr = self.fb.field_addr(slot, mid, count_ix);
+                let n = self.fb.load(addr, IrType::I64);
+                let pred = if matches!(op, AstBin::Ne) { CmpPred::Ne } else { CmpPred::Eq };
+                let res = self.fb.cmp(pred, n, Value::Const(Const::Int(0, IrType::I64)));
+                return (res, IrType::Bool);
+            }
+        }
         // FV-T3 (§5.4): `f == null` / `f != null` on a `$Func` value lowers to a
         // single compare of its `code` field (`f.code == null`), not a struct
         // compare. Either operand may be the `Func$` (the other being `null`,
