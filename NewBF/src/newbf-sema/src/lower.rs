@@ -10294,6 +10294,9 @@ struct Lowerer<'a> {
     /// N22: per open switch arm, the next arm's body block (`fallthrough;`
     /// jumps there; `None` in the last arm).
     fallthrough: Vec<Option<BlockId>>,
+    /// N22: open labeled statements: label, and the index in `loops` of the
+    /// loop or switch the statement pushes.
+    labels: Vec<(String, usize)>,
     /// The `this` slot in an instance method / ctor / dtor: a stack slot
     /// holding the `Ref` to the instance body. `None` in static contexts.
     this_slot: Option<(Value, IrType)>,
@@ -10503,6 +10506,7 @@ impl<'a> Lowerer<'a> {
             file_name: file_name.to_string(),
             custom_alloc: None,
             fallthrough: Vec::new(),
+            labels: Vec::new(),
             alloc_sites,
         }
     }
@@ -10588,6 +10592,17 @@ impl<'a> Lowerer<'a> {
     /// (but **not** including) `depth` — innermost first, reverse within each.
     /// MS-T4: `break`/`continue` call this with the loop's entry depth so only
     /// the frames being exited are cleaned up, exactly once, before the `br`.
+    /// N22: a `break`/`continue` leaving the frames from `depth` on: their
+    /// `defer`s and `scope` frees, interleaved as at a block's end.
+    fn exit_cleanups(&mut self, depth: usize, src: &str) {
+        let defs: Vec<_> = self.defers.iter().flatten().filter(|(_, (fi, _))| *fi >= depth).cloned().collect();
+        if defs.is_empty() {
+            self.free_scopes_down_to(depth);
+        } else {
+            self.run_cleanups(defs, depth, src);
+        }
+    }
+
     fn free_scopes_down_to(&mut self, depth: usize) {
         let allocs: Vec<ScopeAlloc> = self.scope_allocs[depth..]
             .iter()
@@ -11313,6 +11328,35 @@ impl<'a> Lowerer<'a> {
     // ── statements ────────────────────────────────────────────────────────
 
     fn stmt(&mut self, s: &Stmt, src: &str) {
+        // N22: `LABEL: for (…)` / `LABEL: switch (…)` — the parser drops the
+        // label, so read it back from the source just before the statement.
+        // The loop this statement pushes is `loops[mark]`, the target of
+        // `break LABEL` / `continue LABEL`. (A misread label, such as the
+        // `default:` before an arm's first statement, is harmless: no `break`
+        // names it.)
+        if matches!(s, Stmt::For { .. } | Stmt::While { .. } | Stmt::DoWhile { .. } | Stmt::Switch { .. } | Stmt::ForEach { .. })
+            && let Some(label) = stmt_label(src, s.span().lo as usize)
+        {
+            self.labels.push((label, self.loops.len()));
+            self.stmt_inner(s, src);
+            self.labels.pop();
+            return;
+        }
+        self.stmt_inner(s, src);
+    }
+
+    /// N22: the `loops` entry `break LABEL` / `continue LABEL` targets
+    /// (diagnosed when no enclosing statement carries that label).
+    fn labeled_loop(&mut self, l: Span, src: &str) -> Option<(BlockId, BlockId, usize)> {
+        let name = l.text(src);
+        let found = self.labels.iter().rev().find(|(n, _)| n == name).and_then(|(_, ix)| self.loops.get(*ix).copied());
+        if found.is_none() {
+            self.diag_at(l, src, &format!("no enclosing loop or switch is labeled `{name}`"));
+        }
+        found
+    }
+
+    fn stmt_inner(&mut self, s: &Stmt, src: &str) {
         if self.terminated {
             return;
         }
@@ -12311,24 +12355,37 @@ impl<'a> Lowerer<'a> {
                 // GetEnumerator/MoveNext/Current) degrades to a skipped body —
                 // unchanged from before IT-T1.
             }
-            Stmt::Break { .. } => {
-                if let Some(&(_, brk, depth)) = self.loops.last() {
+            Stmt::Break { label, .. } => {
+                let target = match label {
+                    Some(l) => self.labeled_loop(*l, src),
+                    None => self.loops.last().copied(),
+                };
+                if let Some((_, brk, depth)) = target {
                     // MS-T4: free the `scope` allocations of the frames being
                     // exited (everything pushed since loop entry) before branching
                     // out — exactly once on this exit edge, mirroring how `return`
                     // runs `free_all_scopes`, but bounded to the loop's depth range.
-                    self.free_scopes_down_to(depth);
-                    self.fb.br(brk);
+                    // N22: and run the `defer`s of the blocks being exited.
+                    self.exit_cleanups(depth, src);
+                    if !self.terminated {
+                        self.fb.br(brk);
+                    }
                     self.terminated = true;
                 }
             }
-            Stmt::Continue { .. } => {
-                if let Some(&(cont, _, depth)) = self.loops.last() {
+            Stmt::Continue { label, .. } => {
+                let target = match label {
+                    Some(l) => self.labeled_loop(*l, src),
+                    None => self.loops.last().copied(),
+                };
+                if let Some((cont, _, depth)) = target {
                     // MS-T4: a `continue` also exits the inner frames (the current
                     // iteration's blocks) before re-testing — free their `scope`
                     // allocs in the same depth-bounded, exactly-once way.
-                    self.free_scopes_down_to(depth);
-                    self.fb.br(cont);
+                    self.exit_cleanups(depth, src);
+                    if !self.terminated {
+                        self.fb.br(cont);
+                    }
                     self.terminated = true;
                 }
             }
@@ -21074,6 +21131,27 @@ fn param_ir_ty(p: &AstParam, src: &str, structs: &StructTable, env: TyEnv) -> Ir
 }
 
 
+
+
+/// N22: the label written before the statement at byte `lo` (`OUTER: for`).
+fn stmt_label(src: &str, lo: usize) -> Option<String> {
+    let before = src.get(..lo)?.trim_end();
+    let before = before.strip_suffix(':')?.trim_end();
+    if before.ends_with(':') {
+        return None; // `::`
+    }
+    let start = before
+        .char_indices()
+        .rev()
+        .take_while(|(_, c)| c.is_alphanumeric() || *c == '_')
+        .last()
+        .map(|(i, _)| i)?;
+    let name = &before[start..];
+    if !name.chars().next()?.is_alphabetic() && !name.starts_with('_') {
+        return None;
+    }
+    Some(name.to_string())
+}
 
 /// N22: a local's declared `delegate R(P)` / `function R(P)` (or named
 /// delegate) type's `(ret, param types)`, as the body lowerer records them.

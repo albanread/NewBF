@@ -1,4 +1,4 @@
-**Totals: 24/78 files compiled; 20/21 `[Test]` methods passed** (the total counts only files that compiled).
+**Totals: 24/78 files compiled; 21/21 `[Test]` methods passed** (the total counts only files that compiled).
 
 | file | compiled? | passed / total | first diagnostic |
 |---|---|---|---|
@@ -68,7 +68,7 @@
 | Strings.bf | no | 0 / 0 | Strings.bf:26: error: no method 'ToConstNativeW' matching these arguments on '"Test"' (in 'Strings.TestBasics') |
 | StructInit.bf | yes | 0 / 0 |  |
 | Structs.bf | no | 0 / 0 | Structs.bf:225: error: cannot take the address of this expression (in 'Structs.TestBasics') |
-| Switches.bf | yes | 1 / 2 |  |
+| Switches.bf | yes | 2 / 2 |  |
 | Threads.bf | no | 0 / 0 | Threads.bf:13: error: no method 'Start' matching these arguments on 'thread' (in 'Threads.TestJoinAfterJoined') |
 | TrackedAlloc.bf | yes | 0 / 0 |  |
 | Tuples.bf | no | 0 / 0 | Tuples.bf:93: parse error: expected ':' in conditional expression |
