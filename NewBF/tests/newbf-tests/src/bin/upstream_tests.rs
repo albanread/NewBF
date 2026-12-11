@@ -311,7 +311,7 @@ fn child(path: &Path, skip: usize) {
         // SAFETY: the shim's `static int32 TakeFails()` — a nullary `i32` fn.
         Some(a) => unsafe { std::mem::transmute::<usize, extern "C" fn() -> i32>(a as usize) },
         None => {
-            say("DIAG the Test shim did not link".into());
+            say("DIAG JIT link failed (an unresolved symbol, with no diagnostic)".into());
             return;
         }
     };

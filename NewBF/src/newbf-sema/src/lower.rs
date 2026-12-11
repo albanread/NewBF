@@ -7468,6 +7468,7 @@ fn operator_symbol(op: AstBin) -> Option<&'static str> {
         AstBin::Le => "<=",
         AstBin::Gt => ">",
         AstBin::Ge => ">=",
+        AstBin::Compare => "<=>",
         _ => return None,
     })
 }
@@ -11100,8 +11101,28 @@ impl<'a> Lowerer<'a> {
                 let r = self.coerce(r, rt, ct);
                 (self.fb.cmp(cmp_pred(op, ct), l, r), IrType::Bool)
             }
-            // ranges, is/as/case, <=>, ?? — later.
-            _ => (undef(lt), lt),
+            // N9: `a <=> b` on scalars is `int`: -1, 0 or 1.
+            AstBin::Compare
+                if (lt.is_int() || lt.is_float()) && (rt.is_int() || rt.is_float()) =>
+            {
+                let ct = common_type(lt, rt);
+                let l = self.coerce(l, lt, ct);
+                let r = self.coerce(r, rt, ct);
+                let gt = self.fb.cmp(cmp_pred(AstBin::Gt, ct), l.clone(), r.clone());
+                let ls = self.fb.cmp(cmp_pred(AstBin::Lt, ct), l, r);
+                let gt = self.coerce(gt, IrType::Bool, IrType::I64);
+                let ls = self.coerce(ls, IrType::Bool, IrType::I64);
+                (self.fb.bin(IrBin::Sub, gt, ls, IrType::I64), IrType::I64)
+            }
+            // N9: anything else is a diagnostic (it used to lower to `undef`).
+            _ => {
+                self.diag_at(
+                    lhs.span(),
+                    src,
+                    &format!("operator `{}` is not supported on these operands", op.as_str()),
+                );
+                (undef(lt), lt)
+            }
         }
     }
 
