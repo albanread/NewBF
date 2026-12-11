@@ -2058,6 +2058,12 @@ fn collect_insts_type<'a>(
     env: &[(String, IrType)],
     cur_owner: Option<StructId>,
 ) {
+    // GI-T1 (Seam B): a type-arg-bearing base (`class ClassD : IFaceD<int16>`)
+    // requests its monomorph here, in pass 1, so the interface mono id exists
+    // before the member fill and the `monos2.is_empty()` fixpoint holds.
+    for b in &td.bases {
+        use_in_type(b, src, generics, gmethods, t, seen, monos, env);
+    }
     for m in &td.members {
         match m {
             Member::Field { ty, .. } => {
@@ -13429,6 +13435,33 @@ mod tests {
     /// walk, GI-T1, deliberately absent here). So no class base requests the mono;
     /// only the field's type position does. Behavior-neutral by GI-PRE's
     /// standalone-isolation property.
+    /// GI-T1 (Seam B): a class whose only use of `IFaceD<int16>` is its BASE
+    /// list requests the `IFaceD$i16` mono in pass 1 (the `td.bases` walk in
+    /// `collect_insts_type`). Before GI-T1 nothing walked `td.bases`, so the mono
+    /// was never minted. `StructTable::build` runs the `monos2.is_empty()` debug
+    /// assert, so building at all proves the request lands in pass 1.
+    #[test]
+    fn gi_t1_interface_base_requests_mono_in_pass_one() {
+        let src = r#"
+            interface IFaceD<T> { T GetVal(); }
+            class ClassD : IFaceD<int16> { public int16 GetVal() { return 123; } }
+        "#;
+        let unit = parse_file(src, FileId(0)).0;
+        let files = [SourceFile {
+            file: FileId(0),
+            src,
+            unit: &unit,
+            name: "",
+        }];
+        let t = StructTable::build(&files);
+        let mono_id = *t
+            .by_name
+            .get("IFaceD$i16")
+            .expect("GI-T1: a class base `IFaceD<int16>` must register `IFaceD$i16`");
+        assert!(matches!(t.kinds[mono_id.0 as usize], StructKind::Interface));
+        assert!(t.monos.iter().any(|(id, name, _)| *id == mono_id && name == "IFaceD"));
+    }
+
     #[test]
     fn gi_t0_generic_interface_in_type_position_registers_interface_mono() {
         // `int16` mangles to the type code `i16`, so `IFaceX<int16>` → `IFaceX$i16`.
