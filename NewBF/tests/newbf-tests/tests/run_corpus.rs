@@ -183,3 +183,31 @@ fn ambiguous_bare_enum_case_is_a_diagnostic() {
         emit.diagnostics
     );
 }
+
+/// N8: a CLASS called by its type name (`C(1)`) is a diagnostic with file and
+/// line (it needs `new` / `scope`) — it used to lower to a call of an
+/// undefined symbol `C` and fail only at link time.
+#[test]
+fn class_called_like_a_function_is_a_diagnostic() {
+    let src = "class C { public this(int32 v) {} }\n\
+               class Program {\n\
+               \tpublic static int32 Main() {\n\
+               \t\tlet c = C(1);\n\
+               \t\treturn 0;\n\
+               \t}\n\
+               }\n";
+    let (unit, pdiags) = parse_file(src, FileId(0));
+    assert!(pdiags.is_empty(), "parse diagnostics: {pdiags:?}");
+    let files = [SourceFile {
+        file: FileId(0),
+        src,
+        unit: &unit,
+        name: "classcall.bf",
+    }];
+    let (_module, emit) = newbf_comptime::run_emission(&files).expect("emission returns Ok");
+    assert!(
+        emit.diagnostics.iter().any(|d| d.contains("classcall.bf:4") && d.contains("new C(")),
+        "{:?}",
+        emit.diagnostics
+    );
+}

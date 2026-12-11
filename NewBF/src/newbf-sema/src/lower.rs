@@ -9847,6 +9847,32 @@ impl<'a> Lowerer<'a> {
                     };
                     return self.expr(&call, src);
                 }
+                // N8: `Pt(1, 2)` — calling a value-struct type by name constructs
+                // it (as upstream; the same as `Pt p = .(1, 2)`). A class called
+                // that way is a diagnostic (it needs `new`/`scope`), never a call
+                // to an undefined symbol `C` that fails only at link time.
+                if let Expr::Ident(s) = &**callee
+                    && let n = s.text(src)
+                    && self.lookup(n).is_none()
+                    && !self.methods.contains_key(n)
+                    && !self.local_fns.contains_key(n)
+                    && !self.fn_sigs.contains_key(n)
+                    && let Some(t) = self.structs.ty_of(n)
+                {
+                    match t {
+                        IrType::Struct(id) => return self.construct_value_struct(id, args, src),
+                        _ => {
+                            self.diag_at(
+                                *s,
+                                src,
+                                &format!(
+                                    "`{n}(…)` calls a class like a function; write `new {n}(…)` or `scope {n}(…)`"
+                                ),
+                            );
+                            return (undef(IrType::I64), IrType::I64);
+                        }
+                    }
+                }
                 // Generic-method call `Name<Args>(args)`: resolve to the mangled
                 // monomorph emitted during lowering and call it directly.
                 if let Expr::Generic {
