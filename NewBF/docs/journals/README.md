@@ -32,3 +32,7 @@ that's expensive to re-derive and invisible in a diff.
 - [2026-12-11-5](2026-12-11-5.md) — N5: value-struct locals' destructors at
   scope exit, lazy `[Coroutine]` generators (IL-T0…T3), the flaky runtime test,
   comptime v2 (`[Comptime]` methods leave the reflected method set; marquees).
+- [2026-12-11-6](2026-12-11-6.md) — N6: lazy generators with `if`/nested-loop
+  yields, instance and generic generators; multi-declarator fields, static
+  initializers before Main; generic delegates (`Action<T>`, `Func<…>`,
+  `Predicate<T>`); `event == null`; corlib `Dictionary<K, V>`.

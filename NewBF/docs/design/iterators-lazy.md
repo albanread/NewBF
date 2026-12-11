@@ -2,7 +2,8 @@
 
 > **Status: LANDED (N5, docs/journals/2026-12-11-5.md §2).** The landing differs from
 > this design in places (resume shape, non-generic enumerator, spill rule) — the journal
-> lists each; the tree wins.
+> lists each; the tree wins. N6 (docs/journals/2026-12-11-6.md §1) adds yields under
+> `if`, nested yielding loops, instance (class) and generic generators.
 >
 > *Original status:* DESIGNED (wave 4), NOT landed. Builds directly on the wave-3 eager-`yield`
 > + 5th-`foreach`-branch substrate (`docs/design/iterators.md`, LANDED). v1 here is the

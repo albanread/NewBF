@@ -1,6 +1,7 @@
 # Multicast delegate types + event declarations
 
-> **Status: design (implementation-ready, code-grounded, hardened).** Wave-4 feature.
+> **Status: LANDED (N4; generic delegates and `e == null` in N6, docs/journals/2026-12-11-6.md §3–4).**
+> Wave-4 feature.
 > Builds directly on the landed WAVE-1 function-value machinery
 > ([`fn-values.md`](fn-values.md): the `$Func` two-word fat pointer + the one
 > uniform `code(target, args…)` call shape) and the monomorphized prelude
