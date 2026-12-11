@@ -274,9 +274,8 @@ fn mock_vm_tracks_page_states() {
     assert!(vm.commit_calls() >= 1);
 }
 
-// ── Real-VM (VirtualAlloc) smoke test on Windows ───────────────────── //
+// ── Real-VM (VirtualAlloc / mmap) smoke test ───────────────────────── //
 
-#[cfg(windows)]
 #[test]
 fn real_vm_alloc_write_read_free() {
     use crate::guard::vm::host_vm;

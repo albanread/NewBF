@@ -13,12 +13,19 @@
 //!     properties are tested without touching the OS.
 //!
 //! Matching `crash_dump.rs`, the Win32 entry points are declared directly
-//! (no `windows-sys` dep — `newbf-runtime` stays a zero-dependency leaf).
+//! (no `windows-sys` dep). On POSIX the `libc` crate supplies the mmap
+//! constants, whose values differ between Linux and macOS.
 
-/// The OS page size the stomp allocator rounds to. 4 KiB on x86-64 Windows.
-/// Hardcoded rather than queried so the allocator math is `const` and the
-/// `MockVm` matches the real VM exactly; `Win32Vm::reserve` asserts the OS
-/// agrees.
+/// The OS page size the stomp allocator rounds to: 4 KiB on x86-64 Windows
+/// and Linux, 16 KiB on Apple Silicon (macOS arm64). Hardcoded per target
+/// rather than queried so the allocator math is `const` and the `MockVm`
+/// matches the real VM exactly; `PosixVm::reserve` asserts the OS agrees.
+/// (Linux aarch64 kernels built for 16/64 KiB pages would need this raised —
+/// a larger constant is always safe, merely less dense.)
+#[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
+pub const PAGE_SIZE: usize = 16384;
+/// See the Apple arm64 variant above.
+#[cfg(not(all(target_vendor = "apple", target_arch = "aarch64")))]
 pub const PAGE_SIZE: usize = 4096;
 
 /// Page protection for a committed allocation: readable + writable.
@@ -152,88 +159,86 @@ pub use win::Win32Vm;
 // Windows (matching crash_dump.rs's cfg split) so the deterministic ledger /
 // quarantine unit tests run anywhere CI does.
 
-#[cfg(not(windows))]
+#[cfg(unix)]
 mod posix {
     use super::{PAGE_SIZE, Protect, Vm};
-    use core::ffi::c_void;
-
-    unsafe extern "C" {
-        fn mmap(
-            addr: *mut c_void,
-            length: usize,
-            prot: i32,
-            flags: i32,
-            fd: i32,
-            offset: i64,
-        ) -> *mut c_void;
-        fn munmap(addr: *mut c_void, length: usize) -> i32;
-        fn mprotect(addr: *mut c_void, len: usize, prot: i32) -> i32;
-    }
-
-    const PROT_NONE: i32 = 0x0;
-    const PROT_READ: i32 = 0x1;
-    const PROT_WRITE: i32 = 0x2;
-    const MAP_PRIVATE: i32 = 0x2;
-    const MAP_ANONYMOUS: i32 = 0x20; // Linux value; good enough for CI.
-    const MAP_FAILED: *mut c_void = usize::MAX as *mut c_void;
 
     fn prot_flags(prot: Protect) -> i32 {
         match prot {
-            Protect::ReadWrite => PROT_READ | PROT_WRITE,
-            Protect::NoAccess => PROT_NONE,
+            Protect::ReadWrite => libc::PROT_READ | libc::PROT_WRITE,
+            Protect::NoAccess => libc::PROT_NONE,
         }
     }
 
     /// POSIX VM. `reserve` maps `PROT_NONE`; `commit` flips protection via
-    /// `mprotect`; `decommit` maps `PROT_NONE` again (physical pages drop on
-    /// next demand), keeping the range reserved for quarantine; `release`
+    /// `mprotect`; `decommit` re-maps the range `PROT_NONE` with `MAP_FIXED`,
+    /// which both drops the physical pages and keeps the address range
+    /// reserved for quarantine (the `MEM_DECOMMIT` analogue); `release`
     /// `munmap`s the whole range.
     pub struct PosixVm;
 
     impl Vm for PosixVm {
         fn reserve(&self, bytes: usize) -> *mut u8 {
+            debug_assert_eq!(bytes % PAGE_SIZE, 0, "reserve size must be page-aligned");
+            // SAFETY: sysconf is always safe to call.
+            let os_page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+            assert!(
+                os_page > 0 && PAGE_SIZE.is_multiple_of(os_page),
+                "guard::vm::PAGE_SIZE ({PAGE_SIZE}) is not a multiple of the OS page ({os_page})"
+            );
             // SAFETY: anonymous private mapping; PROT_NONE means no access until
             // committed.
             let p = unsafe {
-                mmap(
+                libc::mmap(
                     core::ptr::null_mut(),
                     bytes,
-                    PROT_NONE,
-                    MAP_PRIVATE | MAP_ANONYMOUS,
+                    libc::PROT_NONE,
+                    libc::MAP_PRIVATE | libc::MAP_ANON,
                     -1,
                     0,
                 )
             };
-            if p == MAP_FAILED { core::ptr::null_mut() } else { p as *mut u8 }
+            if p == libc::MAP_FAILED { core::ptr::null_mut() } else { p as *mut u8 }
         }
 
         fn commit(&self, addr: *mut u8, bytes: usize, prot: Protect) -> bool {
-            debug_assert_eq!(addr as usize % PAGE_SIZE, 0);
+            debug_assert_eq!(addr as usize % PAGE_SIZE, 0, "commit addr must be aligned");
             // SAFETY: `addr` is inside the reservation.
-            unsafe { mprotect(addr.cast(), bytes, prot_flags(prot)) == 0 }
+            unsafe { libc::mprotect(addr.cast(), bytes, prot_flags(prot)) == 0 }
         }
 
         fn decommit(&self, addr: *mut u8, bytes: usize) -> bool {
-            // Re-protect to PROT_NONE so accesses fault (quarantine). SAFETY:
-            // sub-range of the reservation.
-            unsafe { mprotect(addr.cast(), bytes, PROT_NONE) == 0 }
+            debug_assert_eq!(addr as usize % PAGE_SIZE, 0, "decommit addr must be aligned");
+            // SAFETY: a sub-range of our own reservation; MAP_FIXED replaces
+            // exactly those pages with fresh inaccessible anonymous memory.
+            let p = unsafe {
+                libc::mmap(
+                    addr.cast(),
+                    bytes,
+                    libc::PROT_NONE,
+                    libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_FIXED,
+                    -1,
+                    0,
+                )
+            };
+            p != libc::MAP_FAILED
         }
 
         fn release(&self, addr: *mut u8, bytes: usize) -> bool {
             // SAFETY: `addr`/`bytes` are the original mapping.
-            unsafe { munmap(addr.cast(), bytes) == 0 }
+            unsafe { libc::munmap(addr.cast(), bytes) == 0 }
         }
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(unix)]
 pub use posix::PosixVm;
 
 /// The production VM for the host platform.
 #[cfg(windows)]
 pub type HostVm = Win32Vm;
 /// The production VM for the host platform.
-#[cfg(not(windows))]
+#[cfg(unix)]
 pub type HostVm = PosixVm;
 
 /// Construct the production VM.
@@ -242,7 +247,7 @@ pub fn host_vm() -> HostVm {
     Win32Vm
 }
 /// Construct the production VM.
-#[cfg(not(windows))]
+#[cfg(unix)]
 pub fn host_vm() -> HostVm {
     PosixVm
 }
