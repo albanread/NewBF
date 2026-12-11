@@ -8264,7 +8264,15 @@ fn lower_method(
         MethodBody::Block(stmt) => lw.stmt(stmt, src),
         MethodBody::Expr(expr) => {
             lw.fb.set_cur_span(Some(expr.span()));
-            let (v, t) = lw.expr(expr, src);
+            // N10: an expression body is target-typed by the return type, as
+            // a `return` is (`=> (.)x`, `=> .Ok(v)`).
+            let ret_ty = lw.ret_ty;
+            let (v, t) = if ret_ty == IrType::Void {
+                None
+            } else {
+                lw.lower_arg_targeted(ret_ty, expr, src)
+            }
+            .unwrap_or_else(|| lw.expr(expr, src));
             if lw.ret_ty == IrType::Void {
                 lw.ret(None);
             } else {
@@ -8344,7 +8352,15 @@ fn emit_closure(
         MethodBody::Block(stmt) => lw.stmt(stmt, src),
         MethodBody::Expr(expr) => {
             lw.fb.set_cur_span(Some(expr.span()));
-            let (v, t) = lw.expr(expr, src);
+            // N10: an expression body is target-typed by the return type, as
+            // a `return` is (`=> (.)x`, `=> .Ok(v)`).
+            let ret_ty = lw.ret_ty;
+            let (v, t) = if ret_ty == IrType::Void {
+                None
+            } else {
+                lw.lower_arg_targeted(ret_ty, expr, src)
+            }
+            .unwrap_or_else(|| lw.expr(expr, src));
             if lw.ret_ty == IrType::Void {
                 lw.ret(None);
             } else {

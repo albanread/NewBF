@@ -12,6 +12,7 @@ struct Meters {
 }
 class Program {
 	static int32 Get(Meters m) { return m.mV; }
+	static Meters Mk(int32 v) => (.)v;
 	public static int32 Main() {
 		int32 bad = 0;
 		Meters a = 7;
@@ -22,6 +23,7 @@ class Program {
 		if (i != 3) { bad += 4; }
 		Meters b = (.)11;
 		if (b.mV != 11) { bad += 8; }
+		if (Mk(13).mV != 13) { bad += 16; }
 		return bad;
 	}
 }
