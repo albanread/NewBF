@@ -13292,6 +13292,15 @@ impl<'a> Lowerer<'a> {
     /// A value struct's place *is* its body; a class reference's place holds a
     /// pointer, so load it to reach the heap body.
     fn struct_base(&mut self, base: &Expr, src: &str) -> Option<(Value, StructId)> {
+        // N11: `base.X` is `this` seen as the parent class, so `base.Prop`
+        // calls the parent's accessor directly (not the override).
+        if let Expr::Base(_) = base
+            && let Some((slot, this_ty @ IrType::Ref(cur))) = self.this_slot.clone()
+            && let Some(parent) = self.structs.bases[cur.0 as usize]
+        {
+            let this_v = self.fb.load(slot, this_ty);
+            return Some((this_v, parent));
+        }
         match self.lvalue(base, src) {
             Some((place, IrType::Struct(id))) => Some((place, id)),
             // IT-T4: the `Ref` arm returns `(body, id)` for BOTH class and
@@ -16130,6 +16139,37 @@ impl<'a> Lowerer<'a> {
     /// *old* value). On a non-local operand (a field/index — not lowered yet)
     /// it just evaluates the operand for its value, emitting no store.
     fn incdec(&mut self, operand: &Expr, delta: i128, pre: bool, src: &str) -> (Value, IrType) {
+        // N11: `obj.Prop++` → `set_Prop(obj, get_Prop(obj) + 1)`.
+        if let Expr::Member { base, name, .. } = operand
+            && self.lvalue(operand, src).is_none()
+            && let Some((body, owner)) = self.struct_base(base, src)
+        {
+            let prop = name.text(src);
+            let getter = self.structs.methods[owner.0 as usize]
+                .get(&format!("get_{prop}"))
+                .and_then(|c| pick_overload(c, &[], true))
+                .cloned();
+            if let Some(getter) = getter {
+                let ty = getter.ret;
+                let setter = self.structs.methods[owner.0 as usize]
+                    .get(&format!("set_{prop}"))
+                    .and_then(|c| pick_overload(c, &[ty], true))
+                    .cloned();
+                if let Some(setter) = setter
+                    && (ty.is_int() || ty.is_float())
+                {
+                    let cur = self.fb.call(getter.full_name, vec![body.clone()], ty);
+                    let (op, one) = if ty.is_float() {
+                        (IrBin::FAdd, Value::float(delta as f64, ty))
+                    } else {
+                        (IrBin::Add, Value::int(delta, ty))
+                    };
+                    let next = self.fb.bin(op, cur.clone(), one, ty);
+                    self.fb.call(setter.full_name, vec![body, next.clone()], IrType::Void);
+                    return (if pre { next } else { cur }, ty);
+                }
+            }
+        }
         if let Some((slot, ty)) = self.lvalue(operand, src) {
             let cur = self.fb.load(slot.clone(), ty);
             let (op, one) = if ty.is_float() {
