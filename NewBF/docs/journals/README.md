@@ -54,3 +54,8 @@ that's expensive to re-derive and invisible in a diff.
   (run corpus 55 s → 45 s), no silent defaults for discarded expressions,
   `recv.M<T>()` on nested classes, `[Bitfield]`, `using static`, static
   auto-properties, target-typed property assignment.
+- [2026-12-11-20](2026-12-11-20.md) — N20: get-only auto-properties set in
+  constructors, virtual properties and indexers, struct inheritance,
+  constructor chains (were dropped), `[Union]` layouts, upstream `sizeof`/
+  `alignof`/`strideof`, `float` literals, multi-index/`params` indexers,
+  namespace-qualified statics.

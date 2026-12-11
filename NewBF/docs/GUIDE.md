@@ -124,6 +124,22 @@ property over some of its bits, laid out as upstream lays them out:
 public int32 mVal;
 ```
 
+**Struct inheritance, `[Union]`, `sizeof`** (`struct_inherit.bf`,
+`union_layout.bf`). `struct E : D` puts D's fields first and inherits its
+methods; an `E` converts to a `D`. A `[Union]`'s own fields share one
+offset, after its base's. `sizeof` leaves out tail padding, as upstream's
+does (`sizeof` of `{int32, int8}` is 5); `strideof` keeps it:
+
+```beef
+[Union] struct UD : UC { public int16 mInt16; }
+if (sizeof(UD) != 6 || alignof(UD) != 4 || strideof(UD) != 8) { bad |= 2; }
+```
+
+**Constructor chains** (`ctor_chain_explicit.bf`): `: base(args)` and `: this(args)`
+run before the body. **Virtual properties and indexers** dispatch through the
+vtable (`virtual_property.bf`); indexers take several indices or `params`
+(`indexer_multi.bf`): `sa[3, 4, 5] = 9;`.
+
 **`using static`, static properties** (`using_static.bf`,
 `static_auto_property.bf`): `using static Tools.Counter;` makes
 `Bump(2)` and `sCount` resolve; `static int P { get; set; }` and
@@ -344,8 +360,14 @@ the ROSLIN table.
 - **Default parameter values** (`F(int a, int b = 5)`, then `F(1)`) work for
   methods and constructors. The default is re-read from its source text at
   each call, so it should be a constant or a static name.
-- **Struct inheritance** is not supported. `T?` of a class is plain `T`.
-  Lifted `/` and `%` on nullables are not supported.
+- `T?` of a class is plain `T`. Lifted `/` and `%` on nullables are not
+  supported.
+- **`get mut` / `M() mut` overloads**: when a type declares both `get` and
+  `get mut` (or `M()` and `M() mut`), NewBF always calls the first one;
+  upstream calls the `mut` one on a mutable receiver. A `ref` property
+  (`ref T P { get mut; }`) is not supported. `[SkipCall]` is ignored.
+- A derived **value struct** runs its base's constructor only through an
+  explicit `: base(…)`; a class runs the parameterless ones implicitly.
 - **Local functions** whose body names a local of their own block must be
   declared before the first call reaches them (directly or through a
   sibling): otherwise that local would not exist yet, and NewBF reports an
@@ -361,8 +383,11 @@ the ROSLIN table.
   does not check a `ValueRange`, as upstream's debug build does.
 - **`using static`** is program-wide in NewBF (upstream scopes it to the
   file), and a generic target (`using static A.B<int>;`) is ignored.
-  A namespace-qualified static (`Tools.Counter.sCount`) does not resolve.
-- **`[Union]`** and **anonymous struct types** are not supported.
+- **Namespaces** are not modelled: a type is known by its own name, and a
+  leading namespace in an expression (`Tools.Counter.sCount`) is dropped
+  (`namespace_qualified_static.bf`). Two types with one name in two
+  namespaces clash.
+- **Anonymous struct types** are not supported.
 - **Enums**: a payload enum keeps its tag first (`{tag, payload…}`), so its
   size can differ from upstream's (an enum with `case Two(int a, int b)`
   is 24 bytes; upstream's is 17). Moving the tag after the payload changes
