@@ -5666,6 +5666,9 @@ struct MixinCallSite {
     /// `true` if the expression-mixin call is the target of a `..`-cascade
     /// (`Unwrap!(x)..Trim()`) — an unsupported expression context (§3.8).
     cascade: bool,
+    /// N15: per argument, whether it is a caller local (a place): a param the
+    /// body assigns then aliases it, as upstream's mixins write through.
+    place_args: u64,
 }
 
 /// MX-T2.5: the pure strict-expansion-gate predicate (mixins.md §3.8). Returns
@@ -5718,7 +5721,7 @@ fn mixin_expandable(
         return Err(MixinDecline::CascadeTarget);
     }
     // 7. Param-kind / write-back gates.
-    for p in &def.params {
+    for (pi, p) in def.params.iter().enumerate() {
         match p.kind {
             // `ref`/`out` params can't be bound by v1 (write-back deferred).
             MixinParamKind::ByRef | MixinParamKind::Out => {
@@ -5730,7 +5733,9 @@ fn mixin_expandable(
             // `val + sA` does NOT assign `val` → not caught here; `GetVal`'s
             // `a = 123` and `AppendAndNullify`'s `str = null` ARE.)
             MixinParamKind::VarInfer | MixinParamKind::ByValue => {
-                if body_assigns_param(&def.body, &p.name, body_src) {
+                if body_assigns_param(&def.body, &p.name, body_src)
+                    && (pi >= 64 || call.place_args & (1u64 << pi) == 0)
+                {
                     return Err(MixinDecline::VarWriteBackBody);
                 }
             }
@@ -13277,6 +13282,10 @@ impl<'a> Lowerer<'a> {
             // and-braces note), so it is `false` here.
             in_const_or_comptime: false,
             cascade,
+            place_args: args.iter().enumerate().fold(0u64, |m, (i, a)| {
+                let place = i < 64 && matches!(a, Expr::Ident(n) if self.lookup(n.text(src)).is_some());
+                if place { m | (1 << i) } else { m }
+            }),
         };
         // The body's declaring source (mixins.md §3.2: `srcs[def.src_file]`). In
         // v1 (same-file gate) this equals `src`; threaded faithfully so MX-T7 can
@@ -13386,6 +13395,16 @@ impl<'a> Lowerer<'a> {
                     .as_ref()
                     .map(|t| lower_value_ty(t, src, self.structs, self.env)),
             };
+            // N15: a param the body assigns, bound to a caller local, is that
+            // local (the body writes through, as upstream's mixins do).
+            if let Expr::Ident(n) = a
+                && let Some((lslot, lty)) = self.lookup(n.text(src))
+                && body_assigns_param(&def.body, &p.name, body_src)
+                && declared.is_none_or(|d| d == lty)
+            {
+                self.bind(&p.name, lslot, lty, None);
+                continue;
+            }
             let (v, t) = declared
                 .and_then(|target| self.lower_arg_targeted(target, a, src))
                 .unwrap_or_else(|| self.expr(a, src));
@@ -13580,7 +13599,10 @@ impl<'a> Lowerer<'a> {
             MethodBody::None => {}
         }
         // Every free name must resolve as a caller local/param.
-        free.iter().all(|n| self.lookup(n).is_some())
+        // N15: or name a local function or a mixin (`FuncA()`, `MixB!()`).
+        free.iter().all(|n| {
+            self.lookup(n).is_some() || self.local_fns.contains_key(n) || self.structs.mixins.contains_key(n)
+        })
     }
 
     /// Phase 1 of two-phase target-typed arg resolution (§3.1): walk `args`
@@ -20165,6 +20187,7 @@ mod tests {
             caller_src_file: 0,
             in_const_or_comptime: false,
             cascade: false,
+            place_args: 0,
         };
         let body_src = |d: &MixinDef| t.srcs[d.src_file].as_str();
         let classify = |name: &str, arity: usize| -> Result<(), MixinDecline> {
