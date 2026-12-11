@@ -30,4 +30,5 @@ that's expensive to re-derive and invisible in a diff.
   diagnostic, destructors through interfaces (ClassVData `mDestroy`), named
   delegates + `event` (`+=`, invoke-all, `-=`), value-struct field destructors.
 - [2026-12-11-5](2026-12-11-5.md) — N5: value-struct locals' destructors at
-  scope exit, lazy `[Coroutine]` generators (IL-T0…T3).
+  scope exit, lazy `[Coroutine]` generators (IL-T0…T3), the flaky runtime test,
+  comptime v2 (`[Comptime]` methods leave the reflected method set; marquees).

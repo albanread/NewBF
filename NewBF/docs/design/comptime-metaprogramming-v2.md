@@ -1,5 +1,9 @@
 # Comptime metaprogramming v2 — comptime **method** + **attribute** reflection → attribute/method-driven codegen
 
+> **Status: v1 LANDED (N5, docs/journals/2026-12-11-5.md §4).** CMV2-T1.5's filter runs
+> after `lower_items`, not in `assign_type_ids_and_meta` (which runs before `m.comptime` is
+> filled); the CMV2-T1 pin drives `run_emission` end to end. The tree wins.
+
 > Status: design (implementation-ready). Wave-4 feature. The direct sequel to
 > [`comptime-reflection.md`](comptime-reflection.md) (CR, wave-3 — **fields-only**
 > comptime reflection), composing it with [`custom-attributes.md`](custom-attributes.md)
