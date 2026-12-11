@@ -69,6 +69,12 @@ struct Parser<'a> {
     /// each a full `Member::Field` (same type/modifiers/attributes), drained
     /// by the member loop right after the first declarator.
     extra_members: Vec<Member>,
+    /// N14: delegate types declared inside a type, hoisted to the unit's top
+    /// level (generic over the enclosing types' generic params, outermost
+    /// first), so `Outer<int8>.Dlg` names the generic delegate `Dlg<int8>`.
+    hoisted_items: Vec<Item>,
+    /// N14: the generic params of each enclosing type being parsed.
+    generic_stack: Vec<Vec<GenericParam>>,
     /// N12: parsing a field initializer, whose `new T() ~ …` is the
     /// FIELD's destructor, not an allocation destructor.
     in_field_init: bool,
@@ -114,6 +120,8 @@ impl<'a> Parser<'a> {
             splits: Vec::new(),
             suppress_init: false,
             extra_members: Vec::new(),
+            hoisted_items: Vec::new(),
+            generic_stack: Vec::new(),
             in_field_init: false,
             saw_trailing_mut: None,
             trivia,
@@ -2623,6 +2631,7 @@ impl<'a> Parser<'a> {
                 self.bump(); // safety
             }
         }
+        items.append(&mut self.hoisted_items);
         CompUnit {
             span: self.finish(lo),
             items,
@@ -2855,7 +2864,10 @@ impl<'a> Parser<'a> {
             };
         }
         let members = if self.eat(TokenKind::LBrace) {
-            self.members(kind)
+            self.generic_stack.push(generic_params.clone());
+            let m = self.members(kind);
+            self.generic_stack.pop();
+            m
         } else {
             self.expect(TokenKind::LBrace, "`{` to open type body");
             Vec::new()
@@ -3160,6 +3172,32 @@ impl<'a> Parser<'a> {
                 continue;
             }
             let before = self.pos;
+            // N14: a nested `delegate R Name(params);` is hoisted.
+            {
+                let save = self.save();
+                let lo = self.start();
+                let (attributes, modifiers, _) = self.attrs_and_modifiers();
+                if self.at_kw(Keyword::Delegate) {
+                    let it = self.delegate_item(lo, attributes, modifiers);
+                    if self.diagnostics.len() == save.diag_len
+                        && let Item::Delegate { span, attributes, modifiers, return_ty, name, generic_params, params } = it
+                    {
+                        let mut gps: Vec<GenericParam> = self.generic_stack.iter().flatten().cloned().collect();
+                        gps.extend(generic_params);
+                        self.hoisted_items.push(Item::Delegate {
+                            span,
+                            attributes,
+                            modifiers,
+                            return_ty,
+                            name,
+                            generic_params: gps,
+                            params,
+                        });
+                        continue;
+                    }
+                }
+                self.restore(save);
+            }
             self.saw_trailing_mut = None;
             let mut mem = self.member(kind);
             // N12: a trailing `mut` (`void Set(int v) mut { … }`) is a modifier.
@@ -4137,6 +4175,8 @@ impl<'a> Parser<'a> {
             splits: Vec::new(),
             suppress_init: false,
             extra_members: Vec::new(),
+            hoisted_items: Vec::new(),
+            generic_stack: Vec::new(),
             in_field_init: false,
             saw_trailing_mut: None,
             trivia: Vec::new(),

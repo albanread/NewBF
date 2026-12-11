@@ -3173,10 +3173,16 @@ fn delegate_sig_of(ty: &AstType, src: &str, structs: &StructTable, env: TyEnv) -
         AstType::Path { segments, .. } if segments.len() == 1 && segments[0].args.is_empty() => {
             structs.delegate_sigs.get(segments[0].name.text(src)).cloned()
         }
-        AstType::Path { segments, .. } if segments.len() == 1 => {
-            let seg = &segments[0];
-            let (ret, ptys) = structs.gen_delegate_sigs.get(&(seg.name.text(src).to_string(), seg.args.len()))?;
-            let args: Vec<IrType> = seg.args.iter().map(|a| lower_value_ty(a, src, structs, env)).collect();
+        // N14: `Outer<A>.Dlg` names a delegate declared in a type: it was
+        // hoisted as `Dlg<…outer params…>`, so every segment's args count.
+        AstType::Path { segments, .. } if !segments.is_empty() => {
+            let seg = segments.last()?;
+            let all: Vec<&AstType> = segments.iter().flat_map(|s| s.args.iter()).collect();
+            if all.is_empty() {
+                return structs.delegate_sigs.get(seg.name.text(src)).cloned();
+            }
+            let (ret, ptys) = structs.gen_delegate_sigs.get(&(seg.name.text(src).to_string(), all.len()))?;
+            let args: Vec<IrType> = all.iter().map(|a| lower_value_ty(a, src, structs, env)).collect();
             let subst = |t: &IrType| match t {
                 IrType::Int { bits, signed: false } if *bits >= 0xF000 => args[(*bits - 0xF000) as usize],
                 other => *other,
@@ -9851,6 +9857,16 @@ impl<'a> Lowerer<'a> {
                 }
             }
             Stmt::Local { ty, name, init, .. } => {
+                // N14: `ref T x = ref place;` binds `x` to the place's address
+                // (no copy): reads and writes go through to `place`.
+                if let Some(Expr::Prefix { kw: PrefixKw::Ref, operand, .. }) = init
+                    && let Some((addr, pty)) = self.lvalue(operand, src)
+                {
+                    let ety = ty.as_ref().map(|t| lower_value_ty(t, src, self.structs, self.env)).unwrap_or(pty);
+                    let elem = ty.as_ref().and_then(|t| pointer_elem_env(t, src, self.structs, self.env));
+                    self.bind(name.text(src), addr, ety, elem);
+                    return;
+                }
                 // Resolve the declared slot type up front so a target-typed enum
                 // initializer (`Option<int32> a = .Some(40);`) can pick the right
                 // monomorph — `.Some` alone is ambiguous across `Option`'s monos.
