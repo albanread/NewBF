@@ -163,6 +163,10 @@ struct EnumMethod {
 
 #[derive(Default)]
 struct StructTable {
+    /// N19: the static-member prefixes `using static X;` brings into scope
+    /// (`"Tests.Outer"` → `"Tests.Outer."` and `"Outer."`). Program-wide: a
+    /// bare name falls back to them only when nothing else resolves it.
+    using_statics: Vec<String>,
     /// N12: methods of plain int-backed enums, by enum simple name.
     enum_methods: crate::scope::NameMap<Vec<EnumMethod>>,
     /// The well-known `$Func` value-struct id (`{ code: Ptr, target: Ptr }`),
@@ -609,6 +613,9 @@ impl StructTable {
         //    (`StructId(t.defs.len())`) or `by_name`/loop indices — nothing
         //    hardcodes a numeric id.
         t.func_struct = register_func_struct(&mut t);
+        for f in files {
+            collect_using_statics(&f.unit.items, f.src, &mut t.using_statics);
+        }
         // MX-T2: own a copy of each file's source, indexed by its position in
         // `files` (NOT by `FileId`, which is sparse — prelude files are
         // `FileId(10_000+i)`). `collect_mixins` records each `MixinDef.src_file`
@@ -7215,6 +7222,35 @@ fn rewrite_generators(inputs: &[(&str, &CompUnit)]) -> Vec<(usize, String, CompU
     out
 }
 
+/// N19: the prefixes of every `using static X;` (X and X without each
+/// leading namespace segment, since statics are keyed by type path).
+fn collect_using_statics(items: &[Item], src: &str, out: &mut Vec<String>) {
+    for item in items {
+        match item {
+            Item::Using { is_static: true, alias: None, target, .. } => {
+                let t = src.get(target.span().lo as usize..target.span().hi as usize).unwrap_or("");
+                let t: String = t.chars().filter(|c| !c.is_whitespace()).collect();
+                if t.contains('<') {
+                    continue;
+                }
+                let mut rest = t.as_str();
+                loop {
+                    let p = format!("{rest}.");
+                    if !out.contains(&p) {
+                        out.push(p);
+                    }
+                    match rest.split_once('.') {
+                        Some((_, r)) => rest = r,
+                        None => break,
+                    }
+                }
+            }
+            Item::Namespace { body: Some(body), .. } => collect_using_statics(body, src, out),
+            _ => {}
+        }
+    }
+}
+
 /// N19: a local function's body as a method body. The parser wraps `=> e` as
 /// a bare `Stmt::Expr`; it is an expression body, so `e` is target-typed by
 /// the return type (`Triple Make() => .(1, 2, 3)`) as a method's is.
@@ -10216,6 +10252,13 @@ impl<'a> Lowerer<'a> {
                 return Some(BareName::Static(sym, ty));
             }
             cur = self.structs.bases[i];
+        }
+        // N19: a static of a `using static` type.
+        for prefix in &self.structs.using_statics {
+            let sym = format!("{prefix}{name}");
+            if let Some(&ty) = self.structs.statics.get(&sym) {
+                return Some(BareName::Static(sym, ty));
+            }
         }
         // Then a static of an enclosing (outer) type: `Outer.Inner.` → `Outer.`.
         if let Some(id) = self.cur_type {
@@ -15636,6 +15679,19 @@ impl<'a> Lowerer<'a> {
                     .find(|&i| self.structs.prefixes[i].trim_end_matches('.') == parent)
                     .map(|i| StructId(i as u32))
             });
+        }
+        // N19: a static method of a `using static` type.
+        for prefix in &self.structs.using_statics {
+            let Some(i) = (0..self.structs.prefixes.len()).find(|&i| self.structs.prefixes[i] == *prefix) else {
+                continue;
+            };
+            if let Some(sig) = self.structs.methods[i]
+                .get(name)
+                .and_then(|c| pick_overload_dflt(c, arg_tys, false))
+                .filter(|s| !s.is_instance)
+            {
+                return Some(sig.clone());
+            }
         }
         None
     }

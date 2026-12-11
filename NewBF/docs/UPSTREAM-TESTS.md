@@ -1,4 +1,4 @@
-**Totals: 18/78 files compiled; 15/15 `[Test]` methods passed** (the total counts only files that compiled).
+**Totals: 19/78 files compiled; 15/15 `[Test]` methods passed** (the total counts only files that compiled).
 
 | file | compiled? | passed / total | first diagnostic |
 |---|---|---|---|
@@ -77,6 +77,6 @@
 | TypedAllocatorMixins.bf | no | 0 / 0 | TypedAllocatorMixins.bf:110: error: this pointer allocation is not supported (only 'new T[n]*') (in 'TypedAllocatorMixins.TestLifetime') |
 | Unions.bf | no | 0 / 0 | Unions.bf:64: error: cannot assign to 'ud.mInt32': not a storable place (in 'Unions.TestBasics') |
 | UsingField.bf | no | 0 / 0 | UsingField.bf:58: error: the name 'mX' does not exist in the current context (in 'UsingField.Vector2.$ctor2') |
-| UsingStatic.bf | no | 0 / 0 | UsingStatic.bf:40: error: the name 'sVal0' does not exist in the current context (in 'UsingStatic.TestBasics') |
+| UsingStatic.bf | yes | 0 / 0 |  |
 | VarArgs.bf | no | 0 / 0 | VarArgs.bf:27: error: no method 'Start' matching these arguments on 'vaArgs' (in 'VarArgsTests.MethodA') |
 | Virtuals.bf | yes | 2 / 2 |  |
