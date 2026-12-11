@@ -249,6 +249,11 @@ struct StructTable {
     /// `static` fields → a mutable global. Key is the global symbol
     /// `{prefix}{field}` (e.g. "Counter.Total"); value is its IR type.
     statics: HashMap<String, IrType>,
+    /// N9: a pointer/array static's element type (`static P[] sArr` → `P`), so
+    /// `sArr[1].y = 42` has a place.
+    static_elems: HashMap<String, IrType>,
+    /// N9: the statics declared `T[]` (so `delete sArr` frees the array).
+    static_arrays: HashSet<String>,
     /// N4/DE-T1: named concrete (arity-0) delegate types → `(ret, params)`. A
     /// delegate-typed param/local/return lowers to `$Func` and is callable.
     delegate_sigs: HashMap<String, (IrType, Vec<IrType>)>,
@@ -3664,6 +3669,12 @@ fn fill_fields_at(
                         {
                             t.static_inits.insert(sym.clone(), c);
                         }
+                        if let Some(el) = pointer_elem_env(ty, src, t, env) {
+                            t.static_elems.insert(sym.clone(), el);
+                        }
+                        if matches!(ty, AstType::Array { .. }) {
+                            t.static_arrays.insert(sym.clone());
+                        }
                         t.statics.insert(sym, fty);
                     }
                 }
@@ -4104,6 +4115,12 @@ fn append_extension_fields(
                             && let Some(c) = const_field_init(e, fty, src)
                         {
                             t.static_inits.insert(sym.clone(), c);
+                        }
+                        if let Some(el) = pointer_elem_env(ty, src, t, env) {
+                            t.static_elems.insert(sym.clone(), el);
+                        }
+                        if matches!(ty, AstType::Array { .. }) {
+                            t.static_arrays.insert(sym.clone());
                         }
                         t.statics.insert(sym, fty);
                     }
@@ -12352,9 +12369,28 @@ impl<'a> Lowerer<'a> {
     fn ptr_elem_of(&self, e: &Expr, src: &str) -> Option<IrType> {
         match e {
             Expr::Paren { inner, .. } => self.ptr_elem_of(inner, src),
-            Expr::Ident(s) => self.lookup_elem(s.text(src)),
+            Expr::Ident(s) => self.lookup_elem(s.text(src)).or_else(|| {
+                // N9: a bare static of the enclosing type (or a base/outer).
+                if self.lookup(s.text(src)).is_some() {
+                    return None;
+                }
+                match self.bare_member(s.text(src))? {
+                    BareName::Static(sym, _) => self.structs.static_elems.get(&sym).copied(),
+                    BareName::Field => self.ptr_elem_of(&implicit_this_member(*s), src),
+                    BareName::Property => None,
+                }
+            }),
             // A pointer *field*: `obj.buf[i]` / `this.buf[i]`.
             Expr::Member { base, name, .. } => {
+                // N9: `Type.sArr` — a static's element type.
+                if let Some(p) = dotted_path(base, src)
+                    && self.lookup(p.split('.').next().unwrap_or("")).is_none()
+                {
+                    let sym = format!("{p}.{}", name.text(src));
+                    if let Some(&el) = self.structs.static_elems.get(&sym) {
+                        return Some(el);
+                    }
+                }
                 let owner = self.expr_struct_id(base, src)?;
                 let fname = name.text(src);
                 let fidx = self.structs.defs[owner.0 as usize]
@@ -12975,8 +13011,19 @@ impl<'a> Lowerer<'a> {
     /// `T[]` field reached through `this` or a class-typed local.
     fn is_array_expr(&self, e: &Expr, src: &str) -> bool {
         match e {
-            Expr::Ident(s) => self.array_locals.contains(s.text(src)),
+            Expr::Ident(s) => {
+                self.array_locals.contains(s.text(src))
+                    || (self.lookup(s.text(src)).is_none()
+                        && matches!(self.bare_member(s.text(src)),
+                            Some(BareName::Static(sym, _)) if self.structs.static_arrays.contains(&sym)))
+            }
             Expr::Member { base, name, .. } => {
+                if let Some(p) = dotted_path(base, src)
+                    && self.lookup(p.split('.').next().unwrap_or("")).is_none()
+                    && self.structs.static_arrays.contains(&format!("{p}.{}", name.text(src)))
+                {
+                    return true;
+                }
                 let owner = match &**base {
                     Expr::This(_) => self.cur_type,
                     Expr::Ident(b) => match self.lookup(b.text(src)) {
