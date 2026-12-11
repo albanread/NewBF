@@ -39,6 +39,15 @@ Prog.bf:12: error: undefined value reaches code: stored value is undef:i64 (in `
 
 `T x = ?;` (deliberately uninitialized) stores nothing and is not an error.
 
+**No silent defaults.** An expression whose value is thrown away (an
+expression statement, the body of a `void => expr`) and that NewBF could
+not resolve is an error too (N19). Such a call used to build and simply
+never run:
+
+```
+Prog.bf:5: error: cannot resolve `Make().Get<int32>(5)`: NewBF found no member, method or value for it (in `Program.Main`)
+```
+
 **Calls through a function pointer must match the callee.** A function
 value is a bare pointer in NewBF's IR, so a callee built with a different
 signature than its caller expects (a `void` lambda read for an `int`) would
@@ -104,6 +113,21 @@ if (Pick(true, 3, 4) != 3) { bad += 1; }
 Swap(ref x, ref y);
 double d = Util.Max(2.5, (double)x);
 ```
+
+**Bitfields** (`bitfield_basic.bf`). Each `[Bitfield]` on a field adds a
+property over some of its bits, laid out as upstream lays them out:
+
+```beef
+[Bitfield<uint8>(.Public, "A")]
+[Bitfield<uint8>(.Public, .Bits(3), "B")]
+[Bitfield<Level>(.Public, "C")]
+public int32 mVal;
+```
+
+**`using static`, static properties** (`using_static.bf`,
+`static_auto_property.bf`): `using static Tools.Counter;` makes
+`Bump(2)` and `sCount` resolve; `static int P { get; set; }` and
+`Type.P = v` work.
 
 **Results, mixins, `Try!`** (`result_try_ok.bf`):
 
@@ -331,10 +355,14 @@ the ROSLIN table.
   for a method argument. `mut S this` in a `function` type is taken as a
   copy, like `S this`. A delegate is a value, not an object: `Object o =
   dlg;` and `o is delegate int(int)` are errors.
-- **A generic method called on an instance of a nested class**
-  (`ca.MethodT<int32>()` where `ca` is an `Outer.ClassA`) does not resolve
-  yet (an undefined-value error): call it from inside `Outer.ClassA`'s own
-  scope or move the class out.
+- **`[Bitfield]`**: positions `Auto`, `Bits`, `BitsAt`, `ValueRange`
+  and their `…Rev`/`…At` forms work; `BitRange` and `ValueRangeAt` do not
+  (the property is left out, so a use is a "no member" error). The setter
+  does not check a `ValueRange`, as upstream's debug build does.
+- **`using static`** is program-wide in NewBF (upstream scopes it to the
+  file), and a generic target (`using static A.B<int>;`) is ignored.
+  A namespace-qualified static (`Tools.Counter.sCount`) does not resolve.
+- **`[Union]`** and **anonymous struct types** are not supported.
 - **Enums**: a payload enum keeps its tag first (`{tag, payload…}`), so its
   size can differ from upstream's (an enum with `case Two(int a, int b)`
   is 24 bytes; upstream's is 17). Moving the tag after the payload changes

@@ -50,3 +50,7 @@ that's expensive to re-derive and invisible in a diff.
 - [2026-12-11-18](2026-12-11-18.md) — N18: undef lint always names a line,
   indirect calls checked against their callee, struct/enum method refs,
   `=> M` to non-generic methods, `T[]` field deletes, generic tuple returns.
+- [2026-12-11-19](2026-12-11-19.md) — N19: the signature check on NewBF's IR
+  (run corpus 55 s → 45 s), no silent defaults for discarded expressions,
+  `recv.M<T>()` on nested classes, `[Bitfield]`, `using static`, static
+  auto-properties, target-typed property assignment.
