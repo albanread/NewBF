@@ -1140,6 +1140,22 @@ fn infer_arg_ty(
             ..
         } => infer_arg_ty(operand, src, t, env, lookup),
         Expr::Cast { ty, .. } => Some(lower_ty_env(ty, src, t, env)),
+        // N21: `recv.M(args)` on a receiver this function can type: the
+        // return type of `M`, when every overload of that arity agrees.
+        Expr::Call { callee, args, .. } => {
+            let Expr::Member { base, name, conditional: false, .. } = strip_parens(callee) else { return None };
+            let id = match infer_arg_ty(base, src, t, env, lookup)? {
+                IrType::Ref(id) | IrType::Struct(id) => id,
+                _ => return None,
+            };
+            let cands = t.methods.get(id.0 as usize)?.get(name.text(src))?;
+            let mut rets = cands
+                .iter()
+                .filter(|c| c.is_instance && c.params.len() == args.len() + 1)
+                .map(|c| c.ret);
+            let r = rets.next()?;
+            (rets.all(|x| x == r) && r != IrType::Void).then_some(r)
+        }
         _ => None,
     }
 }
