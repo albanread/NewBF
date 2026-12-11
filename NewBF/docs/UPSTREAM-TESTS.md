@@ -1,4 +1,4 @@
-**Totals: 22/78 files compiled; 16/18 `[Test]` methods passed** (the total counts only files that compiled).
+**Totals: 22/78 files compiled; 18/18 `[Test]` methods passed** (the total counts only files that compiled).
 
 | file | compiled? | passed / total | first diagnostic |
 |---|---|---|---|
@@ -32,7 +32,7 @@
 | Generics2.bf | no | 0 / 0 | Generics2.bf:235: error: cannot infer the type arguments of generic method 'SequenceEquals' from these arguments; write them explicitly ('SequenceEquals<…>(…)') |
 | Globals.bf | no | 0 / 0 | Globals.bf:19: error: no method 'EmitTypeBody' matching these arguments on 'Compiler' (in '{.Generate') |
 | Helper.bf | yes | 0 / 0 |  |
-| Indexers.bf | yes | 0 / 1 |  |
+| Indexers.bf | yes | 1 / 1 |  |
 | Initializers.bf | yes | 1 / 1 |  |
 | Interfaces.bf | no | 0 / 0 | Interfaces.bf:136: error: the name 'HitboxValue' does not exist in the current context (in 'Interfaces.IHitbox.get_Hitbox') |
 | Interop.bf | no | 0 / 0 | Interop.bf:458: error: no method 'MethodA2' matching these arguments on 'sa0' (in 'Interop.TestBasics') |
@@ -56,7 +56,7 @@
 | Params.bf | no | 0 / 0 | Params.bf:20: error: no method 'GetGenericArgType' matching these arguments on 'methodInfo' (in 'Params.StringFormatAttribute.OnMethodInit') |
 | Precedence.bf | yes | 1 / 1 |  |
 | Program.bf | yes | 0 / 0 |  |
-| Properties.bf | yes | 0 / 1 |  |
+| Properties.bf | yes | 1 / 1 |  |
 | Reflection.bf | no | 0 / 0 | Reflection.bf:270: error: no method 'GetType' matching these arguments on 'mDefaultValue' (in 'Reflection.OptionAttribute.OnFieldInit') |
 | Reflection2.bf | no | 0 / 0 | Reflection2.bf:14: error: undefined value reaches code: cmp ne is undef:i64 (in 'Reflection2.RemovePtr') |
 | ReflectionInvoke.bf | no | 0 / 0 | ReflectionInvoke.bf:81: error: no method 'GetMethods' matching these arguments on 'type' (in 'ReflectionInvoke.Method') |

@@ -24,7 +24,7 @@ use newbf_ir::{
 };
 use newbf_lexer::{FileId, Span};
 use newbf_parser::{
-    AccessorKind, AssignOp, Attribute, BinOp as AstBin, CompUnit, Expr, GenericParam, InterpPart,
+    Accessor, AccessorKind, AssignOp, Attribute, BinOp as AstBin, CompUnit, Expr, GenericParam, InterpPart,
     Item, Member, MethodBody, Modifier, Param as AstParam, ParamModifier, PrefixKw, Stmt, SwitchArm,
     Type as AstType, TypeDecl, TypeKind, UnOp, parse_file,
 };
@@ -1569,6 +1569,41 @@ fn indexer_suffix(index_params: &[AstParam], src: &str) -> String {
         out.push('$');
     }
     out
+}
+
+/// N21: `get mut` beside a plain `get` (or `set mut` beside `set`): the
+/// `mut` one is a separate overload, `get_X$mut`, chosen on a mutable
+/// receiver. A lone `get mut` stays `get_X`.
+fn accessor_is_mut_twin(accessors: &[Accessor], acc: &Accessor) -> bool {
+    let is_mut = |a: &Accessor| a.modifiers.iter().any(|(m, _)| matches!(m, Modifier::Mut));
+    is_mut(acc) && accessors.iter().any(|o| o.kind == acc.kind && !is_mut(o))
+}
+
+/// N21: `ref T Name { get mut; set mut; }`: an instance auto-property whose
+/// getter returns a reference to its backing field. Reading, writing and
+/// mutating through it all reach that one field, so it is stored as a plain
+/// field named `Name` and has no accessors.
+fn is_ref_auto_prop(modifiers: &[(Modifier, Span)], accessors: &[Accessor]) -> bool {
+    modifiers.iter().any(|(m, _)| matches!(m, Modifier::Ref))
+        && !modifiers.iter().any(|(m, _)| matches!(m, Modifier::Static))
+        && !accessors.is_empty()
+        && accessors.iter().all(|a| matches!(a.body, MethodBody::None))
+}
+
+/// N21: `M() mut` beside a plain `M()` with the same parameter types: the
+/// `mut` one registers as `M$mut`.
+fn method_is_mut_twin(td: &TypeDecl, member: &Member, src: &str) -> bool {
+    let Member::Method { name, params, modifiers, generic_params, .. } = member else { return false };
+    let is_mut = |ms: &[(Modifier, Span)]| ms.iter().any(|(m, _)| matches!(m, Modifier::Mut));
+    if !is_mut(modifiers) || !generic_params.is_empty() {
+        return false;
+    }
+    let ptxt = |ps: &[AstParam]| ps.iter().map(|p| p.ty.span().text(src).to_string()).collect::<Vec<_>>();
+    let mine = ptxt(params);
+    td.members.iter().any(|m2| {
+        matches!(m2, Member::Method { name: n2, params: p2, modifiers: m2s, generic_params: g2, .. }
+            if n2.text(src) == name.text(src) && g2.is_empty() && !is_mut(m2s) && ptxt(p2) == mine)
+    })
 }
 
 /// N20: the segments of every declared namespace.
@@ -4441,7 +4476,11 @@ fn fill_fields_at(
             let pty = lower_ty_env(ty, src, t, env);
             elems.push(pointer_elem_env(ty, src, t, env));
             fields.push(FieldDef {
-                name: format!("{}$prop", name.text(src)),
+                name: if is_ref_auto_prop(modifiers, accessors) {
+                    name.text(src).to_string()
+                } else {
+                    format!("{}$prop", name.text(src))
+                },
                 ty: pty,
             });
         }
@@ -4588,7 +4627,10 @@ fn fill_members_at(
                 if !generic_params.is_empty() {
                     continue;
                 }
-                let nm = name.text(src).to_string();
+                let mut nm = name.text(src).to_string();
+                if method_is_mut_twin(td, m, src) {
+                    nm.push_str("$mut");
+                }
                 let explicit: Vec<IrType> = params
                     .iter()
                     .map(|p| param_ir_ty(p, src, t, env))
@@ -4745,6 +4787,9 @@ fn fill_members_at(
                 // field) accessors register here — lowering picks the body.
                 // An indexer (`this[i]`) registers as `get_this`/`set_this` with
                 // its bracket params threaded between `this` and `value`.
+                if is_ref_auto_prop(modifiers, accessors) {
+                    continue;
+                }
                 let nm = name.text(src).to_string();
                 let is_instance = !modifiers
                     .iter()
@@ -4780,6 +4825,7 @@ fn fill_members_at(
                     .map(|p| lower_ty_env(&p.ty, src, t, env))
                     .collect();
                 for acc in accessors {
+                    let mt = if accessor_is_mut_twin(accessors, acc) { "$mut" } else { "" };
                     if matches!(acc.kind, AccessorKind::Get) {
                         let mut ps = Vec::new();
                         if is_instance {
@@ -4787,7 +4833,7 @@ fn fill_members_at(
                         }
                         ps.extend(idx_tys.iter().copied());
                         let sig = MethodSig {
-                            full_name: format!("{}get_{}{}", t.prefixes[id.0 as usize], nm, indexer_suffix(index_params, src)),
+                            full_name: format!("{}get_{}{}{mt}", t.prefixes[id.0 as usize], nm, indexer_suffix(index_params, src)),
                             ret: pty,
                             params: ps,
                             is_instance,
@@ -4796,7 +4842,7 @@ fn fill_members_at(
                             defaults: Vec::new(),
                         };
                         let bucket = t.methods[id.0 as usize]
-                            .entry(format!("get_{nm}"))
+                            .entry(format!("get_{nm}{mt}"))
                             .or_default();
                         if !bucket.iter().any(|s| s.params == sig.params) {
                             bucket.push(sig);
@@ -4813,7 +4859,7 @@ fn fill_members_at(
                         ps.extend(idx_tys.iter().copied());
                         ps.push(pty);
                         let sig = MethodSig {
-                            full_name: format!("{}set_{}{}", t.prefixes[id.0 as usize], nm, indexer_suffix(index_params, src)),
+                            full_name: format!("{}set_{}{}{mt}", t.prefixes[id.0 as usize], nm, indexer_suffix(index_params, src)),
                             ret: IrType::Void,
                             params: ps,
                             is_instance,
@@ -4822,7 +4868,7 @@ fn fill_members_at(
                             defaults: Vec::new(),
                         };
                         let bucket = t.methods[id.0 as usize]
-                            .entry(format!("set_{nm}"))
+                            .entry(format!("set_{nm}{mt}"))
                             .or_default();
                         if !bucket.iter().any(|s| s.params == sig.params) {
                             bucket.push(sig);
@@ -4984,7 +5030,11 @@ fn append_extension_fields(
             let pelem = pointer_elem_env(ty, src, t, env);
             t.field_elems[id.0 as usize].push(pelem);
             t.defs[id.0 as usize].fields.push(FieldDef {
-                name: format!("{}$prop", name.text(src)),
+                name: if is_ref_auto_prop(modifiers, accessors) {
+                    name.text(src).to_string()
+                } else {
+                    format!("{}$prop", name.text(src))
+                },
                 ty: pty,
             });
         }
@@ -9274,8 +9324,10 @@ fn lower_type_at(
                     },
                     _ => None,
                 };
+                let twin_key = format!("{}$mut", name.text(src));
+                let key = if method_is_mut_twin(td, member, src) { twin_key.as_str() } else { name.text(src) };
                 let full_name = explicit_sym.or_else(|| sigs
-                    .get(name.text(src))
+                    .get(key)
                     .and_then(|cands| {
                         cands.iter().find(|s| {
                             let formal: &[IrType] = if s.is_instance {
@@ -9485,6 +9537,7 @@ fn lower_type_at(
                 accessors,
                 modifiers,
                 index_params,
+                attributes,
                 ..
             } => {
                 // Lower each `get`/`set` accessor as the `get_{Name}`/`set_{Name}`
@@ -9514,11 +9567,40 @@ fn lower_type_at(
                             .position(|f| f.name == backing)
                     })
                     .map(|p| p as u32);
+                // N21: `[SkipCall]` on a computed property: the getter is never
+                // run and the read yields the type's default. Its accessors
+                // take no arguments besides `this`/indices, so a getter that
+                // returns zero is the same thing.
+                let skip_call = has_named_attr(attributes, src, "SkipCall");
                 for acc in accessors {
+                    let mt = if accessor_is_mut_twin(accessors, acc) { "$mut" } else { "" };
+                    if skip_call
+                        && matches!(acc.kind, AccessorKind::Get)
+                        && !matches!(acc.body, MethodBody::None)
+                    {
+                        let mut ps = Vec::new();
+                        if let Some(tt) = this_ty {
+                            ps.push(IrParam { name: Some("this".to_string()), ty: tt });
+                        }
+                        for p in index_params {
+                            ps.push(IrParam {
+                                name: p.name.map(|n| n.text(src).to_string()),
+                                ty: lower_ty_env(&p.ty, src, structs, env),
+                            });
+                        }
+                        let mut fb = FunctionBuilder::new(
+                            format!("{new_prefix}get_{nm}{}{mt}", indexer_suffix(index_params, src)),
+                            ps,
+                            ret,
+                        );
+                        fb.ret(Some(zero_of(ret)));
+                        m.add_function(fb.finish());
+                        continue;
+                    }
                     if matches!(acc.kind, AccessorKind::Get)
                         && !matches!(acc.body, MethodBody::None)
                     {
-                        let full_name = format!("{new_prefix}get_{nm}{}", indexer_suffix(index_params, src));
+                        let full_name = format!("{new_prefix}get_{nm}{}{mt}", indexer_suffix(index_params, src));
                         if let Some(func) = lower_method(
                             full_name,
                             ret,
@@ -9547,7 +9629,7 @@ fn lower_type_at(
                     {
                         let pty = lower_ty_env(ty, src, structs, env);
                         let mut fb = FunctionBuilder::new(
-                            format!("{new_prefix}get_{nm}{}", indexer_suffix(index_params, src)),
+                            format!("{new_prefix}get_{nm}{}{mt}", indexer_suffix(index_params, src)),
                             vec![IrParam {
                                 name: Some("this".to_string()),
                                 ty: IrType::Ref(oid),
@@ -9566,7 +9648,7 @@ fn lower_type_at(
                         && !matches!(acc.body, MethodBody::None)
                     {
                         let pty = lower_ty_env(ty, src, structs, env);
-                        let full_name = format!("{new_prefix}set_{nm}{}", indexer_suffix(index_params, src));
+                        let full_name = format!("{new_prefix}set_{nm}{}{mt}", indexer_suffix(index_params, src));
                         if let Some(func) = lower_method(
                             full_name,
                             IrType::Void,
@@ -9597,7 +9679,7 @@ fn lower_type_at(
                     {
                         let pty = lower_ty_env(ty, src, structs, env);
                         let mut fb = FunctionBuilder::new(
-                            format!("{new_prefix}set_{nm}{}", indexer_suffix(index_params, src)),
+                            format!("{new_prefix}set_{nm}{}{mt}", indexer_suffix(index_params, src)),
                             vec![
                                 IrParam {
                                     name: Some("this".to_string()),
@@ -10066,6 +10148,9 @@ struct Lowerer<'a> {
     /// the elements; the length is stored in the 8 bytes just *before* it, so
     /// `a[i]` reuses the typed-pointer index path and `a.Count` loads `ptr[-1]`.
     array_locals: std::collections::HashSet<String>,
+    /// N21: names of `let`-bound locals (immutable receivers: a `get mut` /
+    /// `M() mut` overload is not chosen on them).
+    let_locals: std::collections::HashSet<String>,
     /// Per-block stacks of `defer`red statement bodies (cloned). A block runs its
     /// own in reverse on normal exit; a `return` runs every pending scope's, all
     /// in reverse (LIFO), before the `ret`. Parallel to `scopes`.
@@ -10201,6 +10286,7 @@ impl<'a> Lowerer<'a> {
             env,
             fn_sigs: HashMap::new(),
             array_locals: std::collections::HashSet::new(),
+            let_locals: std::collections::HashSet::new(),
             defers: vec![Vec::new()],
             local_fns: HashMap::new(),
             gen_local_fns: HashMap::new(),
@@ -11174,7 +11260,12 @@ impl<'a> Lowerer<'a> {
                     }
                 }
             }
-            Stmt::Local { ty, name, init, .. } => {
+            Stmt::Local { ty, name, init, is_let, .. } => {
+                if *is_let {
+                    self.let_locals.insert(name.text(src).to_string());
+                } else {
+                    self.let_locals.remove(name.text(src));
+                }
                 // N16: `function int(B this, float) m = => GetA;`: the target
                 // type decides what an instance method name means.
                 // N18: also a named function type (a member `function R
@@ -16217,6 +16308,39 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// N21: is `base` a mutable place, so a `get mut` / `M() mut` overload
+    /// applies? A local not bound by `let`, `this`, a bare field, a field of
+    /// a mutable place or of an object, an element. Not an rvalue.
+    fn mut_receiver(&self, base: &Expr, src: &str) -> bool {
+        match strip_parens(base) {
+            Expr::Ident(n) => {
+                let t = n.text(src);
+                if self.lookup(t).is_some() {
+                    !self.let_locals.contains(t)
+                } else {
+                    matches!(self.bare_member(t), Some(BareName::Field))
+                }
+            }
+            Expr::This(_) => true,
+            Expr::Member { base: b, conditional: false, .. } => {
+                self.mut_receiver(b, src)
+            }
+            Expr::Index { .. } => true,
+            _ => false,
+        }
+    }
+
+    /// N21: the method bucket to use for `name` on `owner`: `name$mut` when
+    /// the owner declares a `mut` twin and `base` is a mutable place.
+    fn mut_bucket(&self, owner: StructId, name: &str, base: &Expr, src: &str) -> String {
+        let twin = format!("{name}$mut");
+        if self.structs.methods[owner.0 as usize].contains_key(&twin) && self.mut_receiver(base, src) {
+            twin
+        } else {
+            name.to_string()
+        }
+    }
+
     fn try_property_get(&mut self, base: &Expr, name: &str, src: &str) -> Option<(Value, IrType)> {
         // N19: `Type.X` on a static property: `Type.get_X()`.
         if self.names_type_path(base, src)
@@ -16229,8 +16353,9 @@ impl<'a> Lowerer<'a> {
             return Some((self.fb.call(getter.full_name, Vec::new(), getter.ret), getter.ret));
         }
         let (body_ptr, owner) = self.struct_base_deref(base, src)?;
+        let acc = self.mut_bucket(owner, &format!("get_{name}"), base, src);
         let getter = self.structs.methods[owner.0 as usize]
-            .get(&format!("get_{name}"))
+            .get(&acc)
             .and_then(|c| pick_overload(c, &[], true))?
             .clone();
         let mut call_args = Vec::new();
@@ -16238,7 +16363,7 @@ impl<'a> Lowerer<'a> {
             call_args.push(body_ptr);
         }
         let ret = getter.ret;
-        Some((self.accessor_call(base, owner, &format!("get_{name}"), getter, call_args), ret))
+        Some((self.accessor_call(base, owner, &acc, getter, call_args), ret))
     }
 
     /// `obj[i]` for a user type with an indexer → call its `get_this(this,
@@ -16254,10 +16379,17 @@ impl<'a> Lowerer<'a> {
         let (body_ptr, owner) = self.struct_base(base, src)?;
         let arg_vals: Vec<(Value, IrType)> = args.iter().map(|a| self.expr(a, src)).collect();
         let arg_tys: Vec<IrType> = arg_vals.iter().map(|(_, t)| *t).collect();
-        let getter = self.structs.methods[owner.0 as usize]
-            .get("get_this")
-            .and_then(|c| pick_overload(c, &arg_tys, true))?
-            .clone();
+        let acc = self.mut_bucket(owner, "get_this", base, src);
+        let getter = match self.structs.methods[owner.0 as usize]
+            .get(&acc)
+            .and_then(|c| pick_overload(c, &arg_tys, true))
+        {
+            Some(g) => g.clone(),
+            None => self.structs.methods[owner.0 as usize]
+                .get("get_this")
+                .and_then(|c| pick_overload(c, &arg_tys, true))?
+                .clone(),
+        };
         // N20: `a[i, j, k]` on a `this[params T[] …]` indexer.
         if let Some(elem) = getter.variadic {
             let mut call_args = vec![body_ptr];
@@ -19010,8 +19142,11 @@ impl<'a> Lowerer<'a> {
         // admits instance overloads (matched past `this`) and statics.
         if let Some((body_ptr, owner_id)) = self.struct_base(base, src)
             && let Some(sig) = self.structs.methods[owner_id.0 as usize]
-                .get(mname)
+                .get(&self.mut_bucket(owner_id, mname, base, src))
                 .and_then(|cands| pick_overload_dflt(cands, &arg_tys, true))
+                .or_else(|| self.structs.methods[owner_id.0 as usize]
+                    .get(mname)
+                    .and_then(|cands| pick_overload_dflt(cands, &arg_tys, true)))
                 .cloned()
         {
             let given = arg_vals.len();
@@ -20320,6 +20455,15 @@ fn ctor_class_name<'s>(e: &Expr, src: &'s str) -> Option<&'s str> {
 /// Whether a member carries the `[Comptime]` attribute — marking it as
 /// compile-time-only code that the comptime evaluator JIT-runs and folds into
 /// literals at its call sites (rather than emitting into the final program).
+/// N21: whether a member carries the attribute `[Name]` (last path segment).
+fn has_named_attr(attrs: &[Attribute], src: &str, name: &str) -> bool {
+    attrs.iter().any(|a| {
+        matches!(&a.name,
+            AstType::Path { segments, .. }
+                if segments.last().map(|s| s.name.text(src)) == Some(name))
+    })
+}
+
 fn has_comptime_attr(attrs: &[Attribute], src: &str) -> bool {
     attrs.iter().any(|a| {
         matches!(&a.name,
