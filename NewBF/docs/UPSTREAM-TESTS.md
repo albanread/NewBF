@@ -1,6 +1,6 @@
 # NewBF against upstream Beef's own language tests
 
-Generated 2026-12-11 at commit 4cc0103 (N11) by
+Generated 2026-12-11 at commit 9bbb601 (N11) by
 `cargo run -p newbf-tests --bin upstream_tests -- $NEWBF_UPSTREAM docs/UPSTREAM-TESTS.md`,
 where `NEWBF_UPSTREAM` is upstream's `IDEHelper/Tests/src` (78 files of `[Test]`
 methods; they are read from the upstream checkout and never copied here).
@@ -10,7 +10,7 @@ Each file is compiled alone with NewBF's corlib and a minimal `Test` shim
 method runs under the JIT in a child process. "first diagnostic" is the first
 error that stopped the compile, or the tests that crashed or hung.
 
-**Totals: 10/78 files compiled; 4/6 `[Test]` methods passed** (the total counts only files that compiled).
+**Totals: 12/78 files compiled; 5/7 `[Test]` methods passed** (the total counts only files that compiled).
 
 | file | compiled? | passed / total | first diagnostic |
 |---|---|---|---|
@@ -29,7 +29,7 @@ error that stopped the compile, or the tests that crashed or hung.
 | Constraints.bf | no | 0 / 0 | Constraints.bf:167: error: no method 'Get' matching these arguments on 'node' (in 'Constraints.TestCRTPChain') |
 | CrashCatcher.bf | yes | 0 / 0 |  |
 | CustomObjectAlloc.bf | no | 0 / 0 | CustomObjectAlloc.bf:23: error: the name 'GuardSize' does not exist in the current context (in 'CustomObjectAlloc.ObjAllocator.AllocObject') |
-| Defaults.bf | no | 0 / 0 | Defaults.bf:22: error: undefined value reaches code: stored value is undef:i64 (in 'Defaults.StructA.operator StructA$p') |
+| Defaults.bf | no | 0 / 0 | Defaults.bf:43: error: undefined value reaches code: sitofp is undef:i64 (in 'Defaults.CheckBasics') |
 | Delegates.bf | no | 0 / 0 | Delegates.bf:181: error: no method 'Dispose' matching these arguments on 'e' (in 'Delegates.TestBasics') |
 | EmittedInterfaces.bf | no | 0 / 0 | EmittedInterfaces.bf:17: error: no method 'EmitAddInterface' matching these arguments on 'Compiler' (in 'EmittedInterfaces.WidgetAttribute.ApplyToType') |
 | Enums.bf | no | 0 / 0 | Enums.bf:54: error: the type of a '(.)' cast cannot be inferred here (in 'Enums.EnumG.Set') |
@@ -55,8 +55,8 @@ error that stopped the compile, or the tests that crashed or hung.
 | Lookups.bf | no | 0 / 0 | Lookups.bf:16: error: the name 'global' does not exist in the current context (in '{.Main') |
 | Loops.bf | no | 0 / 0 | Loops.bf:96: error: operator '..<' is not supported on these operands (in 'Loops.TestBasics') |
 | MathIntrinsics.bf | no | 0 / 0 | MathIntrinsics.bf:72: error: undefined value reaches code: sub is undef:i64 (in 'MathIntrinsics.TestFusedRounding') |
-| MemoryIntrinsics.bf | no | 0 / 0 | MemoryIntrinsics.bf:18: error: cannot take the address of this expression (in 'MemoryIntrinsics.CheckComparisons') |
-| MethodCalls.bf | no | 0 / 0 | MethodCalls.bf:154: error: cannot assign to 'scPtr.mData[0]': not a storable place (in 'MethodCalls.ModifyC') |
+| MemoryIntrinsics.bf | yes | 1 / 1 |  |
+| MethodCalls.bf | no | 0 / 0 | MethodCalls.bf:200: error: the type of a '(.)' cast cannot be inferred here (in 'MethodCalls.Named$i64i64f32') |
 | MethodSelection.bf | no | 0 / 0 | MethodSelection.bf:135: error: the name 'LibA' does not exist in the current context (in 'MethodSelection.TestBasics') |
 | Mixins.bf | no | 0 / 0 | Mixins.bf:182: error: no method 'MixA' matching these arguments on 'mc' (in 'Mixins.TestBasics') |
 | NullConditional.bf | no | 0 / 0 | NullConditional.bf:82: error: the name 'i' does not exist in the current context (in 'NullConditional.TestBasic') |
@@ -75,10 +75,10 @@ error that stopped the compile, or the tests that crashed or hung.
 | ScopeStackMark.bf | no | 0 / 0 | ScopeStackMark.bf:17: error: the name 'GC' does not exist in the current context (in 'ScopeStackMark.Item.$dtor') |
 | Scopes.bf | no | 0 / 0 | Scopes.bf:57: error: undefined value reaches code: stored value is undef:%s36 (in 'Scopes.$finit') |
 | ShortCircuit.bf | no | 0 / 0 | ShortCircuit.bf:34: error: the name 'cOff' does not exist in the current context (in 'ShortCircuit.TestConstFalseAndCase') |
-| SizedArrays.bf | no | 0 / 0 | SizedArrays.bf:36: error: cannot assign to 'val0[1]': not a storable place (in 'SizedArrays.TestBasics') |
+| SizedArrays.bf | no | 0 / 0 | SizedArrays.bf:65: error: the name 'iArr' does not exist in the current context (in 'SizedArrays.TestStatic') |
 | Spaceship.bf | yes | 1 / 1 |  |
 | Strings.bf | no | 0 / 0 | Strings.bf:26: error: no method 'ToConstNativeW' matching these arguments on '"Test"' (in 'Strings.TestBasics') |
-| StructInit.bf | no | 0 / 0 | StructInit.bf:54: error: cannot assign to 'mE0[0]': not a storable place (in 'StructInit.StructE.$ctor0') |
+| StructInit.bf | yes | 0 / 0 |  |
 | Structs.bf | no | 0 / 0 | Structs.bf:154: error: cannot assign to 'so.mA': not a storable place (in 'Structs.GetStructN') |
 | Switches.bf | no | 0 / 0 | Switches.bf:200: error: the name 'fallthrough' does not exist in the current context (in 'Switches.NestedBreakAssign') |
 | Threads.bf | no | 0 / 0 | Threads.bf:13: error: no method 'Start' matching these arguments on 'thread' (in 'Threads.TestJoinAfterJoined') |
