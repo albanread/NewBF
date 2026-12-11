@@ -82,3 +82,54 @@ pub fn prelude() -> &'static [(&'static str, &'static str)] {
         ("Math.bf", include_str!("../bf/Math.bf")),
     ]
 }
+
+#[cfg(test)]
+mod tests {
+    /// N12: every C symbol the corlib links by `[LinkName]` is listed in
+    /// docs/GUIDE.md ("C symbols the corlib links"), and every corlib
+    /// `extern` carries a `[LinkName]`, so a new outside symbol is a
+    /// deliberate change (ROSLIN's static JIT resolves from a fixed table).
+    #[test]
+    fn corlib_link_names_are_listed() {
+        let guide = include_str!("../../../docs/GUIDE.md");
+        let a = guide.find("<!-- corlib-linkname-begin -->").expect("GUIDE.md: begin marker");
+        let b = guide.find("<!-- corlib-linkname-end -->").expect("GUIDE.md: end marker");
+        let listed: Vec<&str> = guide[a..b]
+            .lines()
+            .filter(|l| l.starts_with("- "))
+            .flat_map(|l| l.split(" — ").next().unwrap_or("").split('`').skip(1).step_by(2))
+            .collect();
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("bf");
+        let mut bad = Vec::new();
+        let mut seen = 0;
+        for e in std::fs::read_dir(&dir).unwrap() {
+            let p = e.unwrap().path();
+            if p.extension().and_then(|x| x.to_str()) != Some("bf") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&p).unwrap();
+            let file = p.file_name().unwrap().to_string_lossy().to_string();
+            let mut prev = "";
+            for (n, line) in text.lines().enumerate() {
+                let code = line.split("//").next().unwrap_or("");
+                let mut rest = code;
+                while let Some(i) = rest.find("LinkName(\"") {
+                    let r = &rest[i + 10..];
+                    let sym = &r[..r.find('"').unwrap_or(r.len())];
+                    seen += 1;
+                    if !listed.contains(&sym) {
+                        bad.push(format!("{file}:{}: [LinkName(\"{sym}\")] is not listed in docs/GUIDE.md", n + 1));
+                    }
+                    rest = r;
+                }
+                let words: Vec<&str> = code.split_whitespace().collect();
+                if words.contains(&"extern") && !code.contains("LinkName") && !prev.contains("LinkName") {
+                    bad.push(format!("{file}:{}: an extern without [LinkName]", n + 1));
+                }
+                prev = code;
+            }
+        }
+        assert!(seen > 0, "no [LinkName] found under {}", dir.display());
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
+    }
+}

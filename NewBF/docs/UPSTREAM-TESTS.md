@@ -1,6 +1,6 @@
 # NewBF against upstream Beef's own language tests
 
-Generated 2026-12-11 at commit c7fc5ea (N12) by
+Generated 2026-12-11 at commit 86ca896 (N12) by
 `cargo run -p newbf-tests --bin upstream_tests -- $NEWBF_UPSTREAM docs/UPSTREAM-TESTS.md`,
 where `NEWBF_UPSTREAM` is upstream's `IDEHelper/Tests/src` (78 files of `[Test]`
 methods; they are read from the upstream checkout and never copied here).
@@ -23,14 +23,14 @@ error that stopped the compile, or the tests that crashed or hung.
 | Boxing.bf | no | 0 / 0 | Boxing.bf:75: error: no method 'GetBoxed' matching these arguments on 'saVariant' (in 'Boxing.TestBasics') |
 | Cascades.bf | no | 0 / 0 | Cascades.bf:53: error: the name 'b' does not exist in the current context (in 'Cascades.TestBasics') |
 | Comptime.bf | no | 0 / 0 | Comptime.bf:48: error: no method 'EmitTypeBody' matching these arguments on 'Compiler' (in 'Comptime.IFaceAAttribute.ApplyToType') |
-| ConstEval.bf | no | 0 / 0 | ConstEval.bf:183: error: the name 'cStrB' does not exist in the current context (in 'ConstEval.TestBasics') |
+| ConstEval.bf | no | 0 / 0 | ConstEval.bf:115: error: the name 'Add10' does not exist in the current context (an outside symbol needs an 'extern' with '[LinkName]') (in 'ConstEval.MethodA') |
 | ConstExprs.bf | no | 0 / 0 | ConstExprs.bf:107: error: no method 'GetVal' matching these arguments on 'cb' (in 'ConstExprs.TestBasics') |
 | ConstraintReification.bf | no | 0 / 0 | ConstraintReification.bf:47: error: no method 'Get' matching these arguments on 'Dispatch<int32>' (in 'ConstraintReification.TestReification') |
 | Constraints.bf | no | 0 / 0 | Constraints.bf:167: error: no method 'Get' matching these arguments on 'node' (in 'Constraints.TestCRTPChain') |
 | CrashCatcher.bf | yes | 0 / 0 |  |
 | CustomObjectAlloc.bf | no | 0 / 0 | CustomObjectAlloc.bf:23: error: the name 'GuardSize' does not exist in the current context (in 'CustomObjectAlloc.ObjAllocator.AllocObject') |
 | Defaults.bf | no | 0 / 0 | Defaults.bf:43: error: undefined value reaches code: sitofp is undef:i64 (in 'Defaults.CheckBasics') |
-| Delegates.bf | no | 0 / 0 | Delegates.bf:181: error: no method 'Dispose' matching these arguments on 'e' (in 'Delegates.TestBasics') |
+| Delegates.bf | no | 0 / 0 | Delegates.bf:62: error: the name 'dlg' does not exist in the current context (an outside symbol needs an 'extern' with '[LinkName]') (in 'Delegates.Splattable.T |
 | EmittedInterfaces.bf | no | 0 / 0 | EmittedInterfaces.bf:17: error: no method 'EmitAddInterface' matching these arguments on 'Compiler' (in 'EmittedInterfaces.WidgetAttribute.ApplyToType') |
 | Enums.bf | no | 0 / 0 | Enums.bf:54: error: the type of a '(.)' cast cannot be inferred here (in 'Enums.EnumG.Set') |
 | Expressions.bf | no | 0 / 0 | Expressions.bf:15: error: the name '{ |
@@ -51,7 +51,7 @@ error that stopped the compile, or the tests that crashed or hung.
 | Ints.bf | no | 0 / 0 | Ints.bf:74: error: no method 'Parse' matching these arguments on 'int64' (in 'Ints.Int64ParseTest') |
 | LambdaCaptureMarking.bf | no | 0 / 0 | LambdaCaptureMarking.bf:60: error: cannot infer the type arguments of generic method 'Wrap' from these arguments; write them explicitly ('Wrap<…>(…)') (in 'Lamb |
 | Lambdas.bf | no | 0 / 0 | Lambdas.bf:157: parse error: expected an expression |
-| LocalFunctions.bf | no | 0 / 0 | LocalFunctions.bf:367: error: the name 'LocalA' does not exist in the current context (in 'LocalFunctions.TestL') |
+| LocalFunctions.bf | no | 0 / 0 | LocalFunctions.bf:87: error: the name 'act' does not exist in the current context (an outside symbol needs an 'extern' with '[LinkName]') (in 'LocalFunctions.Te |
 | Lookups.bf | no | 0 / 0 | Lookups.bf:16: error: the name 'global' does not exist in the current context (in '{.Main') |
 | Loops.bf | no | 0 / 0 | Loops.bf:96: error: operator '..<' is not supported on these operands (in 'Loops.TestBasics') |
 | MathIntrinsics.bf | no | 0 / 0 | MathIntrinsics.bf:72: error: undefined value reaches code: sub is undef:i64 (in 'MathIntrinsics.TestFusedRounding') |
@@ -87,7 +87,7 @@ error that stopped the compile, or the tests that crashed or hung.
 | TypeLookup.bf | no | 0 / 0 | TypeLookup.bf:28: error: cannot assign to 'cc.mClassB_C': not a storable place (in 'TypeLookup.ClassA.Hey') |
 | TypeNames.bf | no | 0 / 0 | TypeNames.bf:32: error: undefined value reaches code: cmp eq is undef:i64 (in 'TypeNames.TestNames') |
 | TypedAllocatorMixins.bf | no | 0 / 0 | TypedAllocatorMixins.bf:110: error: this pointer allocation is not supported (only 'new T[n]*') (in 'TypedAllocatorMixins.TestLifetime') |
-| Unions.bf | no | 0 / 0 | Unions.bf:64: error: cannot assign to 'ud.mInt32': not a storable place (in 'Unions.TestBasics') |
+| Unions.bf | no | 0 / 0 | Unions.bf:45: error: the name 'uint8' does not exist in the current context (an outside symbol needs an 'extern' with '[LinkName]') (in 'Unions.UnionE.get_r') |
 | UsingField.bf | no | 0 / 0 | UsingField.bf:58: error: the name 'mX' does not exist in the current context (in 'UsingField.Vector2.$ctor2') |
 | UsingStatic.bf | no | 0 / 0 | UsingStatic.bf:40: error: the name 'sVal0' does not exist in the current context (in 'UsingStatic.TestBasics') |
 | VarArgs.bf | no | 0 / 0 | VarArgs.bf:27: error: no method 'Start' matching these arguments on 'vaArgs' (in 'VarArgsTests.MethodA') |

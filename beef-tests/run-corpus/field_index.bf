@@ -1,6 +1,9 @@
 // expect: 42
 // Indexing a pointer *field* through an object reference: `h.nums[i]`.
 class Holder {
+	// N12: C symbols are declared; a bare unknown name is a diagnostic.
+	[LinkName("malloc")] static extern void* malloc(int size);
+	[LinkName("free")] static extern void free(void* p);
 	public int32* nums;
 	public this() { this.nums = malloc(16); }
 	public ~this() { free(this.nums); }

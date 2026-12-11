@@ -5,6 +5,9 @@
 //   b = new Str("Yo"); b.Append('!')   -> "Yo!" (len 3, 89+111+33=233)
 //   (1+3)*1000 + (88+233) = 4321
 class Str {
+	// N12: C symbols are declared; a bare unknown name is a diagnostic.
+	[LinkName("malloc")] static extern void* malloc(int size);
+	[LinkName("free")] static extern void free(void* p);
 	char8* buf;
 	int len;
 	int cap;

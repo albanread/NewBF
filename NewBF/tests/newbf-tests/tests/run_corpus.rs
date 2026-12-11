@@ -158,6 +158,37 @@ fn unresolved_bare_name_is_a_diagnostic() {
     );
 }
 
+/// N12: a call to a bare name that resolves to nothing is a diagnostic with
+/// file and line on every platform, never a call to an outside symbol of that
+/// name (ROSLIN's static JIT would fail only at run time). A declared
+/// `[LinkName]` extern still names its C symbol.
+#[test]
+fn unknown_bare_call_is_a_diagnostic() {
+    let src = "class Program {\n\
+               \t[LinkName(\"abs\")] static extern int32 CAbs(int32 v);\n\
+               \tpublic static int32 Main() {\n\
+               \t\tint32 a = CAbs(-2);\n\
+               \t\treturn a + strlen(\"x\") + (int32)GetTickCount();\n\
+               \t}\n\
+               }\n";
+    let (unit, pdiags) = parse_file(src, FileId(0));
+    assert!(pdiags.is_empty(), "parse diagnostics: {pdiags:?}");
+    let files = [SourceFile {
+        file: FileId(0),
+        src,
+        unit: &unit,
+        name: "unknown_call.bf",
+    }];
+    let (_module, emit) = newbf_comptime::run_emission(&files).expect("emission returns Ok");
+    assert_eq!(emit.diagnostics.len(), 2, "{:?}", emit.diagnostics);
+    for (d, n) in emit.diagnostics.iter().zip(["strlen", "GetTickCount"]) {
+        assert!(
+            d.contains(&format!("`{n}`")) && d.contains("unknown_call.bf:5") && d.contains("Program.Main"),
+            "{d}"
+        );
+    }
+}
+
 /// N8: a bare `.Case` with no known target enum, whose name is a case of more
 /// than one enum, is a diagnostic with file and line — never a silent `undef`.
 #[test]

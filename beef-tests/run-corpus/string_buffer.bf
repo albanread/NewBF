@@ -3,6 +3,9 @@
 // constructor that allocates it, instance methods that index it via `this.`,
 // and a destructor that frees it. (`delete` runs ~this -> free.)
 class Buffer {
+	// N12: C symbols are declared; a bare unknown name is a diagnostic.
+	[LinkName("malloc")] static extern void* malloc(int size);
+	[LinkName("free")] static extern void free(void* p);
 	public char8* data;
 	public this() { this.data = malloc(4); }
 	public void Set(int32 i, int32 v) { this.data[i] = v; }

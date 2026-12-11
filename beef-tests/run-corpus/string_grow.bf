@@ -7,6 +7,9 @@
 //
 // "Hi" (H=72,i=105) + '!','!','!' (33 each) -> len 5, sum 276 -> 5*1000+276.
 class Str {
+	// N12: C symbols are declared; a bare unknown name is a diagnostic.
+	[LinkName("malloc")] static extern void* malloc(int size);
+	[LinkName("free")] static extern void free(void* p);
 	char8* buf;
 	int len;
 	int cap;

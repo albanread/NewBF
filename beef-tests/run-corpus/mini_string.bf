@@ -5,6 +5,9 @@
 //
 // Append 'H'(72) 'i'(105) '!'(33): len=3, sum=210 -> 3*1000 + 210 = 3210.
 class MiniString {
+	// N12: C symbols are declared; a bare unknown name is a diagnostic.
+	[LinkName("malloc")] static extern void* malloc(int size);
+	[LinkName("free")] static extern void free(void* p);
 	char8* buf;
 	int32 len;
 

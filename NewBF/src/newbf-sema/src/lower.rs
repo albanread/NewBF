@@ -6968,6 +6968,15 @@ fn dtor_exit_calls(structs: &StructTable, id: StructId, fdtors: &[String]) -> Ve
     v
 }
 
+/// N12: the diagnostic for a bare call `name(…)` that resolves to nothing.
+fn unknown_call_msg(name: &str, has_overloads: bool) -> String {
+    if has_overloads {
+        format!("no overload of `{name}` matches these arguments")
+    } else {
+        format!("the name `{name}` does not exist in the current context (an outside symbol needs an `extern` with `[LinkName]`)")
+    }
+}
+
 thread_local! {
     /// N12: set just before `lower_method` lowers a destructor or a field
     /// destructor, taken by it: the calls (on `this`) to run at every exit
@@ -10923,7 +10932,7 @@ impl<'a> Lowerer<'a> {
                 if let Expr::Ident(s) = &**callee
                     && args.iter().any(|a| arg_is_pending(a, src))
                 {
-                    return self.lower_ident_call_pending(s.text(src), args, src);
+                    return self.lower_ident_call_pending(Some(&**callee), s.text(src), args, src);
                 }
                 // N4: a bare same-type call with an inline lambda argument
                 // target-types the lambda from the callee's `function`/delegate
@@ -11038,11 +11047,15 @@ impl<'a> Lowerer<'a> {
                         let r = self.fb.call(sig.full_name, coerced, sig.ret);
                         (r, sig.ret)
                     } else {
-                        // Unresolved / arity-mismatched bare name — an external
-                        // (Win32/CRT) call; default the result to i64.
-                        let plain: Vec<Value> = arg_vals.into_iter().map(|(v, _)| v).collect();
-                        let r = self.fb.call(name, plain, IrType::I64);
-                        (r, IrType::I64)
+                        // N12: an unresolved / arity-mismatched bare name is a
+                        // diagnostic. It used to become a call to an external
+                        // symbol of that name, which on a static target (ROSLIN's
+                        // JIT resolves from a fixed table) failed only at run
+                        // time. Outside symbols are named only by `extern` /
+                        // `[LinkName]` declarations.
+                        self.diag_at(*s, src, &unknown_call_msg(name, self.methods.contains_key(name)));
+                        let _ = arg_vals;
+                        (zero_of(IrType::I64), IrType::I64)
                     }
                 } else {
                     (undef(IrType::I64), IrType::I64)
@@ -16027,6 +16040,7 @@ impl<'a> Lowerer<'a> {
     /// current block, so the assembled `call_args` dominate the terminal call.
     fn lower_ident_call_pending(
         &mut self,
+        callee: Option<&Expr>,
         name: &str,
         args: &[Expr],
         src: &str,
@@ -16101,7 +16115,11 @@ impl<'a> Lowerer<'a> {
                 let _ = self.expr(a, src);
             }
         }
-        (undef(IrType::I64), IrType::I64)
+        // N12: as in the eager path, an unresolved bare call is a diagnostic.
+        if let Some(Expr::Ident(s)) = callee {
+            self.diag_at(*s, src, &unknown_call_msg(name, self.methods.contains_key(name)));
+        }
+        (zero_of(IrType::I64), IrType::I64)
     }
 
     fn assign(&mut self, op: AssignOp, target: &Expr, value: &Expr, src: &str) -> (Value, IrType) {

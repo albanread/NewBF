@@ -36,7 +36,9 @@ fn add_main_stub(module: &mut IrModule) {
 
 #[test]
 fn compiles_a_hello_world_that_prints() {
+    // N12: `puts` is declared; a bare unknown name is a diagnostic.
     let src = "class Program {\n\
+               \x20   [LinkName(\"puts\")] static extern int32 puts(char8* s);\n\
                \x20   public static int32 Main() {\n\
                \x20       puts(\"NEWBF_HELLO_42\");\n\
                \x20       return 0;\n\

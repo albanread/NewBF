@@ -145,6 +145,37 @@ generators, `typeof`, field and method reflection (`comptime_*`,
 `Delete`, `Directory.*`, `StreamReader`, `StreamWriter`, and `Path.GetTempPath`.
 These calls return `Result<bool, FileError>`.
 
+## C symbols the corlib links
+
+A call to a name that resolves to nothing is an error with `file:line`
+(`the name 'malloc' does not exist in the current context`); NewBF never
+turns it into a call to an outside symbol. Only an `extern` method with a
+`[LinkName("sym")]` names a C symbol:
+
+```beef
+[LinkName("malloc")] static extern void* malloc(int size);
+```
+
+This matters on ROSLIN, whose JIT runs in a static program and resolves
+symbols from a fixed table: a symbol missing from that table would fail
+only at run time. These are all the symbols the corlib links. The test
+`corlib_link_names_are_listed` (in `newbf-corlib`) fails when a corlib
+`[LinkName]` names a symbol not listed here, or when a corlib `extern` has
+no `[LinkName]`, so adding one is a deliberate change: add it here and to
+the ROSLIN table.
+
+<!-- corlib-linkname-begin -->
+- `malloc`, `free`, `memset`, `memcpy`, `memmove`, `memcmp` — C library memory (Internal.bf)
+- `sqrt`, `sqrtf`, `pow`, `powf`, `fma`, `fmaf`, `floor`, `floorf`, `ceil`, `ceilf`, `round`, `roundf` — libm (Math.bf)
+- `sin`, `sinf`, `cos`, `cosf`, `tan`, `tanf`, `atan2`, `atan2f`, `exp`, `expf`, `log`, `logf` — libm (Math.bf)
+- `newbf_console_write`, `newbf_console_read_byte` — runtime console (Console.bf)
+- `newbf_f64_format`, `newbf_f64_parse` — runtime number formatting (Format.bf)
+- `newbf_file_open`, `newbf_file_read`, `newbf_file_write`, `newbf_file_close` — runtime files (IO.bf)
+- `newbf_path_kind`, `newbf_path_delete`, `newbf_temp_dir`, `newbf_process_id` — runtime paths (IO.bf)
+- `newbf_dir_create`, `newbf_dir_open`, `newbf_dir_next`, `newbf_dir_close` — runtime directories (IO.bf)
+- `__newbf_ct_emit` — the comptime emit shim (Compiler.bf)
+<!-- corlib-linkname-end -->
+
 ## Not yet (write it another way, or expect a diagnostic)
 
 - **Keywords cannot be names.** Beef reserves every keyword, so `bool
