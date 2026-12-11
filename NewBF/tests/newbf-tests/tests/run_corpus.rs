@@ -157,3 +157,29 @@ fn unresolved_bare_name_is_a_diagnostic() {
         "{d}"
     );
 }
+
+/// N8: a bare `.Case` with no known target enum, whose name is a case of more
+/// than one enum, is a diagnostic with file and line — never a silent `undef`.
+#[test]
+fn ambiguous_bare_enum_case_is_a_diagnostic() {
+    let src = "enum A { case X; case Y; }\n\
+               enum B { case X; case Z; }\n\
+               class Program {\n\
+               \tstatic void Take(int32 v) {}\n\
+               \tpublic static int32 Main() { Take((int32)(.X)); return 0; }\n\
+               }\n";
+    let (unit, pdiags) = parse_file(src, FileId(0));
+    assert!(pdiags.is_empty(), "parse diagnostics: {pdiags:?}");
+    let files = [SourceFile {
+        file: FileId(0),
+        src,
+        unit: &unit,
+        name: "ambig.bf",
+    }];
+    let (_module, emit) = newbf_comptime::run_emission(&files).expect("emission returns Ok");
+    assert!(
+        emit.diagnostics.iter().any(|d| d.contains("ambig.bf:5") && d.contains("`.X` is ambiguous") && d.contains("A, B")),
+        "{:?}",
+        emit.diagnostics
+    );
+}

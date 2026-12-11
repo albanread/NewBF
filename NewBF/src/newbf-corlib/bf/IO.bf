@@ -30,10 +30,9 @@ class FileIO {
 	[LinkName("newbf_dir_close")] public static extern void DirClose(int64 h);
 
 	public static FileError ErrOf(int64 code) {
-		if (code == -1) { return FileError.NotFound; }
-		if (code == -2) { return FileError.AccessDenied; }
-		// Qualified: a bare `.Case` return of a simple enum mis-lowers (N7 journal).
-		return FileError.Unknown;
+		if (code == -1) { return .NotFound; }
+		if (code == -2) { return .AccessDenied; }
+		return .Unknown;
 	}
 	public static int32 Kind(String path) {
 		return FileIO.PathKind(path.Ptr(), (int32)path.Length());

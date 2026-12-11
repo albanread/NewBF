@@ -224,6 +224,10 @@ struct StructTable {
     /// `int32`; `Enum.Case` is the constant. Only enums whose cases ALL lack a
     /// payload land here; a payload-bearing enum is a tagged-union struct instead.
     enums: HashMap<String, HashMap<String, i64>>,
+    /// N8: member name (method / field / property) → the int-backed enum its
+    /// type names, across every user type; `None` when same-named members
+    /// disagree (the name then gives no hint).
+    member_enums: HashMap<String, Option<String>>,
     /// Payload (tagged-union) enums — `enum Opt { Some(int32), None }`: the enum
     /// name -> the value-struct id backing it (`{$disc:i32, $p0, $p1, …}`). The
     /// enum type lowers to `Struct(id)`; a case constructs/matches that struct.
@@ -496,6 +500,12 @@ impl StructTable {
         for f in files {
             register_struct_names(&f.unit.items, "", f.src, &mut t);
             register_enums(&f.unit.items, f.src, &mut t);
+        }
+        // N8: which member names have an int-backed enum type (methods'
+        // return types, fields, properties) — so a bare `.Case` compared with
+        // `x.Kind()` / `mKind` resolves against that enum.
+        for f in files {
+            register_member_enums(&f.unit.items, f.src, &mut t);
         }
         // 1b. Reclassify payload-bearing enums as tagged-union structs *before*
         //     members/signatures fill — so a `Shape`-typed param/field/return
@@ -2906,6 +2916,58 @@ fn register_type_struct(td: &TypeDecl, prefix: &str, src: &str, t: &mut StructTa
     for m in &td.members {
         if let Member::Nested(n) = m {
             register_type_struct(n, &new_prefix, src, t);
+        }
+    }
+}
+
+/// N8: record, per member name, the int-backed enum its declared type names
+/// (see `StructTable::member_enums`). A same-named member of another type
+/// conflicts the entry to `None`.
+fn register_member_enums(items: &[Item], src: &str, t: &mut StructTable) {
+    fn ty_enum(ty: &AstType, src: &str, t: &StructTable) -> Option<String> {
+        if let AstType::Path { segments, .. } = ty
+            && let Some(seg) = segments.last()
+            && seg.args.is_empty()
+            && t.enums.contains_key(seg.name.text(src))
+        {
+            return Some(seg.name.text(src).to_string());
+        }
+        None
+    }
+    fn walk_type(td: &TypeDecl, src: &str, t: &mut StructTable) {
+        for m in &td.members {
+            let (name, ty) = match m {
+                Member::Method { name, return_ty, .. } => (name, return_ty),
+                Member::Field { name, ty, .. } | Member::Property { name, ty, .. } => (name, ty),
+                Member::Nested(n) => {
+                    walk_type(n, src, t);
+                    continue;
+                }
+                _ => continue,
+            };
+            let en = ty_enum(ty, src, t);
+            let bare = name.text(src).to_string();
+            let qual = format!("{}.{bare}", td.name.text(src));
+            for key in [bare, qual] {
+                match t.member_enums.get(&key) {
+                    None => {
+                        t.member_enums.insert(key, en.clone());
+                    }
+                    Some(prev) if *prev != en => {
+                        t.member_enums.insert(key, None);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    for item in items {
+        match item {
+            Item::Namespace {
+                body: Some(body), ..
+            } => register_member_enums(body, src, t),
+            Item::Type(td) => walk_type(td, src, t),
+            _ => {}
         }
     }
 }
@@ -6259,6 +6321,7 @@ pub fn lower_program(files: &[SourceFile<'_>], _program: &Program) -> Module {
             &[],
             None,
             None,
+            None, // N8: the declared return type (an int-backed enum target-types `.Case`)
             None, // CB-T3: not an emit generator (generic-method monomorph).
             "",   // MS-T7: local fns are collected across files; name unknown.
             &mut m.alloc_sites,
@@ -6366,6 +6429,7 @@ pub fn lower_program(files: &[SourceFile<'_>], _program: &Program) -> Module {
                 &[],
                 mono.owner,
                 ret_fn_sig_of_ty(return_ty, mdecl_src, &structs, &mono.env),
+                Some(return_ty), // N8: the declared return type (an int-backed enum target-types `.Case`)
                 None, // CB-T3: not an emit generator (generic-method monomorph).
                 "",   // MS-T7: generic-method monomorphs are file-agnostic.
                 &mut m.alloc_sites,
@@ -7323,6 +7387,7 @@ fn lower_type_at(
                     &[],
                     owner_id,
                     ret_fn_sig_of_ty(return_ty, src, structs, env),
+                    Some(return_ty), // N8: the declared return type (an int-backed enum target-types `.Case`)
                     emit_owner,
                     file_name,
                     &mut m.alloc_sites,
@@ -7351,6 +7416,7 @@ fn lower_type_at(
                         &[],
                         owner_id,
                         None,
+                        None, // N8: the declared return type (an int-backed enum target-types `.Case`)
                         None, // CB-T3: a constructor is never an emit generator.
                         file_name,
                         &mut m.alloc_sites,
@@ -7376,6 +7442,7 @@ fn lower_type_at(
                         &[],
                         owner_id,
                         None,
+                        None, // N8: the declared return type (an int-backed enum target-types `.Case`)
                         None, // CB-T3: a destructor is never an emit generator.
                         file_name,
                         &mut m.alloc_sites,
@@ -7440,6 +7507,7 @@ fn lower_type_at(
                             &[],
                             owner_id,
                             None,
+                            Some(ty), // N8: the declared return type (an int-backed enum target-types `.Case`)
                             None, // CB-T3: a property accessor is never an emit generator.
                             file_name,
                             &mut m.alloc_sites,
@@ -7487,6 +7555,7 @@ fn lower_type_at(
                             &[("value", pty)],
                             owner_id,
                             None,
+                            None, // N8: the declared return type (an int-backed enum target-types `.Case`)
                             None, // CB-T3: a property accessor is never an emit generator.
                             file_name,
                             &mut m.alloc_sites,
@@ -7548,6 +7617,9 @@ fn lower_method(
     // otherwise), so a lambda in a `return` position can be target-typed. Set on
     // the `Lowerer` below; see `Lowerer.ret_fn_sig`.
     ret_fn_sig: Option<(IrType, Vec<IrType>)>,
+    // N8: the declared return type, when there is one — an int-backed enum
+    // return type lets a bare `return .Case;` resolve against it.
+    ret_ast: Option<&AstType>,
     // CB-T3: `Some(owner_id)` when this method is a `[Comptime, EmitGenerator]`
     // generator owned by `owner_id`; the body's `Compiler.EmitTypeBody(text)`
     // calls are then rewritten to `__newbf_ct_emit(<owner_id as i32>, text.Ptr,
@@ -7596,6 +7668,7 @@ fn lower_method(
         alloc_sites,
     );
     lw.ret_fn_sig = ret_fn_sig;
+    lw.ret_enum = ret_ast.and_then(|t| lw.enum_name_of_ty(t, src));
     lw.emit_owner = emit_owner;
 
     // Spill `this` into a slot at entry, recorded for `Expr::This`.
@@ -7845,6 +7918,9 @@ struct Lowerer<'a> {
     /// recovers it — letting a bare `.Case` pattern in `switch (x)` resolve
     /// against `x`'s enum (the scrutinee determines the enum, as Beef requires).
     enum_locals: HashMap<String, String>,
+    /// N8: the int-backed enum the method returns (`None` otherwise), so a bare
+    /// `return .Case;` resolves against it rather than by unique case name.
+    ret_enum: Option<String>,
     /// FV-T7: the *inner* `(ret, ptys)` of the method's `function R(P)` return
     /// type, `None` for a non-function return. `ret_ty` only carries the erased
     /// `$Func` value-struct; this preserves the signature so a lambda written
@@ -7908,6 +7984,7 @@ impl<'a> Lowerer<'a> {
             local_fns: HashMap::new(),
             scope_allocs: vec![(BlockId(0), Vec::new())],
             enum_locals: HashMap::new(),
+            ret_enum: None,
             ret_fn_sig: None,
             emit_owner: None,
             // MX-T3: no splice is active at method entry — each `Name!(…)`
@@ -8117,6 +8194,149 @@ impl<'a> Lowerer<'a> {
             cur = self.structs.bases[i];
         }
         false
+    }
+
+    /// N8: a lowering diagnostic at `s`'s line (`file:line: error: msg (in fn)`).
+    fn diag_at(&self, s: Span, src: &str, msg: &str) {
+        let line = src.get(..s.lo as usize).map_or(0, |p| p.matches('\n').count() + 1);
+        let msg = format!(
+            "{}:{line}: error: {msg} (in `{}`)",
+            self.file_name,
+            self.fb.name()
+        );
+        LOWER_DIAGS.with(|d| d.borrow_mut().push(msg));
+    }
+
+    /// N8: the int-backed enum an AST type names (`None` for anything else).
+    fn enum_name_of_ty(&self, t: &AstType, src: &str) -> Option<String> {
+        if let AstType::Path { segments, .. } = t
+            && let Some(seg) = segments.last()
+            && seg.args.is_empty()
+            && self.structs.enums.contains_key(seg.name.text(src))
+        {
+            return Some(seg.name.text(src).to_string());
+        }
+        None
+    }
+
+    /// N8: the int-backed enum an expression's value has, where the source
+    /// says so: a local/param declared with that enum type, or a qualified
+    /// `Enum.Case`. (Int-backed enums lower to `int32`, so the IR type alone
+    /// can't tell.) `None` when unknown — the caller then falls back to the
+    /// unique-case-name search.
+    fn enum_of_expr(&self, e: &Expr, src: &str) -> Option<String> {
+        match strip_parens(e) {
+            Expr::Ident(s) => {
+                let n = s.text(src);
+                if self.lookup(n).is_some() {
+                    self.enum_locals.get(n).cloned()
+                } else {
+                    self.structs.member_enums.get(n).cloned().flatten()
+                }
+            }
+            Expr::Call { callee, .. } => match strip_parens(callee) {
+                // A bare call: the enclosing type's method first.
+                Expr::Ident(n) => self.member_enum_in(self.cur_type_simple_name(), n.text(src)),
+                // `Type.M()`: that type's method; `x.M()`: by name.
+                Expr::Member { base, name: n, .. } => {
+                    let owner = match strip_parens(base) {
+                        Expr::Ident(b) if self.lookup(b.text(src)).is_none() => {
+                            Some(b.text(src).to_string())
+                        }
+                        _ => None,
+                    };
+                    self.member_enum_in(owner, n.text(src))
+                }
+                _ => None,
+            },
+            Expr::Member { base, name, .. } => match &**base {
+                Expr::Ident(b)
+                    if self
+                        .structs
+                        .enums
+                        .get(b.text(src))
+                        .is_some_and(|c| c.contains_key(name.text(src))) =>
+                {
+                    Some(b.text(src).to_string())
+                }
+                _ => self.structs.member_enums.get(name.text(src)).cloned().flatten(),
+            },
+            _ => None,
+        }
+    }
+
+    /// N8: the enclosing type's simple (last-segment) name.
+    fn cur_type_simple_name(&self) -> Option<String> {
+        let id = self.cur_type?;
+        let n = &self.structs.defs[id.0 as usize].name;
+        Some(n.rsplit('.').next().unwrap_or(n).to_string())
+    }
+
+    /// N8: the int-backed enum type of member `name` — of `owner` when given
+    /// and known, else of every same-named member (when they agree).
+    fn member_enum_in(&self, owner: Option<String>, name: &str) -> Option<String> {
+        if let Some(o) = owner
+            && let Some(e) = self.structs.member_enums.get(&format!("{o}.{name}"))
+        {
+            return e.clone();
+        }
+        self.structs.member_enums.get(name).cloned().flatten()
+    }
+
+    /// N8: lower `e`, resolving a bare `.Case` against the int-backed enum
+    /// `hint` (a return type, a declared local, the other `==` operand) first.
+    /// Anything else — or a case `hint` lacks — lowers as an ordinary
+    /// expression (whose `DotIdent` arm searches by unique case name).
+    fn expr_enum_hinted(&mut self, e: &Expr, hint: Option<&str>, src: &str) -> (Value, IrType) {
+        if let Expr::DotIdent { name, .. } = strip_parens(e)
+            && let Some(en) = hint
+            && let Some(&v) = self.structs.enums.get(en).and_then(|c| c.get(name.text(src)))
+        {
+            return (Value::int(v as i128, IrType::I32), IrType::I32);
+        }
+        self.expr(e, src)
+    }
+
+    /// N8: a bare `.Case` with no known target enum: the one enum (int-backed
+    /// or payload) that has a case of that name. Several (or none) is a
+    /// diagnostic naming them — never a silent `undef`.
+    fn dot_case_by_name(&mut self, name: Span, src: &str) -> (Value, IrType) {
+        let case = name.text(src);
+        if let Some(r) = self.try_enum_construct_dot(case, &[], src) {
+            return r;
+        }
+        let mut owners: Vec<&str> = self
+            .structs
+            .enums
+            .iter()
+            .filter(|(_, c)| c.contains_key(case))
+            .map(|(n, _)| n.as_str())
+            .collect();
+        let payload_owners = self
+            .structs
+            .enum_cases
+            .values()
+            .filter(|cs| cs.iter().any(|(n, _, _)| n == case))
+            .count();
+        if owners.len() == 1 && payload_owners == 0 {
+            let v = self.structs.enums[owners[0]][case];
+            return (Value::int(v as i128, IrType::I32), IrType::I32);
+        }
+        owners.sort();
+        let msg = if owners.is_empty() && payload_owners == 0 {
+            format!("no enum has a case named `.{case}`")
+        } else {
+            format!(
+                "`.{case}` is ambiguous here{}; write it qualified (`Enum.{case}`)",
+                if owners.len() > 1 {
+                    format!(" (a case of {})", owners.join(", "))
+                } else {
+                    String::new()
+                }
+            )
+        };
+        self.diag_at(name, src, &msg);
+        (undef(IrType::I64), IrType::I64)
     }
 
     /// N4: a bare value name that resolves to nothing is a compile-time
@@ -8406,9 +8626,10 @@ impl<'a> Lowerer<'a> {
                 let scope_top_len_before = self.scope_allocs.last().map_or(0, |(_, f)| f.len());
                 let (init_val, init_ty) = match init {
                     Some(e) => {
+                        let hint = ty.as_ref().and_then(|t| self.enum_name_of_ty(t, src));
                         let (v, t) = declared
                             .and_then(|target| self.lower_arg_targeted(target, e, src))
-                            .unwrap_or_else(|| self.expr(e, src));
+                            .unwrap_or_else(|| self.expr_enum_hinted(e, hint.as_deref(), src));
                         (Some(v), Some(t))
                     }
                     None => (None, None),
@@ -8508,9 +8729,10 @@ impl<'a> Lowerer<'a> {
                         // return against the function's return type before falling
                         // back to a plain eval — via the one canonical try-order.
                         let ret_ty = self.ret_ty;
+                        let hint = self.ret_enum.clone();
                         let (v, t) = self
                             .lower_arg_targeted(ret_ty, e, src)
-                            .unwrap_or_else(|| self.expr(e, src));
+                            .unwrap_or_else(|| self.expr_enum_hinted(e, hint.as_deref(), src));
                         self.coerce(v, t, ret_ty)
                     })
                 };
@@ -9964,9 +10186,7 @@ impl<'a> Lowerer<'a> {
             }
             // Bare `.Case` (a `DotIdent`) — a payloadless payload-enum case
             // shorthand (`IntOpt x = .None`). Constructs the unique owning enum.
-            Expr::DotIdent { name, .. } => self
-                .try_enum_construct_dot(name.text(src), &[], src)
-                .unwrap_or((undef(IrType::I64), IrType::I64)),
+            Expr::DotIdent { name, .. } => self.dot_case_by_name(*name, src),
             // this/base, index, generic, cast, tuple, lambda, new/scope
             // prefixes, .Variant, named args — not lowered yet.
             _ => (undef(IrType::I64), IrType::I64),
@@ -10075,8 +10295,13 @@ impl<'a> Lowerer<'a> {
     }
 
     fn binary(&mut self, op: AstBin, lhs: &Expr, rhs: &Expr, src: &str) -> (Value, IrType) {
-        let (l, mut lt) = self.expr(lhs, src);
-        let (r, mut rt) = self.expr(rhs, src);
+        // N8: a bare `.Case` operand resolves against the other operand's
+        // int-backed enum (`e == .NotFound`), before the unique-name search.
+        let is_dot = |e: &Expr| matches!(strip_parens(e), Expr::DotIdent { .. });
+        let lhint = if is_dot(lhs) { self.enum_of_expr(rhs, src) } else { None };
+        let rhint = if is_dot(rhs) { self.enum_of_expr(lhs, src) } else { None };
+        let (l, mut lt) = self.expr_enum_hinted(lhs, lhint.as_deref(), src);
+        let (r, mut rt) = self.expr_enum_hinted(rhs, rhint.as_deref(), src);
         // N7: an integer literal takes a 64-bit unsigned operand's type
         // (`x % 10` on a `uint64` is `urem`, not a signed `srem` of i64).
         let is_lit = |e: &Expr| matches!(strip_parens(e), Expr::Int(_));
@@ -14158,9 +14383,10 @@ impl<'a> Lowerer<'a> {
         if matches!(op, AssignOp::Assign)
             && let Some((slot, ty)) = self.lvalue(target, src)
         {
+            let hint = self.enum_of_expr(target, src);
             let (rhs, rhs_ty) = self
                 .lower_arg_targeted(ty, value, src)
-                .unwrap_or_else(|| self.expr(value, src));
+                .unwrap_or_else(|| self.expr_enum_hinted(value, hint.as_deref(), src));
             let rhs = self.coerce(rhs, rhs_ty, ty);
             self.fb.store(slot, rhs.clone());
             return (rhs, ty);

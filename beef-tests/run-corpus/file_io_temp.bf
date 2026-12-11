@@ -69,7 +69,7 @@ class Program {
 		Expect(!File.Exists(a), 16);
 		switch (File.Delete(a)) {
 		case .Ok: Expect(false, 17);
-		case .Err(let e): Expect(e == FileError.NotFound, 18);
+		case .Err(let e): Expect(e == .NotFound, 18);
 		}
 		String missing = scope String();
 		Expect(File.ReadAllText(a, missing) case .Err, 19);
