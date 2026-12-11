@@ -9463,7 +9463,7 @@ impl<'a> Lowerer<'a> {
                     self.fb.store(hi_slot.clone(), hi);
                     let var_slot = self.fb.alloca(ity);
                     self.fb.store(var_slot.clone(), lo);
-                    self.bind(name.text(src), var_slot.clone(), ity, None);
+                    self.bind_foreach(*name, var_slot.clone(), ity, src);
                     let head = self.fb.create_block("foreach.head");
                     let body_b = self.fb.create_block("foreach.body");
                     let cont = self.fb.create_block("foreach.cont");
@@ -9516,7 +9516,7 @@ impl<'a> Lowerer<'a> {
                     let idx_slot = self.fb.alloca(IrType::I64);
                     self.fb.store(idx_slot.clone(), Value::int(0, IrType::I64));
                     let var_slot = self.fb.alloca(elem_ty);
-                    self.bind(name.text(src), var_slot.clone(), elem_ty, None);
+                    self.bind_foreach(*name, var_slot.clone(), elem_ty, src);
                     let head = self.fb.create_block("foreach.head");
                     let body_b = self.fb.create_block("foreach.body");
                     let cont = self.fb.create_block("foreach.cont");
@@ -9578,7 +9578,7 @@ impl<'a> Lowerer<'a> {
                     let idx_slot = self.fb.alloca(idx_ty);
                     self.fb.store(idx_slot.clone(), Value::int(0, idx_ty));
                     let var_slot = self.fb.alloca(elem_ty);
-                    self.bind(name.text(src), var_slot.clone(), elem_ty, None);
+                    self.bind_foreach(*name, var_slot.clone(), elem_ty, src);
                     let head = self.fb.create_block("foreach.head");
                     let body_b = self.fb.create_block("foreach.body");
                     let cont = self.fb.create_block("foreach.cont");
@@ -9688,7 +9688,7 @@ impl<'a> Lowerer<'a> {
                             // it is the `e_slot` address; for a `Ref` it is loaded
                             // from `e_slot` at each use.
                             let var_slot = self.fb.alloca(elem_ty);
-                            self.bind(name.text(src), var_slot.clone(), elem_ty, None);
+                            self.bind_foreach(*name, var_slot.clone(), elem_ty, src);
 
                             // (d) Register `Dispose` as a scope-cleanup hook in a
                             // dedicated frame BELOW the loop's captured depth (R6).
@@ -9799,7 +9799,7 @@ impl<'a> Lowerer<'a> {
                     };
                     self.fb.store(e_slot.clone(), e_val);
                     let var_slot = self.fb.alloca(elem_ty);
-                    self.bind(name.text(src), var_slot.clone(), elem_ty, None);
+                    self.bind_foreach(*name, var_slot.clone(), elem_ty, src);
                     self.scope_allocs.push((self.fb.current_block(), Vec::new()));
                     if owned {
                         let frame = &mut self.scope_allocs.last_mut().unwrap().1;
@@ -12241,6 +12241,43 @@ impl<'a> Lowerer<'a> {
             .filter(|c| self.structs.enums.get(*c).is_some_and(|m| m.contains_key(name.text(src))));
         let first = it.next()?;
         if it.next().is_some() { None } else { Some(first.clone()) }
+    }
+
+    /// A `foreach` variable. N9: `for (var (k, v) in d)` (the name span is the
+    /// whole `(k, v)`) binds each name to the element's field in order (a
+    /// `KeyValuePair`'s `key`/`value`, a tuple's items).
+    fn bind_foreach(&mut self, name: Span, slot: Value, ty: IrType, src: &str) {
+        let text = name.text(src);
+        if !text.starts_with('(') {
+            self.bind(text, slot, ty, None);
+            return;
+        }
+        let IrType::Struct(id) = ty else {
+            self.diag_at(name, src, "`for (var (a, b) in …)` needs elements that are a tuple or a struct");
+            return;
+        };
+        let mut names = Vec::new();
+        let mut start: Option<usize> = None;
+        for (i, ch) in text.char_indices().chain(std::iter::once((text.len(), ','))) {
+            if ch.is_alphanumeric() || ch == '_' {
+                start.get_or_insert(i);
+            } else if let Some(st) = start.take() {
+                names.push((st, i));
+            }
+        }
+        let nfields = self.structs.defs[id.0 as usize].fields.len();
+        if names.len() != nfields {
+            self.diag_at(name, src, "the number of names does not match the element's fields");
+            return;
+        }
+        for (i, (a, b)) in names.into_iter().enumerate() {
+            let fty = self.structs.defs[id.0 as usize].fields[i].ty;
+            let fa = self.fb.field_addr(slot.clone(), id, i as u32);
+            let n = &text[a..b];
+            if n != "_" {
+                self.bind(n, fa, fty, None);
+            }
+        }
     }
 
     fn note_payload_cands(&mut self, name: &str, cands: Vec<String>) {

@@ -1878,6 +1878,34 @@ impl<'a> Parser<'a> {
         // for-each: `(var? IDENT in EXPR)`
         let checkpoint = self.pos;
         let _ = self.eat_kw(Keyword::Var) || self.eat_kw(Keyword::Let);
+        // N9: `(var (a, b) in EXPR)` — the name span covers `(a, b)`; sema
+        // binds each name to the element's fields in order.
+        if self.at(TokenKind::LParen) {
+            let mut k = 1;
+            while matches!(self.nth_kind(k), TokenKind::Ident | TokenKind::Comma) {
+                k += 1;
+            }
+            if k > 1
+                && self.nth_kind(k) == TokenKind::RParen
+                && self.nth_kind(k + 1) == TokenKind::Keyword(Keyword::In)
+            {
+                let nlo = self.start();
+                for _ in 0..=k {
+                    self.bump();
+                }
+                let name = self.finish(nlo);
+                self.bump(); // in
+                let iter = self.expr();
+                self.expect(TokenKind::RParen, "`)` after for-each");
+                let body = Box::new(self.stmt());
+                return Stmt::ForEach {
+                    span: self.finish(lo),
+                    name,
+                    iter,
+                    body,
+                };
+            }
+        }
         if self.at(TokenKind::Ident) && self.nth_kind(1) == TokenKind::Keyword(Keyword::In) {
             let name = self.bump().span;
             self.bump(); // in
