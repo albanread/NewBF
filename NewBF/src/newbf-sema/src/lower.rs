@@ -559,6 +559,10 @@ struct MethodRefThunk {
     /// N17: the method's vtable slot when it is virtual: the thunk calls
     /// through the receiver's vtable, so an override runs.
     vslot: Option<usize>,
+    /// N18: bytes from `$self` to the receiver's `this`. 0 for an object or a
+    /// `(ref s)` place; 7 for a struct bound by copy, whose `$self` is a
+    /// closure-style env + 1 (the tag bit) holding the copy at word 1.
+    self_offset: i64,
 }
 
 /// Composite resolution key for a generic-method monomorph:
@@ -8150,6 +8154,18 @@ fn emit_multicast_fns(structs: &StructTable, m: &mut Module) {
     m.add_function(fb.finish());
 }
 
+/// N18: `(ref s)` as a method-ref receiver: the place `s`, bound by reference.
+fn strip_ref_paren(e: &Expr) -> (&Expr, bool) {
+    let mut cur = e;
+    while let Expr::Paren { inner, .. } = cur {
+        cur = inner;
+    }
+    match cur {
+        Expr::Prefix { kw: PrefixKw::Ref, operand, .. } => (operand, true),
+        _ => (e, false),
+    }
+}
+
 fn emit_method_ref_thunk(thunk: &MethodRefThunk) -> Function {
     let mut ir_params: Vec<IrParam> = vec![IrParam {
         name: Some("$self".to_string()),
@@ -8165,7 +8181,12 @@ fn emit_method_ref_thunk(thunk: &MethodRefThunk) -> Function {
     // always start at `Param(1)` (after `$self`).
     let mut args: Vec<Value> = Vec::with_capacity(thunk.params.len() + 1);
     if thunk.bound {
-        args.push(Value::Param(0));
+        if thunk.self_offset != 0 {
+            let this = fb.elem_addr(Value::Param(0), IrType::U8, Value::int(thunk.self_offset as i128, IrType::I64));
+            args.push(this);
+        } else {
+            args.push(Value::Param(0));
+        }
     }
     args.extend((0..thunk.params.len()).map(|i| Value::Param((i + 1) as u32)));
     let r = match thunk.vslot {
@@ -12168,6 +12189,7 @@ impl<'a> Lowerer<'a> {
                             params,
                             bound: false,
                             vslot,
+                            self_offset: 0,
                         });
                     return Some((self.fb.global_addr(thunk_sym), IrType::Ptr));
                 }
@@ -12451,7 +12473,7 @@ impl<'a> Lowerer<'a> {
                     && (self.local_fns.contains_key(n) || (self.bare_member(n).is_none() && has(self.cur_type, n)))
             }
             Expr::Member { base, name, conditional: false, .. } => {
-                has(self.expr_struct_id(&**base, src), name.text(src))
+                has(self.expr_struct_id(strip_ref_paren(base).0, src), name.text(src))
             }
             _ => false,
         };
@@ -12461,9 +12483,27 @@ impl<'a> Lowerer<'a> {
         ok.then_some(expr)
     }
 
+    /// N14: a `scope` lambda's env (or N18: a struct bound by copy) is freed
+    /// at the end of the scope. `e` is the `scope …` expression just lowered.
+    fn scope_free_closure_env(&mut self, e: &Expr) {
+        if matches!(e, Expr::Prefix { kw: PrefixKw::Scope, .. })
+            && let Some(env) = self.last_closure_env.take()
+            && !self.scope_allocs.is_empty()
+        {
+            let slot = self.fb.entry_null_slot();
+            self.fb.store(slot.clone(), env);
+            if let Some((_, frame)) = self.scope_allocs.last_mut() {
+                frame.push(ScopeAlloc::RawSlot { slot, bind_slot: None });
+            }
+        }
+    }
+
     fn expr(&mut self, e: &Expr, src: &str) -> (Value, IrType) {
         if let Some(inner) = self.alloc_method_ref(e, src) {
-            return self.expr(inner, src);
+            self.last_closure_env = None;
+            let r = self.expr(inner, src);
+            self.scope_free_closure_env(e);
+            return r;
         }
         // N15: `typeof(T).Size` is the byte size of `T` as NewBF lays it out
         // (an int-backed enum is an `int32`; a class is a reference).
@@ -13042,17 +13082,7 @@ impl<'a> Lowerer<'a> {
             } if matches!(lambda_core(operand), Expr::Lambda { .. }) => {
                 self.last_closure_env = None;
                 let r = self.expr(operand, src);
-                // N14: a `scope` lambda's env is freed at the end of the scope.
-                if matches!(e, Expr::Prefix { kw: PrefixKw::Scope, .. })
-                    && let Some(env) = self.last_closure_env.take()
-                    && !self.scope_allocs.is_empty()
-                {
-                    let slot = self.fb.entry_null_slot();
-                    self.fb.store(slot.clone(), env);
-                    if let Some((_, frame)) = self.scope_allocs.last_mut() {
-                        frame.push(ScopeAlloc::RawSlot { slot, bind_slot: None });
-                    }
-                }
+                self.scope_free_closure_env(e);
                 r
             }
             // Heap allocation / free.
@@ -14233,7 +14263,10 @@ impl<'a> Lowerer<'a> {
         src: &str,
     ) -> Option<(Value, IrType)> {
         if let Some(inner) = self.alloc_method_ref(e, src) {
-            return self.lower_arg_targeted(target, inner, src).or_else(|| Some(self.expr(inner, src)));
+            self.last_closure_env = None;
+            let r = self.lower_arg_targeted(target, inner, src).or_else(|| Some(self.expr(inner, src)));
+            self.scope_free_closure_env(e);
+            return r;
         }
         // MX-T3: a value-yielding mixin call in a TARGET-typed position
         // (`int32 a = Double!(15)`, `return .Ok(Try!(…))`, a typed call arg) —
@@ -15350,6 +15383,7 @@ impl<'a> Lowerer<'a> {
                         params: sig.params.clone(),
                         bound: false,
                         vslot: None,
+                        self_offset: 0,
                     });
                 return Some((self.fb.global_addr(thunk_sym), IrType::Ptr));
             }
@@ -15386,21 +15420,24 @@ impl<'a> Lowerer<'a> {
         {
             return None;
         }
+        // N18: `(ref s).M` binds the struct place itself; `s.M` binds a copy.
+        let (base, by_ref) = strip_ref_paren(base);
         let (body_ptr, owner) = self.struct_base(base, src)?;
-        // Risk 7.9: class receivers only in this slice. A value-struct / mut / ref
-        // receiver needs a different `$self` forwarding mode — decline cleanly.
-        if !matches!(self.structs.kinds[owner.0 as usize], StructKind::Ref) {
+        let is_struct = !matches!(self.structs.kinds[owner.0 as usize], StructKind::Ref);
+        if is_struct && owner == self.structs.func_struct {
             return None;
         }
-        // Resolve a non-static instance method `M` on the receiver's class.
+        // Resolve a non-static instance method `M` on the receiver's type.
         let sig = self.structs.methods[owner.0 as usize]
             .get(name)
             .and_then(|c| c.iter().find(|s| s.is_instance))?
             .clone();
-        // `params[0]` is the leading `this` (a `Ref(owner)`); the thunk's explicit
-        // params are the rest. The thunk forwards `$self` (the receiver) as `this`.
+        // `params[0]` is the leading `this` (a pointer to the receiver); the
+        // thunk's explicit params are the rest.
         let explicit: Vec<IrType> = sig.params.get(1..).unwrap_or(&[]).to_vec();
-        let thunk_sym = format!("$mrefb${}", sig.full_name);
+        let by_copy = is_struct && !by_ref;
+        let thunk_sym = format!("{}{}", if by_copy { "$mrefc$" } else { "$mrefb$" }, sig.full_name);
+        let vslot = if is_struct { None } else { self.structs.vslots[owner.0 as usize].get(name).copied() };
         self.structs
             .method_ref_thunks
             .borrow_mut()
@@ -15411,10 +15448,28 @@ impl<'a> Lowerer<'a> {
                 ret: sig.ret,
                 params: explicit,
                 bound: true,
-                vslot: self.structs.vslots[owner.0 as usize].get(name).copied(),
+                vslot,
+                self_offset: if by_copy { 7 } else { 0 },
             });
         let code = self.fb.global_addr(thunk_sym);
-        let fv = self.build_func_value(code, body_ptr);
+        let target = if by_copy {
+            // A copy of the struct in a closure-style env (word 0 the magic,
+            // the copy from word 1), so `scope`/`new`/`delete` treat it as a
+            // capturing lambda's env; the target is env + 1 (N15's tag bit).
+            let sty = IrType::Struct(owner);
+            let size = self.fb.size_of(owner);
+            let total = self.fb.bin(IrBin::Add, size, Value::int(8, IrType::I64), IrType::I64);
+            let env = self.heap_alloc(total, AllocKind::Raw, IrType::Ptr, Some((base.span(), src)));
+            self.fb.store(env.clone(), Value::int(CLOSURE_ENV_MAGIC, IrType::I64));
+            let val = self.fb.load(body_ptr, sty);
+            let dst = self.fb.elem_addr(env.clone(), IrType::U8, Value::int(8, IrType::I64));
+            self.fb.store(dst, val);
+            self.last_closure_env = Some(env.clone());
+            self.fb.elem_addr(env, IrType::U8, Value::int(1, IrType::I64))
+        } else {
+            body_ptr
+        };
+        let fv = self.build_func_value(code, target);
         Some((fv, IrType::Struct(self.structs.func_struct)))
     }
 
