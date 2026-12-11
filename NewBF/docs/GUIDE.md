@@ -105,6 +105,14 @@ exit path), `defer`, destructors on value structs. Tests run under a memory
 guard that catches use-after-free and double free (`scope_*`,
 `struct_local_dtor_*`, `defer_*`).
 
+Since N9: extension field initializers run (`ext_field_init.bf`), a static
+array of structs can be stored through (`static_struct_array.bf`), `=> Add`
+is a method reference (`method_ref_arrow.bf`), constructors overload by
+parameter type (`ctor_overload_types.bf`), `for (var (k, v) in d)`
+decomposes entries (`foreach_tuple_dict.bf`), `case .Err(let e)` keeps the
+enum of `Result<T, MyErr>` (`payload_binding_enum.bf`), and `a <=> b` works
+on numbers (`spaceship_op.bf`).
+
 **Control flow**: `switch` with `case .X(let v) when …`, `if (x case
 .Some(let v))`, `foreach` over arrays, ranges, `List` and your own
 enumerators, `yield` iterators (`lazy_*`, `yield_*`), local functions.
@@ -127,21 +135,16 @@ These calls return `Result<bool, FileError>`.
   `ref`/`out`, and casts. For anything more complex, write
   `M<int32>(…)`. A type argument that appears in no parameter (`R Make<R>()`)
   must always be written out.
-- **A bare `.Case`** where no target enum is known, and whose name belongs
-  to more than one enum (for example the payload of `case .Err(let e)` when
-  `e`'s enum shares its case names with another enum), is an "ambiguous"
-  error. Write it qualified: `FileError.NotFound`.
-- **Strings**: `Trim`, `ToUpper`, `ToLower` and `Replace(char8, char8)`
-  return a new string. Upstream changes the string in place, and that form
-  is not available yet. `Split` returns a `String[]` rather than an
-  enumerator.
-- **`for (var (k, v) in dict)`** tuple decomposition is not supported:
-  iterate the key/value pairs instead.
-- **Static fields** hold scalars, pointers and references only. A static
-  struct or array of structs cannot be indexed and stored through yet
-  (`sArr[1].y = 42` is a diagnostic).
-- A non-constant initializer on a field declared in an `extension` does
-  not run yet.
+- **A bare `.Case`** whose enum cannot be told from the source (no declared
+  type, return type, other `==` operand or `Result<T, E>` argument), and
+  whose name belongs to more than one enum, is an "ambiguous" error. Write
+  it qualified: `FileError.NotFound`.
+- **Strings**: `Replace(char8, char8)` returns a new string, and `Split`
+  returns a `String[]` rather than an enumerator. (`Trim`, `ToUpper` and
+  `ToLower` change the string in place, as upstream's do:
+  `string_trim.bf`.)
+- **Object initializers** set fields only: a property entry (`.() { P = 1 }`)
+  or a collection-add entry on a struct is a diagnostic.
 - **Targets**: macOS arm64 (the JIT and AOT) and Windows x64. Static Linux
   musl binaries for ROSLIN are the goal. See `PLAN.md` and the journals in
   `docs/journals/` for the current state.
