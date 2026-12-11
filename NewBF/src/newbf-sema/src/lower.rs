@@ -310,6 +310,8 @@ struct StructTable {
     /// value struct of N fields of `T`, and back (element type, N).
     sized: HashMap<(String, u64), StructId>,
     sized_info: HashMap<StructId, (IrType, u64)>,
+    /// N11: value structs over a primitive (`struct X : int32`) → that type.
+    prim_backed: HashMap<StructId, IrType>,
     /// Local (nested) functions: the declaration's name span → its emitted free-
     /// function symbol. A pre-pass assigns each `$localfn{N}`; the body lowers it
     /// and a same-method call resolves the name to a direct call.
@@ -3739,6 +3741,18 @@ fn fill_fields_at(
             ty: IrType::Ptr,
         });
         elems.push(None);
+    }
+    // N11: `struct X : int32` — a value struct over a primitive: its value is
+    // a leading `$value` field of that type.
+    if matches!(kind, StructKind::Value)
+        && let Some(AstType::Path { segments, .. }) = td.bases.first()
+        && segments.len() == 1
+        && segments[0].args.is_empty()
+        && let p @ (IrType::Int { .. } | IrType::Float { .. } | IrType::Bool) = primitive(segments[0].name.text(src))
+    {
+        fields.push(FieldDef { name: "$value".into(), ty: p });
+        elems.push(None);
+        t.prim_backed.insert(id, p);
     }
     for m in &td.members {
         if let Member::Field {
@@ -16227,6 +16241,38 @@ impl<'a> Lowerer<'a> {
     fn coerce(&mut self, v: Value, from: IrType, to: IrType) -> Value {
         if from == to {
             return v;
+        }
+        // N11: a primitive-backed struct (`struct X : int32`) converts to and
+        // from numbers through its `$value`.
+        if let IrType::Struct(id) = to
+            && let Some(&p) = self.structs.prim_backed.get(&id)
+            && (from.is_int() || from.is_float())
+        {
+            let pv = self.coerce(v, from, p);
+            let slot = self.fb.alloca(to);
+            self.fb.store(slot.clone(), zero_of(to));
+            let fa = self.fb.field_addr(slot.clone(), id, 0);
+            self.fb.store(fa, pv);
+            return self.fb.load(slot, to);
+        }
+        // (`this` inside its own methods is a pointer to the struct.)
+        if let IrType::Ref(id) = from
+            && let Some(&p) = self.structs.prim_backed.get(&id)
+            && (to.is_int() || to.is_float())
+        {
+            let fa = self.fb.field_addr(v, id, 0);
+            let pv = self.fb.load(fa, p);
+            return self.coerce(pv, p, to);
+        }
+        if let IrType::Struct(id) = from
+            && let Some(&p) = self.structs.prim_backed.get(&id)
+            && (to.is_int() || to.is_float())
+        {
+            let slot = self.fb.alloca(from);
+            self.fb.store(slot.clone(), v);
+            let fa = self.fb.field_addr(slot, id, 0);
+            let pv = self.fb.load(fa, p);
+            return self.coerce(pv, p, to);
         }
         // To bool is a truthiness test, not a bit-level cast.
         if to == IrType::Bool {
