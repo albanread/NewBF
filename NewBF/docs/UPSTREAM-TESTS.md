@@ -1,3 +1,15 @@
+# NewBF against upstream Beef's own language tests
+
+Generated 2026-12-11 at commit 2445fc5 (N10; the table is committed in the next commit) by
+`cargo run -p newbf-tests --bin upstream_tests -- $NEWBF_UPSTREAM docs/UPSTREAM-TESTS.md`,
+where `NEWBF_UPSTREAM` is upstream's `IDEHelper/Tests/src` (78 files of `[Test]`
+methods; they are read from the upstream checkout and never copied here).
+
+Each file is compiled alone with NewBF's corlib and a minimal `Test` shim
+(`Assert`/`FatalError` count failures), and each static parameterless `[Test]`
+method runs under the JIT in a child process. "first diagnostic" is the first
+error that stopped the compile, or the tests that crashed or hung.
+
 **Totals: 7/78 files compiled; 3/3 `[Test]` methods passed** (the total counts only files that compiled).
 
 | file | compiled? | passed / total | first diagnostic |
