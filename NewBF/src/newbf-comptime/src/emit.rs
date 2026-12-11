@@ -544,7 +544,7 @@ fn run_generators(module: &IrModule) -> Result<Vec<(i32, String)>, String> {
     wb.ret(None);
     sandbox.add_function(wb.finish());
 
-    let jit = OrcJit::from_ir(&sandbox)
+    let jit = OrcJit::from_ir_sandbox(&sandbox)
         .map_err(|e| format!("comptime: emission sandbox JIT build failed: {e}"))?;
     // Bind the host shims by address BEFORE the lookup (the absolute definition
     // wins over the process-search generator → no duplicate-definition error).

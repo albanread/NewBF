@@ -20,6 +20,9 @@ pub struct Block {
     pub label: String,
     pub insts: Vec<InstId>,
     pub term: Terminator,
+    /// The source span current when the terminator was set (N10: the undef
+    /// lint names the line of a `ret undef`).
+    pub term_span: Option<Span>,
 }
 
 /// A function: signature, parameters, basic blocks, and a flat instruction
@@ -54,6 +57,9 @@ pub struct FunctionBuilder {
     blocks: Vec<Block>,
     insts: Vec<InstData>,
     current: BlockId,
+    /// The span of the statement being lowered; stamped on every emitted
+    /// instruction and terminator that has none of its own.
+    cur_span: Option<Span>,
 }
 
 impl FunctionBuilder {
@@ -62,6 +68,7 @@ impl FunctionBuilder {
             label: "entry".to_string(),
             insts: Vec::new(),
             term: Terminator::Unreachable,
+            term_span: None,
         };
         Self {
             name: name.into(),
@@ -70,6 +77,7 @@ impl FunctionBuilder {
             blocks: vec![entry],
             insts: Vec::new(),
             current: BlockId(0),
+            cur_span: None,
         }
     }
 
@@ -96,8 +104,19 @@ impl FunctionBuilder {
             label,
             insts: Vec::new(),
             term: Terminator::Unreachable,
+            term_span: None,
         });
         id
+    }
+
+    /// Set the span of the statement being lowered (returns the previous
+    /// one so a nested lowering can restore it).
+    pub fn set_cur_span(&mut self, span: Option<Span>) -> Option<Span> {
+        std::mem::replace(&mut self.cur_span, span)
+    }
+
+    pub fn cur_span(&self) -> Option<Span> {
+        self.cur_span
     }
 
     pub fn switch_to(&mut self, block: BlockId) {
@@ -112,6 +131,7 @@ impl FunctionBuilder {
 
     fn emit(&mut self, kind: InstKind, ty: IrType, span: Option<Span>) -> Value {
         let id = InstId(self.insts.len() as u32);
+        let span = span.or(self.cur_span);
         self.insts.push(InstData { kind, ty, span });
         self.blocks[self.current.0 as usize].insts.push(id);
         Value::Inst(id)
@@ -273,15 +293,21 @@ impl FunctionBuilder {
     // ── terminators (close the current block) ─────────────────────────────
 
     pub fn ret(&mut self, val: Option<Value>) {
-        self.blocks[self.current.0 as usize].term = Terminator::Ret(val);
+        let b = &mut self.blocks[self.current.0 as usize];
+        b.term = Terminator::Ret(val);
+        b.term_span = self.cur_span;
     }
 
     pub fn br(&mut self, target: BlockId) {
-        self.blocks[self.current.0 as usize].term = Terminator::Br(target);
+        let b = &mut self.blocks[self.current.0 as usize];
+        b.term = Terminator::Br(target);
+        b.term_span = self.cur_span;
     }
 
     pub fn cond_br(&mut self, cond: Value, then: BlockId, els: BlockId) {
-        self.blocks[self.current.0 as usize].term = Terminator::CondBr { cond, then, els };
+        let b = &mut self.blocks[self.current.0 as usize];
+        b.term = Terminator::CondBr { cond, then, els };
+        b.term_span = self.cur_span;
     }
 
     pub fn finish(self) -> Function {

@@ -46,6 +46,9 @@ pub enum Const {
     Null,
     /// An undefined value of the given type (uninitialized `?`).
     Undef(IrType),
+    /// The all-zero value of the given type (`default` of a struct): LLVM
+    /// `zeroinitializer`. Never `undef` (N10).
+    Zero(IrType),
     /// A string literal. Lowers to a private, NUL-terminated `[N x i8]`
     /// constant global; the value is a `ptr` to its first byte (a C `char*`).
     Str(String),

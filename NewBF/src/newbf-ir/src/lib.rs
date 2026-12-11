@@ -18,6 +18,7 @@
 
 mod func;
 mod inst;
+pub mod lint;
 mod module;
 mod print;
 mod ty;
@@ -30,6 +31,7 @@ pub use module::{
     AllocSite, AttrMeta, EmitJob, FieldDef, FieldMeta, GlobalDef, MethodMeta, Module, ReflectPolicy,
     StructDef, TypeMeta, VtableDef,
 };
+pub use lint::{UndefUse, undef_uses};
 pub use print::{format_ir, format_reflection};
 pub use ty::{IrType, StructId};
 

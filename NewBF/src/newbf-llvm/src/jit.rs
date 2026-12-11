@@ -116,16 +116,26 @@ impl OrcJit {
     pub fn from_ir(ir: &IrModule) -> Result<OrcJit, String> {
         let rtdyld = cfg!(windows)
             || std::env::var_os("NEWBF_JIT_RTDYLD").is_some_and(|v| !v.is_empty() && v != "0");
-        Self::from_ir_with(ir, rtdyld)
+        Self::from_ir_with(ir, rtdyld, true)
+    }
+
+    /// As [`Self::from_ir`], without the N10 undef lint: for the comptime
+    /// emission sandbox, whose module is an intermediate round (calls to
+    /// members not yet emitted lower to placeholders) and whose only entry
+    /// point is the generators.
+    pub fn from_ir_sandbox(ir: &IrModule) -> Result<OrcJit, String> {
+        let rtdyld = cfg!(windows)
+            || std::env::var_os("NEWBF_JIT_RTDYLD").is_some_and(|v| !v.is_empty() && v != "0");
+        Self::from_ir_with(ir, rtdyld, false)
     }
 
     /// As [`Self::from_ir`], forcing the RTDyld object layer over `jit_mm`
     /// (the Windows path; on POSIX a fallback to JITLink).
     pub fn from_ir_rtdyld(ir: &IrModule) -> Result<OrcJit, String> {
-        Self::from_ir_with(ir, true)
+        Self::from_ir_with(ir, true, true)
     }
 
-    fn from_ir_with(ir: &IrModule, use_rtdyld: bool) -> Result<OrcJit, String> {
+    fn from_ir_with(ir: &IrModule, use_rtdyld: bool, lint: bool) -> Result<OrcJit, String> {
         init_target();
 
         // Build the module with inkwell, then transfer ownership of both the
@@ -133,6 +143,10 @@ impl OrcJit {
         // context back out of a fresh ThreadSafeContext, so we donate ours).
         let ctx = Context::create();
         let module = emit_module(&ctx, ir);
+        // N10: a reachable `undef` operand is a compile error, not a value.
+        if lint {
+            crate::undef_lint::check_undefs(&module)?;
+        }
         let mod_raw = module.as_mut_ptr();
         let ctx_raw = unsafe { LLVMGetModuleContext(mod_raw) };
         std::mem::forget(module);

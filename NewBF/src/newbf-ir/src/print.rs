@@ -119,6 +119,7 @@ fn format_const(c: &Const) -> String {
         Const::Bool(b) => format!("{b}"),
         Const::Null => "null".to_string(),
         Const::Undef(ty) => format!("undef:{}", ty.mnemonic()),
+        Const::Zero(ty) => format!("zero:{}", ty.mnemonic()),
         Const::Str(s) => format!("{s:?}"),
     }
 }
@@ -185,6 +186,7 @@ impl Printer<'_> {
             Const::Bool(b) => b.to_string(),
             Const::Null => "null".to_string(),
             Const::Undef(_) => "undef".to_string(),
+            Const::Zero(_) => "zeroinit".to_string(),
             Const::Str(s) => format!("{s:?}"),
         }
     }

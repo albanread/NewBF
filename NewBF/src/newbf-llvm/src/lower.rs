@@ -164,7 +164,14 @@ pub fn lower_to_string(ir: &IrModule) -> String {
 pub fn verify_module(ir: &IrModule) -> Result<(), String> {
     let ctx = Context::create();
     let module = emit_module(&ctx, ir);
-    module.verify().map_err(|e| e.to_string())
+    module.verify().map_err(|e| e.to_string())?;
+    // N10: a module that compiles (no lowering diagnostic) must also be free
+    // of reachable `undef`s. One with diagnostics is never built, and its
+    // error-recovery placeholders are expected.
+    if ir.diagnostics.is_empty() {
+        crate::undef_lint::check_undefs(&module)?;
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -961,6 +968,7 @@ impl<'ctx> Codegen<'ctx, '_> {
                 .const_null()
                 .into(),
             Const::Undef(ty) => self.undef_of(*ty),
+            Const::Zero(ty) => self.zero_of(*ty),
             Const::Str(s) => {
                 // A private, NUL-terminated `[N x i8]` constant; the value is
                 // a `ptr` to its first byte (a C `char*`).
@@ -977,6 +985,21 @@ impl<'ctx> Codegen<'ctx, '_> {
                 g.set_linkage(inkwell::module::Linkage::Private);
                 g.as_pointer_value().into()
             }
+        }
+    }
+
+    fn zero_of(&self, ty: IrType) -> BasicValueEnum<'ctx> {
+        match ty {
+            IrType::Void => self.ctx.i8_type().const_zero().into(),
+            IrType::Bool => self.ctx.bool_type().const_zero().into(),
+            IrType::Int { .. } => self.int_type_of(ty).const_zero().into(),
+            IrType::Float { .. } => self.float_type_of(ty).const_zero().into(),
+            IrType::Ptr | IrType::Ref(_) => self
+                .ctx
+                .ptr_type(AddressSpace::default())
+                .const_null()
+                .into(),
+            IrType::Struct(id) => self.struct_types[id.0 as usize].const_zero().into(),
         }
     }
 

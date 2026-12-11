@@ -6802,7 +6802,38 @@ pub fn lower_program(files: &[SourceFile<'_>], _program: &Program) -> Module {
     m.diagnostics = LOWER_DIAGS.with(|d| std::mem::take(&mut *d.borrow_mut()));
     m.diagnostics.dedup();
     inject_static_inits(&mut m);
+    // N10: an `undef` that reaches a value is a compile error, not a value
+    // that happens to read right on one target. Only when lowering raised no
+    // diagnostic of its own: error recovery after a diagnostic yields undef.
+    if m.diagnostics.is_empty() {
+        lint_undefs(&all, &mut m);
+    }
     m
+}
+
+/// N10: one diagnostic per reachable `undef` use, naming the function and
+/// (when the statement span is known) `file:line`.
+fn lint_undefs(all: &[SourceFile], m: &mut Module) {
+    let mut seen = HashSet::new();
+    for f in &m.funcs {
+        for u in newbf_ir::undef_uses(f) {
+            let at = u.span.and_then(|sp| {
+                all.iter().find(|sf| sf.file == sp.file).map(|sf| {
+                    let line = sf.src.get(..sp.lo as usize).map_or(0, |p| p.matches('\n').count() + 1);
+                    format!("{}:{line}", if sf.name.is_empty() { "<input>" } else { sf.name })
+                })
+            });
+            let msg = format!(
+                "{}: error: undefined value reaches code: {} (in `{}`)",
+                at.unwrap_or_else(|| "<unknown>".into()),
+                u.what,
+                u.func
+            );
+            if seen.insert(msg.clone()) {
+                m.diagnostics.push(msg);
+            }
+        }
+    }
 }
 
 /// Emit a method-ref thunk `<sym>($self, P…) -> ret` absorbing the uniform
@@ -9116,6 +9147,11 @@ impl<'a> Lowerer<'a> {
         if self.terminated {
             return;
         }
+        // N10: every instruction this statement emits carries its span, so the
+        // undef lint (and any later diagnostic) can name the source line.
+        if !matches!(s, Stmt::Block { .. }) {
+            self.fb.set_cur_span(Some(s.span()));
+        }
         match s {
             Stmt::Block { stmts, .. } => {
                 self.scopes.push(HashMap::new());
@@ -9214,7 +9250,13 @@ impl<'a> Lowerer<'a> {
                 // otherwise e.g. `int32 x = 0` stores an i64 literal into a
                 // 4-byte slot, overrunning the stack (a store's width follows
                 // the value type under opaque pointers).
-                if let (Some(v), Some(t)) = (init_val, init_ty) {
+                // N10: `T x = ?;` asks for an uninitialized slot: store nothing
+                // (storing `undef` would be an undef that reaches a value).
+                let explicit_uninit =
+                    matches!(init, Some(Expr::Ident(q)) if q.text(src) == "?");
+                if let (Some(v), Some(t)) = (init_val, init_ty)
+                    && !explicit_uninit
+                {
                     let v = self.coerce(v, t, slot_ty);
                     self.fb.store(slot.clone(), v);
                 }
@@ -10942,6 +10984,33 @@ impl<'a> Lowerer<'a> {
         (r, ty)
     }
 
+    /// N10: memberwise equality of two `Struct(sid)` values (an `i1`).
+    fn struct_eq(&mut self, l: Value, r: Value, sid: StructId) -> Value {
+        let ls = self.fb.alloca(IrType::Struct(sid));
+        self.fb.store(ls.clone(), l);
+        let rs = self.fb.alloca(IrType::Struct(sid));
+        self.fb.store(rs.clone(), r);
+        let fields: Vec<IrType> = self.structs.defs[sid.0 as usize]
+            .fields
+            .iter()
+            .map(|f| f.ty)
+            .collect();
+        let mut acc = Value::bool(true);
+        for (i, fty) in fields.into_iter().enumerate() {
+            let la = self.fb.field_addr(ls.clone(), sid, i as u32);
+            let ra = self.fb.field_addr(rs.clone(), sid, i as u32);
+            let lv = self.fb.load(la, fty);
+            let rv = self.fb.load(ra, fty);
+            let e = match fty {
+                IrType::Struct(inner) => self.struct_eq(lv, rv, inner),
+                IrType::Float { .. } => self.fb.cmp(CmpPred::FOeq, lv, rv),
+                _ => self.fb.cmp(CmpPred::Eq, lv, rv),
+            };
+            acc = self.fb.bin(IrBin::And, acc, e, IrType::Bool);
+        }
+        acc
+    }
+
     fn binary(&mut self, op: AstBin, lhs: &Expr, rhs: &Expr, src: &str) -> (Value, IrType) {
         // N8: a bare `.Case` operand resolves against the other operand's
         // int-backed enum (`e == .NotFound`), before the unique-name search.
@@ -11103,6 +11172,28 @@ impl<'a> Lowerer<'a> {
                     let l = self.coerce(l, lt, ct);
                     let r = self.coerce(r, rt, ct);
                     (self.fb.cmp(cmp_pred(op, ct), l, r), IrType::Bool)
+                }
+            }
+            // N10: two values of one struct type with no operator. `==`/`!=`
+            // compare memberwise (upstream's default for a generic `T == T`
+            // over a struct); an ordering has no meaning, so it traps if ever
+            // reached (it is only lowered in monomorphs like `List<Pt>.Sort`
+            // that a program need not call). Never the backend's `undef`.
+            AstBin::Lt | AstBin::Le | AstBin::Gt | AstBin::Ge | AstBin::Eq | AstBin::Ne
+                if matches!(lt, IrType::Struct(_)) && lt == rt =>
+            {
+                let IrType::Struct(sid) = lt else { unreachable!() };
+                if matches!(op, AstBin::Eq | AstBin::Ne) {
+                    let eq = self.struct_eq(l, r, sid);
+                    let res = if matches!(op, AstBin::Ne) {
+                        self.fb.cmp(CmpPred::Eq, eq, Value::bool(false))
+                    } else {
+                        eq
+                    };
+                    (res, IrType::Bool)
+                } else {
+                    self.fb.trap(false);
+                    (Value::bool(false), IrType::Bool)
                 }
             }
             AstBin::Lt | AstBin::Le | AstBin::Gt | AstBin::Ge | AstBin::Eq | AstBin::Ne => {
@@ -15732,8 +15823,8 @@ fn zero_of(ty: IrType) -> Value {
         IrType::Int { .. } => Value::int(0, ty),
         // A reference's zero is the null pointer.
         IrType::Ref(_) => Value::Const(Const::Null),
-        // Aggregates have no scalar zero; an `undef` keeps the IR well-typed.
-        IrType::Struct(_) => Value::Const(Const::Undef(ty)),
+        // N10: an aggregate's zero is `zeroinitializer`, never `undef`.
+        IrType::Struct(_) => Value::Const(Const::Zero(ty)),
     }
 }
 

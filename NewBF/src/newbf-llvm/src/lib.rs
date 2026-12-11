@@ -20,11 +20,13 @@ mod jit;
 mod jit_mm;
 mod lower;
 mod mapsym;
+mod undef_lint;
 
 pub use aot::{emit_object, emit_object_to_memory, exe_extension, link_executable, obj_extension};
 pub use jit::OrcJit;
 pub use lower::{emit_module, lower_to_string, verify_module};
 pub use mapsym::symbolicate;
+pub use undef_lint::{check_undefs, undef_operands};
 
 // Guard lifecycle re-export (memory-safety.md §A5/§A4, MS-T3). The guard's
 // MODE/ledger atomics live in the `newbf-runtime` instance linked into the
