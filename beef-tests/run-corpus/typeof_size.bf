@@ -1,7 +1,7 @@
 // expect: 0
 // N15: `typeof(T).Size` is the byte size of `T` as NewBF lays it out. An
-// int-backed enum is an `int32` (NewBF does not narrow or widen enums to
-// their declared underlying type yet), a class is a reference.
+// int-backed enum has its declared underlying type, or (N17) upstream's
+// smallest type holding its cases; a class is a reference.
 using System;
 enum Color { Red, Green }
 enum Flags : uint32 { A = 1, B = (1u << 3) }
@@ -10,7 +10,7 @@ class Obj { public int mX; }
 class Program {
 	public static int32 Main() {
 		int32 bad = 0;
-		if (typeof(Color).Size != 4) { bad += 1; }
+		if (typeof(Color).Size != 1) { bad += 1; }
 		if (typeof(Flags).Size != 4) { bad += 2; }
 		if (typeof(Pair).Size != 16) { bad += 4; }
 		if (typeof(Obj).Size != 8) { bad += 8; }

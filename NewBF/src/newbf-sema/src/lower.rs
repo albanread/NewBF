@@ -257,6 +257,11 @@ struct StructTable {
     /// `int32`; `Enum.Case` is the constant. Only enums whose cases ALL lack a
     /// payload land here; a payload-bearing enum is a tagged-union struct instead.
     enums: crate::scope::NameMap<HashMap<String, i64>>,
+    /// N17: each int-backed enum's storage type — its declared underlying type
+    /// (`enum E : uint64`), `int32` for `[CRepr]`, else upstream's choice: the
+    /// smallest of int8/uint8/int16/uint16/int32/uint32/int64 that holds every
+    /// case. Read only through [`StructTable::enum_ty`] (the one switch).
+    enum_reprs: crate::scope::NameMap<IrType>,
     /// N8: member name (method / field / property) → the int-backed enum its
     /// type names, across every user type; `None` when same-named members
     /// disagree (the name then gives no hint).
@@ -804,6 +809,16 @@ impl StructTable {
     /// The IR type naming `name`: a value struct → `Struct(id)`, a class →
     /// `Ref(id)`, an interface → `Ref(id)` (pointer-like; the nominal id carries
     /// the interface identity). `None` if `name` isn't a registered type.
+    /// N17: the storage type of the int-backed enum `name` (resolved from the
+    /// current scope), `int32` for a name that is not one.
+    fn disc_ty(&self, id: StructId) -> IrType {
+        self.defs[id.0 as usize].fields.first().map(|f| f.ty).unwrap_or(IrType::I32)
+    }
+
+    fn enum_ty(&self, name: &str) -> IrType {
+        self.enum_reprs.raw(name).or_else(|| self.enum_reprs.get(name)).copied().unwrap_or(IrType::I32)
+    }
+
     fn ty_of(&self, name: &str) -> Option<IrType> {
         self.by_name
             .get(name)
@@ -3599,6 +3614,60 @@ fn is_default_expr(e: &Expr, src: &str) -> bool {
     }
 }
 
+/// N17: when false, every int-backed enum is stored as `int32` (NewBF before
+/// N17). The one switch for enum storage: every site that types an enum value
+/// asks [`StructTable::enum_ty`], which consults this.
+const ENUM_UNDERLYING: bool = true;
+
+/// N17: the storage type of an int-backed enum `td` with case values `cases`.
+fn enum_repr_of(td: &TypeDecl, src: &str, cases: &HashMap<String, i64>) -> IrType {
+    if !ENUM_UNDERLYING {
+        return IrType::I32;
+    }
+    // A declared underlying type: the first base naming an integer type.
+    for b in &td.bases {
+        let name = match b {
+            AstType::Path { segments, .. } if !segments.is_empty() => segments[segments.len() - 1].name.text(src),
+            _ => continue,
+        };
+        let t = match name {
+            "c_int" => IrType::I32,
+            "c_uint" => IrType::U32,
+            "c_short" => IrType::I16,
+            "c_ushort" => IrType::Int { bits: 16, signed: false },
+            "c_char" => IrType::I8,
+            "c_uchar" => IrType::U8,
+            "c_long" | "c_longlong" => IrType::I64,
+            "c_ulong" | "c_ulonglong" => IrType::U64,
+            n => primitive(n),
+        };
+        if matches!(t, IrType::Int { .. }) {
+            return t;
+        }
+    }
+    if td.attributes.iter().any(|a| a.name.span().text(src).ends_with("CRepr")) {
+        return IrType::I32;
+    }
+    let min = cases.values().copied().min().unwrap_or(0);
+    let max = cases.values().copied().max().unwrap_or(0);
+    // Upstream gives an all-zero enum no storage; NewBF keeps one byte.
+    if min >= -0x80 && max <= 0x7F {
+        IrType::I8
+    } else if min >= 0 && max <= 0xFF {
+        IrType::U8
+    } else if min >= -0x8000 && max <= 0x7FFF {
+        IrType::I16
+    } else if min >= 0 && max <= 0xFFFF {
+        IrType::Int { bits: 16, signed: false }
+    } else if min >= -0x8000_0000 && max <= 0x7FFF_FFFF {
+        IrType::I32
+    } else if min >= 0 && max <= 0xFFFF_FFFF {
+        IrType::U32
+    } else {
+        IrType::I64
+    }
+}
+
 fn register_enum_type(td: &TypeDecl, src: &str, t: &mut StructTable) {
     let _sg = crate::scope::enter_decl(td);
     // Record EVERY enum's case→value table (the int-backed view). A payload-bearing
@@ -3650,6 +3719,10 @@ fn register_enum_type(td: &TypeDecl, src: &str, t: &mut StructTable) {
                     .insert(name.text(src).to_string(), val);
             }
         }
+        let empty = HashMap::new();
+        let cases = t.enums.raw(&enum_name).unwrap_or(&empty);
+        let repr = enum_repr_of(td, src, cases);
+        t.enum_reprs.insert(enum_name, repr);
     }
     // Enums can be declared as nested types too.
     let _sg = crate::scope::enter_decl(td);
@@ -3721,6 +3794,25 @@ fn scalar_size(t: IrType) -> Option<u32> {
 /// heterogeneous position — each case stores/loads its own type, the slot just
 /// reserves bytes). `None` if a heterogeneous position holds a `struct` payload,
 /// which can't be sized without the target DataLayout (such enums stay int-backed).
+/// N17: a payload enum's tag type, upstream's rule: the smallest signed type
+/// holding the largest discriminant (`int8` for up to 128 cases).
+fn payload_disc_ty(cases: &[(String, i64, Vec<IrType>)]) -> IrType {
+    if !ENUM_UNDERLYING {
+        return IrType::I32;
+    }
+    let max = cases.iter().map(|c| c.1).max().unwrap_or(0);
+    let min = cases.iter().map(|c| c.1).min().unwrap_or(0);
+    if min >= -0x80 && max <= 0x7F {
+        IrType::I8
+    } else if min >= -0x8000 && max <= 0x7FFF {
+        IrType::I16
+    } else if min >= -0x8000_0000 && max <= 0x7FFF_FFFF {
+        IrType::I32
+    } else {
+        IrType::I64
+    }
+}
+
 fn payload_enum_slots(cases: &[(String, i64, Vec<IrType>)]) -> Option<Vec<IrType>> {
     let maxf = cases.iter().map(|(_, _, p)| p.len()).max().unwrap_or(0);
     let mut slots = Vec::with_capacity(maxf);
@@ -3799,10 +3891,7 @@ fn register_payload_enum_type(td: &TypeDecl, src: &str, t: &mut StructTable) {
         if let Some(slots) = payload_enum_slots(&cases) {
             let mut fields = vec![FieldDef {
                 name: "$disc".to_string(),
-                ty: IrType::Int {
-                    bits: 32,
-                    signed: true,
-                },
+                ty: payload_disc_ty(&cases),
             }];
             for (i, slot_ty) in slots.iter().enumerate() {
                 fields.push(FieldDef {
@@ -3911,10 +4000,7 @@ fn register_payload_enum_mono(
     };
     let mut fields = vec![FieldDef {
         name: "$disc".to_string(),
-        ty: IrType::Int {
-            bits: 32,
-            signed: true,
-        },
+        ty: payload_disc_ty(&cases),
     }];
     for (i, slot_ty) in slots.iter().enumerate() {
         fields.push(FieldDef {
@@ -7534,7 +7620,6 @@ fn unknown_call_msg(name: &str, has_overloads: bool) -> String {
     }
 }
 
-const I32: IrType = IrType::Int { bits: 32, signed: true };
 
 /// N12: whether a constructor declaration is an initializer block
 /// `this { … }` (no parameter list), which runs before every constructor.
@@ -7553,7 +7638,7 @@ thread_local! {
 
 thread_local! {
     /// N12: the next `lower_method` lowers a `mut` enum method.
-    static MUT_THIS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static MUT_THIS: std::cell::Cell<Option<IrType>> = const { std::cell::Cell::new(None) };
 }
 
 thread_local! {
@@ -8661,8 +8746,9 @@ fn lower_type_at(
                 {
                     full_name = em.sym.clone();
                     if !em.is_static {
-                        this_ty = Some(if em.is_mut { IrType::Ptr } else { I32 });
-                        MUT_THIS.with(|c| c.set(em.is_mut));
+                        let et = structs.enum_ty(&crate::scope::reg_name(td, src));
+                        this_ty = Some(if em.is_mut { IrType::Ptr } else { et });
+                        MUT_THIS.with(|c| c.set(em.is_mut.then_some(et)));
                     }
                 }
                 // A `[Comptime]` method is compile-time-only: record its symbol so
@@ -9094,9 +9180,9 @@ fn lower_method(
         lw.fb.store(self_slot.clone(), envp);
         lw.local_fns.insert(lname, (lsym, lret, lptys, self_slot));
     }
-    if MUT_THIS.with(|c| c.replace(false)) {
-        // N12: a `mut` enum method's `this` is the caller's int32 in place.
-        lw.this_slot = Some((Value::Param(0), I32));
+    if let Some(et) = MUT_THIS.with(|c| c.replace(None)) {
+        // N12: a `mut` enum method's `this` is the caller's value in place.
+        lw.this_slot = Some((Value::Param(0), et));
     } else if let Some(t) = this_ty {
         let slot = lw.fb.alloca(t);
         lw.fb.store(slot.clone(), Value::Param(0));
@@ -9993,7 +10079,8 @@ impl<'a> Lowerer<'a> {
             && let Some(en) = hint
             && let Some(&v) = self.structs.enums.get(en).and_then(|c| c.get(name.text(src)))
         {
-            return (Value::int(v as i128, IrType::I32), IrType::I32);
+            let t = self.structs.enum_ty(en);
+            return (Value::int(v as i128, t), t);
         }
         // N14: `.B | .C` (and `&`, `^`, `~`) against the hinted enum.
         if let Some(en) = hint
@@ -10003,14 +10090,15 @@ impl<'a> Lowerer<'a> {
                 Expr::Binary { op: op @ (AstBin::BitOr | AstBin::BitAnd | AstBin::BitXor), lhs, rhs, .. } => {
                     let (l, lt) = self.expr_enum_hinted(lhs, hint, src);
                     let (r, rt) = self.expr_enum_hinted(rhs, hint, src);
-                    let l = self.coerce(l, lt, I32);
-                    let r = self.coerce(r, rt, I32);
+                    let et = self.structs.enum_ty(en);
+                    let l = self.coerce(l, lt, et);
+                    let r = self.coerce(r, rt, et);
                     let iop = match op {
                         AstBin::BitOr => IrBin::Or,
                         AstBin::BitAnd => IrBin::And,
                         _ => IrBin::Xor,
                     };
-                    return (self.fb.bin(iop, l, r, I32), I32);
+                    return (self.fb.bin(iop, l, r, et), et);
                 }
                 _ => {}
             }
@@ -10041,7 +10129,8 @@ impl<'a> Lowerer<'a> {
             .count();
         if owners.len() == 1 && payload_owners == 0 {
             let v = self.structs.enums[owners[0]][case];
-            return (Value::int(v as i128, IrType::I32), IrType::I32);
+            let t = self.structs.enum_ty(owners[0]);
+            return (Value::int(v as i128, t), t);
         }
         owners.sort();
         let msg = if owners.is_empty() && payload_owners == 0 {
@@ -11167,10 +11256,7 @@ impl<'a> Lowerer<'a> {
                         .map(|(v, _)| v)
                         .unwrap_or_else(|| undef(rty));
                     self.fb.store(r_slot.clone(), r);
-                    let i32t = IrType::Int {
-                        bits: 32,
-                        signed: true,
-                    };
+                    let i32t = self.structs.disc_ty(rid);
                     let da = self.fb.field_addr(r_slot.clone(), rid, 0);
                     let disc = self.fb.load(da, i32t);
                     let is_ok = self.fb.cmp(CmpPred::Eq, disc, Value::int(ok_disc as i128, i32t));
@@ -12254,7 +12340,7 @@ impl<'a> Lowerer<'a> {
                     && let Some((en, which)) = enum_intrinsic_call(callee, src, self.structs)
                 {
                     let cases = &self.structs.enums[&en];
-                    let ty = self.structs.ty_of(&en).unwrap_or(I32);
+                    let ty = self.structs.enum_ty(&en);
                     let v = match which {
                         "GetMaxValue" => cases.values().copied().max().unwrap_or(-1),
                         "GetMinValue" => cases.values().copied().min().unwrap_or(0),
@@ -13558,10 +13644,7 @@ impl<'a> Lowerer<'a> {
             && let Some(cases) = self.structs.enums.get(en)
             && let Some(&v) = cases.get(name.text(src))
         {
-            let i32t = IrType::Int {
-                bits: 32,
-                signed: true,
-            };
+            let i32t = self.structs.enum_ty(en);
             return (Value::int(v as i128, i32t), i32t);
         }
         self.expr(pat, src)
@@ -13574,19 +13657,8 @@ impl<'a> Lowerer<'a> {
             && let Some(cases) = self.structs.enums.get(s.text(src))
             && let Some(&v) = cases.get(name)
         {
-            return Some((
-                Value::int(
-                    v as i128,
-                    IrType::Int {
-                        bits: 32,
-                        signed: true,
-                    },
-                ),
-                IrType::Int {
-                    bits: 32,
-                    signed: true,
-                },
-            ));
+            let t = self.structs.enum_ty(s.text(src));
+            return Some((Value::int(v as i128, t), t));
         }
         None
     }
@@ -13626,15 +13698,10 @@ impl<'a> Lowerer<'a> {
         let sty = IrType::Struct(id);
         let slot = self.fb.alloca(sty);
         let disc_addr = self.fb.field_addr(slot.clone(), id, 0);
+        let dty = self.structs.disc_ty(id);
         self.fb.store(
             disc_addr,
-            Value::int(
-                disc as i128,
-                IrType::Int {
-                    bits: 32,
-                    signed: true,
-                },
-            ),
+            Value::int(disc as i128, dty),
         );
         let hint_cands = std::mem::take(&mut self.payload_hint_cands);
         for (i, a) in args.iter().enumerate() {
@@ -14535,10 +14602,7 @@ impl<'a> Lowerer<'a> {
     /// `case_test`'s value/pointer handling so a generic enum instance method that
     /// `switch (this)` lowers + monomorphizes + binds payloads correctly.
     fn lower_enum_match(&mut self, sv: Value, sty: IrType, id: StructId, arms: &[SwitchArm], src: &str) {
-        let i32t = IrType::Int {
-            bits: 32,
-            signed: true,
-        };
+        let i32t = self.structs.disc_ty(id);
         let slot = match sty {
             // A pointer scrutinee (`switch (this)`) is already the body address.
             IrType::Ref(_) => sv,
@@ -14773,10 +14837,7 @@ impl<'a> Lowerer<'a> {
         else {
             return (Value::bool(false), IrType::Bool);
         };
-        let i32t = IrType::Int {
-            bits: 32,
-            signed: true,
-        };
+        let i32t = self.structs.disc_ty(id);
         let disc_addr = self.fb.field_addr(addr.clone(), id, 0);
         let cur = self.fb.load(disc_addr, i32t);
         let eq = self
@@ -16018,8 +16079,9 @@ impl<'a> Lowerer<'a> {
                     Some((a, _)) => a,
                     None => {
                         let (v, t) = self.expr(base, src);
-                        let slot = self.fb.alloca(I32);
-                        let v = self.coerce(v, t, I32);
+                        let et = self.structs.enum_ty(&en);
+                        let slot = self.fb.alloca(et);
+                        let v = self.coerce(v, t, et);
                         self.fb.store(slot.clone(), v);
                         slot
                     }
@@ -16027,7 +16089,7 @@ impl<'a> Lowerer<'a> {
                 call_args.push(addr);
             } else {
                 let (v, t) = self.expr_enum_hinted(base, Some(&en), src);
-                call_args.push(self.coerce(v, t, I32));
+                { let et = self.structs.enum_ty(&en); call_args.push(self.coerce(v, t, et)); }
             }
         }
         for (a, pt) in args.iter().zip(&em.params) {
@@ -19267,10 +19329,7 @@ fn lower_ty_env(ty: &AstType, src: &str, structs: &StructTable, env: TyEnv) -> I
                 return IrType::Struct(id);
             }
             if structs.enums.contains_key(name) {
-                return IrType::Int {
-                    bits: 32,
-                    signed: true,
-                };
+                return structs.enum_ty(name);
             }
             structs.ty_of(name).unwrap_or_else(|| primitive(name))
         }
@@ -19302,8 +19361,8 @@ fn lower_ty_env(ty: &AstType, src: &str, structs: &StructTable, env: TyEnv) -> I
                 if let Some(&id) = structs.payload_enums.raw(&reg) {
                     return IrType::Struct(id);
                 }
-                if structs.enums.raw(&reg).is_some() {
-                    return IrType::I32;
+                if let Some(&t) = structs.enum_reprs.raw(&reg) {
+                    return t;
                 }
                 if let Some(&id) = structs.by_name.raw(&reg) {
                     return match structs.kinds[id.0 as usize] {
