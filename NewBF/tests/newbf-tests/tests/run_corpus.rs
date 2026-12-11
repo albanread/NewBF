@@ -271,6 +271,36 @@ fn uninferable_generic_call_is_a_diagnostic() {
     );
 }
 
+/// N22: `fallthrough;` in the last arm of a switch (there is no next arm to
+/// fall into) is a diagnostic.
+#[test]
+fn fallthrough_from_last_arm_is_a_diagnostic() {
+    let src = "class Program {\n\
+               \tpublic static int32 Main() {\n\
+               \t\tint r = 0;\n\
+               \t\tswitch (r) {\n\
+               \t\tcase 0: r = 1;\n\
+               \t\tdefault: r = 2; fallthrough;\n\
+               \t\t}\n\
+               \t\treturn (int32)r;\n\
+               \t}\n\
+               }\n";
+    let (unit, pdiags) = parse_file(src, FileId(0));
+    assert!(pdiags.is_empty(), "parse diagnostics: {pdiags:?}");
+    let files = [SourceFile {
+        file: FileId(0),
+        src,
+        unit: &unit,
+        name: "ft.bf",
+    }];
+    let (_module, emit) = newbf_comptime::run_emission(&files).expect("emission returns Ok");
+    assert!(
+        emit.diagnostics.iter().any(|d| d.contains("ft.bf:6") && d.contains("`fallthrough` is only allowed")),
+        "{:?}",
+        emit.diagnostics
+    );
+}
+
 /// N10: a member declaration inside an initializer (an anonymous extension,
 /// `new T() { public int mB = 5; }`) is a compile diagnostic. The parser used
 /// to skip it silently, dropping the member.

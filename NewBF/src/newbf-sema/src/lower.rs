@@ -10291,6 +10291,9 @@ struct Lowerer<'a> {
     /// frame's `scope` allocs are freed exactly once on the loop-exit edge. (Loop
     /// labels aren't honoured yet — the kernel always targets the innermost loop.)
     loops: Vec<(BlockId, BlockId, usize)>,
+    /// N22: per open switch arm, the next arm's body block (`fallthrough;`
+    /// jumps there; `None` in the last arm).
+    fallthrough: Vec<Option<BlockId>>,
     /// The `this` slot in an instance method / ctor / dtor: a stack slot
     /// holding the `Ref` to the instance body. `None` in static contexts.
     this_slot: Option<(Value, IrType)>,
@@ -10499,6 +10502,7 @@ impl<'a> Lowerer<'a> {
             mixin_stack: Vec::new(),
             file_name: file_name.to_string(),
             custom_alloc: None,
+            fallthrough: Vec::new(),
             alloc_sites,
         }
     }
@@ -11417,6 +11421,16 @@ impl<'a> Lowerer<'a> {
                 self.scope_allocs.pop();
                 self.defers.pop();
                 self.scopes.pop();
+            }
+            // N22: `fallthrough;` continues into the next arm's body.
+            Stmt::Expr { expr: Expr::Ident(sp), .. } if sp.text(src) == "fallthrough" => {
+                match self.fallthrough.last().copied() {
+                    Some(Some(next)) => {
+                        self.fb.br(next);
+                        self.terminated = true;
+                    }
+                    _ => self.diag_at(*sp, src, "`fallthrough` is only allowed in a switch arm that has a next arm"),
+                }
             }
             Stmt::Expr { expr, .. } => {
                 // MX-T3: a STATEMENT-context mixin call `Name!(args);` splices in
@@ -12413,12 +12427,14 @@ impl<'a> Lowerer<'a> {
                 self.loops.push((cont, exit, self.scope_allocs.len()));
                 for i in 0..arms.len() {
                     self.switch(body_blocks[i]);
+                    self.fallthrough.push(body_blocks.get(i + 1).copied());
                     for s in &arms[i].body {
                         self.stmt(s, src);
                         if self.terminated {
                             break;
                         }
                     }
+                    self.fallthrough.pop();
                     if !self.terminated {
                         self.fb.br(exit);
                     }
@@ -15965,12 +15981,14 @@ impl<'a> Lowerer<'a> {
             if let Some(pat) = arms[i].pattern.as_ref() {
                 self.bind_enum_payload(&slot, id, pat, src);
             }
+            self.fallthrough.push(body_blocks.get(i + 1).copied());
             for s in &arms[i].body {
                 self.stmt(s, src);
                 if self.terminated {
                     break;
                 }
             }
+            self.fallthrough.pop();
             if !self.terminated {
                 self.fb.br(exit);
             }
