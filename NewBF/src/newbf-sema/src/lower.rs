@@ -9471,6 +9471,11 @@ fn lower_method(
             lw.bind("_", fa, fty, None);
             // N15: `~ _.Dispose()` of an event field.
             let fname = structs.defs[id.0 as usize].fields[fi as usize].name.clone();
+            // N18: `~ delete _` of a `T[]` field frees the array's block.
+            let simple = structs.defs[id.0 as usize].name.rsplit('.').next().unwrap_or("").to_string();
+            if structs.array_fields.get(&format!("{simple}.{fname}")).copied().unwrap_or(false) {
+                lw.array_locals.insert("_".to_string());
+            }
             if let Some(sig) = structs.events.get(&(id, fname)) {
                 lw.event_locals.insert("_".to_string(), sig.clone());
             }
@@ -9782,6 +9787,10 @@ struct Lowerer<'a> {
     /// N16: the `function`/`delegate` type a local's initializer `=> M` is
     /// assigned to: (the name's span, param types, is a delegate).
     want_fn: Option<(Span, Vec<IrType>, bool)>,
+    /// N18: `want_fn` came from a non-generic callee's parameter, whose
+    /// `function`/`delegate` kind is not recorded: decide by arity (one
+    /// more parameter than the method's is unbound, the same is bound).
+    want_fn_any: bool,
     lf_early: HashSet<String>,
     /// N13: a local function's delegate/`function` return signature, so a
     /// `var` initialized by calling it is callable by name.
@@ -9900,6 +9909,7 @@ impl<'a> Lowerer<'a> {
             lf_declared: HashSet::new(),
             lf_by_name: HashMap::new(),
             want_fn: None,
+            want_fn_any: false,
             lf_early: HashSet::new(),
             local_fn_ret_sigs: HashMap::new(),
             scope_allocs: vec![(BlockId(0), Vec::new())],
@@ -10347,6 +10357,7 @@ impl<'a> Lowerer<'a> {
                         })
                         .collect();
                     self.want_fn = Some((*n, ptys, *is_delegate));
+                    self.want_fn_any = false;
                     break;
                 }
             }
@@ -10841,6 +10852,7 @@ impl<'a> Lowerer<'a> {
                 // N18: also a named function type (a member `function R
                 // Func(S this, …);`) and a dotted `=> S.M`.
                 self.want_fn = None;
+                self.want_fn_any = false;
                 let at = match init.as_ref().map(strip_parens) {
                     Some(Expr::Ident(n)) => Some(*n),
                     Some(Expr::Member { name, conditional: false, .. }) => Some(*name),
@@ -12232,6 +12244,7 @@ impl<'a> Lowerer<'a> {
         if at != name {
             return None;
         }
+        let any_kind = self.want_fn_any;
         let n = name.text(src);
         let mut cur = start;
         while let Some(id) = cur {
@@ -12242,6 +12255,7 @@ impl<'a> Lowerer<'a> {
             if let Some(sig) = sig {
                 // An instance method's `params` lead with its `this`.
                 let explicit = sig.params.len().saturating_sub(1);
+                let is_delegate = if any_kind { want.len() == explicit } else { is_delegate };
                 if allow_bound && is_delegate && want.len() == explicit {
                     // N17: the bound thunk dispatches a virtual method.
                     return self.try_bound_method_ref(&Expr::This(name), n, src);
@@ -12286,6 +12300,31 @@ impl<'a> Lowerer<'a> {
             cur = self.structs.bases[id.0 as usize];
         }
         None
+    }
+
+    /// N18: `M(=> GetB)` / `o.M(scope => GetB)` with a non-generic callee:
+    /// target the method-ref argument by the candidates' function-typed
+    /// parameter at its position (when they agree), as a generic callee's
+    /// inferred parameter does.
+    fn prime_fn_arg_target(&mut self, cands: &[MethodSig], args: &[Expr], src: &str) {
+        for (i, a) in args.iter().enumerate() {
+            let a = self.alloc_method_ref(a, src).unwrap_or(a);
+            let Expr::Ident(n) = strip_parens(a) else { continue };
+            if self.lookup(n.text(src)).is_some() || self.local_fns.contains_key(n.text(src)) {
+                continue;
+            }
+            let mut sigs = cands.iter().filter_map(|s| {
+                let explicit = s.params.len() - usize::from(s.is_instance);
+                (explicit == args.len()).then(|| s.param_fn_sigs.get(i).cloned().flatten()).flatten()
+            });
+            let Some((_, ptys)) = sigs.next() else { continue };
+            if sigs.any(|(_, p)| p != ptys) {
+                continue;
+            }
+            self.want_fn = Some((*n, ptys, false));
+            self.want_fn_any = true;
+            return;
+        }
     }
 
     /// N16: a local function's env, read from its slot when it is called.
@@ -12988,6 +13027,12 @@ impl<'a> Lowerer<'a> {
                 // / `.Case[(…)]`) diverts to the pending-aware lowerer. The hot path
                 // (no pending args, or a non-`Ident` callee) runs the eager
                 // `arg_vals` loop below verbatim — byte-identical to pre-TA-4.
+                if let Expr::Ident(s) = &**callee
+                    && let Some(c) = self.methods.get(s.text(src))
+                {
+                    let c = c.clone();
+                    self.prime_fn_arg_target(&c, args, src);
+                }
                 if let Expr::Ident(s) = &**callee
                     && args.iter().any(|a| arg_is_pending(a, src))
                 {
@@ -16549,6 +16594,11 @@ impl<'a> Lowerer<'a> {
                     || (self.lookup(s.text(src)).is_none()
                         && matches!(self.bare_member(s.text(src)),
                             Some(BareName::Static(sym, _)) if self.structs.static_arrays.contains(&sym)))
+                    // N18: a bare `T[]` field is `this.field` (`delete mArr`
+                    // in a destructor freed the element pointer, not the block).
+                    || (self.lookup(s.text(src)).is_none()
+                        && matches!(self.bare_member(s.text(src)), Some(BareName::Field))
+                        && self.is_array_expr(&implicit_this_member(*s), src))
             }
             Expr::Member { base, name, .. } => {
                 if let Some(p) = dotted_path(base, src)
@@ -18169,6 +18219,26 @@ impl<'a> Lowerer<'a> {
     ) -> (Value, IrType) {
         if let Some(r) = self.try_enum_method_call(base, mname, args, src) {
             return r;
+        }
+        // N18: a method-ref argument targeted by the callee's parameter.
+        let owner = match base {
+            Expr::Ident(b) if self.lookup(b.text(src)).is_none() => {
+                self.structs.by_name.get(b.text(src)).copied().or_else(|| self.expr_struct_id(base, src))
+            }
+            _ => self.expr_struct_id(base, src),
+        };
+        if let Some(mut id) = owner {
+            loop {
+                if let Some(c) = self.structs.methods[id.0 as usize].get(mname) {
+                    let c = c.clone();
+                    self.prime_fn_arg_target(&c, args, src);
+                    break;
+                }
+                match self.structs.bases[id.0 as usize] {
+                    Some(b) => id = b,
+                    None => break,
+                }
+            }
         }
         // N12: `a.GetLength(d)` on a multi-dimensional array.
         if mname == "GetLength"
