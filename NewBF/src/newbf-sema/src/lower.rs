@@ -9593,6 +9593,26 @@ impl<'a> Lowerer<'a> {
         {
             return (Value::int(v as i128, IrType::I32), IrType::I32);
         }
+        // N14: `.B | .C` (and `&`, `^`, `~`) against the hinted enum.
+        if let Some(en) = hint
+            && self.structs.enums.contains_key(en)
+        {
+            match strip_parens(e) {
+                Expr::Binary { op: op @ (AstBin::BitOr | AstBin::BitAnd | AstBin::BitXor), lhs, rhs, .. } => {
+                    let (l, lt) = self.expr_enum_hinted(lhs, hint, src);
+                    let (r, rt) = self.expr_enum_hinted(rhs, hint, src);
+                    let l = self.coerce(l, lt, I32);
+                    let r = self.coerce(r, rt, I32);
+                    let iop = match op {
+                        AstBin::BitOr => IrBin::Or,
+                        AstBin::BitAnd => IrBin::And,
+                        _ => IrBin::Xor,
+                    };
+                    return (self.fb.bin(iop, l, r, I32), I32);
+                }
+                _ => {}
+            }
+        }
         self.expr(e, src)
     }
 
@@ -11331,6 +11351,21 @@ impl<'a> Lowerer<'a> {
                     };
                     return (Value::int(v as i128, ty), ty);
                 }
+                // N14: `e.HasFlag(f)` of an int-backed enum: `(e & f) == f`,
+                // `f` resolved against `e`'s enum.
+                if let Expr::Member { base, name, .. } = &**callee
+                    && name.text(src) == "HasFlag"
+                    && args.len() == 1
+                    && let Some(en) = self.enum_of_expr(base, src)
+                    && self.structs.enums.contains_key(&en)
+                {
+                    let (x, xt) = self.expr(base, src);
+                    let (f, ft) = self.expr_enum_hinted(&args[0], Some(&en), src);
+                    let x = self.coerce(x, xt, IrType::I64);
+                    let f = self.coerce(f, ft, IrType::I64);
+                    let m = self.fb.bin(IrBin::And, x, f.clone(), IrType::I64);
+                    return (self.fb.cmp(CmpPred::Eq, m, f), IrType::Bool);
+                }
                 // N4/DE-T3a: invoke-all — `e.N(args)`, bare `N(args)` inside
                 // the type, or `….N.Invoke(args)` on an `event` field.
                 if let Some(r) = self.try_lower_event_invoke(callee, args, src) {
@@ -11781,6 +11816,13 @@ impl<'a> Lowerer<'a> {
             // Member read (`obj.field` / `ref.field`): load the resolved field;
             // degrade if the base isn't a known struct/reference place.
             Expr::Member { base, name, .. } => {
+                // N14: `e.Underlying` of an int-backed enum value is its value.
+                if name.text(src) == "Underlying"
+                    && let Some(en) = self.enum_of_expr(base, src)
+                    && self.structs.enums.contains_key(&en)
+                {
+                    return self.expr(base, src);
+                }
                 // An array's `Count`/`Length`: the length sits in the 8 bytes just
                 // before the elements pointer, so load `ptr[-1]` (an `int`).
                 if let Some(r) = self.try_array_count(base, name.text(src), src) {
