@@ -161,6 +161,10 @@ impl<V: vm::Vm> Guard<V> {
         let result = match verdict {
             FreeVerdict::FirstFree { base, num_pages } => {
                 self.stomp.quarantine(base, num_pages);
+                // Publish the quarantined range (lock-free) so the fault
+                // handler can name a use-after-free's allocation site.
+                let site = self.ledger.get(ptr).map(|m| m.site_id);
+                crate::crash_dump::note_quarantined(base, num_pages * vm::PAGE_SIZE, site);
                 Ok(())
             }
             FreeVerdict::DoubleFree => Err(FreeError::DoubleFree),
@@ -173,6 +177,7 @@ impl<V: vm::Vm> Guard<V> {
 
     /// Clear the ledger and release all quarantined VM ranges.
     pub(crate) fn reset(&mut self) {
+        crate::crash_dump::clear_quarantined();
         self.stomp.release_all();
         self.ledger.clear();
         self.publish();

@@ -29,7 +29,15 @@
 //! These three behaviors — UAF faults, double-free aborts, balanced run leaves
 //! the ledger at zero — ARE the MS first-slice milestone proof.
 
-#![cfg(all(windows, target_arch = "x86_64"))]
+//! ## POSIX (macOS / Linux)
+//! The same three behaviours, observed as signals: a UAF load on a quarantined
+//! `PROT_NONE` page dies by **SIGSEGV** (Linux) or **SIGBUS** (macOS), after
+//! the runtime's signal handler writes the crash dump naming the freed
+//! object's `new` site; a double free dies by **SIGABRT**
+//! (`std::process::abort`). [`run_child`] folds these into the Windows codes
+//! above so each test asserts one portable outcome.
+
+#![cfg(any(all(windows, target_arch = "x86_64"), unix))]
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -64,11 +72,32 @@ fn run_child_captured(mode: &str, file: &str) -> (i32, String) {
         .arg(&path)
         .output()
         .unwrap_or_else(|e| panic!("spawn {runner} {mode} {}: {e}", path.display()));
-    let code = out
-        .status
-        .code()
+    let code = portable_code(&out.status)
         .unwrap_or_else(|| panic!("{file}: child terminated without an exit code: {:?}", out.status));
     (code, String::from_utf8_lossy(&out.stderr).into_owned())
+}
+
+/// The child's outcome as a Windows-style code: the exit status itself on
+/// Windows; on POSIX a SIGSEGV/SIGBUS death maps to [`ACCESS_VIOLATION`] and a
+/// SIGABRT death to [`GUARD_ABORT`].
+fn portable_code(status: &std::process::ExitStatus) -> Option<i32> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt as _;
+        const SIGSEGV: i32 = 11;
+        const SIGABRT: i32 = 6;
+        #[cfg(target_vendor = "apple")]
+        const SIGBUS: i32 = 10;
+        #[cfg(not(target_vendor = "apple"))]
+        const SIGBUS: i32 = 7;
+        match status.signal() {
+            Some(SIGSEGV) | Some(SIGBUS) => return Some(ACCESS_VIOLATION),
+            Some(SIGABRT) => return Some(GUARD_ABORT),
+            Some(_) => return None,
+            None => {}
+        }
+    }
+    status.code()
 }
 
 /// `uaf_after_delete.bf` — read a field after `delete`. The quarantined page
@@ -88,6 +117,22 @@ fn uaf_after_delete_faults_with_access_violation() {
 /// `double_free.bf` — `delete` twice. The ledger tombstone is hit on the second
 /// free → the guard aborts. The child must exit with the guard-abort status
 /// (NOT a clean 0, NOT an access violation).
+/// The POSIX fault handler's dump names a use-after-free and the `new` that
+/// made the freed object (`<function> @ file:line`). (The Windows SEH filter
+/// writes the same lines; this assertion is verified on POSIX hosts.)
+#[cfg(unix)]
+#[test]
+fn uaf_report_names_the_alloc_site() {
+    let (code, stderr) = run_child_captured("run", "uaf_after_delete.bf");
+    assert_eq!(code, ACCESS_VIOLATION, "uaf: expected a fault; stderr:\n{stderr}");
+    assert!(stderr.contains("NEWBF CRASH DUMP"), "expected a crash dump; stderr:\n{stderr}");
+    assert!(stderr.contains("use-after-free"), "expected a UAF line; stderr:\n{stderr}");
+    assert!(
+        stderr.contains("Program.Main @ ") && stderr.contains("uaf_after_delete.bf:11"),
+        "UAF report must name `Program.Main @ uaf_after_delete.bf:11`; stderr:\n{stderr}"
+    );
+}
+
 #[test]
 fn double_free_aborts_via_guard() {
     let code = run_child("run", "double_free.bf");

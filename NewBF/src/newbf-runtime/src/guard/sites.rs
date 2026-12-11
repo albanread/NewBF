@@ -101,6 +101,46 @@ pub fn format_site(site_id: u32) -> Option<String> {
     })
 }
 
+/// No-allocation variant of [`format_site`] for the fault handler: writes
+/// `"<function> @ file:line"` straight into `w`, reading the registered
+/// table's C strings in place. Returns `false` (writing nothing) when the site
+/// does not resolve. Lock-free and heap-free, so it is usable from a signal
+/// handler / SEH filter.
+pub(crate) fn write_site<W: core::fmt::Write>(w: &mut W, site_id: u32) -> bool {
+    let base = TABLE.load(Ordering::Acquire);
+    let count = COUNT.load(Ordering::Acquire);
+    if base.is_null() || (site_id as usize) >= count {
+        return false;
+    }
+    // SAFETY: as in `resolve_raw` — `site_id < count` valid entries whose
+    // strings are NUL-terminated and outlive the module.
+    let (function, file, line) = unsafe {
+        let entry = &*base.add(site_id as usize);
+        (cstr_bytes(entry.function), cstr_bytes(entry.file), entry.line)
+    };
+    let function = core::str::from_utf8(function).unwrap_or("?");
+    let file = core::str::from_utf8(file).unwrap_or("?");
+    let _ = if file.is_empty() {
+        if line > 0 { write!(w, "{function} @ :{line}") } else { write!(w, "{function}") }
+    } else {
+        write!(w, "{function} @ {file}:{line}")
+    };
+    true
+}
+
+/// The bytes of a NUL-terminated C string (empty for null). No allocation.
+///
+/// # Safety
+/// `ptr` must be null or point to a NUL-terminated byte sequence that outlives
+/// the returned slice.
+unsafe fn cstr_bytes<'a>(ptr: *const u8) -> &'a [u8] {
+    if ptr.is_null() {
+        return &[];
+    }
+    // SAFETY: by contract `ptr` is NUL-terminated.
+    unsafe { std::ffi::CStr::from_ptr(ptr as *const std::os::raw::c_char).to_bytes() }
+}
+
 /// Copy a NUL-terminated C string into an owned `String` (lossy UTF-8). An empty
 /// or null pointer yields an empty string.
 ///

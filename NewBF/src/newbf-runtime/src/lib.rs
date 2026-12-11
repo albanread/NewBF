@@ -221,7 +221,7 @@ unsafe extern "system" {
     fn GetStdHandle(n: u32) -> *mut core::ffi::c_void;
     fn WriteFile(
         h: *mut core::ffi::c_void,
-        buf: *const u8,
+        buf: *const core::ffi::c_void,
         len: u32,
         written: *mut u32,
         overlapped: *mut core::ffi::c_void,
@@ -241,7 +241,7 @@ pub unsafe extern "C" fn newbf_console_write(buf: *const u8, len: i32) {
     unsafe {
         let h = GetStdHandle(-11i32 as u32);
         let mut written = 0u32;
-        WriteFile(h, buf, len as u32, &mut written, core::ptr::null_mut());
+        WriteFile(h, buf.cast(), len as u32, &mut written, core::ptr::null_mut());
     }
     #[cfg(unix)]
     unsafe {

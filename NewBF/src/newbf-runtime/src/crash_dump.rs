@@ -28,7 +28,7 @@
 //! walk through JIT frames; this first cut reports fault + domain state.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 // ──────────────────────────────────────────────────────────────────── //
 // Memory-guard shadow state                                            //
@@ -70,6 +70,71 @@ pub fn update_guard_metrics(
 /// Record the most recent freed address (use-after-free correlation hook).
 pub fn note_free(addr: usize) {
     LAST_FREE_ADDR.store(addr as u64, Ordering::Relaxed);
+}
+
+// ── Quarantined-range ring (use-after-free naming) ──────────────────── //
+//
+// Every first free under the stomp guard publishes its quarantined page range
+// and allocation site here (relaxed atomics, no lock). A fault handler that
+// sees an address inside one of these ranges knows it is a use-after-free and
+// can name the `new` that made the object — without touching the guard's
+// (possibly held) mutex. A fixed ring: very old frees fall out, which only
+// costs the name, never correctness.
+
+const QRING: usize = 256;
+static QRING_NEXT: AtomicUsize = AtomicUsize::new(0);
+static QRING_BASE: [AtomicUsize; QRING] = [const { AtomicUsize::new(0) }; QRING];
+static QRING_LEN: [AtomicUsize; QRING] = [const { AtomicUsize::new(0) }; QRING];
+/// `site_id + 1`; 0 = no recorded site.
+static QRING_SITE: [AtomicU32; QRING] = [const { AtomicU32::new(0) }; QRING];
+
+/// Record a quarantined range `[base, base+bytes)` freed from an allocation
+/// made at `site` (memory guard → fault handler).
+pub(crate) fn note_quarantined(base: usize, bytes: usize, site: Option<u32>) {
+    let i = QRING_NEXT.fetch_add(1, Ordering::Relaxed) % QRING;
+    QRING_LEN[i].store(0, Ordering::Relaxed);
+    QRING_BASE[i].store(base, Ordering::Relaxed);
+    QRING_SITE[i].store(site.map_or(0, |s| s.wrapping_add(1)), Ordering::Relaxed);
+    QRING_LEN[i].store(bytes, Ordering::Release);
+}
+
+/// Forget every quarantined range (the guard released them on reset).
+pub(crate) fn clear_quarantined() {
+    for i in 0..QRING {
+        QRING_LEN[i].store(0, Ordering::Release);
+    }
+}
+
+/// If `addr` lies in a recently quarantined range, return
+/// `(range base, Some(site_id) | None)`. Signal-safe.
+fn quarantined_containing(addr: usize) -> Option<(usize, Option<u32>)> {
+    for i in 0..QRING {
+        let len = QRING_LEN[i].load(Ordering::Acquire);
+        if len == 0 {
+            continue;
+        }
+        let base = QRING_BASE[i].load(Ordering::Relaxed);
+        if addr >= base && addr - base < len {
+            let site = QRING_SITE[i].load(Ordering::Relaxed);
+            return Some((base, site.checked_sub(1)));
+        }
+    }
+    None
+}
+
+/// Describe a faulting data address for the dump: a use-after-free (naming the
+/// allocation site when known) or nothing. Signal-safe.
+fn write_fault_target<const N: usize>(ctx: &mut StackBuf<N>, addr: usize) {
+    use core::fmt::Write as _;
+    if let Some((_base, site)) = quarantined_containing(addr) {
+        let _ = write!(ctx, "\n  use-after-free       : {addr:#018x} is in a freed (quarantined) object");
+        if let Some(site) = site {
+            let _ = write!(ctx, "\n  allocated at         : ");
+            if !crate::guard::sites::write_site(ctx, site) {
+                let _ = write!(ctx, "site #{site}");
+            }
+        }
+    }
 }
 
 // ──────────────────────────────────────────────────────────────────── //
@@ -173,11 +238,13 @@ fn format_dump<const N: usize>(
         Some(g) => {
             let _ = write!(
                 buf,
-                "  live allocations     : {}\n\
-                   live bytes           : {}\n\
-                   total allocations    : {}\n\
-                   total frees          : {}\n\
-                   last freed address   : {:#018x}\n",
+                concat!(
+                    "  live allocations     : {}\n",
+                    "  live bytes           : {}\n",
+                    "  total allocations    : {}\n",
+                    "  total frees          : {}\n",
+                    "  last freed address   : {:#018x}\n",
+                ),
                 g.live_allocs, g.live_bytes, g.total_allocs, g.total_frees, g.last_free,
             );
         }
@@ -231,12 +298,20 @@ fn write_bytes_to_stderr(bytes: &[u8]) {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(unix)]
 fn write_bytes_to_stderr(bytes: &[u8]) {
-    use std::io::Write as _;
-    // NewBF is Windows-first; this best-effort path is not signal-safe but
-    // keeps the crate buildable on other hosts for tests.
-    let _ = std::io::stderr().write_all(bytes);
+    // write(2) is async-signal-safe; std's stderr would take a lock.
+    let mut off = 0usize;
+    while off < bytes.len() {
+        // SAFETY: a valid slice; fd 2 is stderr.
+        let n = unsafe {
+            libc::write(2, bytes[off..].as_ptr().cast(), bytes.len() - off)
+        };
+        if n <= 0 {
+            return;
+        }
+        off += n as usize;
+    }
 }
 
 // ──────────────────────────────────────────────────────────────────── //
@@ -254,6 +329,8 @@ pub fn install_crash_handler() {
             install_seh_filter();
             install_stack_overflow_handler();
         }
+        #[cfg(unix)]
+        posix::install_signal_handlers();
     });
 }
 
@@ -289,6 +366,153 @@ fn install_panic_hook() {
     }));
 }
 
+// ── POSIX signals ─────────────────────────────────────────────────── //
+//
+// The POSIX twin of the SEH filter: SIGSEGV/SIGBUS/SIGILL/SIGFPE/SIGTRAP run
+// a handler on an alternate signal stack (so a stack overflow is still
+// reportable) that writes the same dump — naming a use-after-free's
+// allocation site when the faulting address is in a quarantined guard range —
+// then restores the previously installed action (Rust's own stack-overflow
+// handler, or the default) and returns. The faulting instruction re-executes
+// and the process dies with the original signal, exactly as an unhandled SEH
+// exception falls through to WER.
+
+#[cfg(unix)]
+mod posix {
+    use super::{StackBuf, write_crash_dump, write_fault_target};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    const SIGNALS: [libc::c_int; 5] =
+        [libc::SIGSEGV, libc::SIGBUS, libc::SIGILL, libc::SIGFPE, libc::SIGTRAP];
+
+    /// Previous actions, restored before returning from the handler. Written
+    /// once at install time (before any handler can run), read in the handler.
+    static mut PREV: [core::mem::MaybeUninit<libc::sigaction>; 5] =
+        [const { core::mem::MaybeUninit::uninit() }; 5];
+    static IN_HANDLER: AtomicBool = AtomicBool::new(false);
+
+    const ALT_STACK_SIZE: usize = 64 * 1024;
+
+    /// Give the calling thread an alternate signal stack if it has none.
+    /// (Rust's runtime already does this for threads it starts; this covers
+    /// foreign threads and makes the handler independent of that detail.)
+    pub(super) fn ensure_alt_stack_this_thread() {
+        // SAFETY: querying + installing a sigaltstack for this thread; the
+        // stack is deliberately leaked (it must outlive the thread's signals).
+        unsafe {
+            let mut cur: libc::stack_t = core::mem::zeroed();
+            if libc::sigaltstack(core::ptr::null(), &mut cur) == 0
+                && cur.ss_flags & libc::SS_DISABLE == 0
+            {
+                return;
+            }
+            let mem = Box::leak(vec![0u8; ALT_STACK_SIZE].into_boxed_slice());
+            let st = libc::stack_t {
+                ss_sp: mem.as_mut_ptr().cast(),
+                ss_flags: 0,
+                ss_size: ALT_STACK_SIZE,
+            };
+            libc::sigaltstack(&st, core::ptr::null_mut());
+        }
+    }
+
+    pub(super) fn install_signal_handlers() {
+        ensure_alt_stack_this_thread();
+        // SAFETY: plain sigaction installation; PREV is filled before the new
+        // handler is live for that signal.
+        unsafe {
+            for (i, &sig) in SIGNALS.iter().enumerate() {
+                let mut sa: libc::sigaction = core::mem::zeroed();
+                sa.sa_sigaction = handler as *const () as usize;
+                sa.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
+                libc::sigemptyset(&mut sa.sa_mask);
+                let prev = &raw mut PREV[i];
+                libc::sigaction(sig, &sa, (*prev).as_mut_ptr());
+            }
+        }
+    }
+
+    fn signal_name(sig: libc::c_int) -> &'static str {
+        match sig {
+            libc::SIGSEGV => "SIGSEGV (access violation)",
+            libc::SIGBUS => "SIGBUS (access violation)",
+            libc::SIGILL => "SIGILL (illegal instruction / trap)",
+            libc::SIGFPE => "SIGFPE (arithmetic fault)",
+            libc::SIGTRAP => "SIGTRAP (breakpoint / debugtrap)",
+            _ => "signal",
+        }
+    }
+
+    /// The faulting instruction's address, where we know how to read it.
+    unsafe fn fault_pc(uc: *mut libc::c_void) -> usize {
+        if uc.is_null() {
+            return 0;
+        }
+        #[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
+        unsafe {
+            let uc = uc as *mut libc::ucontext_t;
+            let mc = (*uc).uc_mcontext;
+            if mc.is_null() { 0 } else { (*mc).__ss.__pc as usize }
+        }
+        #[cfg(all(target_vendor = "apple", target_arch = "x86_64"))]
+        unsafe {
+            let uc = uc as *mut libc::ucontext_t;
+            let mc = (*uc).uc_mcontext;
+            if mc.is_null() { 0 } else { (*mc).__ss.__rip as usize }
+        }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        unsafe {
+            (*(uc as *mut libc::ucontext_t)).uc_mcontext.pc as usize
+        }
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        unsafe {
+            (*(uc as *mut libc::ucontext_t)).uc_mcontext.gregs[libc::REG_RIP as usize] as usize
+        }
+        #[cfg(not(any(
+            all(target_vendor = "apple", any(target_arch = "aarch64", target_arch = "x86_64")),
+            all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
+        )))]
+        {
+            0
+        }
+    }
+
+    extern "C" fn handler(sig: libc::c_int, info: *mut libc::siginfo_t, uc: *mut libc::c_void) {
+        use core::fmt::Write as _;
+        // One report per process: a fault inside the dump must not recurse.
+        if !IN_HANDLER.swap(true, Ordering::SeqCst) {
+            let mut ctx = StackBuf::<768>::new();
+            // SAFETY: the kernel hands a valid siginfo/ucontext to an
+            // SA_SIGINFO handler.
+            let (addr, pc) = unsafe {
+                let a = if info.is_null() { 0 } else { (*info).si_addr() as usize };
+                (a, fault_pc(uc))
+            };
+            let _ = write!(ctx, "{} (signal {sig}) at pc {pc:#x}, address {addr:#018x}", signal_name(sig));
+            if sig == libc::SIGSEGV || sig == libc::SIGBUS {
+                write_fault_target(&mut ctx, addr);
+            }
+            write_crash_dump(ctx.as_str());
+        }
+        // Hand the signal back: restore the previous action (or the default)
+        // and return, so the faulting instruction re-runs under it.
+        if let Some(i) = SIGNALS.iter().position(|&s| s == sig) {
+            // SAFETY: PREV[i] was initialised by install before this handler
+            // could be invoked for `sig`.
+            unsafe {
+                let prev = &raw const PREV[i];
+                let prev = (*prev).assume_init_ref();
+                if prev.sa_sigaction == handler as *const () as usize {
+                    libc::signal(sig, libc::SIG_DFL);
+                } else {
+                    libc::sigaction(sig, prev, core::ptr::null_mut());
+                }
+            }
+        }
+        IN_HANDLER.store(false, Ordering::SeqCst);
+    }
+}
+
 // ── Windows SEH ───────────────────────────────────────────────────── //
 
 #[cfg(windows)]
@@ -298,7 +522,9 @@ struct ExceptionRecord {
     exception_flags: u32,
     exception_record_chain: *mut ExceptionRecord,
     exception_address: *mut core::ffi::c_void,
-    // NumberParameters + ExceptionInformation[15] follow; unused here.
+    number_parameters: u32,
+    /// For an access violation, `[1]` is the faulting data address.
+    exception_information: [usize; 15],
 }
 
 #[cfg(windows)]
@@ -325,7 +551,7 @@ fn install_seh_filter() {
 #[cfg(windows)]
 unsafe extern "system" fn unhandled_exception_filter(info: *mut ExceptionPointers) -> i32 {
     use core::fmt::Write as _;
-    let mut ctx = StackBuf::<256>::new();
+    let mut ctx = StackBuf::<768>::new();
     if !info.is_null() {
         let rec = unsafe { (*info).exception_record };
         if !rec.is_null() {
@@ -336,6 +562,11 @@ unsafe extern "system" fn unhandled_exception_filter(info: *mut ExceptionPointer
                 "{} (code {code:#010x}) at {addr:p}",
                 exception_code_name(code)
             );
+            // Access violation: name a use-after-free's allocation site.
+            if code == 0xC000_0005 && unsafe { (*rec).number_parameters } >= 2 {
+                let data = unsafe { (*rec).exception_information[1] };
+                write_fault_target(&mut ctx, data);
+            }
         }
     }
     write_crash_dump(ctx.as_str());
@@ -596,6 +827,22 @@ fn write_backtrace_to_stderr() {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn quarantine_ring_finds_the_freed_range_and_its_site() {
+        // Fake, never-dereferenced addresses far from any real mapping.
+        let base = 0x7e00_0000_0000usize;
+        note_quarantined(base, 0x4000, Some(3));
+        assert_eq!(quarantined_containing(base + 0x18), Some((base, Some(3))));
+        assert_eq!(quarantined_containing(base + 0x3fff), Some((base, Some(3))));
+        assert_eq!(quarantined_containing(base + 0x4000), None);
+        let mut b = StackBuf::<256>::new();
+        write_fault_target(&mut b, base + 8);
+        assert!(b.as_str().contains("use-after-free"), "{}", b.as_str());
+        assert!(b.as_str().contains("allocated at"), "{}", b.as_str());
+    }
+
     use super::*;
     use core::fmt::Write as _;
 
