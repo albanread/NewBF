@@ -72,6 +72,8 @@ struct Parser<'a> {
     /// N12: parsing a field initializer, whose `new T() ~ …` is the
     /// FIELD's destructor, not an allocation destructor.
     in_field_init: bool,
+    /// N12: a trailing `mut` was seen after the last method's signature.
+    saw_trailing_mut: Option<Span>,
 }
 
 /// Snapshot of parser state used by speculative parses.
@@ -113,6 +115,7 @@ impl<'a> Parser<'a> {
             suppress_init: false,
             extra_members: Vec::new(),
             in_field_init: false,
+            saw_trailing_mut: None,
             trivia,
         }
     }
@@ -3157,7 +3160,13 @@ impl<'a> Parser<'a> {
                 continue;
             }
             let before = self.pos;
-            out.push(self.member(kind));
+            self.saw_trailing_mut = None;
+            let mut mem = self.member(kind);
+            // N12: a trailing `mut` (`void Set(int v) mut { … }`) is a modifier.
+            if let (Some(sp), Member::Method { modifiers, .. }) = (self.saw_trailing_mut.take(), &mut mem) {
+                modifiers.push((Modifier::Mut, sp));
+            }
+            out.push(mem);
             out.append(&mut self.extra_members);
             if self.pos == before {
                 // N8: never skip a token of a type body silently.
@@ -3797,7 +3806,10 @@ impl<'a> Parser<'a> {
             self.kind(),
             TokenKind::Keyword(Keyword::Mut) | TokenKind::Keyword(Keyword::ReadOnly)
         ) {
-            self.bump();
+            let t = self.bump();
+            if t.kind == TokenKind::Keyword(Keyword::Mut) {
+                self.saw_trailing_mut = Some(t.span);
+            }
         }
         if self.at(TokenKind::LBrace) {
             return MethodBody::Block(self.block());
@@ -4125,6 +4137,7 @@ impl<'a> Parser<'a> {
             suppress_init: false,
             extra_members: Vec::new(),
             in_field_init: false,
+            saw_trailing_mut: None,
             trivia: Vec::new(),
         };
         let e = sub.expr();

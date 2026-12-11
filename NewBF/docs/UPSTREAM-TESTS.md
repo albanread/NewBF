@@ -1,6 +1,6 @@
 # NewBF against upstream Beef's own language tests
 
-Generated 2026-12-11 at commit 86ca896 (N12) by
+Generated 2026-12-11 at commit f8fad36 (N12) by
 `cargo run -p newbf-tests --bin upstream_tests -- $NEWBF_UPSTREAM docs/UPSTREAM-TESTS.md`,
 where `NEWBF_UPSTREAM` is upstream's `IDEHelper/Tests/src` (78 files of `[Test]`
 methods; they are read from the upstream checkout and never copied here).
@@ -18,7 +18,7 @@ error that stopped the compile, or the tests that crashed or hung.
 | Anonymous.bf | no | 0 / 0 | Anonymous.bf:14: error: cannot assign to 'retVals.mA': not a storable place (in 'Anonymous.StructA.GetVals') |
 | Append.bf | no | 0 / 0 | Append.bf:92: error: the name 'Self' does not exist in the current context (in 'Append.ClassG.get_sValue') |
 | AppendDebugInfo.bf | no | 0 / 0 | AppendDebugInfo.bf:22: error: the name 'GuardSize' does not exist in the current context (in 'AppendDebugInfo.GuardAlloc.Alloc') |
-| Arrays.bf | no | 0 / 0 | Arrays.bf:8: error: undefined value reaches code: returned value is undef:ptr (in 'Arrays.GetArray') |
+| Arrays.bf | no | 0 / 0 | Arrays.bf:20: error: undefined value reaches code: stored value is undef:%s36 (in 'Arrays.TestPacking') |
 | Bitfields.bf | no | 0 / 0 | Bitfields.bf:33: error: cannot assign to 'sa.A': not a storable place (in 'Bitfields.TestBasics') |
 | Boxing.bf | no | 0 / 0 | Boxing.bf:75: error: no method 'GetBoxed' matching these arguments on 'saVariant' (in 'Boxing.TestBasics') |
 | Cascades.bf | no | 0 / 0 | Cascades.bf:53: error: the name 'b' does not exist in the current context (in 'Cascades.TestBasics') |
@@ -32,7 +32,7 @@ error that stopped the compile, or the tests that crashed or hung.
 | Defaults.bf | no | 0 / 0 | Defaults.bf:43: error: undefined value reaches code: sitofp is undef:i64 (in 'Defaults.CheckBasics') |
 | Delegates.bf | no | 0 / 0 | Delegates.bf:62: error: the name 'dlg' does not exist in the current context (an outside symbol needs an 'extern' with '[LinkName]') (in 'Delegates.Splattable.T |
 | EmittedInterfaces.bf | no | 0 / 0 | EmittedInterfaces.bf:17: error: no method 'EmitAddInterface' matching these arguments on 'Compiler' (in 'EmittedInterfaces.WidgetAttribute.ApplyToType') |
-| Enums.bf | no | 0 / 0 | Enums.bf:54: error: the type of a '(.)' cast cannot be inferred here (in 'Enums.EnumG.Set') |
+| Enums.bf | no | 0 / 0 | Enums.bf:243: error: '.A' is ambiguous here (a case of EnumA, EnumB, EnumC, EnumD, EnumE, EnumG, EnumH, EnumI, EnumL, EnumM, EnumN); write it qualified ('Enum.A |
 | Expressions.bf | no | 0 / 0 | Expressions.bf:15: error: the name '{ |
 | ExtensionMethods.bf | no | 0 / 0 | ExtensionMethods.bf:23: error: cannot assign to '(&@this).mA': not a storable place (in 'ExtensionMethods.AddTo2') |
 | Extensions.bf | no | 0 / 0 | Extensions.bf:336: error: no method 'ToRawData' matching these arguments on 'intSpan' (in 'Extensions.TestBasics') |

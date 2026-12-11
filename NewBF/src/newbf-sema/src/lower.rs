@@ -137,8 +137,22 @@ fn struct_kind(td: &TypeDecl) -> Option<StructKind> {
 /// (value vs reference), and field lists (mirrored into [`Module::structs`] for
 /// the backend). Two passes so a field whose type is another registered type
 /// resolves.
+/// N12: a method of a plain int-backed enum, emitted as `$enum.{Enum}.{name}`
+/// with `this` an `int32` (or, for a `mut` method, a pointer to one).
+#[derive(Clone)]
+struct EnumMethod {
+    name: String,
+    sym: String,
+    is_static: bool,
+    is_mut: bool,
+    ret: IrType,
+    params: Vec<IrType>,
+}
+
 #[derive(Default)]
 struct StructTable {
+    /// N12: methods of plain int-backed enums, by enum simple name.
+    enum_methods: HashMap<String, Vec<EnumMethod>>,
     /// The well-known `$Func` value-struct id (`{ code: Ptr, target: Ptr }`),
     /// registered FIRST in [`StructTable::build`] so it is genuinely
     /// `StructId(0)`. A function value in a *closure-carrying* position (param /
@@ -3419,9 +3433,19 @@ fn register_enum_type(td: &TypeDecl, src: &str, t: &mut StructTable) {
                 // counter; anything else (or no value) takes the sequential one.
                 // `wrapping_add` so a case pinned at `i64::MAX` (real-beef
                 // flag/sentinel enums do this) doesn't overflow the counter.
+                // N12: `(.)'A'` / `'A'` — a char code.
+                let value = match value {
+                    Some(Expr::Cast { operand, .. }) => Some(&**operand),
+                    v => v.as_ref(),
+                };
                 let val = match value {
                     Some(Expr::Int(s)) => {
                         let v = parse_int(s.text(src)) as i64;
+                        next = v.wrapping_add(1);
+                        v
+                    }
+                    Some(Expr::Char(s)) => {
+                        let v = decode_char_literal(s.text(src)) as i64;
                         next = v.wrapping_add(1);
                         v
                     }
@@ -4357,6 +4381,32 @@ fn append_extension_fields(
 }
 
 fn fill_type_struct(td: &TypeDecl, src: &str, t: &mut StructTable) {
+    // N12: a plain int-backed enum's methods.
+    if td.kind == TypeKind::Enum
+        && td.generic_params.is_empty()
+        && !t.payload_enums.contains_key(td.name.text(src))
+    {
+        let en = td.name.text(src).to_string();
+        let mut ms = Vec::new();
+        for m in &td.members {
+            if let Member::Method { return_ty, name, params, modifiers, generic_params, .. } = m
+                && generic_params.is_empty()
+            {
+                let has = |k: fn(&Modifier) -> bool| modifiers.iter().any(|(mo, _)| k(mo));
+                ms.push(EnumMethod {
+                    name: name.text(src).to_string(),
+                    sym: format!("$enum.{en}.{}", name.text(src)),
+                    is_static: has(|m| matches!(m, Modifier::Static)),
+                    is_mut: has(|m| matches!(m, Modifier::Mut)),
+                    ret: lower_value_ty(return_ty, src, t, &[]),
+                    params: params.iter().map(|p| param_ir_ty(p, src, t, &[])).collect(),
+                });
+            }
+        }
+        if !ms.is_empty() {
+            t.enum_methods.insert(en, ms);
+        }
+    }
     // Interfaces are registered (empty `StructDef`) in IT-T1 but their members
     // are filled separately by IT-T2's `fill_iface_members` (into `imethods`,
     // NOT `methods`/`defs`), so skip the ordinary member-fill here: an interface
@@ -6977,6 +7027,13 @@ fn unknown_call_msg(name: &str, has_overloads: bool) -> String {
     }
 }
 
+const I32: IrType = IrType::Int { bits: 32, signed: true };
+
+thread_local! {
+    /// N12: the next `lower_method` lowers a `mut` enum method.
+    static MUT_THIS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 thread_local! {
     /// N12: set just before `lower_method` lowers a destructor or a field
     /// destructor, taken by it: the calls (on `this`) to run at every exit
@@ -8001,10 +8058,26 @@ fn lower_type_at(
                 let is_static = modifiers
                     .iter()
                     .any(|(mo, _)| matches!(mo, Modifier::Static));
-                let this_ty = match owner_id {
+                let mut this_ty = match owner_id {
                     Some(id) if !is_static => Some(IrType::Ref(id)),
                     _ => None,
                 };
+                // N12: a plain enum's method: `this` is the int32 value, or a
+                // pointer to it in a `mut` method.
+                let mut full_name = full_name;
+                if owner_id.is_none()
+                    && td.kind == TypeKind::Enum
+                    && let Some(em) = structs
+                        .enum_methods
+                        .get(td.name.text(src))
+                        .and_then(|v| v.iter().find(|e| e.name == name.text(src) && e.params == explicit))
+                {
+                    full_name = em.sym.clone();
+                    if !em.is_static {
+                        this_ty = Some(if em.is_mut { IrType::Ptr } else { I32 });
+                        MUT_THIS.with(|c| c.set(em.is_mut));
+                    }
+                }
                 // A `[Comptime]` method is compile-time-only: record its symbol so
                 // the comptime fold pass JIT-evaluates it and folds its call sites
                 // into literals (then drops the function from the final program).
@@ -8380,12 +8453,19 @@ fn lower_method(
     );
     lw.ret_fn_sig = ret_fn_sig;
     lw.ret_enum = ret_ast.and_then(|t| lw.enum_name_of_ty(t, src));
+    lw.ret_arr_elem = match ret_ast {
+        Some(t @ AstType::Array { .. }) => pointer_elem_env(t, src, structs, env),
+        _ => None,
+    };
     lw.ret_arg_enums = ret_ast.map(|t| ty_arg_enums(t, src, structs)).unwrap_or_default();
     lw.emit_owner = emit_owner;
 
     // Spill `this` into a slot at entry, recorded for `Expr::This`.
     let base = if this_ty.is_some() { 1 } else { 0 };
-    if let Some(t) = this_ty {
+    if MUT_THIS.with(|c| c.replace(false)) {
+        // N12: a `mut` enum method's `this` is the caller's int32 in place.
+        lw.this_slot = Some((Value::Param(0), I32));
+    } else if let Some(t) = this_ty {
         let slot = lw.fb.alloca(t);
         lw.fb.store(slot.clone(), Value::Param(0));
         lw.this_slot = Some((slot, t));
@@ -8621,6 +8701,10 @@ struct Lowerer<'a> {
     /// `defers` depth of the body block.
     dtor_exit: Vec<String>,
     dtor_exit_depth: usize,
+    /// N12: the element type a `new .[…](…)` builds: the declared local's
+    /// array type while its initializer lowers, else the return type's.
+    arr_target: Option<IrType>,
+    ret_arr_elem: Option<IrType>,
     /// N10: the element type of the last `&place` lowered, so `var p = &s;`
     /// knows `p` points to `s`'s type.
     last_addr_elem: Option<IrType>,
@@ -8747,6 +8831,8 @@ impl<'a> Lowerer<'a> {
             this_slot: None,
             dtor_exit: Vec::new(),
             dtor_exit_depth: 0,
+            arr_target: None,
+            ret_arr_elem: None,
             last_addr_elem: None,
             new_target: None,
             cur_type,
@@ -9543,9 +9629,15 @@ impl<'a> Lowerer<'a> {
                 let (init_val, init_ty) = match init {
                     Some(e) => {
                         let hint = ty.as_ref().and_then(|t| self.enum_name_of_ty(t, src));
+                        let arr_el = match ty {
+                            Some(t @ AstType::Array { .. }) => pointer_elem_env(t, src, self.structs, self.env),
+                            _ => None,
+                        };
+                        let saved_arr = std::mem::replace(&mut self.arr_target, arr_el);
                         let (v, t) = declared
                             .and_then(|target| self.lower_arg_targeted(target, e, src))
                             .unwrap_or_else(|| self.expr_enum_hinted(e, hint.as_deref(), src));
+                        self.arr_target = saved_arr;
                         (Some(v), Some(t))
                     }
                     None => (None, None),
@@ -11799,12 +11891,41 @@ impl<'a> Lowerer<'a> {
                 let iv = self.coerce(iv, it, IrType::I64);
                 Some((self.fb.elem_addr(addr, elem, iv), elem))
             }
+            // N12: `Make()[i]` — a bare call returning a fixed-size array:
+            // spill the returned value and index it.
+            Expr::Index { base, args, .. }
+                if args.len() == 1
+                    && let Expr::Call { callee, .. } = strip_parens(base)
+                    && let Expr::Ident(n) = strip_parens(callee)
+                    && let Some(cands) = self.methods.get(n.text(src))
+                    && let Some(IrType::Struct(id)) = cands.first().map(|c| c.ret)
+                    && self.structs.sized_info.contains_key(&id)
+                    && cands.iter().all(|c| c.ret == IrType::Struct(id)) =>
+            {
+                let (elem, _) = self.structs.sized_info[&id];
+                let (v, t) = self.expr(base, src);
+                let slot = self.fb.alloca(t);
+                self.fb.store(slot.clone(), v);
+                let (iv, it) = self.index_value(&args[0], src);
+                let iv = self.coerce(iv, it, IrType::I64);
+                Some((self.fb.elem_addr(slot, elem, iv), elem))
+            }
             Expr::Index { base, args, .. } => {
                 let elem = self.ptr_elem_of(base, src)?;
                 let idx_expr = args.first()?;
                 let (basev, _bt) = self.expr(base, src);
                 let (iv, it) = self.index_value(idx_expr, src);
-                let iv = self.coerce(iv, it, IrType::I64);
+                let mut iv = self.coerce(iv, it, IrType::I64);
+                // N12: `a[i, j, …]` on a multi-dimensional array: row-major,
+                // each later index scaled by the stored dimension lengths.
+                for (d, ix) in args.iter().enumerate().skip(1) {
+                    let da = self.md_dim_addr(basev.clone(), elem, Value::int(d as i128, IrType::I64));
+                    let dl = self.fb.load(da, IrType::I64);
+                    let (jv, jt) = self.index_value(ix, src);
+                    let jv = self.coerce(jv, jt, IrType::I64);
+                    let m = self.fb.bin(IrBin::Mul, iv, dl, IrType::I64);
+                    iv = self.fb.bin(IrBin::Add, m, jv, IrType::I64);
+                }
                 Some((self.fb.elem_addr(basev, elem, iv), elem))
             }
             _ => None,
@@ -13557,6 +13678,8 @@ impl<'a> Lowerer<'a> {
     fn array_elem_ty(&self, base: &Expr, src: &str) -> Option<IrType> {
         match base {
             Expr::Paren { inner, .. } => self.array_elem_ty(inner, src),
+            // N12: `new .[n]` / `new .[,](…)` — the target's element type.
+            Expr::DotIdent { name, .. } if name.text(src) == "." => self.arr_target.or(self.ret_arr_elem),
             Expr::Ident(s) => {
                 let name = s.text(src);
                 if let Some((_, t)) = self.env.iter().find(|(n, _)| n.as_str() == name) {
@@ -13797,6 +13920,94 @@ impl<'a> Lowerer<'a> {
         let n = self.coerce(lv, lt, IrType::I64);
         // MS-T7: a user-written `new T[n]` — name the site at the length expr.
         (self.alloc_array(n, elem, Some((len.span(), src))), IrType::Ptr)
+    }
+
+    /// N12: allocate a multi-dimensional array: the usual 8-byte count header
+    /// (the total element count, so `delete` frees `ptr - 8` as for any
+    /// array), the elements row-major, then one i64 per dimension after the
+    /// last element. Yields the element pointer.
+    fn alloc_array_md(&mut self, dims: &[Value], elem: IrType, site: Option<(Span, &str)>) -> Value {
+        let mut total = Value::int(1, IrType::I64);
+        for d in dims {
+            total = self.fb.bin(IrBin::Mul, total, d.clone(), IrType::I64);
+        }
+        let esz = self.size_of_ty(elem);
+        let bytes = self.fb.bin(IrBin::Mul, total.clone(), esz, IrType::I64);
+        let extra = Value::int(8 + 8 * dims.len() as i128, IrType::I64);
+        let size = self.fb.bin(IrBin::Add, bytes.clone(), extra, IrType::I64);
+        let block = self.heap_alloc(size, AllocKind::Array { header_bytes: 8 }, IrType::Ptr, site);
+        self.fb.store(block.clone(), total);
+        let elems = self.fb.elem_addr(block, IrType::U8, Value::int(8, IrType::I64));
+        let end = self.fb.elem_addr(elems.clone(), IrType::U8, bytes);
+        for (i, d) in dims.iter().enumerate() {
+            let a = self.fb.elem_addr(end.clone(), IrType::I64, Value::int(i as i128, IrType::I64));
+            self.fb.store(a, d.clone());
+        }
+        elems
+    }
+
+    /// N12: the address of dimension `d`'s length of a multi-dimensional
+    /// array (stored after the elements).
+    fn md_dim_addr(&mut self, arr: Value, elem: IrType, d: Value) -> Value {
+        let hdr = self.fb.elem_addr(arr.clone(), IrType::U8, Value::int(-8, IrType::I64));
+        let total = self.fb.load(hdr, IrType::I64);
+        let esz = self.size_of_ty(elem);
+        let bytes = self.fb.bin(IrBin::Mul, total, esz, IrType::I64);
+        let end = self.fb.elem_addr(arr, IrType::U8, bytes);
+        self.fb.elem_addr(end, IrType::I64, d)
+    }
+
+    /// N12: `new T[a, b, …]` (elements zeroed by the allocator's contract as
+    /// for `new T[n]`).
+    fn lower_array_new_md(&mut self, elem: IrType, lens: &[Expr], src: &str) -> (Value, IrType) {
+        let mut dims = Vec::new();
+        for l in lens {
+            let (v, t) = self.expr(l, src);
+            dims.push(self.coerce(v, t, IrType::I64));
+        }
+        (self.alloc_array_md(&dims, elem, Some((lens[0].span(), src))), IrType::Ptr)
+    }
+
+    /// N12: `new T[,]((a, b), (c, d))` — nested tuples give the dimensions
+    /// (from the first entry at each level) and the elements, row-major.
+    fn lower_array_init_md(&mut self, elem: IrType, rank: usize, values: &[Expr], sp: Span, src: &str) -> (Value, IrType) {
+        fn items(e: &Expr) -> Option<&[Expr]> {
+            match e {
+                Expr::Tuple { elems, .. } => Some(elems),
+                Expr::Paren { inner, .. } => Some(std::slice::from_ref(&**inner)),
+                _ => None,
+            }
+        }
+        let mut dims = vec![values.len()];
+        let mut level: Vec<&Expr> = values.iter().collect();
+        for _ in 1..rank {
+            let Some(first) = level.first().and_then(|e| items(e)) else {
+                self.diag_at(sp, src, "a multi-dimensional array initializer needs one nested `( … )` per dimension");
+                return (zero_of(IrType::Ptr), IrType::Ptr);
+            };
+            let n = first.len();
+            let mut next = Vec::new();
+            for e in &level {
+                match items(e) {
+                    Some(xs) if xs.len() == n => next.extend(xs.iter()),
+                    _ => {
+                        self.diag_at(e.span(), src, "the rows of a multi-dimensional array initializer differ in length");
+                        return (zero_of(IrType::Ptr), IrType::Ptr);
+                    }
+                }
+            }
+            dims.push(n);
+            level = next;
+        }
+        let dvals: Vec<Value> = dims.iter().map(|&d| Value::int(d as i128, IrType::I64)).collect();
+        let arr = self.alloc_array_md(&dvals, elem, Some((sp, src)));
+        for (i, val) in level.into_iter().enumerate() {
+            let (v, vt) = self.lower_arg_targeted(elem, val, src).unwrap_or_else(|| self.expr(val, src));
+            let cv = self.coerce(v, vt, elem);
+            let ep = self.fb.elem_addr(arr.clone(), elem, Value::int(i as i128, IrType::I64));
+            self.fb.store(ep, cv);
+        }
+        (arr, IrType::Ptr)
     }
 
     /// `new T[](v0, v1, …)` / `new T[N](v0, …)` — an array initializer. The count
@@ -14061,6 +14272,53 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// N12: `e.M(…)` on a plain enum value (`mut` methods get its address)
+    /// and `Enum.M(…)` for a static one.
+    fn try_enum_method_call(&mut self, base: &Expr, mname: &str, args: &[Expr], src: &str) -> Option<(Value, IrType)> {
+        if self.structs.enum_methods.is_empty() {
+            return None;
+        }
+        let (en, is_type) = match strip_parens(base) {
+            Expr::Ident(b) if self.lookup(b.text(src)).is_none() && self.structs.enum_methods.contains_key(b.text(src)) => {
+                (b.text(src).to_string(), true)
+            }
+            _ => (self.enum_of_expr(base, src)?, false),
+        };
+        let cands: Vec<EnumMethod> = self
+            .structs
+            .enum_methods
+            .get(&en)?
+            .iter()
+            .filter(|m| m.name == mname && m.params.len() == args.len() && m.is_static == is_type)
+            .cloned()
+            .collect();
+        let em = cands.first()?.clone();
+        let mut call_args = Vec::new();
+        if !em.is_static {
+            if em.is_mut {
+                let addr = match self.lvalue(base, src) {
+                    Some((a, _)) => a,
+                    None => {
+                        let (v, t) = self.expr(base, src);
+                        let slot = self.fb.alloca(I32);
+                        let v = self.coerce(v, t, I32);
+                        self.fb.store(slot.clone(), v);
+                        slot
+                    }
+                };
+                call_args.push(addr);
+            } else {
+                let (v, t) = self.expr_enum_hinted(base, Some(&en), src);
+                call_args.push(self.coerce(v, t, I32));
+            }
+        }
+        for (a, pt) in args.iter().zip(&em.params) {
+            let (v, t) = self.lower_arg_targeted(*pt, a, src).unwrap_or_else(|| self.expr(a, src));
+            call_args.push(self.coerce(v, t, *pt));
+        }
+        Some((self.fb.call(em.sym, call_args, em.ret), em.ret))
+    }
+
     /// `a.Count` / `a.Length` for a heap-array local → load the length header
     /// stored at `elements_ptr - 8`. `None` unless `base` is a known array local
     /// and `name` is `Count`/`Length`.
@@ -14114,6 +14372,9 @@ impl<'a> Lowerer<'a> {
             && let Some(len) = args.first()
             && let Some(elem) = self.array_elem_ty(base, src)
         {
+            if args.len() > 1 {
+                return self.lower_array_new_md(elem, args, src);
+            }
             return self.lower_array_new(elem, len, src);
         }
         // Array initializer `new T[](v0, …)` / `new T[N](v0, …)`: a `Call` whose
@@ -14123,12 +14384,34 @@ impl<'a> Lowerer<'a> {
             args: values,
             ..
         } = operand
-            && let Expr::Index { base, args: sz, .. } = &**callee
+            && let Expr::Index { base, args: sz, span: isp } = &**callee
             && let Some(elem) = self.array_elem_ty(base, src)
         {
+            // N12: `new T[,](( … ), ( … ))` — rank from the commas.
+            // (The parser keeps a bare `,` of `[,]` as a name.)
+            let empty_dims = sz.iter().all(|a| matches!(a, Expr::Ident(t) if t.text(src).trim() == ","));
+            let rank = if empty_dims {
+                let text = isp.text(src);
+                let tail = &text[text.rfind('[').unwrap_or(0)..];
+                tail.matches(',').count() + 1
+            } else {
+                sz.len()
+            };
+            if rank > 1 {
+                return self.lower_array_init_md(elem, rank, values, operand.span(), src);
+            }
             return self.lower_array_new_init(elem, sz.first(), values, src);
         }
         let dot_target = if is_dot_new_operand(operand, src) { self.new_target.take() } else { None };
+        // N12: `new .(v0, …)` where an array is expected (a typed local or
+        // the return type): an array initializer.
+        if dot_target.is_none()
+            && let Expr::Call { callee, args: values, .. } = operand
+            && matches!(&**callee, Expr::DotIdent { name, .. } if name.text(src) == ".")
+            && let Some(elem) = self.arr_target.or(self.ret_arr_elem)
+        {
+            return self.lower_array_new_init(elem, None, values, src);
+        }
         if let Some(id) = dot_target.or_else(|| self.new_class_id(operand, src)) {
             let size = self.fb.size_of(id);
             // MS-T7: a user-written `new T(…)` — name the site at the `new`
@@ -15496,6 +15779,21 @@ impl<'a> Lowerer<'a> {
         args: &[Expr],
         src: &str,
     ) -> (Value, IrType) {
+        if let Some(r) = self.try_enum_method_call(base, mname, args, src) {
+            return r;
+        }
+        // N12: `a.GetLength(d)` on a multi-dimensional array.
+        if mname == "GetLength"
+            && args.len() == 1
+            && self.is_array_expr(base, src)
+            && let Some(elem) = self.ptr_elem_of(base, src)
+        {
+            let (arr, _) = self.expr(base, src);
+            let (dv, dt) = self.expr(&args[0], src);
+            let dv = self.coerce(dv, dt, IrType::I64);
+            let a = self.md_dim_addr(arr, elem, dv);
+            return (self.fb.load(a, IrType::I64), IrType::I64);
+        }
         // TA-3 fork (§3.7): the hot path is "no pending args" — a single O(args)
         // syntactic scan gates the whole two-phase machinery. When any arg is a
         // target-typed dot-form (`.(…)` / `.{ }` / `.Case[(…)]`), divert to the
