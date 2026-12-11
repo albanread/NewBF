@@ -7212,7 +7212,7 @@ fn arg_is_pending(e: &Expr, _src: &str) -> bool {
         Expr::DotIdent { .. } => true,
         // `.{ … }` (a `DotIdent`-based initializer; `new T() { … }` / `Type { … }`
         // have a concrete base and stay concrete).
-        Expr::Initializer { base, .. } => matches!(&**base, Expr::DotIdent { .. }),
+        Expr::Initializer { base, .. } => is_dot_init_base(base),
         // BOTH `.(args)` (callee name `"."`) and `.Case(args)` (callee a case
         // name): match the `DotIdent` callee regardless of its name. A qualified
         // `Enum.Case(args)` has a `Member`/`Ident` callee, not a `DotIdent`, so
@@ -7259,12 +7259,22 @@ enum ArgShape<'a> {
 /// or a bare `DotIdent` is a case form (named `name`); a `DotIdent`-based
 /// `Initializer` is `.{ … }`.
 // Wired into the call sites' `has_pending` fork in TA-3 (via `lower_args_phase1`).
+/// N9: an initializer's base that takes its type from the target: `.` in
+/// `.{ … }`, or `.(args)` in `.() { … }`.
+fn is_dot_init_base(base: &Expr) -> bool {
+    match base {
+        Expr::DotIdent { .. } => true,
+        Expr::Call { callee, .. } => matches!(&**callee, Expr::DotIdent { .. }),
+        _ => false,
+    }
+}
+
 fn pending_kind<'a>(e: &'a Expr, src: &'a str) -> Option<PendingKind<'a>> {
     match e {
         // bare `.Case`
         Expr::DotIdent { name, .. } => Some(PendingKind::EnumCase(name.text(src))),
         // `.{ … }` (DotIdent base only)
-        Expr::Initializer { base, .. } if matches!(&**base, Expr::DotIdent { .. }) => {
+        Expr::Initializer { base, .. } if is_dot_init_base(base) => {
             Some(PendingKind::Initializer)
         }
         // `.(args)` (callee `"."`) vs `.Case(args)` (callee a case name)
@@ -13996,7 +14006,7 @@ impl<'a> Lowerer<'a> {
         if let Expr::Initializer { base, entries, .. } = e {
             // Decline a leading-dot `.{ }` whose target is not a value struct —
             // the only shape `lower_initializer` would answer with a silent undef.
-            if matches!(&**base, Expr::DotIdent { .. }) && !matches!(target, IrType::Struct(_)) {
+            if is_dot_init_base(base) && !matches!(target, IrType::Struct(_)) {
                 return None;
             }
             return Some(self.lower_initializer(base, entries, Some(target), src));
@@ -14036,7 +14046,16 @@ impl<'a> Lowerer<'a> {
                 _ => return (undef(IrType::I64), IrType::I64),
             }
         } else {
-            let (v, t) = self.expr(base, src);
+            // N9: `.(args) { … }` against a value-struct target constructs it
+            // first (the `.(args)` path), then applies the entries.
+            let (v, t) = match (base, target) {
+                (Expr::Call { args, .. }, Some(IrType::Struct(tid)))
+                    if is_dot_init_base(base) && !self.structs.enum_cases.contains_key(&tid) =>
+                {
+                    self.construct_value_struct(tid, args, src)
+                }
+                _ => self.expr(base, src),
+            };
             match t {
                 IrType::Ref(id) => (v, id, false),
                 IrType::Struct(id) => {
@@ -14044,7 +14063,12 @@ impl<'a> Lowerer<'a> {
                     self.fb.store(slot.clone(), v);
                     (slot, id, true)
                 }
-                _ => return (v, t),
+                _ => {
+                    if !entries.is_empty() {
+                        self.diag_at(base.span(), src, "this initializer's object has no type NewBF can resolve here");
+                    }
+                    return (v, t);
+                }
             }
         };
         self.assign_init_fields(obj.clone(), id, entries, src);

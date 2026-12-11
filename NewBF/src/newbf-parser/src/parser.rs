@@ -538,8 +538,14 @@ impl<'a> Parser<'a> {
                         callee: Box::new(e),
                         args,
                     };
-                    if is_dot_ctor && self.at(TokenKind::LBrace) {
-                        self.consume_initializer();
+                    // N9: keep it (it used to be consumed and dropped).
+                    if is_dot_ctor && self.at(TokenKind::LBrace) && !self.suppress_init {
+                        let entries = self.consume_initializer();
+                        e = Expr::Initializer {
+                            span: self.finish(lo),
+                            base: Box::new(e),
+                            entries,
+                        };
                     }
                 }
                 TokenKind::LBracket => {
