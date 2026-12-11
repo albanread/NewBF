@@ -18610,6 +18610,28 @@ fn lower_ty_env(ty: &AstType, src: &str, structs: &StructTable, env: TyEnv) -> I
             }
             IrType::Ptr
         }
+        // N15: a dotted path. A nested type (`Outer.Inner`) resolves through
+        // the scoped resolver; otherwise the leading segments are namespaces
+        // (not modelled) and the last segment names the type.
+        AstType::Path { span, segments } if segments.len() > 1 && segments.iter().all(|g| g.args.is_empty()) => {
+            let names: Vec<String> = segments.iter().map(|g| g.name.text(src).to_string()).collect();
+            if let Some(reg) = crate::scope::rn_path(&names) {
+                if let Some(&id) = structs.payload_enums.raw(&reg) {
+                    return IrType::Struct(id);
+                }
+                if structs.enums.raw(&reg).is_some() {
+                    return IrType::I32;
+                }
+                if let Some(&id) = structs.by_name.raw(&reg) {
+                    return match structs.kinds[id.0 as usize] {
+                        StructKind::Value => IrType::Struct(id),
+                        StructKind::Ref | StructKind::Interface => IrType::Ref(id),
+                    };
+                }
+            }
+            let last = AstType::Path { span: *span, segments: vec![segments[segments.len() - 1].clone()] };
+            lower_ty_env(&last, src, structs, env)
+        }
         AstType::Pointer { .. } => IrType::Ptr,
         // N11: a fixed-size array `T[N]` is its synthesized value struct.
         AstType::Sized { .. } => {
