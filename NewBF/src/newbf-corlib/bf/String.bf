@@ -53,6 +53,15 @@ class String {
 		return true;
 	}
 
+	// N7: content hash (djb2 over the bytes), consistent with Equals.
+	public int GetHashCode() {
+		int h = 5381;
+		for (int i = 0; i < this.mLength; i++) {
+			h = h * 33 + (int)this.mPtr[i];
+		}
+		return h;
+	}
+
 	// Index of the first occurrence of `c`, or -1 if not present.
 	public int32 IndexOf(char8 c) {
 		for (int32 i = 0; i < this.mLength; i++) {

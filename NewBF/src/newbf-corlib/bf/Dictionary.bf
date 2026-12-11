@@ -8,8 +8,9 @@
 // struct `KeyValuePair<K, V>` with the same `key` / `value` fields, so
 // `kv.key` / `kv.value` read the same. The implementation is our own: linear
 // probing over three parallel buffers (keys, values, slot states), growing at
-// 3/4 load. Hashing: `Dictionary.HashOf` overloads for int32 / int64 / String
-// (picked per monomorph); any key with `==` works.
+// 3/4 load. Hashing (N7): `key.GetHashCode()` — the primitive structs', String's,
+// a user type's own, or Object's default (the reference) — and `==` for
+// equality, as upstream. `Keys` / `Values` are by-value enumerators.
 class Dictionary<K, V> {
 	K* mKeys;
 	V* mValues;
@@ -29,9 +30,9 @@ class Dictionary<K, V> {
 
 	void Alloc(int cap) {
 		this.mCap = cap;
-		this.mKeys = Internal.Malloc(cap * 8);
-		this.mValues = Internal.Malloc(cap * 8);
-		this.mState = Internal.Malloc(cap * 8);
+		this.mKeys = Internal.Malloc(cap * sizeof(K));
+		this.mValues = Internal.Malloc(cap * sizeof(V));
+		this.mState = Internal.Malloc(cap * 4);
 		for (int i = 0; i < cap; i++) {
 			this.mState[i] = 0;
 		}
@@ -39,19 +40,9 @@ class Dictionary<K, V> {
 		this.mUsed = 0;
 	}
 
-	public static int HashOf(int32 v) { return (int)v; }
-	public static int HashOf(int64 v) { return (int)(v ^ (v >> 29)); }
-	public static int HashOf(String s) {
-		int h = 5381;
-		char8* p = s.Ptr();
-		for (int i = 0; i < s.Length(); i++) {
-			h = h * 33 + (int)p[i];
-		}
-		return h;
-	}
-
 	int Home(K key) {
-		int h = Dictionary<K, V>.HashOf(key) % this.mCap;
+		int h = key.GetHashCode();
+		h = (h ^ (h >> 16)) % this.mCap;
 		if (h < 0) { h = h + this.mCap; }
 		return h;
 	}
@@ -153,6 +144,27 @@ class Dictionary<K, V> {
 		}
 	}
 
+	public KeyEnumerator<K, V> Keys {
+		get {
+			KeyEnumerator<K, V> e = ?;
+			e.mKeys = this.mKeys;
+			e.mState = this.mState;
+			e.mCap = this.mCap;
+			e.mIndex = -1;
+			return e;
+		}
+	}
+	public ValueEnumerator<K, V> Values {
+		get {
+			ValueEnumerator<K, V> e = ?;
+			e.mValues = this.mValues;
+			e.mState = this.mState;
+			e.mCap = this.mCap;
+			e.mIndex = -1;
+			return e;
+		}
+	}
+
 	public DictionaryEnumerator<K, V> GetEnumerator() {
 		DictionaryEnumerator<K, V> e = ?;
 		e.mKeys = this.mKeys;
@@ -193,5 +205,42 @@ struct DictionaryEnumerator<K, V> {
 			return kv;
 		}
 	}
+	public void Dispose() { }
+}
+
+// N7: `d.Keys` / `d.Values` (upstream's KeyEnumerator / ValueEnumerator):
+// by-value cursors over the occupied slots; `foreach` takes them directly.
+struct KeyEnumerator<K, V> {
+	public K* mKeys;
+	public int32* mState;
+	public int mCap;
+	public int mIndex;
+
+	public KeyEnumerator<K, V> GetEnumerator() { return this; }
+	public bool MoveNext() {
+		this.mIndex = this.mIndex + 1;
+		while (this.mIndex < this.mCap && this.mState[this.mIndex] != 1) {
+			this.mIndex = this.mIndex + 1;
+		}
+		return this.mIndex < this.mCap;
+	}
+	public K Current { get { return this.mKeys[this.mIndex]; } }
+	public void Dispose() { }
+}
+struct ValueEnumerator<K, V> {
+	public V* mValues;
+	public int32* mState;
+	public int mCap;
+	public int mIndex;
+
+	public ValueEnumerator<K, V> GetEnumerator() { return this; }
+	public bool MoveNext() {
+		this.mIndex = this.mIndex + 1;
+		while (this.mIndex < this.mCap && this.mState[this.mIndex] != 1) {
+			this.mIndex = this.mIndex + 1;
+		}
+		return this.mIndex < this.mCap;
+	}
+	public V Current { get { return this.mValues[this.mIndex]; } }
 	public void Dispose() { }
 }

@@ -13663,8 +13663,83 @@ impl<'a> Lowerer<'a> {
             let r = self.fb.call(sig.full_name, call_args, sig.ret);
             return (r, sig.ret);
         }
+        if let Some(r) = self.lower_builtin_receiver_call(base, mname, &arg_vals, src) {
+            return r;
+        }
         // Unresolved — arguments were already evaluated for their effects.
+        // N7: a diagnostic, never a silent `undef`.
+        let sp = base.span();
+        let line = src.get(..sp.lo as usize).map_or(0, |p| p.matches('\n').count() + 1);
+        let recv = src.get(sp.lo as usize..sp.hi as usize).unwrap_or("?");
+        let msg = format!(
+            "{}:{line}: error: no method `{mname}` matching these arguments on `{recv}` (in `{}`)",
+            self.file_name,
+            self.fb.name()
+        );
+        LOWER_DIAGS.with(|d| d.borrow_mut().push(msg));
         (undef(IrType::I64), IrType::I64)
+    }
+
+    /// N7: methods on a receiver that has no method table of its own.
+    /// - A primitive (`x.GetHashCode()`, `n.ToString(s)`): the corlib's
+    ///   primitive struct (`Int32`, `Int64`, `Float`, `Boolean`, …, as upstream
+    ///   names them) declares `public static R M(int32 self, …)`; the call
+    ///   passes the receiver value as `self`.
+    /// - A class instance without its own `GetHashCode` / `Equals` gets
+    ///   Object's defaults: the reference's address, and reference equality.
+    fn lower_builtin_receiver_call(
+        &mut self,
+        base: &Expr,
+        mname: &str,
+        arg_vals: &[(Value, IrType)],
+        src: &str,
+    ) -> Option<(Value, IrType)> {
+        if let Some((body_ptr, owner_id)) = self.struct_base(base, src) {
+            if !matches!(self.structs.kinds[owner_id.0 as usize], StructKind::Ref) {
+                return None;
+            }
+            return match (mname, arg_vals) {
+                ("GetHashCode", []) => {
+                    let h = self.coerce(body_ptr, IrType::Ptr, IrType::I64);
+                    Some((h, IrType::I64))
+                }
+                ("Equals", [(o, ot)]) if matches!(ot, IrType::Ref(_) | IrType::Ptr) => {
+                    let o = self.coerce(o.clone(), *ot, IrType::Ptr);
+                    let a = self.coerce(body_ptr, IrType::Ptr, IrType::Ptr);
+                    Some((self.fb.cmp(CmpPred::Eq, a, o), IrType::Bool))
+                }
+                _ => None,
+            };
+        }
+        let (rv, rt) = self.expr(base, src);
+        let sname = match rt {
+            IrType::Bool => "Boolean",
+            IrType::Float { bits: 32 } => "Float",
+            IrType::Float { .. } => "Double",
+            IrType::Int { bits: 8, signed: true } => "Int8",
+            IrType::Int { bits: 8, signed: false } => "UInt8",
+            IrType::Int { bits: 16, signed: true } => "Int16",
+            IrType::Int { bits: 16, signed: false } => "UInt16",
+            IrType::Int { bits: 32, signed: true } => "Int32",
+            IrType::Int { bits: 32, signed: false } => "UInt32",
+            IrType::Int { signed: true, .. } => "Int64",
+            IrType::Int { signed: false, .. } => "UInt64",
+            _ => return None,
+        };
+        let id = *self.structs.by_name.get(sname)?;
+        let mut tys = vec![rt];
+        tys.extend(arg_vals.iter().map(|(_, t)| *t));
+        let sig = self.structs.methods[id.0 as usize]
+            .get(mname)
+            .and_then(|c| pick_overload(c, &tys, false))
+            .cloned()?;
+        let mut call_args = vec![self.coerce(rv, rt, sig.params[0])];
+        for (i, (v, t)) in arg_vals.iter().enumerate() {
+            let pt = sig.params.get(i + 1).copied().unwrap_or(*t);
+            call_args.push(self.coerce(v.clone(), *t, pt));
+        }
+        let r = self.fb.call(sig.full_name, call_args, sig.ret);
+        Some((r, sig.ret))
     }
 
     /// The `has_pending` fork of [`Self::lower_method_call`] (TA-3, §3.1/§3.8 #1):

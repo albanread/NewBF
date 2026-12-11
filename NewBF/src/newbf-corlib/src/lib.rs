@@ -18,6 +18,7 @@ pub fn prelude() -> &'static [(&'static str, &'static str)] {
     &[
         ("Internal.bf", include_str!("../bf/Internal.bf")),
         ("String.bf", include_str!("../bf/String.bf")),
+        ("Primitives.bf", include_str!("../bf/Primitives.bf")),
         // System.Reflection.FieldInfo — a reflected field's metadata (RF-T6). A
         // value `struct` whose layout mirrors the emitted `%struct.FieldInfo`.
         // `Type.mFields` is `FieldInfo*`, so it must register BEFORE `Type.bf`.
@@ -62,6 +63,7 @@ pub fn prelude() -> &'static [(&'static str, &'static str)] {
         ("List.bf", include_str!("../bf/List.bf")),
         // N6: Dictionary<K, V> (upstream's API, open addressing).
         ("Dictionary.bf", include_str!("../bf/Dictionary.bf")),
+        ("HashSet.bf", include_str!("../bf/HashSet.bf")),
         // N4/DE-T0: the `event` backing store (verbs hand-emitted in sema).
         ("Delegate.bf", include_str!("../bf/Delegate.bf")),
         // N6: Action / Action<T…> / Func<…> / Predicate<T> (generic delegates).
