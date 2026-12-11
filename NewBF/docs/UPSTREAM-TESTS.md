@@ -1,6 +1,6 @@
 # NewBF against upstream Beef's own language tests
 
-Generated 2026-12-11 at commit f8fad36 (N12) by
+Generated 2026-12-11 at commit d55fb54 (N12) by
 `cargo run -p newbf-tests --bin upstream_tests -- $NEWBF_UPSTREAM docs/UPSTREAM-TESTS.md`,
 where `NEWBF_UPSTREAM` is upstream's `IDEHelper/Tests/src` (78 files of `[Test]`
 methods; they are read from the upstream checkout and never copied here).
@@ -10,7 +10,7 @@ Each file is compiled alone with NewBF's corlib and a minimal `Test` shim
 method runs under the JIT in a child process. "first diagnostic" is the first
 error that stopped the compile, or the tests that crashed or hung.
 
-**Totals: 13/78 files compiled; 8/9 `[Test]` methods passed** (the total counts only files that compiled).
+**Totals: 13/78 files compiled; 9/9 `[Test]` methods passed** (the total counts only files that compiled).
 
 | file | compiled? | passed / total | first diagnostic |
 |---|---|---|---|
@@ -62,7 +62,7 @@ error that stopped the compile, or the tests that crashed or hung.
 | NullConditional.bf | no | 0 / 0 | NullConditional.bf:82: error: the name 'i' does not exist in the current context (in 'NullConditional.TestBasic') |
 | Nullable.bf | no | 0 / 0 | Nullable.bf:58: error: no method 'TryGetValue' matching these arguments on 'intn' (in 'Nullable.TestPrimitives') |
 | Numerics.bf | no | 0 / 0 | Numerics.bf:18: error: the name 'bool4' does not exist in the current context (in 'Numerics.TestNativeVectors') |
-| Objects.bf | yes | 1 / 2 |  |
+| Objects.bf | yes | 2 / 2 |  |
 | Opaques.bf | yes | 1 / 1 |  |
 | Operators.bf | no | 0 / 0 | Operators.bf:60: error: the name 'ZERO_FLAG_BYTE_POSITION' does not exist in the current context (in 'Operators.FlagsRegister.operator uint8') |
 | Params.bf | no | 0 / 0 | Params.bf:20: error: no method 'GetGenericArgType' matching these arguments on 'methodInfo' (in 'Params.StringFormatAttribute.OnMethodInit') |

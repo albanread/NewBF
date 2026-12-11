@@ -3867,6 +3867,12 @@ fn fill_fields_at(
             }
         }
     }
+    // N12: an initializer block `this { … }` runs in the type's `$finit`.
+    if td.kind != TypeKind::Extension
+        && td.members.iter().any(|m| matches!(m, Member::Constructor { span, .. } if is_init_block(*span, src)))
+    {
+        t.field_init_dyn.entry(id).or_default();
+    }
     // An instance auto-property (at least one body-less accessor) gets a
     // compiler-synthesized backing field `{Name}$prop`; the `$` keeps it out
     // of the user namespace. An all-computed property (every accessor has a
@@ -3953,6 +3959,7 @@ fn fill_members_at(
     // reference to the instance body.
     for m in &td.members {
         match m {
+            Member::Constructor { span, .. } if is_init_block(*span, src) => {}
             Member::Constructor { params, span, .. } => {
                 let arity = params.len();
                 let mut ps = vec![IrType::Ref(id)];
@@ -7029,6 +7036,14 @@ fn unknown_call_msg(name: &str, has_overloads: bool) -> String {
 
 const I32: IrType = IrType::Int { bits: 32, signed: true };
 
+/// N12: whether a constructor declaration is an initializer block
+/// `this { … }` (no parameter list), which runs before every constructor.
+fn is_init_block(span: Span, src: &str) -> bool {
+    let text = span.text(src);
+    let Some(i) = text.find("this") else { return false };
+    text[i + 4..].trim_start().starts_with('{')
+}
+
 thread_local! {
     /// N12: the next `lower_method` lowers a `mut` enum method.
     static MUT_THIS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -7905,6 +7920,17 @@ fn lower_type_at(
                 _ => None,
             })
             .collect();
+        // N12: then the initializer blocks `this { … }`, in order.
+        let mut stmts = stmts;
+        if td.kind != TypeKind::Extension {
+            for m in &td.members {
+                if let Member::Constructor { span, body: MethodBody::Block(b), .. } = m
+                    && is_init_block(*span, src)
+                {
+                    stmts.push(b.clone());
+                }
+            }
+        }
         if !stmts.is_empty() {
             let body = MethodBody::Block(Stmt::Block { span: td.name, stmts });
             if let Some(func) = lower_method(
@@ -8174,6 +8200,7 @@ fn lower_type_at(
             // Constructors/destructors lower like instance methods with a
             // leading `this` (a reference to the body); `new`/`delete` call
             // them by the `$ctor`/`$dtor` mangled names recorded in the table.
+            Member::Constructor { span, .. } if is_init_block(*span, src) => {}
             Member::Constructor { params, body, span, .. } => {
                 if let Some(id) = owner_id {
                     // N9: the symbol registered for this declaration.
