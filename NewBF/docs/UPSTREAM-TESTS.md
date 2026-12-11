@@ -1,6 +1,6 @@
 # NewBF against upstream Beef's own language tests
 
-Generated 2026-12-11 at commit c657cbf (N11) by
+Generated 2026-12-11 at commit 34a724f (N11) by
 `cargo run -p newbf-tests --bin upstream_tests -- $NEWBF_UPSTREAM docs/UPSTREAM-TESTS.md`,
 where `NEWBF_UPSTREAM` is upstream's `IDEHelper/Tests/src` (78 files of `[Test]`
 methods; they are read from the upstream checkout and never copied here).
@@ -10,7 +10,7 @@ Each file is compiled alone with NewBF's corlib and a minimal `Test` shim
 method runs under the JIT in a child process. "first diagnostic" is the first
 error that stopped the compile, or the tests that crashed or hung.
 
-**Totals: 12/78 files compiled; 5/7 `[Test]` methods passed** (the total counts only files that compiled).
+**Totals: 13/78 files compiled; 7/9 `[Test]` methods passed** (the total counts only files that compiled).
 
 | file | compiled? | passed / total | first diagnostic |
 |---|---|---|---|
@@ -91,4 +91,4 @@ error that stopped the compile, or the tests that crashed or hung.
 | UsingField.bf | no | 0 / 0 | UsingField.bf:58: error: the name 'mX' does not exist in the current context (in 'UsingField.Vector2.$ctor2') |
 | UsingStatic.bf | no | 0 / 0 | UsingStatic.bf:40: error: the name 'sVal0' does not exist in the current context (in 'UsingStatic.TestBasics') |
 | VarArgs.bf | no | 0 / 0 | VarArgs.bf:27: error: no method 'Start' matching these arguments on 'vaArgs' (in 'VarArgsTests.MethodA') |
-| Virtuals.bf | no | 0 / 0 | Virtuals.bf:72: error: cannot assign to 'base.Val': not a storable place (in 'Virtuals.PropMid.set_Val') |
+| Virtuals.bf | yes | 2 / 2 |  |
