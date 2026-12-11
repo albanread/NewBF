@@ -357,8 +357,19 @@ ClassA ca = new:alloc ClassA();
 delete:alloc ca;
 ```
 
-Not yet: an allocator reached through an interface (`IRawAllocator a`),
-mixin allocators (`new:ScopedAlloc! T()`), and `[Align]`.
+Since N23 an allocator held as an interface (`IRawAllocator a`,
+`ITypedAllocator t`) is called through its slots, `new:alloc T[n]*` asks
+`Alloc(size, align)`, and `new:this`/`delete:this` use the class's own
+`Alloc`/`Free` (`iface_allocator.bf`). A qualifier that is no allocator, an
+allocator with no method for the allocation (an array `new:alloc T[n]`), or
+a `delete:alloc` with no `Free(void*)` is an error: NewBF never falls back
+to the default heap. Not yet: mixin allocators (`new:ScopedAlloc! T()`, an
+error) and `[Align]`.
+
+`typeof(A) == typeof(B)` is decided at compile time (`decltype(e)` is the
+type of `e`; `typeof_compare.bf`). Only classes have run-time `Type`
+metadata yet, so comparing a `Type` value with `typeof` of a non-class type
+is an error (every non-class type shares one placeholder `Type`).
 
 **Switches and loops** (N22). `fallthrough;` continues into the next arm's
 body (`switch_fallthrough.bf`); in the last arm it is an error. `break

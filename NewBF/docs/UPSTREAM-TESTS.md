@@ -5,7 +5,7 @@
 | Aliases.bf | no | 0 / 0 | Aliases.bf:95: parse error: expected an expression |
 | Anonymous.bf | no | 0 / 0 | Anonymous.bf:19: error: no enum has a case named '.Right' (in 'Anonymous.StructA.GetDirection') |
 | Append.bf | no | 0 / 0 | Append.bf:92: error: the name 'Self' does not exist in the current context (in 'Append.ClassG.get_sValue') |
-| AppendDebugInfo.bf | no | 0 / 0 | AppendDebugInfo.bf:79: error: no method 'GuardIntact' matching these arguments on 'alloc' (in 'AppendDebugInfo.TestAllocObject') |
+| AppendDebugInfo.bf | no | 0 / 0 | AppendDebugInfo.bf:77: error: 'new:alloc': 'alloc' is not an allocator (its type has no 'AllocObject', 'AllocTyped', 'Alloc' or 'Free' method) (in 'AppendDebugI |
 | Arrays.bf | yes | 1 / 1 |  |
 | Bitfields.bf | yes | 1 / 1 |  |
 | Boxing.bf | no | 0 / 0 | Boxing.bf:75: error: no method 'GetBoxed' matching these arguments on 'saVariant' (in 'Boxing.TestBasics') |
@@ -74,7 +74,7 @@
 | Tuples.bf | no | 0 / 0 | Tuples.bf:93: parse error: expected ':' in conditional expression |
 | TypeLookup.bf | yes | 0 / 0 |  |
 | TypeNames.bf | no | 0 / 0 | TypeNames.bf:32: error: undefined value reaches code: cmp eq is undef:i64 (in 'TypeNames.TestNames') |
-| TypedAllocatorMixins.bf | no | 0 / 0 | TypedAllocatorMixins.bf:110: error: this pointer allocation is not supported (only 'new T[n]*') (in 'TypedAllocatorMixins.TestLifetime') |
+| TypedAllocatorMixins.bf | no | 0 / 0 | TypedAllocatorMixins.bf:45: error: 'new:ScopedAllocTyped!': mixin allocators are not supported yet (in 'TypedAllocatorMixins.AllocateList') |
 | Unions.bf | yes | 1 / 1 |  |
 | UsingField.bf | no | 0 / 0 | UsingField.bf:58: error: the name 'mX' does not exist in the current context (in 'UsingField.Vector2.$ctor2') |
 | UsingStatic.bf | yes | 0 / 0 |  |

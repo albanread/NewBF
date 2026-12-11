@@ -344,3 +344,68 @@ fn discarded_unresolved_call_is_a_diagnostic() {
     let d = &emit.diagnostics[0];
     assert!(d.contains("discarded.bf:5") && d.contains("Make().Get<int32>(5)"), "{d}");
 }
+
+/// N23: no silent default allocator. A `new:q` / `delete:q` whose qualifier
+/// is not an allocator, an allocator with no method for the allocation, and
+/// an allocator with no `Free` are diagnostics (they used to fall back to the
+/// default heap without a word).
+#[test]
+fn unusable_allocator_is_a_diagnostic() {
+    let src = "class OnlyAlloc { public void* Alloc(int size, int align) { return null; } }\n\
+               class Node { public int mV; }\n\
+               class Program {\n\
+               \tpublic static int32 Main() {\n\
+               \t\tint32 notAlloc = 3;\n\
+               \t\tOnlyAlloc oa = scope .();\n\
+               \t\tNode a = new:notAlloc Node();\n\
+               \t\tNode b = new:missing Node();\n\
+               \t\tint32[] c = new:oa int32[4];\n\
+               \t\tNode d = new:oa Node();\n\
+               \t\tdelete:oa d;\n\
+               \t\treturn 0;\n\
+               \t}\n\
+               }\n";
+    let (unit, pdiags) = parse_file(src, FileId(0));
+    assert!(pdiags.is_empty(), "parse diagnostics: {pdiags:?}");
+    let files = [SourceFile {
+        file: FileId(0),
+        src,
+        unit: &unit,
+        name: "alloc.bf",
+    }];
+    let (_module, emit) = newbf_comptime::run_emission(&files).expect("emission returns Ok");
+    let d = &emit.diagnostics;
+    let has = |line: &str, text: &str| d.iter().any(|m| m.contains(line) && m.contains(text));
+    assert!(has("alloc.bf:7", "`notAlloc` is not an allocator"), "{d:?}");
+    assert!(has("alloc.bf:8", "no allocator named `missing`"), "{d:?}");
+    assert!(has("alloc.bf:9", "cannot allocate this through `oa`"), "{d:?}");
+    assert!(!has("alloc.bf:10", "oa"), "{d:?}");
+    assert!(has("alloc.bf:11", "`oa` has no `Free(void*)` method"), "{d:?}");
+}
+
+/// N23: a run-time `Type` compared with `typeof` of a non-class type is a
+/// diagnostic: every non-class type shares one sentinel `Type`, so the
+/// comparison would call `int32` and `float` the same type.
+#[test]
+fn typeof_non_class_runtime_compare_is_a_diagnostic() {
+    let src = "class Program {\n\
+               \tpublic static int32 Main() {\n\
+               \t\tType t = typeof(int32);\n\
+               \t\treturn (t == typeof(float)) ? 1 : 0;\n\
+               \t}\n\
+               }\n";
+    let (unit, pdiags) = parse_file(src, FileId(0));
+    assert!(pdiags.is_empty(), "parse diagnostics: {pdiags:?}");
+    let files = [SourceFile {
+        file: FileId(0),
+        src,
+        unit: &unit,
+        name: "tyof.bf",
+    }];
+    let (_module, emit) = newbf_comptime::run_emission(&files).expect("emission returns Ok");
+    assert!(
+        emit.diagnostics.iter().any(|d| d.contains("tyof.bf:4") && d.contains("`typeof(float)` names a type with no run-time metadata")),
+        "{:?}",
+        emit.diagnostics
+    );
+}
