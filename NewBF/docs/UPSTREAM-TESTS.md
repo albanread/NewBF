@@ -1,6 +1,6 @@
 # NewBF against upstream Beef's own language tests
 
-Generated 2026-12-11 at commit 657ce96 (the table is committed in the next commit) by
+Generated 2026-12-11 at commit b8b632b (the table is committed in the next commit) by
 `cargo run -p newbf-tests --bin upstream_tests -- $NEWBF_UPSTREAM docs/UPSTREAM-TESTS.md`,
 where `NEWBF_UPSTREAM` is upstream's `IDEHelper/Tests/src` (78 files of `[Test]`
 methods; they are read from the upstream checkout and never copied here).
@@ -10,7 +10,7 @@ Each file is compiled alone with NewBF's corlib and a minimal `Test` shim
 method runs under the JIT in a child process. "first diagnostic" is the first
 error that stopped the compile, or the tests that crashed or hung.
 
-**Totals: 13/78 files compiled; 5/14 `[Test]` methods passed** (the total counts only files that compiled).
+**Totals: 12/78 files compiled; 5/13 `[Test]` methods passed** (the total counts only files that compiled).
 
 | file | compiled? | passed / total | first diagnostic |
 |---|---|---|---|
@@ -45,9 +45,9 @@ error that stopped the compile, or the tests that crashed or hung.
 | Globals.bf | no | 0 / 0 | Globals.bf:19: error: no method 'EmitTypeBody' matching these arguments on 'Compiler' (in '{.Generate') |
 | Helper.bf | yes | 0 / 0 |  |
 | Indexers.bf | no | 0 / 0 | Indexers.bf:155: error: cannot assign to 'sa[3, 4, 5]': not a storable place (in 'Indexers.TestBasics') |
-| Initializers.bf | yes | 0 / 1 |  |
+| Initializers.bf | no | 0 / 0 | Initializers.bf:37: error: the name 'ValC' does not exist in the current context (in 'Initializers.TestBasics') |
 | Interfaces.bf | no | 0 / 0 | Interfaces.bf:136: error: the name 'HitboxValue' does not exist in the current context (in 'Interfaces.IHitbox.get_Hitbox') |
-| Interop.bf | no | 0 / 0 | Interop.bf:458: error: no method 'MethodA2' matching these arguments on 'sa0' (in 'Interop.TestBasics') |
+| Interop.bf | no | 0 / 0 | Interop.bf:446: error: this initializer's object has no type NewBF can resolve here (in 'Interop.TestBasics') |
 | Ints.bf | no | 0 / 0 | Ints.bf:74: error: no method 'Parse' matching these arguments on 'int64' (in 'Ints.Int64ParseTest') |
 | LambdaCaptureMarking.bf | no | 0 / 0 | LambdaCaptureMarking.bf:60: error: cannot infer the type arguments of generic method 'Wrap' from these arguments; write them explicitly ('Wrap<…>(…)') (in 'Lamb |
 | Lambdas.bf | no | 0 / 0 | Lambdas.bf:157: parse error: expected an expression |
@@ -71,7 +71,7 @@ error that stopped the compile, or the tests that crashed or hung.
 | Properties.bf | no | 0 / 0 | Properties.bf:26: error: the name 'sAutoProp' does not exist in the current context (in 'Properties.StructA.IncAutoProp') |
 | Reflection.bf | no | 0 / 0 | Reflection.bf:270: error: no method 'GetType' matching these arguments on 'mDefaultValue' (in 'Reflection.OptionAttribute.OnFieldInit') |
 | Reflection2.bf | yes | 1 / 1 |  |
-| ReflectionInvoke.bf | no | 0 / 0 | ReflectionInvoke.bf:81: error: no method 'GetMethods' matching these arguments on 'type' (in 'ReflectionInvoke.Method') |
+| ReflectionInvoke.bf | no | 0 / 0 | ReflectionInvoke.bf:71: error: this initializer's object has no type NewBF can resolve here (in 'ReflectionInvoke.Callee.MakeSmall') |
 | ScopeStackMark.bf | no | 0 / 0 | ScopeStackMark.bf:17: error: the name 'GC' does not exist in the current context (in 'ScopeStackMark.Item.$dtor') |
 | Scopes.bf | yes | 2 / 4 |  |
 | ShortCircuit.bf | no | 0 / 0 | ShortCircuit.bf:34: error: the name 'cOff' does not exist in the current context (in 'ShortCircuit.TestConstFalseAndCase') |
