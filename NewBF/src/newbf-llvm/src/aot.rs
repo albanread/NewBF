@@ -79,7 +79,7 @@ pub fn emit_object_to_memory(ir: &IrModule) -> Result<Vec<u8>, String> {
     // guard bootstrap (install crash handler + set guard mode + register the
     // alloc-site table) that runs before `main` — see `emit_module_aot`.
     let module = emit_module_aot(&ctx, ir);
-    crate::undef_lint::check_undefs(&module)?;
+    crate::sig_lint::check_module(&module)?;
     let (tm, triple) = host_target_machine()?;
     // The object's triple + data layout must match the target machine or the
     // linker (and LLVM's own layout assumptions) disagree with the codegen.

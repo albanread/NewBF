@@ -145,7 +145,7 @@ impl OrcJit {
         let module = emit_module(&ctx, ir);
         // N10: a reachable `undef` operand is a compile error, not a value.
         if lint {
-            crate::undef_lint::check_undefs(&module)?;
+            crate::sig_lint::check_module(&module)?;
         }
         let mod_raw = module.as_mut_ptr();
         let ctx_raw = unsafe { LLVMGetModuleContext(mod_raw) };

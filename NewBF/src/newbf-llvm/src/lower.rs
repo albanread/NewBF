@@ -169,7 +169,7 @@ pub fn verify_module(ir: &IrModule) -> Result<(), String> {
     // of reachable `undef`s. One with diagnostics is never built, and its
     // error-recovery placeholders are expected.
     if ir.diagnostics.is_empty() {
-        crate::undef_lint::check_undefs(&module)?;
+        crate::sig_lint::check_module(&module)?;
     }
     Ok(())
 }
