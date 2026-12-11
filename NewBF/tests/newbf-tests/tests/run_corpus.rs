@@ -239,3 +239,19 @@ fn uninferable_generic_call_is_a_diagnostic() {
         emit.diagnostics
     );
 }
+
+/// N10: a member declaration inside an initializer (an anonymous extension,
+/// `new T() { public int mB = 5; }`) is a compile diagnostic. The parser used
+/// to skip it silently, dropping the member.
+#[test]
+fn member_declaration_in_initializer_is_a_diagnostic() {
+    let src = "class T { public int mA; }\nclass Program {\n\tpublic static int32 Main() { let t = new T() { public int mB = 5; }; delete t; return 0; }\n}\n";
+    let (unit, _) = parse_file(src, FileId(0));
+    let files = [SourceFile { file: FileId(0), src, unit: &unit, name: "m.bf" }];
+    let (module, emit) = newbf_comptime::run_emission(&files).expect("emission runs");
+    let all: Vec<&String> = module.diagnostics.iter().chain(emit.diagnostics.iter()).collect();
+    assert!(
+        all.iter().any(|d| d.contains("m.bf:3") && d.contains("inside an initializer")),
+        "expected an initializer diagnostic, got {all:?}"
+    );
+}

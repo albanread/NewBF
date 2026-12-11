@@ -14343,6 +14343,14 @@ impl<'a> Lowerer<'a> {
             .collect();
         let add_sigs = self.structs.methods[id.0 as usize].get("Add").cloned();
         for entry in entries {
+            if let Expr::Error(sp) = entry {
+                self.diag_at(
+                    *sp,
+                    src,
+                    "member declarations, blocks and `[k] = v` entries inside an initializer are not supported yet",
+                );
+                continue;
+            }
             if let Expr::Assign { target: tgt, value, .. } = entry
                 && let Expr::Ident(nm) = &**tgt
                 && let Some(i) = fields.iter().position(|(n, _)| n == nm.text(src))

@@ -27,6 +27,18 @@ cannot infer stops the compile. It never builds a binary from a partial
 parse. If you get a wrong value, a dropped member or a link error with no
 diagnostic, that is a bug: please add a corpus program that shows it.
 
+**No undefined values.** Every compile runs an `undef` lint twice: over
+NewBF's own IR after lowering, and over the LLVM IR after codegen, before
+optimisation. A value NewBF could not compute used to become an LLVM
+`undef`. Such a program could give the right answer on arm64 and a wrong
+one on x86-64. Now it is an error that names the function and the line:
+
+```
+Prog.bf:12: error: undefined value reaches code: stored value is undef:i64 (in `Program.Main`)
+```
+
+`T x = ?;` (deliberately uninitialized) stores nothing and is not an error.
+
 ## What works
 
 **Console, strings, formatting** (`hello_console.bf`, `string_interp.bf`,
@@ -143,8 +155,14 @@ These calls return `Result<bool, FileError>`.
   returns a `String[]` rather than an enumerator. (`Trim`, `ToUpper` and
   `ToLower` change the string in place, as upstream's do:
   `string_trim.bf`.)
-- **Object initializers** set fields only: a property entry (`.() { P = 1 }`)
-  or a collection-add entry on a struct is a diagnostic.
+- **Object initializers** take fields, settable properties and `Add`
+  entries (`.() { mB = 345, ValC = 456, 567.8f, 789 }`,
+  `default_params_initializer.bf`). Anything else is a diagnostic. A member
+  *declaration* inside an initializer (`new T() { public int mB = 5; }`) is
+  still skipped by the parser.
+- **Default parameter values** (`F(int a, int b = 5)`, then `F(1)`) work for
+  methods and constructors. The default is re-read from its source text at
+  each call, so it should be a constant or a static name.
 - **Targets**: macOS arm64 (the JIT and AOT) and Windows x64. Static Linux
   musl binaries for ROSLIN are the goal. See `PLAN.md` and the journals in
   `docs/journals/` for the current state.

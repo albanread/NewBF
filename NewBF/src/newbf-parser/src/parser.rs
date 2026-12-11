@@ -794,6 +794,10 @@ impl<'a> Parser<'a> {
                             | Keyword::Volatile
                     )
             ) {
+                // N10: keep an error entry so sema reports it where the
+                // initializer is lowered (not a silently dropped member).
+                let sp = self.cur().span;
+                entries.push(Expr::Error(sp));
                 let mut depth = 1i32;
                 while depth > 0 && !self.at(TokenKind::Eof) {
                     match self.kind() {
@@ -812,6 +816,7 @@ impl<'a> Parser<'a> {
             }
             // Indexed collection-initializer entry: `[key] = value`.
             if self.at(TokenKind::LBracket) {
+                entries.push(Expr::Error(self.cur().span));
                 self.skip_balanced(TokenKind::LBracket, TokenKind::RBracket);
                 if self.eat(TokenKind::Assign) {
                     let _ = self.expr();
