@@ -9694,6 +9694,10 @@ impl<'a> Lowerer<'a> {
                         Some(Expr::Unary { op: UnOp::AddrOf, .. }) if ty.as_ref().is_none_or(|t| matches!(t, AstType::Var(_))) => {
                             self.last_addr_elem.take()
                         }
+                        // N12: `var p = scope S();` for a value struct is an `S*`.
+                        Some(Expr::Prefix { kw: PrefixKw::New | PrefixKw::Scope, .. }) if slot_ty == IrType::Ptr => {
+                            self.last_addr_elem.take()
+                        }
                         _ => None,
                     });
                 self.bind(name.text(src), slot.clone(), slot_ty, elem);
@@ -11247,6 +11251,9 @@ impl<'a> Lowerer<'a> {
                     self.diag_at(*span, src, "this pointer allocation is not supported (only `new T[n]*`)");
                     return (undef(IrType::Ptr), IrType::Ptr);
                 }
+                if let Some(r) = self.value_struct_alloc(operand, false, src) {
+                    return r;
+                }
                 self.lower_new(operand, src)
             }
             // `scope T(args)` — allocate with the enclosing block's lifetime:
@@ -11258,6 +11265,9 @@ impl<'a> Lowerer<'a> {
                 operand,
                 ..
             } => {
+                if let Some(r) = self.value_struct_alloc(operand, true, src) {
+                    return r;
+                }
                 let (v, t) = self.lower_new(operand, src);
                 // MS-T4: auto-free at scope exit on EVERY edge. Split by dominance
                 // so each alloc is tracked in exactly one mechanism (never both —
@@ -14367,6 +14377,38 @@ impl<'a> Lowerer<'a> {
             .fb
             .elem_addr(ptr, IrType::U8, Value::int(-8, IrType::I64));
         Some((self.fb.load(hdr, IrType::I64), IrType::I64))
+    }
+
+    /// N12: `new S(…)` / `scope S(…)` of a value struct is an `S*`: the
+    /// constructed value stored in a fresh heap block (freed by `delete`) or
+    /// stack slot. `None` when the operand does not name a value struct.
+    fn value_struct_alloc(&mut self, operand: &Expr, scope: bool, src: &str) -> Option<(Value, IrType)> {
+        if !matches!(operand, Expr::Call { .. }) || generic_new_parts(operand, src).is_some() {
+            return None;
+        }
+        let name = ctor_class_name(operand, src)?;
+        if self.lookup(name).is_some() {
+            return None;
+        }
+        let Some(IrType::Struct(id)) = self.structs.ty_of(name) else { return None };
+        if id == self.structs.func_struct
+            || self.structs.sized_info.contains_key(&id)
+            || !matches!(self.structs.kinds[id.0 as usize], StructKind::Value)
+        {
+            return None;
+        }
+        let sty = IrType::Struct(id);
+        let (v, t) = self.expr(operand, src);
+        let v = self.coerce(v, t, sty);
+        let p = if scope {
+            self.fb.alloca(sty)
+        } else {
+            let size = self.size_of_ty(sty);
+            self.heap_alloc(size, AllocKind::Raw, IrType::Ptr, Some((operand.span(), src)))
+        };
+        self.fb.store(p.clone(), v);
+        self.last_addr_elem = Some(sty);
+        Some((p, IrType::Ptr))
     }
 
     fn lower_new(&mut self, operand: &Expr, src: &str) -> (Value, IrType) {
