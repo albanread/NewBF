@@ -1444,7 +1444,10 @@ fn register_tuples_in_type(td: &TypeDecl, src: &str, t: &mut StructTable) {
     let _sg = crate::scope::enter_decl(td);
     for m in &td.members {
         match m {
-            Member::Field { ty, .. } => register_tuple_type(ty, src, t),
+            Member::Field { ty, init, .. } => {
+                note_inferred_len(ty, init.as_ref(), src);
+                register_tuple_type(ty, src, t)
+            }
             Member::Method {
                 params,
                 return_ty,
@@ -1504,7 +1507,10 @@ fn register_tuples_in_stmt(stmt: &Stmt, src: &str, t: &mut StructTable) {
                 register_tuples_in_stmt(s, src, t);
             }
         }
-        Stmt::Local { ty: Some(ty), .. } => register_tuple_type(ty, src, t),
+        Stmt::Local { ty: Some(ty), init, .. } => {
+            note_inferred_len(ty, init.as_ref(), src);
+            register_tuple_type(ty, src, t)
+        }
         Stmt::Locals { decls, .. } => {
             for d in decls {
                 register_tuples_in_stmt(d, src, t);
@@ -1562,8 +1568,37 @@ fn sized_shape<'a>(ty: &'a AstType, src: &str) -> Option<(&'a AstType, Vec<u64>)
     Some((cur, dims))
 }
 
+thread_local! {
+    /// N22: the lengths of `T[?]` arrays, taken from their initializers, keyed
+    /// by (file text address, the `?`'s offset).
+    static INFERRED_LENS: RefCell<HashMap<(usize, u32), u64>> = RefCell::new(HashMap::new());
+}
+
+/// N22: `int[?] a = .(1, 2, 3)` — record the length the initializer gives
+/// the `?` (its element count), for `sized_len`.
+fn note_inferred_len(ty: &AstType, init: Option<&Expr>, src: &str) {
+    let AstType::Sized { size, .. } = ty else { return };
+    if size.span().text(src).trim() != "?" {
+        return;
+    }
+    let n = match init.map(strip_parens) {
+        Some(Expr::Call { callee, args, .. }) if matches!(&**callee, Expr::DotIdent { name, .. } if name.text(src) == ".") => {
+            args.len()
+        }
+        // No length here: drop any stale entry from an earlier compile.
+        _ => {
+            INFERRED_LENS.with(|m| m.borrow_mut().remove(&(src.as_ptr() as usize, size.span().lo)));
+            return;
+        }
+    };
+    INFERRED_LENS.with(|m| m.borrow_mut().insert((src.as_ptr() as usize, size.span().lo), n as u64));
+}
+
 /// N11: the length of a fixed-size array `T[N]`: an integer literal.
 fn sized_len(size: &Expr, src: &str) -> Option<u64> {
+    if size.span().text(src).trim() == "?" {
+        return INFERRED_LENS.with(|m| m.borrow().get(&(src.as_ptr() as usize, size.span().lo)).copied());
+    }
     let Expr::Int(sp) = size else { return None };
     let txt: String = sp.text(src).chars().filter(|c| *c != '_').collect();
     let txt = txt.trim_end_matches(|c: char| matches!(c, 'u' | 'U' | 'l' | 'L'));
@@ -9609,6 +9644,25 @@ fn lower_type_at(
                 } else {
                     None
                 };
+                // N22: `[SkipCall]` on a method: the body never runs and a
+                // call yields the return type's default. (Decided: the call's
+                // arguments are still evaluated; GUIDE says so.)
+                if has_named_attr(attributes, src, "SkipCall") && !matches!(body, MethodBody::None) {
+                    let mut ps = Vec::new();
+                    if let Some(tt) = this_ty {
+                        ps.push(IrParam { name: Some("this".to_string()), ty: tt });
+                    }
+                    for p in params {
+                        ps.push(IrParam {
+                            name: p.name.map(|n| n.text(src).to_string()),
+                            ty: param_ir_ty(p, src, structs, env),
+                        });
+                    }
+                    let mut fb = FunctionBuilder::new(full_name, ps, ret);
+                    fb.ret(if ret == IrType::Void { None } else { Some(zero_of(ret)) });
+                    m.add_function(fb.finish());
+                    continue;
+                }
                 if let Some(func) = lower_method(
                     full_name,
                     ret,

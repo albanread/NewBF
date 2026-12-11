@@ -3,7 +3,7 @@
 | file | compiled? | passed / total | first diagnostic |
 |---|---|---|---|
 | Aliases.bf | no | 0 / 0 | Aliases.bf:95: parse error: expected an expression |
-| Anonymous.bf | no | 0 / 0 | Anonymous.bf:14: error: cannot assign to 'retVals.mA': not a storable place (in 'Anonymous.StructA.GetVals') |
+| Anonymous.bf | no | 0 / 0 | Anonymous.bf:19: error: no enum has a case named '.Right' (in 'Anonymous.StructA.GetDirection') |
 | Append.bf | no | 0 / 0 | Append.bf:92: error: the name 'Self' does not exist in the current context (in 'Append.ClassG.get_sValue') |
 | AppendDebugInfo.bf | no | 0 / 0 | AppendDebugInfo.bf:79: error: no method 'GuardIntact' matching these arguments on 'alloc' (in 'AppendDebugInfo.TestAllocObject') |
 | Arrays.bf | yes | 1 / 1 |  |
