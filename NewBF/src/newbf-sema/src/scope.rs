@@ -1,12 +1,14 @@
 //! N15: the scoped type resolver.
 //!
 //! Every type declaration (class, struct, interface, enum) has a *full name*:
-//! its enclosing types' names and its own, joined by `.` (namespaces are not
-//! part of it, as in the symbol prefixes `lower_type` builds). A type is
-//! *registered* (in `StructTable::by_name`, `enums`, …, and as `defs[id].name`)
-//! under its simple name, unless that simple name is declared more than once
-//! (a *clash*): then a nested type registers under its full name, and only
-//! the first top-level one keeps the simple name.
+//! its namespace, its enclosing types' names and its own, joined by `.`
+//! (N21: namespaces are part of it). A type is *registered* (in
+//! `StructTable::by_name`, `enums`, …, and as `defs[id].name`) under its
+//! simple name, unless that simple name is declared more than once (a
+//! *clash*): then a nested type registers under its full name, and of the
+//! top-level ones only the *primary* (one in no namespace, else the first
+//! declared) keeps the simple name; the others register under their full
+//! names (`NsB.Foo`), which are also their symbol prefixes.
 //!
 //! A clashing simple name is resolved from the current type scope outward, as
 //! upstream does: the scope type's nested types, then those of its bases
@@ -27,6 +29,9 @@ struct TypeInfo {
     /// The first segment of each base type, as written.
     bases: Vec<Vec<String>>,
     private: bool,
+    /// N21: the declaring file and namespace (`""` for none).
+    file: u32,
+    ns: String,
 }
 
 #[derive(Default)]
@@ -38,11 +43,27 @@ struct Scopes {
     decls: HashMap<(u32, u32), String>,
     /// Simple names declared more than once.
     clash: HashSet<String>,
+    /// N21: simple name → full name of the top-level type registered under it.
+    primary: HashMap<String, String>,
+    /// N21: `using Ns;` directives: (file, enclosing namespace, `Ns`).
+    usings: Vec<(u32, String, String)>,
 }
 
 thread_local! {
     static SCOPES: RefCell<Scopes> = RefCell::new(Scopes::default());
     static STACK: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+fn join_ns(a: &str, b: &str) -> String {
+    if a.is_empty() { b.to_string() } else if b.is_empty() { a.to_string() } else { format!("{a}.{b}") }
+}
+
+/// A namespace path as written (`A.B`), without spaces. NewBF's corlib is
+/// declared in the root namespace, where upstream's is in `System.*`; so
+/// `System` and its sub-namespaces are the root namespace here.
+fn ns_text(ty: &AstType, src: &str) -> String {
+    let t: String = ty.span().text(src).chars().filter(|c| !c.is_whitespace()).collect();
+    if t == "System" || t.starts_with("System.") { String::new() } else { t }
 }
 
 fn parent(full: &str) -> Option<&str> {
@@ -59,44 +80,61 @@ fn path_names(ty: &AstType, src: &str) -> Option<Vec<String>> {
 }
 
 impl Scopes {
-    fn collect(&mut self, items: &[Item], prefix: &str, src: &str, counts: &mut HashMap<String, u32>, tops: &mut Vec<String>) {
+    fn collect(&mut self, items: &[Item], ns: &str, src: &str, counts: &mut HashMap<String, u32>, tops: &mut Vec<String>) {
+        // `namespace X;` (no body) puts the rest of the file in `X`.
+        let mut ns = ns.to_string();
         for item in items {
             match item {
-                Item::Namespace { body: Some(body), .. } => self.collect(body, prefix, src, counts, tops),
-                Item::Type(td) => self.collect_type(td, prefix, src, counts, tops),
+                Item::Namespace { path, body: Some(body), .. } => {
+                    let inner = join_ns(&ns, &ns_text(path, src));
+                    self.collect(body, &inner, src, counts, tops)
+                }
+                Item::Namespace { path, body: None, .. } => ns = join_ns(&ns, &ns_text(path, src)),
+                Item::Using { is_static: false, alias: None, target, span, .. } => {
+                    self.usings.push((span.file.0, ns.clone(), ns_text(target, src)));
+                }
+                Item::Type(td) => self.collect_type(td, &ns, &ns, src, counts, tops),
                 _ => {}
             }
         }
     }
 
-    fn collect_type(&mut self, td: &TypeDecl, prefix: &str, src: &str, counts: &mut HashMap<String, u32>, tops: &mut Vec<String>) {
+    fn collect_type(&mut self, td: &TypeDecl, prefix: &str, ns: &str, src: &str, counts: &mut HashMap<String, u32>, tops: &mut Vec<String>) {
         let simple = td.name.text(src).to_string();
-        let full = if prefix.is_empty() { simple.clone() } else { format!("{prefix}.{simple}") };
+        let full = join_ns(prefix, &simple);
         if td.kind != TypeKind::Extension && !self.types.contains_key(&full) {
             if td.generic_params.is_empty() {
                 *counts.entry(simple.clone()).or_insert(0) += 1;
             }
-            if prefix.is_empty() {
+            if prefix == ns {
                 tops.push(full.clone());
             }
             let private = td.modifiers.iter().any(|(m, _)| *m == Modifier::Private);
             let bases = td.bases.iter().filter_map(|b| path_names(b, src)).collect();
-            self.types.insert(full.clone(), TypeInfo { reg: simple.clone(), bases, private });
+            self.types.insert(
+                full.clone(),
+                TypeInfo { reg: simple.clone(), bases, private, file: td.name.file.0, ns: ns.to_string() },
+            );
             self.decls.insert((td.name.file.0, td.name.lo), full.clone());
         }
         for m in &td.members {
             if let Member::Nested(n) = m {
-                self.collect_type(n, &full, src, counts, tops);
+                self.collect_type(n, &full, ns, src, counts, tops);
             }
         }
     }
 
     /// The extensions' targets, resolved once every type is known.
-    fn collect_ext(&mut self, items: &[Item], prefix: &str, src: &str) {
+    fn collect_ext(&mut self, items: &[Item], ns: &str, src: &str) {
+        let mut ns = ns.to_string();
         for item in items {
             match item {
-                Item::Namespace { body: Some(body), .. } => self.collect_ext(body, prefix, src),
-                Item::Type(td) => self.collect_ext_type(td, prefix, src),
+                Item::Namespace { path, body: Some(body), .. } => {
+                    let inner = join_ns(&ns, &ns_text(path, src));
+                    self.collect_ext(body, &inner, src)
+                }
+                Item::Namespace { path, body: None, .. } => ns = join_ns(&ns, &ns_text(path, src)),
+                Item::Type(td) => self.collect_ext_type(td, &ns, src),
                 _ => {}
             }
         }
@@ -106,18 +144,12 @@ impl Scopes {
         let simple = td.name.text(src);
         let key = (td.name.file.0, td.name.lo);
         if td.kind == TypeKind::Extension {
-            let target = if prefix.is_empty() {
-                self.types.contains_key(simple).then(|| simple.to_string())
-            } else {
-                self.lookup(prefix, simple, 0)
-            };
+            let target = self.lookup(prefix, simple, 0);
             if let Some(t) = target {
                 self.decls.insert(key, t);
             }
         }
-        let full = self.decls.get(&key).cloned().unwrap_or_else(|| {
-            if prefix.is_empty() { simple.to_string() } else { format!("{prefix}.{simple}") }
-        });
+        let full = self.decls.get(&key).cloned().unwrap_or_else(|| join_ns(prefix, simple));
         for m in &td.members {
             if let Member::Nested(n) = m {
                 self.collect_ext_type(n, &full, src);
@@ -126,23 +158,91 @@ impl Scopes {
     }
 
     /// The full name `name` denotes inside the type `scope`.
+    /// `scope` is a type's full name or a namespace (`""`: the top level).
+    /// The scope's types and their bases, then each enclosing namespace, then
+    /// the `using`s in force there, then the top level.
     fn lookup(&self, scope: &str, name: &str, depth: u32) -> Option<String> {
-        let mut cur = Some(scope);
+        let mut cur = (!scope.is_empty()).then_some(scope);
         while let Some(c) = cur {
             if let Some(f) = self.member(c, name, true, depth) {
                 return Some(f);
             }
             cur = parent(c);
         }
-        self.types.contains_key(name).then(|| name.to_string())
+        if let Some(f) = self.via_usings(scope, name) {
+            return Some(f);
+        }
+        self.global(name)
     }
 
-    /// A dotted path (`A.B.C`) from `scope` (`None` = the top level).
+    /// A top-level name: a type in no namespace, else the primary one.
+    fn global(&self, name: &str) -> Option<String> {
+        if self.types.contains_key(name) {
+            return Some(name.to_string());
+        }
+        self.primary.get(name).cloned()
+    }
+
+    /// N21: `name` through the `using` directives in force in `scope`: those of
+    /// the scope's file whose namespace block encloses the scope.
+    fn via_usings(&self, scope: &str, name: &str) -> Option<String> {
+        if self.usings.is_empty() {
+            return None;
+        }
+        // The outermost type of the scope carries its file and namespace.
+        let mut info = None;
+        let mut cur = Some(scope);
+        while let Some(c) = cur {
+            if let Some(i) = self.types.get(c) {
+                info = Some(i);
+            }
+            cur = parent(c);
+        }
+        let i = info?;
+        self.usings
+            .iter()
+            .filter(|(f, ns, _)| *f == i.file && (ns.is_empty() || i.ns == *ns || i.ns.starts_with(&format!("{ns}."))))
+            .find_map(|(_, _, target)| {
+                let cand = join_ns(target, name);
+                self.types.contains_key(&cand).then_some(cand)
+            })
+    }
+
+    /// A dotted path (`A.B.C`) from `scope` (`None` = the top level). N21: the
+    /// leading segments may name a namespace (`NsA.Foo`, or relative to an
+    /// enclosing namespace).
     fn lookup_path(&self, scope: Option<&str>, path: &[String], depth: u32) -> Option<String> {
         let (first, rest) = path.split_first()?;
-        let mut f = match scope {
-            Some(s) => self.lookup(s, first, depth)?,
-            None => self.types.contains_key(first.as_str()).then(|| first.clone())?,
+        let start = match scope {
+            Some(s) => self.lookup(s, first, depth),
+            None => self.global(first),
+        };
+        let (mut f, rest) = match start {
+            Some(f) => (f, rest),
+            None => {
+                // `Ns.Sub.Type…`: the longest namespace-qualified prefix that is
+                // a type, tried from each enclosing namespace outward.
+                let mut bases: Vec<String> = Vec::new();
+                let mut cur = scope.filter(|s| !s.is_empty());
+                while let Some(c) = cur {
+                    if !self.types.contains_key(c) {
+                        bases.push(c.to_string());
+                    }
+                    cur = parent(c);
+                }
+                bases.push(String::new());
+                let mut hit = None;
+                'outer: for b in &bases {
+                    for i in (2..=path.len()).rev() {
+                        let cand = join_ns(b, &path[..i].join("."));
+                        if self.types.contains_key(&cand) {
+                            hit = Some((cand, &path[i..]));
+                            break 'outer;
+                        }
+                    }
+                }
+                hit?
+            }
         };
         for seg in rest {
             f = self.member(&f, seg, false, depth)?;
@@ -185,13 +285,41 @@ pub(crate) fn build<'a>(files: impl Iterator<Item = (&'a [Item], &'a str)> + Clo
         s.collect(items, "", src, &mut counts, &mut tops);
     }
     s.clash = counts.into_iter().filter(|(_, n)| *n > 1).map(|(k, _)| k).collect();
-    let mut top_seen: HashSet<String> = HashSet::new();
-    for top in tops {
-        top_seen.insert(top);
+    // The primary top-level type of each simple name: one in no namespace,
+    // else the first declared.
+    for top in &tops {
+        let Some(info) = s.types.get(top) else { continue };
+        let simple = info.reg.clone();
+        let replace = match s.primary.get(&simple) {
+            None => true,
+            Some(cur) => !s.types.get(cur).is_some_and(|c| c.ns.is_empty()) && info.ns.is_empty(),
+        };
+        if replace {
+            s.primary.insert(simple, top.clone());
+        }
+    }
+    let primaries: HashSet<String> = s.primary.values().cloned().collect();
+    // A clashing top-level type that is not primary registers under its full
+    // (namespace-qualified) name; a clashing nested type under its top-level
+    // type's registered name plus its path (`Outer.Inner`, `NsB.Outer.Inner`),
+    // which is also its symbol prefix.
+    let mut tops_reg: HashMap<String, String> = HashMap::new();
+    for (full, info) in s.types.iter_mut() {
+        let path = if info.ns.is_empty() { full.as_str() } else { &full[info.ns.len() + 1..] };
+        if !path.contains('.') {
+            if s.clash.contains(&info.reg) && !primaries.contains(full.as_str()) {
+                info.reg = full.clone();
+            }
+            tops_reg.insert(full.clone(), info.reg.clone());
+        }
     }
     for (full, info) in s.types.iter_mut() {
-        if s.clash.contains(&info.reg) && !top_seen.contains(full.as_str()) {
-            info.reg = full.clone();
+        let path = if info.ns.is_empty() { full.as_str() } else { &full[info.ns.len() + 1..] };
+        if let Some((top, rest)) = path.split_once('.')
+            && s.clash.contains(&info.reg)
+        {
+            let top_reg = tops_reg.get(&join_ns(&info.ns, top)).cloned().unwrap_or_else(|| top.to_string());
+            info.reg = format!("{top_reg}.{rest}");
         }
     }
     for (items, src) in files {
@@ -228,7 +356,7 @@ pub(crate) fn rn(name: &str) -> Cow<'_, str> {
         let scope = STACK.with(|st| st.borrow().last().cloned());
         let full = match scope {
             Some(sc) => s.lookup(&sc, name, 0),
-            None => s.types.contains_key(name).then(|| name.to_string()),
+            None => s.global(name),
         };
         match full.and_then(|f| s.types.get(&f)) {
             Some(i) if i.reg != name => Cow::Owned(i.reg.clone()),

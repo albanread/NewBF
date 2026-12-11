@@ -362,12 +362,16 @@ the ROSLIN table.
   each call, so it should be a constant or a static name.
 - `T?` of a class is plain `T`. Lifted `/` and `%` on nullables are not
   supported.
-- **`get mut` / `M() mut` overloads**: when a type declares both `get` and
-  `get mut` (or `M()` and `M() mut`), NewBF always calls the first one;
-  upstream calls the `mut` one on a mutable receiver. A `ref` property
-  (`ref T P { get mut; }`) is not supported. `[SkipCall]` is ignored.
-- A derived **value struct** runs its base's constructor only through an
-  explicit `: base(…)`; a class runs the parameterless ones implicitly.
+- **`get mut` / `M() mut` overloads** (N21): a `mut` accessor or method
+  beside a plain one is chosen on a mutable receiver (a local not bound by
+  `let`, `this`, a bare field, a field of one, an element); the plain one on
+  a `let` local or an rvalue. A struct-typed *parameter* counts as mutable
+  (upstream: immutable). A `ref` auto-property (`ref T P { get mut; set
+  mut; }`) is stored as a plain field. `[SkipCall]` on a computed property
+  makes its reads the type's default; `[SkipCall]` on a method is ignored.
+- A derived **value struct**'s constructor runs its bases' parameterless
+  constructors first unless it has an explicit `: base(…)`/`: this(…)`
+  (N21); a value struct that declares no constructor runs none.
 - **Local functions** whose body names a local of their own block must be
   declared before the first call reaches them (directly or through a
   sibling): otherwise that local would not exist yet, and NewBF reports an
@@ -381,12 +385,18 @@ the ROSLIN table.
   and their `…Rev`/`…At` forms work; `BitRange` and `ValueRangeAt` do not
   (the property is left out, so a use is a "no member" error). The setter
   does not check a `ValueRange`, as upstream's debug build does.
-- **`using static`** is program-wide in NewBF (upstream scopes it to the
-  file), and a generic target (`using static A.B<int>;`) is ignored.
-- **Namespaces** are not modelled: a type is known by its own name, and a
-  leading namespace in an expression (`Tools.Counter.sCount`) is dropped
-  (`namespace_qualified_static.bf`). Two types with one name in two
-  namespaces clash.
+- **`using static`** applies in its own file (N21); a generic target
+  (`using static A.B<int>;`) is ignored.
+- **Namespaces** (N21): a type's full name includes its namespace, so two
+  types with one name in two namespaces are two types
+  (`namespace_same_name.bf`). A clashing name resolves from the current
+  type outward, then the enclosing namespaces, then the `using`s of the
+  enclosing namespace blocks of the same file, then the top level; `NsA.Foo`
+  names either. One of the clashing types (one in no namespace, else the
+  first declared) keeps the plain symbol prefix (`Foo.`); the others use
+  their full name (`NsB.Foo.`). Names that do not clash resolve as before:
+  a leading namespace in an expression is dropped. `System` and its
+  sub-namespaces are the root namespace (NewBF's corlib is declared there).
 - **Anonymous struct types** are not supported.
 - **Enums**: a payload enum keeps its tag first (`{tag, payload…}`), so its
   size can differ from upstream's (an enum with `case Two(int a, int b)`

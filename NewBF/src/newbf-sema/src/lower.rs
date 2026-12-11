@@ -166,7 +166,7 @@ struct StructTable {
     /// N19: the static-member prefixes `using static X;` brings into scope
     /// (`"Tests.Outer"` → `"Tests.Outer."` and `"Outer."`). Program-wide: a
     /// bare name falls back to them only when nothing else resolves it.
-    using_statics: Vec<String>,
+    using_statics: Vec<(String, String)>,
     /// N12: methods of plain int-backed enums, by enum simple name.
     enum_methods: crate::scope::NameMap<Vec<EnumMethod>>,
     /// The well-known `$Func` value-struct id (`{ code: Ptr, target: Ptr }`),
@@ -623,7 +623,10 @@ impl StructTable {
         //    hardcodes a numeric id.
         t.func_struct = register_func_struct(&mut t);
         for f in files {
-            collect_using_statics(&f.unit.items, f.src, &mut t.using_statics);
+            // N21: a `using static` applies in its own file only.
+            let mut v = Vec::new();
+            collect_using_statics(&f.unit.items, f.src, &mut v);
+            t.using_statics.extend(v.into_iter().map(|p| (f.name.to_string(), p)));
         }
         // MX-T2: own a copy of each file's source, indexed by its position in
         // `files` (NOT by `FileId`, which is sparse — prelude files are
@@ -1604,6 +1607,19 @@ fn method_is_mut_twin(td: &TypeDecl, member: &Member, src: &str) -> bool {
         matches!(m2, Member::Method { name: n2, params: p2, modifiers: m2s, generic_params: g2, .. }
             if n2.text(src) == name.text(src) && g2.is_empty() && !is_mut(m2s) && ptxt(p2) == mine)
     })
+}
+
+/// The symbol prefix of `td` declared under `prefix` (its enclosing types'
+/// prefix): `Outer.Name.`. N21: a top-level type registered under its
+/// namespace-qualified name (a clash, `NsB.Foo`) uses that name.
+fn type_prefix(td: &TypeDecl, prefix: &str, src: &str) -> String {
+    if prefix.is_empty() {
+        let reg = crate::scope::reg_name(td, src);
+        if reg.contains('.') {
+            return format!("{reg}.");
+        }
+    }
+    format!("{prefix}{}.", td.name.text(src))
 }
 
 /// N20: the segments of every declared namespace.
@@ -3646,7 +3662,7 @@ fn register_struct_names(items: &[Item], prefix: &str, src: &str, t: &mut Struct
 
 fn register_type_struct(td: &TypeDecl, prefix: &str, src: &str, t: &mut StructTable) {
     let _sg = crate::scope::enter_decl(td);
-    let new_prefix = format!("{prefix}{}.", td.name.text(src));
+    let new_prefix = type_prefix(td, prefix, src);
     // Register non-generic value `struct`s (inline), `class`es (referenced), and
     // `interface`s (pointer-like, no layout — itables.md §4/§5 T1); generics
     // await monomorphization, enums are separate. An interface gets an EMPTY
@@ -5789,7 +5805,7 @@ fn collect_mixins(items: &[Item], prefix: &str, src_file: usize, src: &str, t: &
 /// = None), and recursively its nested types.
 fn collect_mixins_type(td: &TypeDecl, prefix: &str, src_file: usize, src: &str, t: &mut StructTable) {
     let _sg = crate::scope::enter_decl(td);
-    let new_prefix = format!("{prefix}{}.", td.name.text(src));
+    let new_prefix = type_prefix(td, prefix, src);
     // The declaring type's id, if it is a registered (non-generic) type. A
     // member mixin on a generic type (uninstantiated) or an unregistered type
     // gets `owner = None` — still collected, just owner-less (MX-T3 gates
@@ -8224,6 +8240,9 @@ thread_local! {
     /// of the body, and the field `_` names (index in the layout).
     /// N20: the constructor chain of the constructor `lower_method` lowers next.
     static CTOR_CHAIN: std::cell::RefCell<Option<Expr>> = const { std::cell::RefCell::new(None) };
+    /// N21: the constructor being lowered belongs to a derived value struct
+    /// and has no chain: it runs its bases' parameterless constructors first.
+    static VALUE_BASE_CHAIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static DTOR_SETUP: std::cell::RefCell<Option<(Vec<String>, Option<u32>)>> = const { std::cell::RefCell::new(None) };
 }
 
@@ -9101,7 +9120,7 @@ fn lower_type(
     if !td.generic_params.is_empty() {
         return;
     }
-    let new_prefix = format!("{prefix}{}.", td.name.text(src));
+    let new_prefix = type_prefix(td, prefix, src);
     // An interface is a registered type (IT-T1). IT-T6 now resolves its id as
     // the owner so a DEFAULT-bodied interface method (`int32 D() { … }`) lowers
     // through `lower_method` with `this : Ref(iface_id)`, emitted under the
@@ -9466,9 +9485,17 @@ fn lower_type_at(
             // leading `this` (a reference to the body); `new`/`delete` call
             // them by the `$ctor`/`$dtor` mangled names recorded in the table.
             Member::Constructor { span, .. } if is_init_block(*span, src) => {}
-            Member::Constructor { params, body, span, chain, .. } => {
+            Member::Constructor { params, body, span, chain, modifiers, .. } => {
                 if let Some(id) = owner_id {
                     CTOR_CHAIN.with(|c| *c.borrow_mut() = chain.as_deref().cloned());
+                    VALUE_BASE_CHAIN.with(|c| {
+                        c.set(
+                            chain.is_none()
+                                && matches!(structs.kinds[id.0 as usize], StructKind::Value)
+                                && structs.bases[id.0 as usize].is_some()
+                                && !modifiers.iter().any(|(mo, _)| matches!(mo, Modifier::Static)),
+                        )
+                    });
                     // N9: the symbol registered for this declaration.
                     // (Only its `$ctor…` suffix: a nested type of a generic
                     // lowers once per instantiation, under that prefix.)
@@ -9930,6 +9957,11 @@ fn lower_method(
     }
     if let Some(chain) = CTOR_CHAIN.with(|c| c.borrow_mut().take()) {
         lw.ctor_chain(&chain, src);
+    } else if VALUE_BASE_CHAIN.with(|c| c.replace(false))
+        && let (Some((slot, ty)), Some(own)) = (lw.this_slot.clone(), lw.cur_type)
+    {
+        let this = lw.fb.load(slot, ty);
+        lw.default_base_chain(this, own);
     }
 
     match body_stmt {
@@ -10540,7 +10572,10 @@ impl<'a> Lowerer<'a> {
             cur = self.structs.bases[i];
         }
         // N19: a static of a `using static` type.
-        for prefix in &self.structs.using_statics {
+        for (file, prefix) in &self.structs.using_statics {
+            if *file != self.file_name {
+                continue;
+            }
             let sym = format!("{prefix}{name}");
             if let Some(&ty) = self.structs.statics.get(&sym) {
                 return Some(BareName::Static(sym, ty));
@@ -14504,6 +14539,18 @@ impl<'a> Lowerer<'a> {
                         return Some((self.fb.global_addr(sym), ty));
                     }
                 }
+                // N21: a type named in the current scope (`Foo` through a
+                // `using`, `NsB.Foo`) whose symbol prefix is not its name.
+                if let Some(p) = crate::scope::expr_path(base, src)
+                    && self.lookup(&p[0]).is_none()
+                    && let Some(reg) = crate::scope::rn_path(&p)
+                    && let Some(&id) = self.structs.by_name.raw(&reg)
+                {
+                    let sym = format!("{}{}", self.structs.prefixes[id.0 as usize], name.text(src));
+                    if let Some(&ty) = self.structs.statics.get(&sym) {
+                        return Some((self.fb.global_addr(sym), ty));
+                    }
+                }
                 // N6: `Outer.Inner.sX` (a nested type's static through its
                 // dotted path) and `Box<int32>.sX` / `Box<T>.sX` (a monomorph's
                 // static, named through the instantiation).
@@ -16021,7 +16068,10 @@ impl<'a> Lowerer<'a> {
             });
         }
         // N19: a static method of a `using static` type.
-        for prefix in &self.structs.using_statics {
+        for (file, prefix) in &self.structs.using_statics {
+            if *file != self.file_name {
+                continue;
+            }
             let Some(i) = (0..self.structs.prefixes.len()).find(|&i| self.structs.prefixes[i] == *prefix) else {
                 continue;
             };
@@ -16220,6 +16270,15 @@ impl<'a> Lowerer<'a> {
                         && self.bare_member(t).is_none()
                         && !self.names_a_type(t)
                     {
+                        // N21: keep `NsA.Foo` when the bare `Foo` would mean
+                        // another type here (a clash); the type-path route
+                        // resolves it.
+                        let path = [t.to_string(), name.text(src).to_string()];
+                        if crate::scope::rn_path(&path)
+                            .is_some_and(|reg| reg != *crate::scope::rn(name.text(src)))
+                        {
+                            return None;
+                        }
                         return Some(Expr::Ident(*name));
                     }
                     return None;
@@ -16286,7 +16345,10 @@ impl<'a> Lowerer<'a> {
             self.diag_at(chain.span(), src, "no constructor matches this constructor chain");
             return;
         };
-        if !self.structs.ctor_chained.contains(&ctor.full_name) {
+        // A value struct's constructor without a chain runs its own (N21).
+        if !self.structs.ctor_chained.contains(&ctor.full_name)
+            && !matches!(self.structs.kinds[target.0 as usize], StructKind::Value)
+        {
             self.default_base_chain(this.clone(), target);
         }
         let mut call_args = vec![this];
