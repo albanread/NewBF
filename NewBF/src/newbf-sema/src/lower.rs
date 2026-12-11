@@ -14222,7 +14222,19 @@ impl<'a> Lowerer<'a> {
                 // the `&mut self` field-address emit.
                 let (idx, fty) = {
                     let def = &self.structs.defs[id.0 as usize];
-                    let i = def.fields.iter().position(|f| f.name == fname)?;
+                    // N20: a get-only auto-property (`P { get; }`) is assigned
+                    // in a constructor of its type: the store goes to its
+                    // backing field `P$prop`, as upstream does.
+                    let backing = || {
+                        let in_ctor = self.cur_type == Some(id) && self.fb.name().contains(".$ctor");
+                        let no_setter = !self.structs.methods[id.0 as usize].contains_key(&format!("set_{fname}"));
+                        if !(in_ctor && no_setter) {
+                            return None;
+                        }
+                        let b = format!("{fname}$prop");
+                        def.fields.iter().position(|f| f.name == b)
+                    };
+                    let i = def.fields.iter().position(|f| f.name == fname).or_else(backing)?;
                     (i as u32, def.fields[i].ty)
                 };
                 Some((self.fb.field_addr(body_ptr, id, idx), fty))
