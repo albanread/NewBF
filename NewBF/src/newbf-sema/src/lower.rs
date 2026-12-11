@@ -602,11 +602,21 @@ impl StructTable {
                 &[],
             );
         }
-        debug_assert!(
-            monos2.is_empty(),
-            "second collection pass registered {} unexpected type monomorphs",
-            monos2.len()
-        );
+        // N6: a generic-method monomorph first resolvable here (a field
+        // receiver, a generic owner) now collects the instantiations its own
+        // signature and body name (`record_method_inst`), so this pass can
+        // register a few late type monomorphs. Fill and record them exactly as
+        // step 4 does (they are leaves: nothing registered earlier lays out a
+        // field of their type, which would have resolved in pass 1).
+        for (id, decl, decl_src, env) in &monos2 {
+            let kind = struct_kind(decl).unwrap_or(StructKind::Value);
+            fill_members_at(decl, *id, kind, env, decl_src, &mut t, true);
+            t.monos.push((*id, decl.name.text(decl_src).to_string(), env.clone()));
+            if decl.kind == TypeKind::Enum {
+                register_payload_enum_mono(*id, decl, decl_src, env, &mut t);
+            }
+        }
+        monos.extend(monos2);
         // 4e. Itables (IT-T2): populate the interface data tables now that every
         //     type's name/id and member layout exist, and BEFORE inheritance /
         //     vtable composition (so IT-T3's `apply_itables` can read `imethods`
@@ -2234,6 +2244,23 @@ fn collect_insts_type<'a>(
                     collect_insts_stmt(
                         s, src, generics, gmethods, t, seen, monos, env, cur_owner, &mut locals,
                     );
+                }
+            }
+            // N6: a property's type and accessor bodies demand instantiations
+            // too (`KeyValuePair<K, V> Current { get { … } }` in a generic
+            // enumerator → `KeyValuePair$i32i32`).
+            Member::Property { ty, accessors, index_params, .. } => {
+                use_in_type(ty, src, generics, gmethods, t, seen, monos, env);
+                for p in index_params {
+                    use_in_type(&p.ty, src, generics, gmethods, t, seen, monos, env);
+                }
+                for acc in accessors {
+                    if let MethodBody::Block(s) = &acc.body {
+                        let mut locals = param_locals(index_params, src, t, env);
+                        collect_insts_stmt(
+                            s, src, generics, gmethods, t, seen, monos, env, cur_owner, &mut locals,
+                        );
+                    }
                 }
             }
             Member::Nested(n) => {

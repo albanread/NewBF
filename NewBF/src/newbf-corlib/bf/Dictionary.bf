@@ -1,0 +1,197 @@
+// NewBF corlib — Dictionary<K, V>: a hash map with open addressing (N6).
+//
+// The API follows upstream Beef's System.Collections.Dictionary (BeefLibs,
+// MIT, Copyright (c) 2019 BeefyTech LLC): Add / TryAdd / ContainsKey /
+// TryGetValue / Remove / Clear / Count / the `this[key]` indexer, and
+// `foreach` over the (key, value) pairs in insertion-slot order. Upstream's
+// pair is the named tuple `(TKey key, TValue value)`; here it is the value
+// struct `KeyValuePair<K, V>` with the same `key` / `value` fields, so
+// `kv.key` / `kv.value` read the same. The implementation is our own: linear
+// probing over three parallel buffers (keys, values, slot states), growing at
+// 3/4 load. Hashing: `Dictionary.HashOf` overloads for int32 / int64 / String
+// (picked per monomorph); any key with `==` works.
+class Dictionary<K, V> {
+	K* mKeys;
+	V* mValues;
+	int32* mState;     // 0 = empty, 1 = full, 2 = removed (tombstone)
+	int mCount;
+	int mUsed;         // full + tombstones (the probe-length bound)
+	int mCap;
+
+	public this() {
+		this.Alloc(8);
+	}
+	public ~this() {
+		Internal.Free(this.mKeys);
+		Internal.Free(this.mValues);
+		Internal.Free(this.mState);
+	}
+
+	void Alloc(int cap) {
+		this.mCap = cap;
+		this.mKeys = Internal.Malloc(cap * 8);
+		this.mValues = Internal.Malloc(cap * 8);
+		this.mState = Internal.Malloc(cap * 8);
+		for (int i = 0; i < cap; i++) {
+			this.mState[i] = 0;
+		}
+		this.mCount = 0;
+		this.mUsed = 0;
+	}
+
+	public static int HashOf(int32 v) { return (int)v; }
+	public static int HashOf(int64 v) { return (int)(v ^ (v >> 29)); }
+	public static int HashOf(String s) {
+		int h = 5381;
+		char8* p = s.Ptr();
+		for (int i = 0; i < s.Length(); i++) {
+			h = h * 33 + (int)p[i];
+		}
+		return h;
+	}
+
+	int Home(K key) {
+		int h = Dictionary<K, V>.HashOf(key) % this.mCap;
+		if (h < 0) { h = h + this.mCap; }
+		return h;
+	}
+
+	// The slot holding `key`, or -1.
+	int Find(K key) {
+		int i = this.Home(key);
+		for (int n = 0; n < this.mCap; n++) {
+			int32 st = this.mState[i];
+			if (st == 0) { return -1; }
+			if (st == 1 && this.mKeys[i] == key) { return i; }
+			i = i + 1;
+			if (i == this.mCap) { i = 0; }
+		}
+		return -1;
+	}
+
+	void Grow() {
+		K* oldKeys = this.mKeys;
+		V* oldValues = this.mValues;
+		int32* oldState = this.mState;
+		int oldCap = this.mCap;
+		this.Alloc(oldCap * 2);
+		for (int i = 0; i < oldCap; i++) {
+			if (oldState[i] == 1) { this.Insert(oldKeys[i], oldValues[i]); }
+		}
+		Internal.Free(oldKeys);
+		Internal.Free(oldValues);
+		Internal.Free(oldState);
+	}
+
+	// Insert a key known to be absent.
+	void Insert(K key, V value) {
+		if ((this.mUsed + 1) * 4 > this.mCap * 3) { this.Grow(); }
+		int i = this.Home(key);
+		while (this.mState[i] == 1) {
+			i = i + 1;
+			if (i == this.mCap) { i = 0; }
+		}
+		if (this.mState[i] == 0) { this.mUsed = this.mUsed + 1; }
+		this.mState[i] = 1;
+		this.mKeys[i] = key;
+		this.mValues[i] = value;
+		this.mCount = this.mCount + 1;
+	}
+
+	public int Count { get { return this.mCount; } }
+
+	public bool TryAdd(K key, V value) {
+		if (this.Find(key) >= 0) { return false; }
+		this.Insert(key, value);
+		return true;
+	}
+	// Upstream asserts on a duplicate key; v1 keeps the existing value.
+	public void Add(K key, V value) {
+		this.TryAdd(key, value);
+	}
+	public bool ContainsKey(K key) {
+		return this.Find(key) >= 0;
+	}
+	public bool TryGetValue(K key, out V value) {
+		int i = this.Find(key);
+		if (i < 0) {
+			value = default(V);
+			return false;
+		}
+		value = this.mValues[i];
+		return true;
+	}
+	public V GetValueOrDefault(K key) {
+		int i = this.Find(key);
+		if (i < 0) { return default(V); }
+		return this.mValues[i];
+	}
+	public bool Remove(K key) {
+		int i = this.Find(key);
+		if (i < 0) { return false; }
+		this.mState[i] = 2;
+		this.mCount = this.mCount - 1;
+		return true;
+	}
+	public void Clear() {
+		for (int i = 0; i < this.mCap; i++) {
+			this.mState[i] = 0;
+		}
+		this.mCount = 0;
+		this.mUsed = 0;
+	}
+
+	public V this[K key] {
+		get { return this.GetValueOrDefault(key); }
+		set {
+			int i = this.Find(key);
+			if (i >= 0) {
+				this.mValues[i] = value;
+			} else {
+				this.Insert(key, value);
+			}
+		}
+	}
+
+	public DictionaryEnumerator<K, V> GetEnumerator() {
+		DictionaryEnumerator<K, V> e = ?;
+		e.mKeys = this.mKeys;
+		e.mValues = this.mValues;
+		e.mState = this.mState;
+		e.mCap = this.mCap;
+		e.mIndex = -1;
+		return e;
+	}
+}
+
+// Upstream's `(TKey key, TValue value)` pair, as a value struct.
+struct KeyValuePair<K, V> {
+	public K key;
+	public V value;
+}
+
+// Top-level (nested generic types are not monomorphized), like ListEnumerator.
+struct DictionaryEnumerator<K, V> {
+	K* mKeys;
+	V* mValues;
+	int32* mState;
+	int mCap;
+	int mIndex;
+
+	public bool MoveNext() {
+		this.mIndex = this.mIndex + 1;
+		while (this.mIndex < this.mCap && this.mState[this.mIndex] != 1) {
+			this.mIndex = this.mIndex + 1;
+		}
+		return this.mIndex < this.mCap;
+	}
+	public KeyValuePair<K, V> Current {
+		get {
+			KeyValuePair<K, V> kv = ?;
+			kv.key = this.mKeys[this.mIndex];
+			kv.value = this.mValues[this.mIndex];
+			return kv;
+		}
+	}
+	public void Dispose() { }
+}

@@ -60,6 +60,8 @@ pub fn prelude() -> &'static [(&'static str, &'static str)] {
         // resolves by name regardless of prelude order.
         ("IEnumerator.bf", include_str!("../bf/IEnumerator.bf")),
         ("List.bf", include_str!("../bf/List.bf")),
+        // N6: Dictionary<K, V> (upstream's API, open addressing).
+        ("Dictionary.bf", include_str!("../bf/Dictionary.bf")),
         // N4/DE-T0: the `event` backing store (verbs hand-emitted in sema).
         ("Delegate.bf", include_str!("../bf/Delegate.bf")),
         // N6: Action / Action<T…> / Func<…> / Predicate<T> (generic delegates).
