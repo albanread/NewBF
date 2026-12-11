@@ -368,3 +368,38 @@ fn type_edits(td: &TypeDecl, src: &str, enums: &HashMap<String, EnumRange>, out:
         }
     }
 }
+
+/// N19: a static auto-property (`static int sProp { get; set; }`, no
+/// accessor bodies) behaves as a static field of that name, so it becomes
+/// one: `(lo, hi)` of the accessor block, to be replaced with `;`.
+pub(crate) fn static_auto_prop_edits(items: &[Item], src: &str, out: &mut Vec<(usize, usize)>) {
+    for item in items {
+        match item {
+            Item::Namespace { body: Some(body), .. } => static_auto_prop_edits(body, src, out),
+            Item::Type(td) => auto_props_in(td, src, out),
+            _ => {}
+        }
+    }
+}
+
+fn auto_props_in(td: &TypeDecl, src: &str, out: &mut Vec<(usize, usize)>) {
+    for m in &td.members {
+        match m {
+            Member::Property { span, modifiers, name, accessors, index_params, explicit_iface, .. }
+                if index_params.is_empty()
+                    && explicit_iface.is_none()
+                    && !accessors.is_empty()
+                    && modifiers.iter().any(|(mo, _)| matches!(mo, Modifier::Static))
+                    && !modifiers.iter().any(|(mo, _)| matches!(mo, Modifier::Abstract | Modifier::Virtual | Modifier::Override | Modifier::Extern))
+                    && accessors.iter().all(|a| matches!(a.body, newbf_parser::MethodBody::None)) =>
+            {
+                let body = text(src, name.hi, span.hi);
+                if body.trim_end().ends_with('}') && body.trim_start().starts_with('{') {
+                    out.push((name.hi as usize, span.hi as usize));
+                }
+            }
+            Member::Nested(n) => auto_props_in(n, src, out),
+            _ => {}
+        }
+    }
+}

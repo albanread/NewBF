@@ -7192,6 +7192,9 @@ fn rewrite_generators(inputs: &[(&str, &CompUnit)]) -> Vec<(usize, String, CompU
         let mut bf: Vec<(usize, String)> = Vec::new();
         crate::bitfield::bitfield_edits(&unit.items, src, &enum_ranges, &mut bf);
         edits.extend(bf.into_iter().map(|(at, text)| SrcEdit { lo: at, hi: at, text }));
+        let mut ap: Vec<(usize, usize)> = Vec::new();
+        crate::bitfield::static_auto_prop_edits(&unit.items, src, &mut ap);
+        edits.extend(ap.into_iter().map(|(lo, hi)| SrcEdit { lo, hi, text: ";".to_string() }));
         let mut cx = GenCx {
             file: i,
             next: 0,
