@@ -334,6 +334,11 @@ the ROSLIN table.
 - `__newbf_ct_emit` — the comptime emit shim (Compiler.bf)
 <!-- corlib-linkname-end -->
 
+**Aggregate statics** (N21, `static_aggregate.bf`): a `static` struct or
+fixed-size array field (`static int[8] sArr = .(1, 2);`, `static Pt sP;`)
+is a zero-initialized module global, read, written and indexed in place.
+`static int[?] …` (length from the initializer) is not supported yet.
+
 ## Not yet (write it another way, or expect a diagnostic)
 
 - **Keywords cannot be names.** Beef reserves every keyword, so `bool

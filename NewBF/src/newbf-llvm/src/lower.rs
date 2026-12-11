@@ -947,7 +947,8 @@ impl<'ctx> Codegen<'ctx, '_> {
     /// initializer; the global is left non-constant (mutable).
     fn emit_globals(&self, ir: &IrModule) {
         for g in &ir.globals {
-            if matches!(g.ty, IrType::Void | IrType::Struct(_)) {
+            // N21: an aggregate static is a zero-initialized global too.
+            if matches!(g.ty, IrType::Void) {
                 continue;
             }
             let ty = self.basic_type_of(g.ty);

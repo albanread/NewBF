@@ -4403,6 +4403,7 @@ fn fill_fields_at(
                     .any(|(mo, _)| matches!(mo, Modifier::Static | Modifier::Const))
                 {
                     let fty = lower_ty_env(ty, src, t, env);
+                    // N21: aggregate statics (a struct, `int[8]`) too.
                     if matches!(
                         fty,
                         IrType::Bool
@@ -4410,6 +4411,7 @@ fn fill_fields_at(
                             | IrType::Float { .. }
                             | IrType::Ptr
                             | IrType::Ref(_)
+                            | IrType::Struct(_)
                     ) {
                         let sym = format!("{}{}", t.prefixes[id.0 as usize], name.text(src));
                         // N4: a constant initializer becomes the global's.
@@ -4961,6 +4963,7 @@ fn append_extension_fields(
                     .any(|(mo, _)| matches!(mo, Modifier::Static))
                 {
                     let fty = lower_ty_env(ty, src, t, env);
+                    // N21: aggregate statics (a struct, `int[8]`) too.
                     if matches!(
                         fty,
                         IrType::Bool
@@ -4968,6 +4971,7 @@ fn append_extension_fields(
                             | IrType::Float { .. }
                             | IrType::Ptr
                             | IrType::Ref(_)
+                            | IrType::Struct(_)
                     ) {
                         let sym = format!("{}{}", t.prefixes[id.0 as usize], name.text(src));
                         // N4: a constant initializer becomes the global's.
@@ -16638,6 +16642,39 @@ impl<'a> Lowerer<'a> {
     /// The struct/reference type id of an expression, by *static* type — emits
     /// no code. Resolves `this`, locals/params, and (nested) fields, so member
     /// and index resolution can find the owning layout.
+    /// N21: the static field `Type.name` (or `Outer.Inner.name`, a path
+    /// relative to an enclosing type, or a type resolved in this scope).
+    fn static_member_sym(&self, base: &Expr, name: &str, src: &str) -> Option<(String, IrType)> {
+        let p = crate::scope::expr_path(base, src)?;
+        if self.lookup(&p[0]).is_some() {
+            return None;
+        }
+        let dotted = format!("{}.{name}", p.join("."));
+        if let Some(&ty) = self.structs.statics.get(&dotted) {
+            return Some((dotted, ty));
+        }
+        if let Some(reg) = crate::scope::rn_path(&p)
+            && let Some(&id) = self.structs.by_name.raw(&reg)
+        {
+            let sym = format!("{}{name}", self.structs.prefixes[id.0 as usize]);
+            if let Some(&ty) = self.structs.statics.get(&sym) {
+                return Some((sym, ty));
+            }
+        }
+        let id = self.cur_type?;
+        let mut prefix = self.structs.prefixes[id.0 as usize].clone();
+        loop {
+            let cand = format!("{prefix}{dotted}");
+            if let Some(&ty) = self.structs.statics.get(&cand) {
+                return Some((cand, ty));
+            }
+            match prefix.trim_end_matches('.').rfind('.') {
+                Some(cut) => prefix.truncate(cut + 1),
+                None => return None,
+            }
+        }
+    }
+
     fn expr_struct_id(&self, e: &Expr, src: &str) -> Option<StructId> {
         let ty = match e {
             Expr::Paren { inner, .. } => return self.expr_struct_id(inner, src),
@@ -16650,12 +16687,18 @@ impl<'a> Lowerer<'a> {
                 },
                 Some((_, t)) => t,
                 // N4: a bare field of `this`.
-                None if matches!(self.bare_member(s.text(src)), Some(BareName::Field)) => {
-                    return self.expr_struct_id(&implicit_this_member(*s), src);
-                }
-                None => return None,
+                None => match self.bare_member(s.text(src)) {
+                    Some(BareName::Field) => return self.expr_struct_id(&implicit_this_member(*s), src),
+                    // N21: an aggregate static (`sArr[i]`, `sPt.mX`).
+                    Some(BareName::Static(_, t)) => t,
+                    _ => return None,
+                },
             },
             Expr::Member { base, name, .. } => {
+                // N21: `Type.sAggregate`.
+                if let Some((_, IrType::Struct(sid))) = self.static_member_sym(base, name.text(src), src) {
+                    return Some(sid);
+                }
                 let owner = self.expr_struct_id(base, src)?;
                 let fname = name.text(src);
                 let fidx = self.structs.defs[owner.0 as usize]

@@ -11,7 +11,7 @@
 | Boxing.bf | no | 0 / 0 | Boxing.bf:75: error: no method 'GetBoxed' matching these arguments on 'saVariant' (in 'Boxing.TestBasics') |
 | Cascades.bf | no | 0 / 0 | Cascades.bf:53: error: the name 'b' does not exist in the current context (in 'Cascades.TestBasics') |
 | Comptime.bf | no | 0 / 0 | Comptime.bf:48: error: no method 'EmitTypeBody' matching these arguments on 'Compiler' (in 'Comptime.IFaceAAttribute.ApplyToType') |
-| ConstEval.bf | no | 0 / 0 | ConstEval.bf:39: error: the name 'ConstValue' does not exist in the current context (in 'ConstEval.ZeroStruct.__newbf_sinit_00026_00002') |
+| ConstEval.bf | no | 0 / 0 | ConstEval.bf:190: error: no method 'Assert' matching these arguments on 'Compiler' (in 'ConstEval.TestBasics') |
 | ConstExprs.bf | no | 0 / 0 | ConstExprs.bf:120: error: no enum has a case named '.CONST' (in 'ConstExprs.TestBasics') |
 | ConstraintReification.bf | no | 0 / 0 | ConstraintReification.bf:39: error: undefined value reaches code: cmp sge is undef:i64 (in 'ConstraintReification.GetRuntimeType') |
 | Constraints.bf | no | 0 / 0 | Constraints.bf:178: error: cannot infer the type arguments of generic method 'Method3' from these arguments; write them explicitly ('Method3<…>(…)') (in 'Constr |
@@ -63,7 +63,7 @@
 | ScopeStackMark.bf | no | 0 / 0 | ScopeStackMark.bf:17: error: the name 'GC' does not exist in the current context (in 'ScopeStackMark.Item.$dtor') |
 | Scopes.bf | no | 0 / 0 | Scopes.bf:61: error: undefined value reaches code: returned value is undef:%s70 (in 'Scopes.GetDisposable') |
 | ShortCircuit.bf | yes | 1 / 1 |  |
-| SizedArrays.bf | no | 0 / 0 | SizedArrays.bf:65: error: the name 'iArr' does not exist in the current context (in 'SizedArrays.TestStatic') |
+| SizedArrays.bf | no | 0 / 0 | SizedArrays.bf:106: error: cannot infer the type arguments of generic method 'SumAll' from these arguments; write them explicitly ('SumAll<…>(…)') (in 'SizedArr |
 | Spaceship.bf | yes | 1 / 1 |  |
 | Strings.bf | no | 0 / 0 | Strings.bf:26: error: no method 'ToConstNativeW' matching these arguments on '"Test"' (in 'Strings.TestBasics') |
 | StructInit.bf | yes | 0 / 0 |  |
