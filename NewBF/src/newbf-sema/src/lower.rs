@@ -12168,6 +12168,13 @@ impl<'a> Lowerer<'a> {
     /// stack slot, or a struct field address via `fieldaddr`. `None` for
     /// anything not (yet) a storable place — callers degrade.
     fn lvalue(&mut self, e: &Expr, src: &str) -> Option<(Value, IrType)> {
+        // N13: `(&x).f` is `x.f` (a member through the address of a place).
+        if let Expr::Member { span, base, name, conditional: false } = e
+            && let Expr::Unary { op: UnOp::AddrOf, operand, .. } = strip_parens(base)
+        {
+            let rewritten = Expr::Member { span: *span, base: operand.clone(), name: *name, conditional: false };
+            return self.lvalue(&rewritten, src);
+        }
         // N8: `mItems[i]` on a bare instance field means `this.mItems[i]` —
         // the index paths read the element type off the field (a bare name
         // has none, and the read used to lower to `undef`).

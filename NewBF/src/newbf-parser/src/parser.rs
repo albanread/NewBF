@@ -3883,8 +3883,9 @@ impl<'a> Parser<'a> {
             (m, span)
         });
         // N11: `this ref T` keeps both (the receiver is passed by reference).
+        // N13: so does `this in T` (a read-only reference, as upstream).
         if let Some((ParamModifier::This, sp)) = modifier
-            && self.peek_param_modifier() == Some(ParamModifier::Ref)
+            && matches!(self.peek_param_modifier(), Some(ParamModifier::Ref | ParamModifier::In))
         {
             self.bump();
             modifier = Some((ParamModifier::ThisRef, sp));

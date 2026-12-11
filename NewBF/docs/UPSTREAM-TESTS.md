@@ -22,7 +22,7 @@
 | EmittedInterfaces.bf | no | 0 / 0 | EmittedInterfaces.bf:17: error: no method 'EmitAddInterface' matching these arguments on 'Compiler' (in 'EmittedInterfaces.WidgetAttribute.ApplyToType') |
 | Enums.bf | no | 0 / 0 | Enums.bf:288: error: '.B' is ambiguous here (a case of EnumA, EnumB, EnumC, EnumD, EnumE, EnumG, EnumH, EnumI, EnumM, EnumN); write it qualified ('Enum.B') (in  |
 | Expressions.bf | no | 0 / 0 | Expressions.bf:15: error: the name '{ |
-| ExtensionMethods.bf | no | 0 / 0 | ExtensionMethods.bf:23: error: cannot assign to '(&@this).mA': not a storable place (in 'ExtensionMethods.AddTo2') |
+| ExtensionMethods.bf | no | 0 / 0 | ExtensionMethods.bf:32: error: no method 'Remove' matching these arguments on '"Abc"' (in 'ExtensionMethods.ClassA.Test') |
 | Extensions.bf | no | 0 / 0 | Extensions.bf:336: error: no method 'ToRawData' matching these arguments on 'intSpan' (in 'Extensions.TestBasics') |
 | FileHandles.bf | yes | 0 / 0 |  |
 | Floats.bf | no | 0 / 0 | Floats.bf:117: error: no method 'ToString' matching these arguments on 'value' (in 'Floats.RoundTripTest') |
