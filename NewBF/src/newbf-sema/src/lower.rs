@@ -6026,6 +6026,65 @@ fn dtor_chain(structs: &StructTable, id: StructId) -> Vec<String> {
     seen
 }
 
+/// N4 (R-DE4): whether a value of type `ty` held in a field needs destroying:
+/// the corlib `Multicast` (an event's buffer), a value struct with its own
+/// `~this()`, or a value struct holding such a field.
+fn field_needs_destroy(structs: &StructTable, ty: IrType, depth: u32) -> bool {
+    let IrType::Struct(sid) = ty else {
+        return false;
+    };
+    if depth > 8 || sid == structs.func_struct {
+        return false;
+    }
+    if multicast_layout(structs).is_some_and(|(mid, _)| mid == sid) || structs.dtor_of(sid).is_some() {
+        return true;
+    }
+    structs.defs[sid.0 as usize]
+        .fields
+        .iter()
+        .any(|f| field_needs_destroy(structs, f.ty, depth + 1))
+}
+
+/// N4 (R-DE4): destroy the value-struct fields of the object/struct at `obj`
+/// (type `id`), in reverse declaration order: a value struct's own `~this()`
+/// first, then its fields; a `Multicast` (an event) is `Multicast.Dispose`d.
+/// Runs AFTER the owner's destructor chain (members outlive the dtor body).
+fn emit_field_dtors(fb: &mut FunctionBuilder, structs: &StructTable, obj: Value, id: StructId, depth: u32) {
+    if depth > 8 {
+        return;
+    }
+    let mid = multicast_layout(structs).map(|(m, _)| m);
+    let fields: Vec<(u32, StructId)> = structs.defs[id.0 as usize]
+        .fields
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| field_needs_destroy(structs, f.ty, depth))
+        .filter_map(|(i, f)| match f.ty {
+            IrType::Struct(sid) => Some((i as u32, sid)),
+            _ => None,
+        })
+        .collect();
+    for (idx, sid) in fields.into_iter().rev() {
+        let fp = fb.field_addr(obj.clone(), id, idx);
+        if Some(sid) == mid {
+            fb.call("Multicast.Dispose", vec![fp], IrType::Void);
+            continue;
+        }
+        if let Some(d) = structs.dtor_of(sid) {
+            fb.call(d, vec![fp.clone()], IrType::Void);
+        }
+        emit_field_dtors(fb, structs, fp, sid, depth + 1);
+    }
+}
+
+/// Whether a class's layout holds a field that needs destroying (R-DE4).
+fn has_field_dtors(structs: &StructTable, id: StructId) -> bool {
+    structs.defs[id.0 as usize]
+        .fields
+        .iter()
+        .any(|f| field_needs_destroy(structs, f.ty, 0))
+}
+
 /// N4: emit `void {prefix}$destroy(ptr obj)` — the class's whole destructor
 /// chain, no free — for every class (`StructKind::Ref`) whose chain is
 /// non-empty and fully emitted. The backend points ClassVData `mDestroy` at it
@@ -6037,8 +6096,10 @@ fn emit_destroy_thunks(structs: &StructTable, m: &mut Module) {
         if !matches!(structs.kinds[i], StructKind::Ref) {
             continue;
         }
-        let chain = dtor_chain(structs, StructId(i as u32));
-        if chain.is_empty() || !chain.iter().all(|d| emitted.contains(d)) {
+        let id = StructId(i as u32);
+        let chain = dtor_chain(structs, id);
+        let fields = has_field_dtors(structs, id);
+        if (chain.is_empty() && !fields) || !chain.iter().all(|d| emitted.contains(d)) {
             continue;
         }
         let name = format!("{}$destroy", structs.prefixes[i]);
@@ -6053,6 +6114,7 @@ fn emit_destroy_thunks(structs: &StructTable, m: &mut Module) {
         for d in chain {
             fb.call(d, vec![Value::Param(0)], IrType::Void);
         }
+        emit_field_dtors(&mut fb, structs, Value::Param(0), id, 0);
         fb.ret(None);
         m.add_function(fb.finish());
     }
@@ -11967,6 +12029,8 @@ impl<'a> Lowerer<'a> {
         for dtor in dtor_chain(self.structs, id) {
             self.fb.call(dtor, vec![v.clone()], IrType::Void);
         }
+        // R-DE4: then the value-struct fields (an event's buffer, …).
+        emit_field_dtors(&mut self.fb, self.structs, v.clone(), id, 0);
         self.fb.call("newbf_free", vec![v], IrType::Void);
     }
 
