@@ -47,3 +47,6 @@ that's expensive to re-derive and invisible in a diff.
 - [2026-12-11-13](2026-12-11-13.md) — N13: delegates callable by name, `[&]`
   captures, a real `Nullable<T>`, bare `.A` against payload/parameter enums,
   `scope S()` destructors, `s.this(…)`, nested generic types.
+- [2026-12-11-18](2026-12-11-18.md) — N18: undef lint always names a line,
+  indirect calls checked against their callee, struct/enum method refs,
+  `=> M` to non-generic methods, `T[]` field deletes, generic tuple returns.

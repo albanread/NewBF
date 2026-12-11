@@ -39,6 +39,14 @@ Prog.bf:12: error: undefined value reaches code: stored value is undef:i64 (in `
 
 `T x = ?;` (deliberately uninitialized) stores nothing and is not an error.
 
+**Calls through a function pointer must match the callee.** A function
+value is a bare pointer in NewBF's IR, so a callee built with a different
+signature than its caller expects (a `void` lambda read for an `int`) would
+read garbage. Since N18 the backend checks every call through a pointer
+whose callee it can resolve (in the same function, or through an inlined
+call) and refuses a mismatch, naming the caller and the callee. A debug
+build of NewBF also runs LLVM's verifier over every module.
+
 ## What works
 
 **Console, strings, formatting** (`hello_console.bf`, `string_interp.bf`,
@@ -230,6 +238,16 @@ to a generic method takes the parameter's `function`/`delegate` type
 (`method_ref_virtual.bf`). A lambda captures the locals named in a `$"…"`
 hole and in lambdas nested in its body (`lambda_nested_capture.bf`).
 
+Since N18: `scope => s.M` of a struct method binds a copy of `s` (the
+delegate's calls mutate the copy), and `scope => (ref s).M` binds `s`
+itself (`method_ref_struct.bf`). `function R(S this, …) f = => S.M` takes
+the struct (or a plain enum) by value, also through a member type
+`function R Func(S this, …);` (`method_ref_struct_unbound.bf`). `=> M`
+passed to a non-generic method is targeted by its parameter
+(`method_ref_arg_nongeneric.bf`). `delete mArr` and `~ delete _` of a `T[]`
+field free the array (`array_field_delete.bf`). A generic method may return
+a concrete tuple type (`generic_tuple_return.bf`).
+
 **Control flow**: `switch` with `case .X(let v) when …`, `if (x case
 .Some(let v))`, `foreach` over arrays, ranges, `List` and your own
 enumerators, `yield` iterators (`lazy_*`, `yield_*`), local functions.
@@ -307,13 +325,18 @@ the ROSLIN table.
   error. A local function cannot be taken as a value when its name is
   overloaded.
 - **`=> M` of an instance method** is decided for a local's initializer and
-  for an argument of a *generic* method; an argument of a non-generic method
-  is not target-typed yet (an error), nor is `=> M` of a struct method.
+  for a method argument. `mut S this` in a `function` type is taken as a
+  copy, like `S this`. A delegate is a value, not an object: `Object o =
+  dlg;` and `o is delegate int(int)` are errors.
+- **A generic method called on an instance of a nested class**
+  (`ca.MethodT<int32>()` where `ca` is an `Outer.ClassA`) does not resolve
+  yet (an undefined-value error): call it from inside `Outer.ClassA`'s own
+  scope or move the class out.
 - **Enums**: a payload enum keeps its tag first (`{tag, payload…}`), so its
   size can differ from upstream's (an enum with `case Two(int a, int b)`
-  is 24 bytes; upstream's is 17).
-  The element of an enum array (`arr[i] = .B`) does not target-type a bare
-  `.Case` yet: write `Small.B`.
+  is 24 bytes; upstream's is 17). Moving the tag after the payload changes
+  every payload read and write, and nothing in the corpus depends on the
+  size, so it waits (N18).
 - **A call to an unknown name is an error**, also on Windows. Declare a C
   function with `[LinkName("sym")] static extern …` (see "C symbols the
   corlib links").
