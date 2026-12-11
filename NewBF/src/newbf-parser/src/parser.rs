@@ -65,6 +65,10 @@ struct Parser<'a> {
     /// out of `toks`. Retained for the IDE source formatter (see
     /// [`parse_file_with_trivia`]); empty/ignored on the normal parse path.
     trivia: Vec<Token>,
+    /// N6: the extra declarators of a multi-declarator field (`int a, b = 2;`),
+    /// each a full `Member::Field` (same type/modifiers/attributes), drained
+    /// by the member loop right after the first declarator.
+    extra_members: Vec<Member>,
 }
 
 /// Snapshot of parser state used by speculative parses.
@@ -104,6 +108,7 @@ impl<'a> Parser<'a> {
             diagnostics: Vec::new(),
             splits: Vec::new(),
             suppress_init: false,
+            extra_members: Vec::new(),
             trivia,
         }
     }
@@ -3060,6 +3065,7 @@ impl<'a> Parser<'a> {
             }
             let before = self.pos;
             out.push(self.member(kind));
+            out.append(&mut self.extra_members);
             if self.pos == before {
                 self.bump();
             }
@@ -3568,17 +3574,29 @@ impl<'a> Parser<'a> {
                         let _ = self.expr();
                     }
                 }
-                // Multiple declarators: `int a, b, c;` — keep the first,
-                // consume the rest (`, name [= init]`).
+                // Multiple declarators: `int a, b = 2, c;` — every name is a
+                // field of the same type/modifiers (N6); the extras are queued
+                // for the member loop.
+                let mut extras = Vec::new();
                 while self.eat(TokenKind::Comma) {
                     if !self.at(TokenKind::Ident) {
                         break;
                     }
-                    self.bump(); // name
-                    if self.eat(TokenKind::Assign) {
-                        let _ = self.expr();
-                    }
+                    let elo = self.cur().span.lo;
+                    let ename = self.bump().span;
+                    let einit = if self.eat(TokenKind::Assign) { Some(self.expr()) } else { None };
+                    extras.push(Member::Field {
+                        span: self.finish(elo),
+                        attributes: attributes.clone(),
+                        modifiers: modifiers.clone(),
+                        ty: ty.clone(),
+                        name: ename,
+                        init: einit,
+                        is_using,
+                        is_event: false,
+                    });
                 }
+                self.extra_members.extend(extras);
                 self.expect(TokenKind::Semicolon, "`;` after field");
                 Member::Field {
                     span: self.finish(lo),
@@ -3980,6 +3998,7 @@ impl<'a> Parser<'a> {
             diagnostics: Vec::new(),
             splits: Vec::new(),
             suppress_init: false,
+            extra_members: Vec::new(),
             trivia: Vec::new(),
         };
         let e = sub.expr();

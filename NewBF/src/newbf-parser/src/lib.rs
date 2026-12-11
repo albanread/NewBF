@@ -1031,6 +1031,24 @@ class Foo {
     }
 
     #[test]
+    fn multi_declarator_field_keeps_every_name() {
+        let src = "class C { public static int32 a, b = 2, c; int d; }";
+        let unit = ok_file(src);
+        let Item::Type(td) = &unit.items[0] else {
+            panic!("expected type");
+        };
+        let names: Vec<(&str, bool, usize)> = td
+            .members
+            .iter()
+            .map(|m| match m {
+                Member::Field { name, init, modifiers, .. } => (name.text(src), init.is_some(), modifiers.len()),
+                _ => panic!("expected fields"),
+            })
+            .collect();
+        assert_eq!(names, vec![("a", false, 2), ("b", true, 2), ("c", false, 2), ("d", false, 0)]);
+    }
+
+    #[test]
     fn expression_bodied_method() {
         let unit = ok_file("class C { public int Sq(int x) => x * x; }");
         let Item::Type(td) = &unit.items[0] else {

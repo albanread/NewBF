@@ -5662,6 +5662,8 @@ fn collect_file_generator_edits(items: &[Item], src: &str, cx: &mut GenCx, edits
 struct GenCx {
     file: usize,
     next: usize,
+    /// N6: static-initializer methods synthesized so far in this file.
+    sinit: usize,
     appended: String,
 }
 
@@ -5671,6 +5673,8 @@ fn has_coroutine_attr(attrs: &[Attribute], src: &str) -> bool {
 }
 
 fn collect_type_generator_edits(td: &TypeDecl, owner: &str, src: &str, cx: &mut GenCx, edits: &mut Vec<SrcEdit>) {
+    // Pre-order (an outer type's initializers before its nested types').
+    collect_static_init_edit(td, owner, src, cx, edits);
     for m in &td.members {
         match m {
             Member::Method {
@@ -5771,6 +5775,87 @@ fn collect_type_generator_edits(td: &TypeDecl, owner: &str, src: &str, cx: &mut 
     }
 }
 
+/// The synthesized per-type static-initializer method (N6). `lower_program`
+/// calls every one, in declaration order, at the start of `Main`.
+const STATIC_INIT_METHOD: &str = "__newbf_sinit";
+
+/// Whether a static field initializer is a plain literal (already the
+/// global's constant initializer — `const_field_init` — so not re-run).
+fn is_literal_init(e: &Expr) -> bool {
+    match e {
+        Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Char(_) | Expr::Str(_) | Expr::Null(_) => true,
+        Expr::Unary { operand, .. } | Expr::Paren { inner: operand, .. } => is_literal_init(operand),
+        _ => false,
+    }
+}
+
+/// N6: a non-generic class/struct whose `static` fields have non-literal
+/// initializers (`static int32 sX = Compute();`) gets a
+/// `static void __newbf_sinit() { sX = Compute(); … }` method, in field
+/// declaration order, inserted before its closing brace. The body is ordinary
+/// source, so names resolve in the type's own scope.
+fn collect_static_init_edit(td: &TypeDecl, owner: &str, src: &str, cx: &mut GenCx, edits: &mut Vec<SrcEdit>) {
+    if !td.generic_params.is_empty() || owner.contains('<') || !matches!(td.kind, TypeKind::Class | TypeKind::Struct) {
+        return;
+    }
+    let mut body = String::new();
+    for m in &td.members {
+        if let Member::Field { modifiers, name, init: Some(e), is_event: false, .. } = m
+            && modifiers.iter().any(|(mo, _)| *mo == Modifier::Static)
+            && !modifiers.iter().any(|(mo, _)| *mo == Modifier::Const)
+            && !is_literal_init(e)
+        {
+            let sp = e.span();
+            body.push_str(&format!("{} = {}; ", name.text(src), &src[sp.lo as usize..sp.hi as usize]));
+        }
+    }
+    let close = td.span.hi as usize;
+    if body.is_empty() || close == 0 || src.as_bytes().get(close - 1) != Some(&b'}') {
+        return;
+    }
+    // `__newbf_sinit_<file>_<seq>`: the zero-padded suffix sorts the calls
+    // into declaration order (files in program order, types pre-order).
+    let name = format!("{STATIC_INIT_METHOD}_{:05}_{:05}", cx.file, cx.sinit);
+    cx.sinit += 1;
+    edits.push(SrcEdit {
+        lo: close - 1,
+        hi: close - 1,
+        text: format!(" public static void {name}() {{ {body}}} "),
+    });
+}
+
+/// N6: run the static initializers before `Main`: prepend a call to every
+/// synthesized `…__newbf_sinit` (in emission = declaration order) to the entry
+/// block of each `….Main`.
+fn inject_static_inits(m: &mut Module) {
+    let marker = format!(".{STATIC_INIT_METHOD}_");
+    let mut inits: Vec<(String, String)> = m
+        .funcs
+        .iter()
+        .filter(|f| !f.is_extern)
+        .filter_map(|f| f.name.rfind(&marker).map(|i| (f.name[i + marker.len()..].to_string(), f.name.clone())))
+        .collect();
+    inits.sort();
+    let inits: Vec<String> = inits.into_iter().map(|(_, n)| n).collect();
+    if inits.is_empty() {
+        return;
+    }
+    for f in m.funcs.iter_mut().filter(|f| !f.is_extern && f.name.ends_with(".Main") && !f.blocks.is_empty()) {
+        let mut ids = Vec::new();
+        for name in &inits {
+            ids.push(newbf_ir::InstId(f.insts.len() as u32));
+            f.insts.push(newbf_ir::InstData {
+                kind: newbf_ir::InstKind::Call { callee: newbf_ir::Callee { name: name.clone() }, args: Vec::new() },
+                ty: IrType::Void,
+                span: None,
+            });
+        }
+        let entry = &mut f.blocks[0].insts;
+        ids.extend(entry.drain(..));
+        *entry = ids;
+    }
+}
+
 /// IT-T3: for each input `(src, unit)` containing ≥1 generator, return its
 /// rewritten owned source + a fresh re-parse (the comptime `emit.rs` precedent —
 /// owned `String` kept alive, fresh `FileId`). The result is keyed by the input's
@@ -5790,6 +5875,7 @@ fn rewrite_generators(inputs: &[(&str, &CompUnit)]) -> Vec<(usize, String, CompU
         let mut cx = GenCx {
             file: i,
             next: 0,
+            sinit: 0,
             appended: String::new(),
         };
         collect_file_generator_edits(&unit.items, src, &mut cx, &mut edits);
@@ -6167,6 +6253,7 @@ pub fn lower_program(files: &[SourceFile<'_>], _program: &Program) -> Module {
     // N4: move the lowering diagnostics (unresolved bare names) into the module.
     m.diagnostics = LOWER_DIAGS.with(|d| std::mem::take(&mut *d.borrow_mut()));
     m.diagnostics.dedup();
+    inject_static_inits(&mut m);
     m
 }
 
