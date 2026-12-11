@@ -320,6 +320,10 @@ struct StructTable {
     /// mutability, and read back when the lambda body is emitted. Empty (or
     /// absent) ⇒ a non-capturing lambda (a bare function pointer).
     lambda_captures: RefCell<HashMap<String, Vec<(String, IrType)>>>,
+    /// N14: a local function's captured enclosing locals (by reference), by
+    /// its `$localfn{N}` symbol. Its hidden first param `$env` points at an
+    /// array holding each capture's address, in this order.
+    local_fn_caps: RefCell<HashMap<String, Vec<(String, IrType)>>>,
     /// N13: lambdas written `[&] …`: their env holds each capture's address,
     /// so the body reads and writes the enclosing local itself.
     lambda_by_ref: RefCell<HashSet<String>>,
@@ -6866,6 +6870,15 @@ pub fn lower_program(files: &[SourceFile<'_>], _program: &Program) -> Module {
     for (sym, ret, params, body, lsrc, rsig) in &local_fn_emits {
         let mb = MethodBody::Block((*body).clone());
         let empty: HashMap<String, Vec<MethodSig>> = HashMap::new();
+        let caps = structs.local_fn_caps.borrow().get(sym).cloned().unwrap_or_default();
+        let lname = structs
+            .local_fn_syms
+            .iter()
+            .find(|(_, v)| *v == sym)
+            .map(|(k, _)| k.text(lsrc).to_string())
+            .unwrap_or_default();
+        let ptys: Vec<IrType> = params.iter().map(|p| param_ir_ty(p, lsrc, &structs, &[])).collect();
+        LOCALFN_SETUP.with(|c| *c.borrow_mut() = Some((lname, sym.clone(), *ret, ptys, caps)));
         if let Some(func) = lower_method(
             sym.clone(),
             *ret,
@@ -7179,6 +7192,13 @@ fn is_init_block(span: Span, src: &str) -> bool {
     let text = span.text(src);
     let Some(i) = text.find("this") else { return false };
     text[i + 4..].trim_start().starts_with('{')
+}
+
+thread_local! {
+    /// N14: set while lowering a local function: its own name, symbol, ret,
+    /// param types and captures. `lower_method` then takes a leading `$env`
+    /// param and binds each capture to the address stored in it.
+    static LOCALFN_SETUP: std::cell::RefCell<Option<(String, String, IrType, Vec<IrType>, Vec<(String, IrType)>)>> = const { std::cell::RefCell::new(None) };
 }
 
 thread_local! {
@@ -8609,6 +8629,14 @@ fn lower_method(
             ty: t,
         });
     }
+    // N14: a local function takes its captures' env first.
+    let localfn = LOCALFN_SETUP.with(|c| c.borrow_mut().take());
+    if localfn.is_some() {
+        ir_params.push(IrParam {
+            name: Some("$env".to_string()),
+            ty: IrType::Ptr,
+        });
+    }
     ir_params.extend(params.iter().map(|p| IrParam {
         name: p.name.map(|s| s.text(src).to_string()),
         ty: param_ir_ty(p, src, structs, env),
@@ -8640,7 +8668,17 @@ fn lower_method(
     lw.emit_owner = emit_owner;
 
     // Spill `this` into a slot at entry, recorded for `Expr::This`.
-    let base = if this_ty.is_some() { 1 } else { 0 };
+    let base = if this_ty.is_some() || localfn.is_some() { 1 } else { 0 };
+    if let Some((lname, lsym, lret, lptys, caps)) = localfn {
+        let envp = Value::Param(0);
+        for (i, (n, t)) in caps.iter().enumerate() {
+            let a = lw.fb.elem_addr(envp.clone(), IrType::Ptr, Value::int(i as i128, IrType::I64));
+            let addr = lw.fb.load(a, IrType::Ptr);
+            lw.bind(n, addr, *t, None);
+        }
+        // A recursive call passes the same env on.
+        lw.local_fns.insert(lname, (lsym, lret, lptys, envp));
+    }
     if MUT_THIS.with(|c| c.replace(false)) {
         // N12: a `mut` enum method's `this` is the caller's int32 in place.
         lw.this_slot = Some((Value::Param(0), I32));
@@ -8927,7 +8965,7 @@ struct Lowerer<'a> {
     defers: Vec<Vec<(Stmt, (usize, usize))>>,
     /// In-scope local (nested) functions: name → (emitted symbol, return type,
     /// parameter types). A bare call to one lowers to a direct call to its symbol.
-    local_fns: HashMap<String, (String, IrType, Vec<IrType>)>,
+    local_fns: HashMap<String, (String, IrType, Vec<IrType>, Value)>,
     /// N13: a local function's delegate/`function` return signature, so a
     /// `var` initialized by calling it is callable by name.
     local_fn_ret_sigs: HashMap<String, (IrType, Vec<IrType>)>,
@@ -10724,6 +10762,7 @@ impl<'a> Lowerer<'a> {
                 name,
                 params,
                 generic_params,
+                body,
                 ..
             } if generic_params.is_empty() => {
                 if let Some(sym) = self.structs.local_fn_syms.get(name).cloned() {
@@ -10735,8 +10774,37 @@ impl<'a> Lowerer<'a> {
                     if let Some(sig) = ret_fn_sig_of_ty(return_ty, src, self.structs, self.env) {
                         self.local_fn_ret_sigs.insert(name.text(src).to_string(), sig);
                     }
+                    // N14: the enclosing locals the body names are captured by
+                    // reference: an env array holds each one's address, freed
+                    // at the end of the declaring block.
+                    let pnames: Vec<Span> = params.iter().filter_map(|p| p.name).collect();
+                    let caps = self.detect_captures(body, &pnames, src);
+                    self.structs.local_fn_caps.borrow_mut().insert(
+                        sym.clone(),
+                        caps.iter().map(|(n, _, t)| (n.clone(), *t)).collect(),
+                    );
+                    let envv = if caps.is_empty() {
+                        Value::Const(Const::Null)
+                    } else {
+                        let env = self.heap_alloc(
+                            Value::int(caps.len() as i128 * 8, IrType::I64),
+                            AllocKind::Raw,
+                            IrType::Ptr,
+                            Some((*name, src)),
+                        );
+                        for (i, (_n, slot, _t)) in caps.iter().enumerate() {
+                            let dst = self.fb.elem_addr(env.clone(), IrType::Ptr, Value::int(i as i128, IrType::I64));
+                            self.fb.store(dst, slot.clone());
+                        }
+                        let es = self.fb.entry_null_slot();
+                        self.fb.store(es.clone(), env.clone());
+                        if let Some((_, frame)) = self.scope_allocs.last_mut() {
+                            frame.push(ScopeAlloc::RawSlot { slot: es, bind_slot: None });
+                        }
+                        env
+                    };
                     self.local_fns
-                        .insert(name.text(src).to_string(), (sym, ret, ptys));
+                        .insert(name.text(src).to_string(), (sym, ret, ptys, envv));
                 }
             }
             // A statement-scope mixin declaration (MX-T1). It emits NO IR — a
@@ -11322,12 +11390,12 @@ impl<'a> Lowerer<'a> {
                     let name = s.text(src);
                     // A local (nested) function in scope → a direct call to its
                     // emitted `$localfn{N}` symbol, args coerced to its params.
-                    if let Some((sym, ret, ptys)) = self.local_fns.get(name).cloned() {
-                        let call_args: Vec<Value> = arg_vals
+                    if let Some((sym, ret, ptys, envv)) = self.local_fns.get(name).cloned() {
+                        let mut call_args: Vec<Value> = vec![envv];
+                        call_args.extend(arg_vals
                             .into_iter()
                             .enumerate()
-                            .map(|(i, (v, t))| self.coerce(v, t, ptys.get(i).copied().unwrap_or(t)))
-                            .collect();
+                            .map(|(i, (v, t))| self.coerce(v, t, ptys.get(i).copied().unwrap_or(t))));
                         return (self.fb.call(sym, call_args, ret), ret);
                     }
                     // A function-value local/param (`function R(P) f`): `f(args)`
@@ -16928,8 +16996,9 @@ impl<'a> Lowerer<'a> {
 
         // A local (nested) function in scope → a direct call to its emitted
         // `$localfn{N}` symbol; pending args back-fill against its known `ptys`.
-        if let Some((sym, ret, ptys)) = self.local_fns.get(name).cloned() {
-            let call_args = self.finish_args(&ptys, None, partial, args, src, &[]);
+        if let Some((sym, ret, ptys, envv)) = self.local_fns.get(name).cloned() {
+            let mut call_args = vec![envv];
+            call_args.extend(self.finish_args(&ptys, None, partial, args, src, &[]));
             return (self.fb.call(sym, call_args, ret), ret);
         }
 
