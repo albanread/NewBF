@@ -1659,6 +1659,41 @@ fn collect_iface_bases(files: &[SourceFile<'_>], monos: &MonoList<'_>, t: &mut S
     for f in files {
         collect_iface_bases_items(&f.unit.items, f.src, t, &iface_links);
     }
+    // N3 (generic class on a generic interface): a generic CLASS template is
+    // skipped by the AST walk above (its bases mention unbound params). Each of
+    // its class-kind monos resolves the template's bases through the mono's
+    // own env instead, so `Box$i16` (from `class Box<U> : IFaceD<U>`) routes
+    // `IFaceD<U>` to `IFaceD$i16` — the interface mono minted by the GI-T1
+    // bases walk over the class mono.
+    for (id, decl, decl_src, env) in monos {
+        if decl.kind == TypeKind::Class {
+            let flat = class_iface_flat(decl, *id, decl_src, t, env, &iface_links);
+            t.iface_bases[id.0 as usize] = flat;
+        }
+    }
+}
+
+/// A class's transitively-flattened interface bases (base-first, dedup'd),
+/// its declared bases resolved through `env` (`[]` for a non-generic class,
+/// the mono env for a generic-class monomorph).
+fn class_iface_flat(
+    td: &TypeDecl,
+    id: StructId,
+    src: &str,
+    t: &StructTable,
+    env: &[(String, IrType)],
+    links: &IfaceLinks,
+) -> Vec<StructId> {
+    let mut flat: Vec<StructId> = Vec::new();
+    for b in &td.bases {
+        if let IrType::Ref(bid) = lower_ty_env(b, src, t, env)
+            && bid != id
+            && is_interface(t, bid)
+        {
+            add_iface_flat(bid, links, &mut flat);
+        }
+    }
+    flat
 }
 
 /// Record each interface's direct interface-kind base ids (`interface IB : IA`).
@@ -1717,16 +1752,7 @@ fn collect_iface_bases_type(td: &TypeDecl, src: &str, t: &mut StructTable, links
         && td.generic_params.is_empty()
         && let Some(&id) = t.by_name.get(td.name.text(src))
     {
-        let mut flat: Vec<StructId> = Vec::new();
-        for b in &td.bases {
-            if let IrType::Ref(bid) = lower_ty_env(b, src, t, &[])
-                && bid != id
-                && is_interface(t, bid)
-            {
-                add_iface_flat(bid, links, &mut flat);
-            }
-        }
-        t.iface_bases[id.0 as usize] = flat;
+        t.iface_bases[id.0 as usize] = class_iface_flat(td, id, src, t, &[], links);
     }
     for m in &td.members {
         if let Member::Nested(n) = m {
@@ -13554,6 +13580,45 @@ mod tests {
         assert!(t.iface_bases[c.0 as usize].contains(&a), "Seam C': IA$i16 reaches C");
         let sa = t.iface_slot_base[&a];
         assert!(t.vimpls[c.0 as usize][sa].ends_with("GetA"));
+    }
+
+    /// N3 task 1: a GENERIC class implementing a generic interface through its
+    /// own param (`Box<U> : IFaceD<U>`). Each class mono routes the template's
+    /// bases through its env: `Box$i16 → IFaceD$i16`, `Box$i32 → IFaceD$i32`,
+    /// and the inherit chain `C$i16 → [IA$i16, IB$i16]`. Before N3 class monos
+    /// got an empty `iface_bases` and the slot was null (a SIGBUS at dispatch).
+    #[test]
+    fn n3_generic_class_mono_routes_template_iface_bases() {
+        let src = r#"
+            interface IFaceD<T> { T GetVal(); }
+            class Box<U> : IFaceD<U> { U mV; public U GetVal() { return this.mV; } }
+            interface IA<T> { T GetA(); }
+            interface IB<T> : IA<T> { T GetB(); }
+            class C<U> : IB<U> {
+                U mV;
+                public U GetA() { return this.mV; }
+                public U GetB() { return this.mV; }
+            }
+            class P {
+                Box<int16> b1; Box<int32> b2; C<int16> c;
+            }
+        "#;
+        let unit = parse_file(src, FileId(0)).0;
+        let files = [SourceFile {
+            file: FileId(0),
+            src,
+            unit: &unit,
+            name: "",
+        }];
+        let t = StructTable::build(&files);
+        let (b1, b2) = (t.by_name["Box$i16"], t.by_name["Box$i32"]);
+        let (d16, d32) = (t.by_name["IFaceD$i16"], t.by_name["IFaceD$i32"]);
+        assert_eq!(t.iface_bases[b1.0 as usize], vec![d16]);
+        assert_eq!(t.iface_bases[b2.0 as usize], vec![d32]);
+        let slot = t.iface_slot_base[&d16];
+        assert_eq!(t.vimpls[b1.0 as usize][slot], t.methods[b1.0 as usize]["GetVal"][0].full_name);
+        let (a, b, c) = (t.by_name["IA$i16"], t.by_name["IB$i16"], t.by_name["C$i16"]);
+        assert_eq!(t.iface_bases[c.0 as usize], vec![a, b], "base-first flatten");
     }
 
     /// GI-T1 (Seam B): a class whose only use of `IFaceD<int16>` is its BASE

@@ -95,6 +95,11 @@ fn run_corpus_programs_produce_expected_values() {
         .map(|e| e.path())
         .filter(|p| p.extension().and_then(|x| x.to_str()) == Some("bf"))
         .collect();
+    // Dev convenience: `NEWBF_CORPUS_FILTER=generic_iface` runs only the
+    // programs whose file name contains the substring. Unset → the full corpus.
+    if let Ok(f) = std::env::var("NEWBF_CORPUS_FILTER") {
+        paths.retain(|p| p.file_name().is_some_and(|n| n.to_string_lossy().contains(&f)));
+    }
     paths.sort();
     assert!(!paths.is_empty(), "no .bf programs in {}", dir.display());
 
