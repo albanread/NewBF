@@ -219,6 +219,9 @@ struct StructTable {
     /// Per-id, per-field pointer element type (parallel to `defs[id].fields`):
     /// `Some` for a `T*` field, so `obj.field[i]` knows the element.
     field_elems: Vec<Vec<Option<IrType>>>,
+    /// N25: by mangled symbol, the pointee of a method or getter that returns
+    /// `T*`, so `obj.Ptr + i` / `*Get()` step and load by `T`.
+    ret_elems: HashMap<String, IrType>,
     /// Per-id base class (the first class in a type's base list), for single
     /// inheritance: `apply_inheritance` composes the base's fields/methods into
     /// the derived. `None` for roots and value structs.
@@ -3027,6 +3030,10 @@ fn record_method_inst_tys<'a>(
         .filter(|p| matches!(p.modifier, Some((ParamModifier::Params, _))))
         .and_then(|p| params_elem_env(&p.ty, mdecl_src, t, &env));
     let ret = lower_value_ty(return_ty, mdecl_src, t, &env);
+    if let AstType::Pointer { inner, .. } = return_ty {
+        let el = lower_ty_env(inner, mdecl_src, t, &env);
+        t.ret_elems.insert(mangled.clone(), el);
+    }
     // FV-T6b: parallel inner `(ret, ptys)` for each explicit `function R(P)`
     // param of the generic method (e.g. `Map<R>`'s `function R(T) f`), so an
     // inline-lambda arg at `xs.Map<int32>(x => …)` is target-typed from the
@@ -5099,6 +5106,10 @@ fn fill_members_at(
                     .last()
                     .filter(|p| matches!(p.modifier, Some((ParamModifier::Params, _))))
                     .and_then(|p| params_elem_env(&p.ty, src, t, env));
+                if let AstType::Pointer { inner, .. } = return_ty {
+                    let el = lower_ty_env(inner, src, t, env);
+                    t.ret_elems.insert(full_name.clone(), el);
+                }
                 let sig = MethodSig {
                     full_name,
                     // FV-T3: a `function R(P)` return type lowers to `$Func`
@@ -5237,8 +5248,13 @@ fn fill_members_at(
                             ps.push(IrType::Ref(id));
                         }
                         ps.extend(idx_tys.iter().copied());
+                        let gname = format!("{}get_{}{}{mt}", t.prefixes[id.0 as usize], nm, indexer_suffix(index_params, src));
+                        if let AstType::Pointer { inner, .. } = ty {
+                            let el = lower_ty_env(inner, src, t, env);
+                            t.ret_elems.insert(gname.clone(), el);
+                        }
                         let sig = MethodSig {
-                            full_name: format!("{}get_{}{}{mt}", t.prefixes[id.0 as usize], nm, indexer_suffix(index_params, src)),
+                            full_name: gname,
                             ret: pty,
                             params: ps,
                             is_instance,
@@ -10588,6 +10604,9 @@ struct Lowerer<'a> {
     /// N10: the element type of the last `&place` lowered, so `var p = &s;`
     /// knows `p` points to `s`'s type.
     last_addr_elem: Option<IrType>,
+    /// N25: the pointee of a pointer-valued instruction whose expression has
+    /// no name to look up (`obj.Ptr + i`).
+    inst_elems: HashMap<newbf_ir::InstId, IrType>,
     /// N14: the env of the closure the last capturing lambda built.
     last_closure_env: Option<Value>,
     /// N11: the class a target-typed `new .(…)` / `scope .(…)` constructs.
@@ -10748,6 +10767,7 @@ impl<'a> Lowerer<'a> {
             arr_target: None,
             ret_arr_elem: None,
             last_addr_elem: None,
+            inst_elems: HashMap::new(),
             last_closure_env: None,
             new_target: None,
             cur_type,
@@ -11895,6 +11915,13 @@ impl<'a> Lowerer<'a> {
                     None => (None, None),
                 };
                 let slot_ty = declared.unwrap_or_else(|| init_ty.unwrap_or(IrType::I64));
+                // N25: `var p = obj.Ptr;` points where the getter says.
+                let init_elem = match (&init_val, init) {
+                    (Some(v), Some(e)) if slot_ty == IrType::Ptr => {
+                        self.value_ptr_elem(v).or_else(|| self.ptr_elem_of(e, src))
+                    }
+                    _ => None,
+                };
                 let slot = self.fb.alloca(slot_ty);
                 // Coerce the initializer to the slot's type before storing —
                 // otherwise e.g. `int32 x = 0` stores an i64 literal into a
@@ -11930,7 +11957,8 @@ impl<'a> Lowerer<'a> {
                             self.last_addr_elem.take()
                         }
                         _ => None,
-                    });
+                    })
+                    .or(init_elem);
                 self.bind(name.text(src), slot.clone(), slot_ty, elem);
                 // MS-T4: if this local was initialized from a `scope T()` and the
                 // scope lowering pushed a new tracking entry onto the top frame,
@@ -14631,10 +14659,22 @@ impl<'a> Lowerer<'a> {
                     let (v, _) = self.expr(operand, src);
                     return (self.fb.load(v, elem), elem);
                 }
+                // N25: `*Get()` / `*obj.Ptr`: the callee's declared pointee.
+                let (v, t) = self.expr(operand, src);
+                if t == IrType::Ptr
+                    && let Some(elem) = self.value_ptr_elem(&v)
+                {
+                    return (self.fb.load(v, elem), elem);
+                }
+                return self.unary_rest(op, v, t);
             }
             _ => {}
         }
         let (v, t) = self.expr(operand, src);
+        self.unary_rest(op, v, t)
+    }
+
+    fn unary_rest(&mut self, op: UnOp, v: Value, t: IrType) -> (Value, IrType) {
         // Unary operator overloading: a user type may define a static one-arg
         // `operator -` / `operator !` / `operator ~`. (Binary `-` is also
         // `operator-`, but a one-param signature picks the unary form.)
@@ -14962,21 +15002,30 @@ impl<'a> Lowerer<'a> {
         // N24: pointer arithmetic steps by elements (`p + n` was `p` plus n
         // bytes), and `p - q` counts elements.
         if matches!(op, AstBin::Add | AstBin::Sub) {
+            // N25: a pointer straight from a call or getter (`l.Ptr + i`).
+            let l_call_elem = self.value_ptr_elem(&l);
+            let r_call_elem = self.value_ptr_elem(&r);
             let is_int = |t: IrType| matches!(t, IrType::Int { .. });
             if lt == IrType::Ptr && is_int(rt)
-                && let Some(elem) = self.ptr_elem_of(lhs, src)
+                && let Some(elem) = self.ptr_elem_of(lhs, src).or(l_call_elem)
             {
                 let v = self.ptr_offset(l, elem, r, rt, op == AstBin::Sub);
+                if let Value::Inst(id) = &v {
+                    self.inst_elems.insert(*id, elem);
+                }
                 return (v, IrType::Ptr);
             }
             if op == AstBin::Add && rt == IrType::Ptr && is_int(lt)
-                && let Some(elem) = self.ptr_elem_of(rhs, src)
+                && let Some(elem) = self.ptr_elem_of(rhs, src).or(r_call_elem)
             {
                 let v = self.ptr_offset(r, elem, l, lt, false);
+                if let Value::Inst(id) = &v {
+                    self.inst_elems.insert(*id, elem);
+                }
                 return (v, IrType::Ptr);
             }
             if op == AstBin::Sub && lt == IrType::Ptr && rt == IrType::Ptr
-                && let Some(elem) = self.ptr_elem_of(lhs, src)
+                && let Some(elem) = self.ptr_elem_of(lhs, src).or(l_call_elem).or(r_call_elem)
                 && !matches!(elem, IrType::Void)
             {
                 let a = self.coerce(l, lt, IrType::I64);
@@ -17514,6 +17563,18 @@ impl<'a> Lowerer<'a> {
 
     /// The element type of a typed-pointer base expression (`T* p` → `T`), for
     /// indexing. Resolves pointer locals/params (and through parens) today.
+    /// N25: the pointee of `v` when it is the result of a call to a method or
+    /// getter declared to return `T*`.
+    fn value_ptr_elem(&self, v: &Value) -> Option<IrType> {
+        if let Value::Inst(id) = v
+            && let Some(&el) = self.inst_elems.get(id)
+        {
+            return Some(el);
+        }
+        let callee = self.fb.call_callee_of(v)?;
+        self.structs.ret_elems.get(callee).copied()
+    }
+
     fn ptr_elem_of(&self, e: &Expr, src: &str) -> Option<IrType> {
         match e {
             Expr::Paren { inner, .. } => self.ptr_elem_of(inner, src),
@@ -17561,14 +17622,37 @@ impl<'a> Lowerer<'a> {
                 }
                 let owner = self.expr_struct_id(base, src)?;
                 let fname = name.text(src);
-                let fidx = self.structs.defs[owner.0 as usize]
-                    .fields
-                    .iter()
-                    .position(|f| f.name == fname)?;
-                self.structs.field_elems[owner.0 as usize][fidx]
+                match self.structs.defs[owner.0 as usize].fields.iter().position(|f| f.name == fname) {
+                    Some(fidx) => self.structs.field_elems[owner.0 as usize][fidx],
+                    // N25: a getter declared `T*` (`list.Ptr[i]`).
+                    None => self.sigs_ptr_elem(owner, &format!("get_{fname}")),
+                }
             }
+            // N25: `obj.Get()[i]` / `Get()[i]` on a method declared `T*`.
+            Expr::Call { callee, .. } => match strip_parens(callee) {
+                Expr::Member { base, name, .. } => {
+                    let owner = self.expr_struct_id(base, src)?;
+                    self.sigs_ptr_elem(owner, name.text(src))
+                }
+                Expr::Ident(n) => {
+                    let cands = self.methods.get(n.text(src))?;
+                    let mut els = cands.iter().map(|c| self.structs.ret_elems.get(&c.full_name).copied());
+                    let first = els.next()??;
+                    els.all(|e| e == Some(first)).then_some(first)
+                }
+                _ => None,
+            },
             _ => None,
         }
+    }
+
+    /// N25: the pointee every overload of `owner.name` declares, when they
+    /// all return the same `T*`.
+    fn sigs_ptr_elem(&self, owner: StructId, name: &str) -> Option<IrType> {
+        let cands = self.structs.methods[owner.0 as usize].get(name)?;
+        let mut els = cands.iter().map(|c| self.structs.ret_elems.get(&c.full_name).copied());
+        let first = els.next()??;
+        els.all(|e| e == Some(first)).then_some(first)
     }
 
     /// The struct/reference type id of an expression, by *static* type — emits
@@ -21230,6 +21314,17 @@ impl<'a> Lowerer<'a> {
         }
         if let Some((slot, ty)) = self.lvalue(operand, src) {
             let cur = self.fb.load(slot.clone(), ty);
+            // N25: `p++` / `--p` on a `T*` steps one element (it added 1 to
+            // the pointer as if it were an integer).
+            if ty == IrType::Ptr {
+                let elem = match self.ptr_elem_of(operand, src) {
+                    Some(IrType::Void) | None => IrType::U8,
+                    Some(t) => t,
+                };
+                let next = self.ptr_offset(cur.clone(), elem, Value::int(delta.abs(), IrType::I64), IrType::I64, delta < 0);
+                self.fb.store(slot, next.clone());
+                return (if pre { next } else { cur }, ty);
+            }
             let (op, one) = if ty.is_float() {
                 (IrBin::FAdd, Value::float(delta as f64, ty))
             } else {

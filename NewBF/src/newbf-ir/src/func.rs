@@ -63,6 +63,17 @@ pub struct FunctionBuilder {
 }
 
 impl FunctionBuilder {
+    /// The callee's name when `v` is the result of a direct call.
+    pub fn call_callee_of(&self, v: &Value) -> Option<&str> {
+        match v {
+            Value::Inst(id) => match &self.insts.get(id.0 as usize)?.kind {
+                InstKind::Call { callee, .. } => Some(callee.name.as_str()),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     pub fn new(name: impl Into<String>, params: Vec<Param>, ret: IrType) -> Self {
         let entry = Block {
             label: "entry".to_string(),

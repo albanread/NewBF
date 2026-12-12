@@ -32,6 +32,8 @@ class List<T> : IEnumerable<T> {
 	public int Count() { return this.mCount; }
 	// N7: upstream's `Count` is a property; NewBF keeps the method beside it.
 	public int Count { get { return this.mCount; } }
+	/// N25: the backing store (upstream's `Ptr`).
+	public T* Ptr { get { return this.mItems; } }
 	public T Get(int i) { return this.mItems[i]; }
 
 	// A by-value cursor over this list's buffer: GetEnumerator copies the buffer
