@@ -14,8 +14,12 @@ class Math {
 	public static int64 Abs(int64 x) { if (x < 0) { return -x; } return x; }
 	public static int64 Max(int64 a, int64 b) { if (a > b) { return a; } return b; }
 	public static int64 Min(int64 a, int64 b) { if (a < b) { return a; } return b; }
+	public static int64 Clamp(int64 v, int64 lo, int64 hi) { return Min(Max(v, lo), hi); }
+	public static int32 Sign(int64 x) { return x < 0 ? -1 : (x > 0 ? 1 : 0); }
 	public static double Max(double a, double b) { return a > b ? a : b; }
 	public static double Min(double a, double b) { return a < b ? a : b; }
+	public static double Clamp(double v, double lo, double hi) { return Min(Max(v, lo), hi); }
+	public static int32 Sign(double x) { return x < 0 ? -1 : (x > 0 ? 1 : 0); }
 	public static float Abs(float x) { return x < 0 ? -x : x; }
 	public static double Abs(double x) { return x < 0 ? -x : x; }
 	// N11: libm floor (C's math library; libSystem on macOS, musl on Linux).

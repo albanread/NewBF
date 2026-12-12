@@ -108,6 +108,8 @@ pub fn prelude() -> &'static [(&'static str, &'static str)] {
         ("RefCounted.bf", include_str!("../bf/RefCounted.bf")),
         ("Random.bf", include_str!("../bf/Random.bf")),
         ("ProgramArgs.bf", include_str!("../bf/ProgramArgs.bf")),
+        // N39: `Array.Sort(arr, …)`.
+        ("Array.bf", include_str!("../bf/Array.bf")),
         ("BumpAllocator.bf", include_str!("../bf/BumpAllocator.bf")),
         ("Diagnostics.bf", include_str!("../bf/Diagnostics.bf")),
     ]
@@ -130,6 +132,7 @@ pub fn left_out_unless(file: &str) -> Option<&'static [&'static str]> {
             "GetMethods", "GetFields", "GetField(\"", "GetMethod(\"", "Variant", "BaseType", "GetGenericArg",
             "IsGenericType", "GenericParamCount",
         ],
+        "Array.bf" => &["Array."],
         "Pool.bf" | "Handle.bf" => &["Pool", "Handle"],
         "HashSet.bf" => &["HashSet"],
         "Probe.bf" => &["Probe"],

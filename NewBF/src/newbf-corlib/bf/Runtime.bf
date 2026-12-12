@@ -62,6 +62,16 @@ static class Runtime
 			IndexFail(start, n, at);
 	}
 
+	static void CastFail(char8* at, char8* type)
+	{
+		String s = scope String();
+		s.Append(at);
+		s.Append(": error: the object is not of type '");
+		s.Append(type);
+		s.Append("'");
+		FatalError(s);
+	}
+
 	static void IndexFail(int i, int n, char8* at)
 	{
 		String s = scope String();

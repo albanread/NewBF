@@ -82,7 +82,7 @@ struct Type {
 	// stripped/unmarked type (`mFields == null`), returns a sentinel/empty
 	// FieldInfo (NUL name, offset 0, typeId -1) rather than dereferencing out of
 	// bounds — never faults (reflection.md §9 RF-T6).
-	public FieldInfo GetField(int32 i) {
+	public FieldInfo GetField(int i) {
 		FieldInfo empty;
 		empty.mName = null;
 		empty.mOffset = 0;
@@ -99,7 +99,7 @@ struct Type {
 	// (i < 0 or i >= count) or a stripped/unmarked type (`mMethods == null`),
 	// returns a sentinel/empty MethodInfo (NUL name+symbol, paramCount -1) rather
 	// than dereferencing out of bounds — never faults (reflection.md §9 RF-T7).
-	public MethodInfo GetMethod(int32 i) {
+	public MethodInfo GetMethod(int i) {
 		MethodInfo empty;
 		empty.mName = null;
 		empty.mSymbol = null;
@@ -123,7 +123,7 @@ struct Type {
 	// (`mAttributes == null`), returns a sentinel/empty AttributeInfo
 	// (mAttrTypeId -1, no args) rather than dereferencing out of bounds — never
 	// faults.
-	public AttributeInfo GetCustomAttribute(int32 i) {
+	public AttributeInfo GetCustomAttribute(int i) {
 		AttributeInfo empty;
 		empty.mAttrTypeId = -1;
 		empty.mArgCount = 0;

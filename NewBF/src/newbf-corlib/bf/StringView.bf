@@ -45,6 +45,16 @@ struct StringView {
 	public Span<char8> RawChars { get { return Span<char8>(this.mPtr, this.mLength); } }
 	public bool IsEmpty { get { return this.mLength == 0; } }
 	public char8 this[int i] { get { return this.mPtr[i]; } }
+	// `view[^1]`, `view[1...3]`
+	public char8 this[Index index] { get { return this.mPtr[index.Get(this.mLength)]; } }
+	public StringView this[IndexRange range] {
+		get {
+			int start = range.mStart.Get(this.mLength);
+			int end = range.mEnd.Get(this.mLength);
+			if (range.mIsClosed) { end++; }
+			return this.Substring(start, end - start);
+		}
+	}
 
 	// The length of a NUL-terminated literal; a string literal (or `null`)
 	// used where a StringView is expected is viewed through it.
@@ -99,6 +109,15 @@ struct StringView {
 		}
 		return -1;
 	}
+	public int IndexOf(StringView find, int start) { return this.IndexOf(find, start, false); }
+	public int IndexOf(StringView find, bool ignoreCase) { return this.IndexOf(find, 0, ignoreCase); }
+	public int IndexOf(StringView find, int start, bool ignoreCase) {
+		for (int i = start; i + find.mLength <= this.mLength; i++) {
+			if (this.Substring(i, find.mLength).Equals(find, ignoreCase)) { return i; }
+		}
+		return -1;
+	}
+	public bool Equals(StringView other, StringComparison how) { return this.Equals(other, ((int)how & 1) != 0); }
 	public int LastIndexOf(char8 c) {
 		for (int i = this.mLength - 1; i >= 0; i--) {
 			if (this.mPtr[i] == c) { return i; }
@@ -107,6 +126,8 @@ struct StringView {
 	}
 	public bool Contains(char8 c) { return this.IndexOf(c) >= 0; }
 	public bool Contains(StringView find) { return this.IndexOf(find) >= 0; }
+	public bool StartsWith(char8 c) { return this.mLength > 0 && this.mPtr[0] == c; }
+	public bool EndsWith(char8 c) { return this.mLength > 0 && this.mPtr[this.mLength - 1] == c; }
 	public bool StartsWith(StringView other) {
 		return this.mLength >= other.mLength && this.Substring(0, other.mLength).Equals(other);
 	}
@@ -146,6 +167,9 @@ struct StringView {
 	public static bool operator==(StringView a, StringView b) {
 		return a.Equals(b);
 	}
+	public static int operator<=>(StringView a, StringView b) { return String.Compare(a, b, false); }
+	public int CompareTo(StringView other) { return String.Compare(this, other, false); }
+	public int CompareTo(StringView other, bool ignoreCase) { return String.Compare(this, other, ignoreCase); }
 	public static bool operator!=(StringView a, StringView b) {
 		return !a.Equals(b);
 	}

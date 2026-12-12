@@ -63,6 +63,8 @@ class String {
 			this.mPtr[i] = value;
 		}
 	}
+	public char8 this[Index index] { get { return this.mPtr[index.Get(this.mLength)]; } }
+	public StringView this[IndexRange range] { get { return StringView(this)[range]; } }
 	public Span<char8> RawChars { get { return Span<char8>(this.mPtr, this.mLength); } }
 	// The raw buffer, for length-based I/O (e.g. Console.Write over WriteFile).
 	public char8* Ptr() { return this.mPtr; }
@@ -151,6 +153,8 @@ class String {
 		}
 		return true;
 	}
+	public bool StartsWith(char8 c) { return this.mLength > 0 && this.mPtr[0] == c; }
+	public bool EndsWith(char8 c) { return this.mLength > 0 && this.mPtr[this.mLength - 1] == c; }
 	// Whether this string ends with `suffix` (byte-for-byte).
 	public bool EndsWith(String suffix) {
 		int n = suffix.Length();
@@ -164,9 +168,9 @@ class String {
 
 	// A new String of `len` chars starting at `start`. Assumes valid arguments
 	// (caller-checked); builds the result through the same Append path as Grow.
-	public String Substring(int32 start, int32 len) {
+	public String Substring(int start, int len) {
 		String r = new String();
-		for (int32 i = 0; i < len; i++) {
+		for (int i = 0; i < len; i++) {
 			r.Append(this.mPtr[start + i]);
 		}
 		return r;
@@ -291,7 +295,9 @@ class String {
 	// delegating to Append(char8) per character — selected over Append(char8)
 	// because `other` is a String, not a char8.
 	public void Append(String other) {
-		for (int i = 0; i < other.Length(); i++) {
+		// (`s.Append(s)`: it grows while it is read.)
+		int n = other.mLength;
+		for (int i = 0; i < n; i++) {
 			this.Append(other.CharAt(i));
 		}
 	}
@@ -299,6 +305,13 @@ class String {
 	// the char8/String overloads by the argument's type. Negative values emit a
 	// leading '-' then the digits of the magnitude; zero emits "0".
 	public void Append(StringView other) {
+		// N39: a part of this string itself moves when the buffer grows.
+		int at = (int)(void*)other.mPtr - (int)(void*)this.mPtr;
+		if (at >= 0 && at < this.mLength) {
+			int n = other.mLength;
+			for (int i = 0; i < n; i++) { this.Append(this.mPtr[at + i]); }
+			return;
+		}
 		for (int i = 0; i < other.mLength; i = i + 1) {
 			this.Append(other.mPtr[i]);
 		}
@@ -328,6 +341,12 @@ class String {
 		r.Append(StringView(this.mPtr + at, this.mLength - at));
 		this.Set(r);
 	}
+	public void Insert(int at, char8 c) { this.Insert(at, c, 1); }
+	public void Insert(int at, char8 c, int count) {
+		for (int i = 0; i < count; i++) { this.Append(c); }
+		for (int i = this.mLength - 1; i >= at + count; i--) { this.mPtr[i] = this.mPtr[i - count]; }
+		for (int i = 0; i < count; i++) { this.mPtr[at + i] = c; }
+	}
 	public void Reserve(int n) { while (this.mCapacity < n) { this.Grow(); } }
 	// The text with a NUL after it.
 	public char8* CStr() {
@@ -336,9 +355,18 @@ class String {
 		this.mPtr[this.mLength] = (char8)0;
 		return this.mPtr;
 	}
+	public int IndexOf(char8 c, int start) { return StringView(this).IndexOf(c, start); }
+	public int IndexOf(StringView find, int start) { return StringView(this).IndexOf(find, start, false); }
+	public int IndexOf(StringView find, bool ignoreCase) { return StringView(this).IndexOf(find, 0, ignoreCase); }
+	public int IndexOf(StringView find, int start, bool ignoreCase) { return StringView(this).IndexOf(find, start, ignoreCase); }
+	public bool Equals(StringView other, StringComparison how) { return StringView(this).Equals(other, how); }
 	public bool StartsWith(StringView other, StringComparison how) { return StringView(this).StartsWith(other, how); }
 	public bool EndsWith(StringView other, StringComparison how) { return StringView(this).EndsWith(other, how); }
 	public int CompareTo(StringView other) { return String.Compare(this, other, false); }
+	public int CompareTo(StringView other, bool ignoreCase) { return String.Compare(this, other, ignoreCase); }
+	// `a < b`, `a <=> b`: by the bytes.
+	public static int operator<=>(String a, String b) { return String.Compare(a, b, false); }
+	public static int Compare(StringView a, StringView b) { return String.Compare(a, b, false); }
 	// By bytes (letter case folded with `ignoreCase`): < 0, 0 or > 0.
 	public static int Compare(StringView a, StringView b, bool ignoreCase) {
 		int n = a.mLength < b.mLength ? a.mLength : b.mLength;

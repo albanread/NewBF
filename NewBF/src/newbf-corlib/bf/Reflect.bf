@@ -69,7 +69,7 @@ namespace System
 		// Where the value is.
 		public void* DataPtr
 		{
-			get mut
+			get
 			{
 				if (mType != null && SizeOf(mType) > sizeof(int) * 2) return (void*)mData[0];
 				return &mData;
@@ -93,7 +93,7 @@ namespace System
 			return CreateFromPtr(typeof(T), &copy);
 		}
 
-		public T Get<T>() mut
+		public T Get<T>()
 		{
 			Type want = typeof(T);
 			if (mType == null || !(want == mType || want.IsObject && mType.IsObject))

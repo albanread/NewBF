@@ -176,7 +176,7 @@ class List<T> : IEnumerable<T> {
 
 	// Insert `value` at `index`, shifting elements [index..] up one slot.
 	// Assumes 0 <= index <= count (caller-checked).
-	public void Insert(int32 index, T value) {
+	public void Insert(int index, T value) {
 		if (this.mCount >= this.mCap) { this.Grow(); }
 		for (int i = this.mCount; i > index; i--) {
 			this.mItems[i] = this.mItems[i - 1];
@@ -197,20 +197,48 @@ class List<T> : IEnumerable<T> {
 		}
 	}
 
-	// In-place ascending insertion sort using `<` on the element type. Stable and
-	// O(n^2) — fine for the small lists corlib v1 targets. Requires `T` to support
-	// `<` (any numeric element does); a comparable-constraint comes with the
-	// generic-constraint sprint.
+	// Ascending, by `<` of the element type, or by a comparison that gives less
+	// than 0, 0 or more (`l.Sort(scope (a, b) => b <=> a)`). Two that are equal
+	// keep their order.
 	public void Sort() {
-		for (int i = 1; i < this.mCount; i++) {
-			T key = this.mItems[i];
-			int j = i - 1;
-			while (j >= 0 && key < this.mItems[j]) {
-				this.mItems[j + 1] = this.mItems[j];
-				j = j - 1;
+		if (this.mCount < 2) { return; }
+		T* from = this.mItems;
+		T* to = (T*)Internal.Malloc(this.mCap * sizeof(T));
+		for (int width = 1; width < this.mCount; width *= 2) {
+			for (int lo = 0; lo < this.mCount; lo += width * 2) {
+				int mid = lo + width < this.mCount ? lo + width : this.mCount;
+				int hi = mid + width < this.mCount ? mid + width : this.mCount;
+				int a = lo;
+				int b = mid;
+				for (int k = lo; k < hi; k++) {
+					if (a < mid && (b >= hi || !(from[b] < from[a]))) { to[k] = from[a]; a++; }
+					else { to[k] = from[b]; b++; }
+				}
 			}
-			this.mItems[j + 1] = key;
+			T* was = from; from = to; to = was;
 		}
+		this.mItems = from;
+		Internal.Free(to);
+	}
+	public void Sort(delegate int(T a, T b) comp) {
+		if (this.mCount < 2) { return; }
+		T* from = this.mItems;
+		T* to = (T*)Internal.Malloc(this.mCap * sizeof(T));
+		for (int width = 1; width < this.mCount; width *= 2) {
+			for (int lo = 0; lo < this.mCount; lo += width * 2) {
+				int mid = lo + width < this.mCount ? lo + width : this.mCount;
+				int hi = mid + width < this.mCount ? mid + width : this.mCount;
+				int a = lo;
+				int b = mid;
+				for (int k = lo; k < hi; k++) {
+					if (a < mid && (b >= hi || comp(from[b], from[a]) >= 0)) { to[k] = from[a]; a++; }
+					else { to[k] = from[b]; b++; }
+				}
+			}
+			T* was = from; from = to; to = was;
+		}
+		this.mItems = from;
+		Internal.Free(to);
 	}
 
 	void Grow() {
