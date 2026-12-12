@@ -144,7 +144,13 @@ impl Scopes {
         let simple = td.name.text(src);
         let key = (td.name.file.0, td.name.lo);
         if td.kind == TypeKind::Extension {
-            let target = self.lookup(prefix, simple, 0);
+            // N28: a dotted name (`extension Outer.Inner`) walks the members.
+            let mut segs = simple.split('.');
+            let first = segs.next().unwrap_or("");
+            let mut target = self.lookup(prefix, first, 0);
+            for seg in segs {
+                target = target.and_then(|t| self.member(&t, seg, true, 0));
+            }
             if let Some(t) = target {
                 self.decls.insert(key, t);
             }

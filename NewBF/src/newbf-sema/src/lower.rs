@@ -10211,7 +10211,13 @@ fn lower_type_at(
                 // the body's `Compiler.EmitTypeBody(text)` calls rewrite to the
                 // `__newbf_ct_emit` host shim. (Empty for every current corpus
                 // program — no corpus uses `[EmitGenerator]` — so this is inert.)
-                let emit_owner = if comptime_emitter_of(attributes, src) {
+                // N28: an `[OnCompile]` generator of a generic type's instance
+                // (its text may depend on the type arguments), or of a
+                // namespace's `static { }` block, is not run yet.
+                let on_compile_in_generic = !has_emit_generator_attr(attributes, src)
+                    && has_on_compile_attr(attributes, src)
+                    && (new_prefix.contains('$') || new_prefix.ends_with("{."));
+                let emit_owner = if comptime_emitter_of(attributes, src) && !on_compile_in_generic {
                     // The owner's qualified name is `new_prefix` minus its
                     // trailing `.` (e.g. `Demo.Vec2.` → `Demo.Vec2`).
                     let owner_qual_name =
@@ -19720,7 +19726,23 @@ impl<'a> Lowerer<'a> {
         // emission) — an arity mismatch is the ordinary unresolved-call path's
         // job, not ours, and declining here is safe precisely because nothing
         // has been lowered yet.
-        let [arg] = args else { return None };
+        // N28: upstream's `EmitTypeBody(typeof(Self), text)` (or the owner
+        // type's own name) emits into the generator's owner, as the one-
+        // argument form does.
+        let arg = match args {
+            [arg] => arg,
+            [Expr::TypeOf { ty, .. }, arg]
+                if matches!(ty, AstType::Path { segments, .. } if segments.len() == 1
+                    && segments[0].args.is_empty()
+                    && {
+                        let n = segments[0].name.text(src);
+                        n == "Self" || self.structs.defs[owner_id.0 as usize].name == n
+                    }) =>
+            {
+                arg
+            }
+            _ => return None,
+        };
 
         // Fast path (back-compat): a string LITERAL stays a static `.rodata`
         // `Const::Str` + a compile-time `text.len()` constant. The branch is
@@ -23218,7 +23240,17 @@ fn has_emit_generator_attr(attrs: &[Attribute], src: &str) -> bool {
 /// records an [`EmitJob`] and rewrites the generator body's
 /// `Compiler.EmitTypeBody(text)` calls into the `__newbf_ct_emit` host shim.
 fn comptime_emitter_of(attrs: &[Attribute], src: &str) -> bool {
-    has_comptime_attr(attrs, src) && has_emit_generator_attr(attrs, src)
+    has_comptime_attr(attrs, src) && (has_emit_generator_attr(attrs, src) || has_on_compile_attr(attrs, src))
+}
+
+/// N28: upstream's spelling of an emission generator, `[OnCompile(.TypeInit),
+/// Comptime]` (also `.TypeDone`): it emits into its own type before use.
+fn has_on_compile_attr(attrs: &[Attribute], src: &str) -> bool {
+    attrs.iter().any(|a| {
+        matches!(&a.name,
+            AstType::Path { segments, .. }
+                if segments.last().map(|s| s.name.text(src)) == Some("OnCompile"))
+    })
 }
 
 /// RF-T3: the module-wide default reflection policy for a type with **no**

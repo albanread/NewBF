@@ -421,7 +421,17 @@ fn run_emission_inner(
         // (d) Run every generator (deterministic order) via one nullary wrapper
         //     in a sandbox clone, then drain the sink.
         let _ = drain_emit_sink(); // discard any residue from a prior call/thread
-        let emissions = run_gens(&module)?;
+        // N28: a module with errors (beyond members not yet emitted) may not
+        // build its generators; then its own diagnostics are the report, not
+        // the sandbox's failure to find the wrapper.
+        let emissions = match run_gens(&module) {
+            Ok(e) => e,
+            Err(_) if !module.diagnostics.is_empty() => {
+                let final_module = strip_emitter_and_shim(module);
+                return Ok((final_module, EmitOutcome { rounds, diagnostics: Vec::new() }));
+            }
+            Err(e) => return Err(e),
+        };
 
         // (e) Resolve + normalize + dedup; splice each NEW emission as an
         //     `extension`. Process in a deterministic order so the next round's

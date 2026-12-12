@@ -951,6 +951,15 @@ impl<'a> Parser<'a> {
                 self.bump();
                 self.parse_interp(span)
             }
+            // N28: `global::A.B` names `A.B` from the root: NewBF resolves
+            // names from the root already, so the qualifier is dropped.
+            TokenKind::Ident
+                if self.nth_kind(1) == TokenKind::ColonColon && span.text(self.src) == "global" =>
+            {
+                self.bump();
+                self.bump();
+                self.primary()
+            }
             TokenKind::Ident => {
                 self.bump();
                 // Single-parameter lambda: `x => body`.
@@ -2518,6 +2527,11 @@ impl<'a> Parser<'a> {
 
     fn path_type(&mut self, lo: u32) -> Type {
         let mut segments = Vec::new();
+        // N28: `global::System.String` (see `primary`).
+        if self.at_ident_text("global") && self.nth_kind(1) == TokenKind::ColonColon {
+            self.bump();
+            self.bump();
+        }
         loop {
             if !self.at(TokenKind::Ident) {
                 self.error("expected identifier in type path");
@@ -2921,7 +2935,15 @@ impl<'a> Parser<'a> {
             .type_kind()
             .expect("at_type_kind_kw guaranteed a type-kind keyword");
         let name = if self.at(TokenKind::Ident) {
-            self.bump().span
+            let first = self.bump().span;
+            // N28: `extension Outer.Inner { … }` extends a nested type (the
+            // name span covers the whole path; scope.rs resolves it).
+            let mut hi = first.hi;
+            while kind == TypeKind::Extension && self.at(TokenKind::Dot) && self.nth_kind(1) == TokenKind::Ident {
+                self.bump();
+                hi = self.bump().span.hi;
+            }
+            Span::new(first.file, first.lo, hi)
         } else {
             self.error("expected type name");
             self.cur().span

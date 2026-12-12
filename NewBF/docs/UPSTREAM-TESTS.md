@@ -2,7 +2,7 @@
 
 | file | compiled? | passed / total | first diagnostic |
 |---|---|---|---|
-| Aliases.bf | no | 0 / 0 | Aliases.bf:81: error: no method 'EmitTypeBody' matching these arguments on 'Compiler' (in 'Aliases.EmittedByAlias.Generate') |
+| Aliases.bf | no | 0 / 0 | Aliases.bf:124: error: cannot assign to 'item.Member': not a storable place (in 'Aliases.TestBasics') |
 | Anonymous.bf | no | 0 / 0 | Anonymous.bf:19: error: no enum has a case named '.Right' (in 'Anonymous.StructA.GetDirection') |
 | Append.bf | no | 0 / 0 | Append.bf:92: error: the name 'Self' does not exist in the current context (in 'Append.ClassG.get_sValue') |
 | AppendDebugInfo.bf | no | 0 / 0 | AppendDebugInfo.bf:77: error: 'new:alloc': 'alloc' is not an allocator (its type has no 'AllocObject', 'AllocTyped', 'Alloc' or 'Free' method) (in 'AppendDebugI |
@@ -40,7 +40,7 @@
 | LambdaCaptureMarking.bf | no | 0 / 0 | LambdaCaptureMarking.bf:76: error: cannot resolve 'invoke = new () => { holder.mAction(); }': NewBF found no member, method or value for it (in 'LambdaCaptureMa |
 | Lambdas.bf | no | 0 / 0 | Lambdas.bf:169: error: this initializer's object has no type NewBF can resolve here (in 'Lambdas.TestClosuresOfAnotherProjectsTypes') |
 | LocalFunctions.bf | yes | 13 / 13 |  |
-| Lookups.bf | no | 0 / 0 | Lookups.bf:16: error: the name 'global' does not exist in the current context (in '{.Main') |
+| Lookups.bf | no | 0 / 0 | Lookups.bf:16: error: the name 'Init' does not exist in the current context (an outside symbol needs an 'extern' with '[LinkName]') (in '{.Main') |
 | Loops.bf | no | 0 / 0 | Loops.bf:115: error: operator '...' is not supported on these operands (in 'Loops.TestBasics') |
 | MathIntrinsics.bf | yes | 3 / 3 |  |
 | MemoryIntrinsics.bf | yes | 1 / 1 |  |
