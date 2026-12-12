@@ -24,7 +24,7 @@ mod sig_lint;
 mod undef_lint;
 
 pub use aot::{emit_object, emit_object_to_memory, exe_extension, link_executable, obj_extension};
-pub use jit::OrcJit;
+pub use jit::{OrcJit, jit_defined_functions};
 pub use lower::{emit_module, lower_to_string, verify_module};
 pub use mapsym::symbolicate;
 pub use sig_lint::{check_call_signatures, check_module, mismatched_indirect_calls};

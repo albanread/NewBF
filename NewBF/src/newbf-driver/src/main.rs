@@ -35,6 +35,14 @@ enum Command {
         #[arg(short, long)]
         output: Option<String>,
     },
+    /// JIT-compile a .bf file or directory and run its `Program.Main` in
+    /// this process (no object, no link). The process exits with Main's
+    /// `int32` result. Only Main and what it reaches is compiled (N27;
+    /// `NEWBF_NO_DCE=1` compiles everything).
+    Run {
+        /// Path to a `.bf` source file or a directory.
+        input: String,
+    },
     /// Start the REPL (the JIT). Lands in phase 3.
     Repl,
     /// Dump the token stream for a .bf file (the lexer phase report).
@@ -118,6 +126,7 @@ fn main() {
             println!("newbf-driver {VERSION_BANNER}");
         }
         Some(Command::Compile { input, output }) => compile(&input, output.as_deref()),
+        Some(Command::Run { input }) => run(&input),
         Some(Command::Repl) => {
             eprintln!("repl: not yet implemented (SPRINTS.md phase 3)");
         }
@@ -567,6 +576,118 @@ fn compile(input: &str, output: Option<&str>) {
         );
     }
     println!("compiled: {}", exe.display());
+}
+
+/// `newbf-driver run`: the compile front end (parse errors fatal, comptime
+/// emission + folding), then the JIT rooted at the entry, then Main.
+fn run(input: &str) {
+    let root = std::path::Path::new(input);
+    let mut paths = Vec::new();
+    if root.is_file() {
+        paths.push(root.to_path_buf());
+    } else {
+        collect_bf(root, &mut paths);
+    }
+    if paths.is_empty() {
+        eprintln!("run: no .bf files at {input}");
+        std::process::exit(1);
+    }
+    let t_all = std::time::Instant::now();
+    let mut srcs: Vec<String> = Vec::with_capacity(paths.len());
+    for path in &paths {
+        match std::fs::read_to_string(path) {
+            Ok(s) => srcs.push(s),
+            Err(e) => {
+                eprintln!("run: cannot read {}: {e}", path.display());
+                std::process::exit(1);
+            }
+        }
+    }
+    let mut units = Vec::with_capacity(paths.len());
+    let mut parse_diags = 0usize;
+    for (i, src) in srcs.iter().enumerate() {
+        let (unit, diags) = newbf_parser::parse_file(src, newbf_lexer::FileId(i as u32));
+        for d in &diags {
+            let (line, col) = line_col(src, d.span.lo as usize);
+            eprintln!("{}:{line}:{col}: error: {}", paths[i].display(), d.message);
+        }
+        parse_diags += diags.len();
+        units.push(unit);
+    }
+    if parse_diags > 0 {
+        eprintln!("run: {parse_diags} parse error(s)");
+        std::process::exit(1);
+    }
+    let files: Vec<newbf_sema::SourceFile<'_>> = srcs
+        .iter()
+        .zip(units.iter())
+        .enumerate()
+        .map(|(i, (src, unit))| newbf_sema::SourceFile {
+            file: newbf_lexer::FileId(i as u32),
+            src,
+            unit,
+            name: paths[i].to_str().unwrap_or(""),
+        })
+        .collect();
+    let (mut module, emit) = match newbf_comptime::run_emission(&files) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("run: comptime emission failed: {e}");
+            std::process::exit(1);
+        }
+    };
+    if !emit.diagnostics.is_empty() {
+        for d in &emit.diagnostics {
+            eprintln!("run: {d}");
+        }
+        std::process::exit(1);
+    }
+    if let Err(e) = newbf_comptime::fold_comptime(&mut module) {
+        eprintln!("run: comptime evaluation failed: {e}");
+        std::process::exit(1);
+    }
+    newbf_ir::phase_time("front end", t_all);
+    let Some(entry) = module
+        .funcs
+        .iter()
+        .find(|f| !f.is_extern && f.name.ends_with(".Main"))
+        .map(|f| (f.name.clone(), f.ret))
+    else {
+        eprintln!("run: no Main in {input}");
+        std::process::exit(1);
+    };
+    let t = std::time::Instant::now();
+    let jit = match newbf_llvm::OrcJit::from_ir_entry(&module, &[entry.0.as_str()]) {
+        Ok(j) => j,
+        Err(e) => {
+            eprintln!("run: {e}");
+            std::process::exit(1);
+        }
+    };
+    newbf_llvm::register_alloc_sites_from_jit(&jit, &module);
+    let Some(addr) = jit.lookup(&entry.0) else {
+        eprintln!("run: {} did not resolve", entry.0);
+        std::process::exit(1);
+    };
+    newbf_ir::phase_time("jit", t);
+    let t = std::time::Instant::now();
+    // SAFETY: the entry is a nullary `static Main()`; an `int32` result is the
+    // exit code, any other return type is called as `void` and exits 0.
+    let code = unsafe {
+        if entry.1 == newbf_ir::IrType::I32 {
+            let main: extern "C" fn() -> i32 = std::mem::transmute(addr);
+            main()
+        } else {
+            let main: extern "C" fn() = std::mem::transmute(addr);
+            main();
+            0
+        }
+    };
+    newbf_ir::phase_time("run Main", t);
+    newbf_ir::phase_time("total", t_all);
+    use std::io::Write;
+    let _ = std::io::stdout().flush();
+    std::process::exit(code);
 }
 
 /// Emit a C `i32 main()` entry stub forwarding to the Beef entry point (a

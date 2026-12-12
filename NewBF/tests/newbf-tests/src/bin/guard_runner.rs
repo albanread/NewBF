@@ -122,7 +122,7 @@ fn compile_to_main(src: &str, path: &str) -> extern "C" fn() -> i32 {
     // Leak the JIT so the JIT'd code memory stays mapped for the whole process
     // lifetime (we never tear it down — the process exits right after the run).
     let jit = Box::leak(Box::new(
-        OrcJit::from_ir(&module).expect("jit builds"),
+        OrcJit::from_ir_entry(&module, &["Program.Main"]).expect("jit builds"),
     ));
     // MS-T7: register the module's alloc-site table with the runtime guard so a
     // UAF/double-free abort or a leak report names `<function> @ file:line`. The

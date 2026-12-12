@@ -66,7 +66,8 @@ fn run_named(src: &str, name: &str) -> i32 {
     // value the `// expect:` header asserts. A no-op when `module.comptime` is
     // empty (every emission-only and ordinary program), so behavior is unchanged.
     newbf_comptime::fold_comptime(&mut module).expect("comptime fold succeeds");
-    let jit = OrcJit::from_ir(&module).expect("jit builds");
+    // N27: rooted at the entry, as `newbf-driver run` does.
+    let jit = OrcJit::from_ir_entry(&module, &["Program.Main"]).expect("jit builds");
     let addr = jit.lookup("Program.Main").expect("Program.Main resolves");
     // SAFETY: corpus entries are `static int32 Main()` — a nullary `i32` fn.
     let main: extern "C" fn() -> i32 = unsafe { std::mem::transmute(addr) };
@@ -437,4 +438,33 @@ fn foreach_over_non_iterable_is_a_diagnostic() {
         "{:?}",
         emit.diagnostics
     );
+}
+
+/// N27: the JIT, rooted at the entry, compiles only what Main reaches. A
+/// corlib function the program never calls (`Math.Clamp`) is in the lowered
+/// module but absent from the module the JIT compiles; the program still runs.
+#[test]
+fn jit_drops_unreached_corlib_functions() {
+    let src = "using System;\nclass Program {\n\tpublic static int32 Main() {\n\t\tConsole.WriteLine(\"pruned\");\n\t\treturn Math.Abs(-7);\n\t}\n}\n";
+    let (unit, pdiags) = parse_file(src, FileId(0));
+    assert!(pdiags.is_empty(), "parse diagnostics: {pdiags:?}");
+    let files = [SourceFile { file: FileId(0), src, unit: &unit, name: "prune.bf" }];
+    let (mut module, _) = newbf_comptime::run_emission(&files).expect("emission");
+    newbf_comptime::fold_comptime(&mut module).expect("fold");
+    assert!(
+        module.funcs.iter().any(|f| !f.is_extern && f.name == "Math.Clamp"),
+        "the lowered module has the whole corlib"
+    );
+    let kept = newbf_llvm::jit_defined_functions(&module, &["Program.Main"]).expect("jit module");
+    assert!(kept.iter().any(|n| n == "Program.Main"), "the entry is kept");
+    assert!(kept.iter().any(|n| n.starts_with("Math.Abs")), "a reached corlib function is kept: {kept:?}");
+    assert!(!kept.iter().any(|n| n == "Math.Clamp"), "an unreached corlib function was JIT-compiled");
+    let defined = module.funcs.iter().filter(|f| !f.is_extern).count();
+    assert!(kept.len() * 4 < defined, "{} of {defined} functions kept", kept.len());
+    let jit = OrcJit::from_ir_entry(&module, &["Program.Main"]).expect("jit builds");
+    assert!(jit.lookup("Math.Clamp").is_none(), "an unreached function resolves");
+    let addr = jit.lookup("Program.Main").expect("Program.Main resolves");
+    // SAFETY: `static int32 Main()`.
+    let main: extern "C" fn() -> i32 = unsafe { std::mem::transmute(addr) };
+    assert_eq!(main(), 7);
 }

@@ -104,6 +104,47 @@ fn take_error(err: LLVMErrorRef) -> String {
     }
 }
 
+/// Lower `ir` for the JIT: the checks (N10 undef lint, signature check) see
+/// the whole module, then, given `roots`, everything they do not reach is
+/// dropped (N27; `NEWBF_NO_DCE=1` keeps it).
+fn jit_module<'ctx>(
+    ctx: &'ctx Context,
+    ir: &IrModule,
+    lint: bool,
+    roots: Option<&[&str]>,
+) -> Result<inkwell::module::Module<'ctx>, String> {
+    let module = emit_module(ctx, ir);
+    // N10: a reachable `undef` operand is a compile error, not a value.
+    if lint {
+        crate::sig_lint::check_module(ir, &module)?;
+    }
+    if let Some(roots) = roots
+        && std::env::var_os("NEWBF_NO_DCE").is_none()
+    {
+        let t = std::time::Instant::now();
+        let mut keep: Vec<&str> = roots.to_vec();
+        keep.push("__newbf_alloc_sites");
+        let tm = crate::aot::native_target_machine()?;
+        crate::aot::drop_unreachable(&module, &keep, &tm)?;
+        newbf_ir::phase_time("  llvm: jit drop_unreachable", t);
+    }
+    Ok(module)
+}
+
+/// N27: the names of the functions defined in the module
+/// [`OrcJit::from_ir_entry`] would JIT for `ir` and `roots` (for tests and
+/// reports; the same code path, without the JIT).
+pub fn jit_defined_functions(ir: &IrModule, roots: &[&str]) -> Result<Vec<String>, String> {
+    init_target();
+    let ctx = Context::create();
+    let module = jit_module(&ctx, ir, true, Some(roots))?;
+    Ok(module
+        .get_functions()
+        .filter(|f| f.count_basic_blocks() > 0)
+        .map(|f| f.get_name().to_string_lossy().into_owned())
+        .collect())
+}
+
 /// A live ORC LLJIT instance holding one JIT'd module. Symbols stay callable
 /// until this is dropped.
 pub struct OrcJit {
@@ -135,18 +176,37 @@ impl OrcJit {
         Self::from_ir_with(ir, true, true)
     }
 
+    /// N27: as [`Self::from_ir`], but only `roots` (the entry function, e.g.
+    /// `Program.Main`, and anything else the host will [`Self::lookup`]) and
+    /// what they reach are JIT-compiled. Every compile lowers the whole
+    /// corlib; compiling the functions a program never calls was most of a
+    /// hello-sized run. The checks see the whole module first, as on the AOT
+    /// path. `__newbf_alloc_sites` is always kept (the guard looks it up);
+    /// the runtime seam (`corlib_seam_symbols`) is declarations, untouched.
+    /// `NEWBF_NO_DCE=1` turns the pruning off.
+    pub fn from_ir_entry(ir: &IrModule, roots: &[&str]) -> Result<OrcJit, String> {
+        let rtdyld = cfg!(windows)
+            || std::env::var_os("NEWBF_JIT_RTDYLD").is_some_and(|v| !v.is_empty() && v != "0");
+        Self::from_ir_inner(ir, rtdyld, true, Some(roots))
+    }
+
     fn from_ir_with(ir: &IrModule, use_rtdyld: bool, lint: bool) -> Result<OrcJit, String> {
+        Self::from_ir_inner(ir, use_rtdyld, lint, None)
+    }
+
+    fn from_ir_inner(
+        ir: &IrModule,
+        use_rtdyld: bool,
+        lint: bool,
+        roots: Option<&[&str]>,
+    ) -> Result<OrcJit, String> {
         init_target();
 
         // Build the module with inkwell, then transfer ownership of both the
         // module and its context to ORC (LLVM 22 dropped the API to read a
         // context back out of a fresh ThreadSafeContext, so we donate ours).
         let ctx = Context::create();
-        let module = emit_module(&ctx, ir);
-        // N10: a reachable `undef` operand is a compile error, not a value.
-        if lint {
-            crate::sig_lint::check_module(ir, &module)?;
-        }
+        let module = jit_module(&ctx, ir, lint, roots)?;
         let mod_raw = module.as_mut_ptr();
         let ctx_raw = unsafe { LLVMGetModuleContext(mod_raw) };
         std::mem::forget(module);

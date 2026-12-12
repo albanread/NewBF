@@ -71,6 +71,24 @@ fn host_target_machine() -> Result<(TargetMachine, TargetTriple), String> {
     Ok((tm, triple))
 }
 
+/// N27: a `TargetMachine` for the host itself (never `NEWBF_TARGET`): the JIT's
+/// pruning pass runs under it.
+pub(crate) fn native_target_machine() -> Result<TargetMachine, String> {
+    init_native_target();
+    let triple = TargetMachine::get_default_triple();
+    let target = Target::from_triple(&triple).map_err(|e| e.to_string())?;
+    target
+        .create_target_machine(
+            &triple,
+            "generic",
+            "",
+            OptimizationLevel::Default,
+            RelocMode::Default,
+            CodeModel::Default,
+        )
+        .ok_or_else(|| format!("failed to create a target machine for {triple}"))
+}
+
 /// Lower `ir` and emit a native object file as an in-memory byte buffer
 /// (host target). The bytes are a COFF object on Windows, ELF on Linux, etc.
 pub fn emit_object_to_memory(ir: &IrModule) -> Result<Vec<u8>, String> {
@@ -86,7 +104,8 @@ pub fn emit_object_to_memory(ir: &IrModule) -> Result<Vec<u8>, String> {
     newbf_ir::phase_time("  llvm: sig_lint", t);
     let t = std::time::Instant::now();
     if std::env::var_os("NEWBF_NO_DCE").is_none() {
-        drop_unreachable(&module)?;
+        let (tm, _) = host_target_machine()?;
+        drop_unreachable(&module, &["main"], &tm)?;
     }
     newbf_ir::phase_time("  llvm: drop_unreachable", t);
     let t = std::time::Instant::now();
@@ -109,13 +128,20 @@ pub fn emit_object_to_memory(ir: &IrModule) -> Result<Vec<u8>, String> {
 /// bootstrap) and anything placed in a named section becomes internal, and
 /// LLVM's GlobalDCE deletes what nothing reaches (a vtable keeps its methods
 /// alive while the vtable itself is reached). `NEWBF_NO_DCE=1` turns it off.
+/// N27: `roots` names what stays external (AOT: `main`; the JIT: its entry
+/// function and `__newbf_alloc_sites`, which the host looks up by name).
 /// The checks (verify, undef lint, signature check) have already seen the
 /// whole module.
-fn drop_unreachable(module: &inkwell::module::Module<'_>) -> Result<(), String> {
+pub(crate) fn drop_unreachable(
+    module: &inkwell::module::Module<'_>,
+    roots: &[&str],
+    tm: &TargetMachine,
+) -> Result<(), String> {
     use inkwell::module::Linkage;
     use inkwell::passes::PassBuilderOptions;
+    let is_root = |name: &[u8]| roots.iter().any(|r| r.as_bytes() == name);
     for f in module.get_functions() {
-        if f.count_basic_blocks() > 0 && f.get_name().to_bytes() != b"main" {
+        if f.count_basic_blocks() > 0 && !is_root(f.get_name().to_bytes()) {
             f.set_linkage(Linkage::Internal);
         }
     }
@@ -124,13 +150,13 @@ fn drop_unreachable(module: &inkwell::module::Module<'_>) -> Result<(), String> 
         if g.get_initializer().is_some()
             && !name.starts_with(b"llvm.")
             && g.get_section().is_none()
+            && !is_root(name)
         {
             g.set_linkage(Linkage::Internal);
         }
     }
-    let (tm, _) = host_target_machine()?;
     module
-        .run_passes("globaldce", &tm, PassBuilderOptions::create())
+        .run_passes("globaldce", tm, PassBuilderOptions::create())
         .map_err(|e| e.to_string())
 }
 
