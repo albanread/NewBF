@@ -28,7 +28,7 @@
 | Floats.bf | no | 0 / 0 | Floats.bf:117: error: no method 'ToString' matching these arguments on 'value' (in 'Floats.RoundTripTest') |
 | FuncRefs.bf | no | 0 / 0 | FuncRefs.bf:101: error: cannot infer the type arguments of generic method 'DoIt' from these arguments; write them explicitly ('DoIt<…>(…)') (in 'FuncRefs.TestA. |
 | Functions.bf | no | 0 / 0 | Functions.bf:441: error: cannot resolve 'func0 = => ClassA.GetB': NewBF found no member, method or value for it (in 'Functions.TestBasics') |
-| Generics.bf | no | 0 / 0 | Generics.bf:460: error: member declarations, blocks and '[k] = v' entries inside an initializer are not supported yet (in 'Generics.TestBasics') |
+| Generics.bf | no | 0 / 0 | Generics.bf:466: error: the name 'LibA0' does not exist in the current context (in 'Generics.TestBasics') |
 | Generics2.bf | no | 0 / 0 | Generics2.bf:73: error: the name 'mComparer' does not exist in the current context (an outside symbol needs an 'extern' with '[LinkName]') (in 'TestFunc$R5p.Che |
 | Globals.bf | no | 0 / 0 | Globals.bf:124: error: the name 'LibSpace' does not exist in the current context (in 'Globals.TestBasics') |
 | Helper.bf | yes | 0 / 0 |  |

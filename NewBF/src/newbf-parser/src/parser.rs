@@ -889,11 +889,29 @@ impl<'a> Parser<'a> {
                 break;
             }
             // Indexed collection-initializer entry: `[key] = value`.
+            // N33: kept as `Assign { target: Index { base: Ident(<empty>),
+            // args }, value }` (the empty-span base stands for the object).
             if self.at(TokenKind::LBracket) {
-                entries.push(Expr::Error(self.cur().span));
-                self.skip_balanced(TokenKind::LBracket, TokenKind::RBracket);
+                let lo = self.start();
+                let open = self.cur().span;
+                self.bump();
+                let args = self.arg_list(TokenKind::RBracket);
+                self.expect(TokenKind::RBracket, "`]` to close an indexed initializer entry");
+                let index = Expr::Index {
+                    span: self.finish(lo),
+                    base: Box::new(Expr::Ident(Span { lo: open.lo, hi: open.lo, ..open })),
+                    args,
+                };
                 if self.eat(TokenKind::Assign) {
-                    let _ = self.expr();
+                    let value = self.expr();
+                    entries.push(Expr::Assign {
+                        span: self.finish(lo),
+                        op: AssignOp::Assign,
+                        target: Box::new(index),
+                        value: Box::new(value),
+                    });
+                } else {
+                    entries.push(Expr::Error(open));
                 }
             } else {
                 entries.push(self.expr());

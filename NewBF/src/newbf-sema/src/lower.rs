@@ -20808,6 +20808,40 @@ impl<'a> Lowerer<'a> {
         Some((self.accessor_call(base, owner, "get_this", getter, call_args), ret))
     }
 
+    /// N33: an initializer's `[k] = v` entry on the object at `obj` (type
+    /// `id`, or a base): `set_this(obj, k…, v)`. False when no setter fits.
+    fn init_index_set(&mut self, obj: Value, id: StructId, args: &[Expr], value: &Expr, src: &str) -> bool {
+        let mut cur = Some(id);
+        let mut cands = None;
+        while let Some(c) = cur {
+            if let Some(v) = self.structs.methods[c.0 as usize].get("set_this") {
+                cands = Some(v.clone());
+                break;
+            }
+            cur = self.structs.bases[c.0 as usize];
+        }
+        let Some(cands) = cands else { return false };
+        let fixed: Vec<MethodSig> = cands.into_iter().filter(|c| c.variadic.is_none() && c.params.len() == args.len() + 2).collect();
+        let mut vals: Vec<(Value, IrType)> = Vec::new();
+        for (i, a) in args.iter().enumerate() {
+            let pt = fixed.first().map(|s| s.params[i + 1]);
+            let v = pt.and_then(|pt| self.lower_arg_targeted(pt, a, src)).unwrap_or_else(|| self.expr(a, src));
+            vals.push(v);
+        }
+        let vpt = fixed.first().map(|s| *s.params.last().unwrap());
+        let (rv, rt) = vpt.and_then(|pt| self.lower_arg_targeted(pt, value, src)).unwrap_or_else(|| self.expr(value, src));
+        let tys: Vec<IrType> = vals.iter().map(|(_, t)| *t).chain(std::iter::once(rt)).collect();
+        let Some(setter) = pick_overload(&fixed, &tys, true).cloned() else { return false };
+        let mut call_args = vec![obj];
+        for (i, (v, t)) in vals.into_iter().enumerate() {
+            call_args.push(self.coerce(v, t, setter.params[i + 1]));
+        }
+        let vpt = *setter.params.last().unwrap();
+        call_args.push(self.coerce(rv, rt, vpt));
+        self.fb.call(setter.full_name, call_args, setter.ret);
+        true
+    }
+
     /// `obj[i] = v` for a user type with an indexer → call `set_this(this, idx…,
     /// value)`. `None` if there's no matching indexer setter.
     fn try_indexer_set(
@@ -23259,6 +23293,14 @@ impl<'a> Lowerer<'a> {
                 let cv = self.coerce(v, vt, fields[i].1);
                 let fp = self.fb.field_addr(obj.clone(), id, i as u32);
                 self.fb.store(fp, cv);
+            } else if let Expr::Assign { target: tgt, value, .. } = entry
+                && let Expr::Index { base: ib, args: iargs, .. } = &**tgt
+                && matches!(&**ib, Expr::Ident(n) if n.lo == n.hi)
+            {
+                // N33: `[k] = v` calls the type's indexer setter.
+                if !self.init_index_set(obj.clone(), id, iargs, value, src) {
+                    self.diag_at(tgt.span(), src, "this `[k] = v` initializer entry matches no indexer setter of the type");
+                }
             } else if let Expr::Assign { target: tgt, value, .. } = entry {
                 // N10: `Prop = v` calls the property's setter (on the type or a
                 // base). Anything else is a diagnostic, never a dropped entry.
