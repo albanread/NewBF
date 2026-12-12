@@ -26,6 +26,8 @@ class NumberFormat {
 	static extern int32 F64Format(double v, int32 prec, char8* buf, int32 cap);
 	[LinkName("newbf_f64_parse")]
 	static extern int32 F64Parse(char8* p, int32 len, double* outV);
+	[LinkName("newbf_f32_parse")]
+	static extern int32 F32Parse(char8* p, int32 len, double* outV);
 
 	public static void AppendUInt(String outStr, uint64 v, int minDigits) {
 		char8* buf = Internal.Malloc(24);
@@ -79,10 +81,10 @@ class NumberFormat {
 
 	// Decimal digits with an optional sign and surrounding spaces into `v`:
 	// 0 ok, 1 no digits, 2 a bad character, 3 overflow.
-	public static int32 ParseInt(String s, bool allowNeg, out int64 v) {
+	public static int32 ParseInt(StringView s, bool allowNeg, out int64 v) {
 		v = 0;
 		int i = 0;
-		int n = s.Length();
+		int n = s.Length;
 		while (i < n && (s[i] == ' ' || s[i] == '\t')) { i = i + 1; }
 		while (n > i && (s[n - 1] == ' ' || s[n - 1] == '\t' || s[n - 1] == '\r' || s[n - 1] == '\n')) { n = n - 1; }
 		bool neg = false;
@@ -147,17 +149,26 @@ class NumberFormat {
 		return 0;
 	}
 
-	// `prec < 0`: the shortest round-trip text (`-2` for a float32 value).
+	// `prec < 0`: the shortest round-trip text (`-2` for a float32 value);
+	// `-3` and `-4` (a float32) are the "R" format. 309 digits and 64 decimals
+	// fit (the buffer was 64 bytes, which cut `1e70:F2` short).
 	public static void AppendFloat(String outStr, double v, int32 prec) {
-		char8* buf = Internal.Malloc(64);
-		int32 n = NumberFormat.F64Format(v, prec, buf, 64);
+		int32 cap = 400;
+		if (prec > 64) { cap = cap + prec; }
+		char8* buf = Internal.Malloc((int)cap);
+		int32 n = NumberFormat.F64Format(v, prec, buf, cap);
 		for (int32 i = 0; i < n; i++) { outStr.Append(buf[i]); }
 		Internal.Free(buf);
 	}
 
-	public static bool ParseFloat(String s, out double v) {
+	public static bool ParseFloat(char8* p, int len, int32 bits, out double v) {
 		double* r = Internal.Malloc(8);
-		bool ok = NumberFormat.F64Parse(s.Ptr(), (int32)s.Length(), r) != 0;
+		bool ok = false;
+		if (bits == 32) {
+			ok = NumberFormat.F32Parse(p, (int32)len, r) != 0;
+		} else {
+			ok = NumberFormat.F64Parse(p, (int32)len, r) != 0;
+		}
 		v = 0;
 		if (ok) { v = r[0]; }
 		Internal.Free(r);
@@ -207,6 +218,10 @@ class NumberFormat {
 	public static void FormatFloat(String outStr, double v, int32 bits, String spec) {
 		int32 prec = NumberFormat.FloatPrec(spec);
 		if (prec < 0 && bits == 32) { prec = -2; }
+		if (spec.Length() > 0 && spec[0] == 'R') {
+			prec = -3;
+			if (bits == 32) { prec = -4; }
+		}
 		NumberFormat.AppendFloat(outStr, v, prec);
 	}
 
@@ -216,6 +231,19 @@ class NumberFormat {
 		String spec = scope String();
 		NumberFormat.FormatArgTo(outStr, a, spec);
 		if (a.mOwned) { delete a.mStr; }
+	}
+
+	/// N34: one hole with a format, `{x:X4}` or `{x,-8:F2}`: `align` is the
+	/// width, negative to pad on the right.
+	public static void AppendArgFormat(String outStr, FormatArg a, char8* format, int align) {
+		String spec = scope String();
+		spec.Append(format);
+		String item = scope String();
+		NumberFormat.FormatArgTo(item, a, spec);
+		if (a.mOwned) { delete a.mStr; }
+		for (int p = item.Length(); p < align; p++) { outStr.Append(' '); }
+		outStr.Append(item);
+		for (int p = item.Length(); p < -align; p++) { outStr.Append(' '); }
 	}
 
 	public static void FormatArgTo(String outStr, FormatArg a, String spec) {

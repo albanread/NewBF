@@ -1,4 +1,4 @@
-**Totals: 45/78 files compiled; 82/82 `[Test]` methods passed** (the total counts only files that compiled).
+**Totals: 47/78 files compiled; 102/102 `[Test]` methods passed** (the total counts only files that compiled).
 
 | file | compiled? | passed / total | first diagnostic |
 |---|---|---|---|
@@ -14,7 +14,7 @@
 | ConstEval.bf | no | 0 / 0 | ConstEval.bf:87: error: cannot iterate over 'numList.Split(',')': NewBF knows no enumerator for its type (in 'ConstEval.GetSorted') |
 | ConstExprs.bf | no | 0 / 0 | ConstExprs.bf:120: error: no enum has a case named '.CONST' (in 'ConstExprs.TestBasics') |
 | ConstraintReification.bf | no | 0 / 0 | ConstraintReification.bf:39: error: undefined value reaches code: cmp sge is undef:i64 (in 'ConstraintReification.GetRuntimeType') |
-| Constraints.bf | no | 0 / 0 | Constraints.bf:35: error: cannot iterate over 'param1': NewBF knows no enumerator for its type (in 'Constraints.Method2$pS120') |
+| Constraints.bf | no | 0 / 0 | Constraints.bf:35: error: cannot iterate over 'param1': NewBF knows no enumerator for its type (in 'Constraints.Method2$pS123') |
 | CrashCatcher.bf | yes | 0 / 0 |  |
 | CustomObjectAlloc.bf | yes | 1 / 1 |  |
 | Defaults.bf | yes | 1 / 1 |  |
@@ -25,11 +25,11 @@
 | ExtensionMethods.bf | yes | 1 / 1 |  |
 | Extensions.bf | no | 0 / 0 | Extensions.bf:383: error: the name 'LibA0' does not exist in the current context (in 'Extensions.TestDictionary') |
 | FileHandles.bf | yes | 0 / 0 |  |
-| Floats.bf | no | 0 / 0 | Floats.bf:117: error: no method 'ToString' matching these arguments on 'value' (in 'Floats.RoundTripTest') |
-| FuncRefs.bf | no | 0 / 0 | FuncRefs.bf:101: error: cannot infer the type arguments of generic method 'DoIt' from these arguments; write them explicitly ('DoIt<…>(…)') (in 'FuncRefs.TestA. |
+| Floats.bf | yes | 16 / 16 |  |
+| FuncRefs.bf | no | 0 / 0 | FuncRefs.bf:165: error: no method 'Add' matching these arguments on 'sEvent' (in 'FuncRefs.TestBasics') |
 | Functions.bf | no | 0 / 0 | Functions.bf:441: error: cannot resolve 'func0 = => ClassA.GetB': NewBF found no member, method or value for it (in 'Functions.TestBasics') |
 | Generics.bf | no | 0 / 0 | Generics.bf:466: error: the name 'LibA0' does not exist in the current context (in 'Generics.TestBasics') |
-| Generics2.bf | no | 0 / 0 | Generics2.bf:73: error: the name 'mComparer' does not exist in the current context (an outside symbol needs an 'extern' with '[LinkName]') (in 'TestFunc$R5p.Che |
+| Generics2.bf | no | 0 / 0 | Generics2.bf:73: error: the name 'mComparer' does not exist in the current context (an outside symbol needs an 'extern' with '[LinkName]') (in 'TestFunc$R5S0.Ch |
 | Globals.bf | no | 0 / 0 | Globals.bf:124: error: the name 'LibSpace' does not exist in the current context (in 'Globals.TestBasics') |
 | Helper.bf | yes | 0 / 0 |  |
 | Indexers.bf | yes | 1 / 1 |  |
@@ -37,7 +37,7 @@
 | Interfaces.bf | no | 0 / 0 | Interfaces.bf:136: error: the name 'HitboxValue' does not exist in the current context (in 'Interfaces.IHitbox.get_Hitbox') |
 | Interop.bf | no | 0 / 0 | Interop.bf:458: error: no method 'MethodA2' matching these arguments on 'sa0' (in 'Interop.TestBasics') |
 | Ints.bf | yes | 10 / 10 |  |
-| LambdaCaptureMarking.bf | no | 0 / 0 | LambdaCaptureMarking.bf:76: error: cannot resolve 'invoke = new () => { holder.mAction(); }': NewBF found no member, method or value for it (in 'LambdaCaptureMa |
+| LambdaCaptureMarking.bf | yes | 4 / 4 |  |
 | Lambdas.bf | no | 0 / 0 | Lambdas.bf:169: error: this initializer's object has no type NewBF can resolve here (in 'Lambdas.TestClosuresOfAnotherProjectsTypes') |
 | LocalFunctions.bf | yes | 13 / 13 |  |
 | Lookups.bf | yes | 0 / 0 |  |

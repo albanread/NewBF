@@ -280,9 +280,21 @@ unsafe fn libc_errno() -> *mut i32 {
 // these so the shortest round-trip rendering and correct rounding come from
 // one place. Integer formatting is plain Beef in the corlib.
 
+/// N34: the `"R"` format: the shortest digits that round-trip, positional
+/// while the exponent is in `-4..max_exp`, else `d.ddde+XX` (two digits of
+/// exponent at least), as C's `%g` lays a number out.
+fn round_trip_text(sci: String, plain: String, max_exp: i32) -> String {
+    let Some((digits, exp)) = sci.split_once('e') else { return plain };
+    let exp: i32 = exp.parse().unwrap_or(0);
+    if (-4..max_exp).contains(&exp) {
+        return plain;
+    }
+    format!("{digits}e{}{:02}", if exp < 0 { '-' } else { '+' }, exp.abs())
+}
+
 /// Render `v` into `buf` (capacity `cap`): `prec < 0` is the shortest text
 /// that round-trips (`1`, `0.1`, `1e+300` as `1e300`; `-2`: as an f32), `prec >= 0` is fixed
-/// with `prec` decimals. Returns the byte length written (truncated to `cap`).
+/// with `prec` decimals; `-3` and `-4` (an f32) are the `"R"` format. Returns the byte length written (truncated to `cap`).
 ///
 /// # Safety
 /// `buf` must point to `cap` writable bytes (or `cap <= 0`).
@@ -297,6 +309,11 @@ pub unsafe extern "C" fn newbf_f64_format(v: f64, prec: i32, buf: *mut u8, cap: 
         if v > 0.0 { "Infinity".to_string() } else { "-Infinity".to_string() }
     } else if prec >= 0 {
         format!("{:.*}", prec as usize, v)
+    } else if prec == -4 {
+        let f = v as f32;
+        round_trip_text(format!("{f:e}"), format!("{f}"), 7)
+    } else if prec == -3 {
+        round_trip_text(format!("{v:e}"), format!("{v}"), 16)
     } else if prec == -2 {
         // N20: a `float`: the shortest text that round-trips as an f32
         // (`0.1f` is `0.1`, not its widened `0.10000000149011612`).
@@ -336,6 +353,26 @@ pub unsafe extern "C" fn newbf_f64_parse(p: *const u8, len: i32, out: *mut f64) 
     }
 }
 
+/// [`newbf_f64_parse`] for a `float`: rounded once, from the text (N34; by
+/// way of an f64 a decimal just past a midpoint rounded the wrong way).
+///
+/// # Safety
+/// As [`newbf_f64_parse`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn newbf_f32_parse(p: *const u8, len: i32, out: *mut f64) -> i32 {
+    if p.is_null() || len < 0 || out.is_null() {
+        return 0;
+    }
+    let bytes = unsafe { core::slice::from_raw_parts(p, len as usize) };
+    match core::str::from_utf8(bytes).ok().map(str::trim).and_then(|s| s.parse::<f32>().ok()) {
+        Some(v) => {
+            unsafe { *out = v as f64 };
+            1
+        }
+        None => 0,
+    }
+}
+
 /// Read one byte from standard input: `0..=255`, or `-1` at end of input
 /// (or on a read error). Buffered (one process-wide stdin buffer).
 #[unsafe(no_mangle)]
@@ -359,6 +396,7 @@ pub fn corlib_seam_symbols() -> Vec<(&'static str, usize)> {
     vec![
         ("newbf_f64_format", newbf_f64_format as *const () as usize),
         ("newbf_f64_parse", newbf_f64_parse as *const () as usize),
+        ("newbf_f32_parse", newbf_f32_parse as *const () as usize),
         ("newbf_console_read_byte", newbf_console_read_byte as *const () as usize),
         ("newbf_file_open", newbf_file_open as *const () as usize),
         ("newbf_file_read", newbf_file_read as *const () as usize),

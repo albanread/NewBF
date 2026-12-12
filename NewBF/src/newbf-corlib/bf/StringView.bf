@@ -27,7 +27,10 @@ struct StringView {
 		this.mLength = length;
 	}
 
-	public int Length { get { return this.mLength; } }
+	public int Length {
+		get { return this.mLength; }
+		set mut { this.mLength = value; }
+	}
 	public char8* Ptr { get { return this.mPtr; } }
 	public bool IsEmpty { get { return this.mLength == 0; } }
 	public char8 this[int i] { get { return this.mPtr[i]; } }
@@ -52,6 +55,77 @@ struct StringView {
 		}
 		return true;
 	}
+	public bool Equals(StringView other, bool ignoreCase) {
+		if (!ignoreCase) { return this.Equals(other); }
+		if (this.mLength != other.mLength) { return false; }
+		for (int i = 0; i < this.mLength; i++) {
+			char8 a = this.mPtr[i];
+			char8 b = other.mPtr[i];
+			if (a >= 'A' && a <= 'Z') { a = (char8)((int)a + 32); }
+			if (b >= 'A' && b <= 'Z') { b = (char8)((int)b + 32); }
+			if (a != b) { return false; }
+		}
+		return true;
+	}
+
+	// N34: views of a part, and searches. None of them copies.
+	public StringView Substring(int pos) {
+		return StringView(this.mPtr + pos, this.mLength - pos);
+	}
+	public StringView Substring(int pos, int length) {
+		return StringView(this.mPtr + pos, length);
+	}
+	public int IndexOf(char8 c) { return this.IndexOf(c, 0); }
+	public int IndexOf(char8 c, int start) {
+		for (int i = start; i < this.mLength; i++) {
+			if (this.mPtr[i] == c) { return i; }
+		}
+		return -1;
+	}
+	public int IndexOf(StringView find) {
+		for (int i = 0; i <= this.mLength - find.mLength; i++) {
+			if (this.Substring(i, find.mLength).Equals(find)) { return i; }
+		}
+		return -1;
+	}
+	public int LastIndexOf(char8 c) {
+		for (int i = this.mLength - 1; i >= 0; i--) {
+			if (this.mPtr[i] == c) { return i; }
+		}
+		return -1;
+	}
+	public bool Contains(char8 c) { return this.IndexOf(c) >= 0; }
+	public bool Contains(StringView find) { return this.IndexOf(find) >= 0; }
+	public bool StartsWith(StringView other) {
+		return this.mLength >= other.mLength && this.Substring(0, other.mLength).Equals(other);
+	}
+	public bool EndsWith(StringView other) {
+		return this.mLength >= other.mLength && this.Substring(this.mLength - other.mLength).Equals(other);
+	}
+	static bool IsSpace(char8 c) {
+		return c == ' ' || (c >= '\t' && c <= '\r');
+	}
+	public void TrimStart() mut {
+		while (this.mLength > 0 && StringView.IsSpace(this.mPtr[0])) {
+			this.mPtr = this.mPtr + 1;
+			this.mLength = this.mLength - 1;
+		}
+	}
+	public void TrimEnd() mut {
+		while (this.mLength > 0 && StringView.IsSpace(this.mPtr[this.mLength - 1])) {
+			this.mLength = this.mLength - 1;
+		}
+	}
+	public void Trim() mut {
+		this.TrimStart();
+		this.TrimEnd();
+	}
+	/// The parts between the `separator`s, empty ones too, as views:
+	/// `for (var part in view.Split(','))`.
+	public StringSplitEnumerator Split(char8 separator) {
+		return StringSplitEnumerator(this, separator);
+	}
+
 	public static bool operator==(StringView a, StringView b) {
 		return a.Equals(b);
 	}
@@ -62,5 +136,30 @@ struct StringView {
 		for (int i = 0; i < this.mLength; i++) {
 			outStr.Append(this.mPtr[i]);
 		}
+	}
+}
+
+struct StringSplitEnumerator {
+	StringView mRest;
+	char8 mSeparator;
+	bool mDone;
+
+	public this(StringView text, char8 separator) {
+		this.mRest = text;
+		this.mSeparator = separator;
+		this.mDone = false;
+	}
+	public StringSplitEnumerator GetEnumerator() { return this; }
+	public Result<StringView> GetNext() mut {
+		if (this.mDone) { return .Err; }
+		int at = this.mRest.IndexOf(this.mSeparator);
+		StringView part = this.mRest;
+		if (at < 0) {
+			this.mDone = true;
+		} else {
+			part = this.mRest.Substring(0, at);
+			this.mRest = this.mRest.Substring(at + 1);
+		}
+		return .Ok(part);
 	}
 }

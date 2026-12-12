@@ -11,7 +11,7 @@ struct Int8 {
 	public const int8 MinValue = -128;
 	public static void ToString(int8 self, String outStr) { NumberFormat.FormatInt(outStr, (int64)self, false, 8, ""); }
 	public static void ToString(int8 self, String outStr, String format) { NumberFormat.FormatInt(outStr, (int64)self, false, 8, format); }
-	public static Result<int8, ParseError> Parse(String s) {
+	public static Result<int8, ParseError> Parse(StringView s) {
 		int64 v = 0;
 		switch (NumberFormat.ParseInt(s, true, out v)) {
 		case 0:
@@ -31,7 +31,7 @@ struct UInt8 {
 	public const uint8 MinValue = 0;
 	public static void ToString(uint8 self, String outStr) { NumberFormat.FormatInt(outStr, (int64)self, true, 8, ""); }
 	public static void ToString(uint8 self, String outStr, String format) { NumberFormat.FormatInt(outStr, (int64)self, true, 8, format); }
-	public static Result<uint8, ParseError> Parse(String s) {
+	public static Result<uint8, ParseError> Parse(StringView s) {
 		int64 v = 0;
 		switch (NumberFormat.ParseInt(s, false, out v)) {
 		case 0:
@@ -51,7 +51,7 @@ struct Int16 {
 	public const int16 MinValue = -32768;
 	public static void ToString(int16 self, String outStr) { NumberFormat.FormatInt(outStr, (int64)self, false, 16, ""); }
 	public static void ToString(int16 self, String outStr, String format) { NumberFormat.FormatInt(outStr, (int64)self, false, 16, format); }
-	public static Result<int16, ParseError> Parse(String s) {
+	public static Result<int16, ParseError> Parse(StringView s) {
 		int64 v = 0;
 		switch (NumberFormat.ParseInt(s, true, out v)) {
 		case 0:
@@ -71,7 +71,7 @@ struct UInt16 {
 	public const uint16 MinValue = 0;
 	public static void ToString(uint16 self, String outStr) { NumberFormat.FormatInt(outStr, (int64)self, true, 16, ""); }
 	public static void ToString(uint16 self, String outStr, String format) { NumberFormat.FormatInt(outStr, (int64)self, true, 16, format); }
-	public static Result<uint16, ParseError> Parse(String s) {
+	public static Result<uint16, ParseError> Parse(StringView s) {
 		int64 v = 0;
 		switch (NumberFormat.ParseInt(s, false, out v)) {
 		case 0:
@@ -91,7 +91,7 @@ struct Int32 {
 	public const int32 MinValue = -2147483648;
 	public static void ToString(int32 self, String outStr) { NumberFormat.FormatInt(outStr, (int64)self, false, 32, ""); }
 	public static void ToString(int32 self, String outStr, String format) { NumberFormat.FormatInt(outStr, (int64)self, false, 32, format); }
-	public static Result<int32, ParseError> Parse(String s) {
+	public static Result<int32, ParseError> Parse(StringView s) {
 		int64 v = 0;
 		switch (NumberFormat.ParseInt(s, true, out v)) {
 		case 0:
@@ -111,7 +111,7 @@ struct UInt32 {
 	public const uint32 MinValue = 0;
 	public static void ToString(uint32 self, String outStr) { NumberFormat.FormatInt(outStr, (int64)self, true, 32, ""); }
 	public static void ToString(uint32 self, String outStr, String format) { NumberFormat.FormatInt(outStr, (int64)self, true, 32, format); }
-	public static Result<uint32, ParseError> Parse(String s) {
+	public static Result<uint32, ParseError> Parse(StringView s) {
 		int64 v = 0;
 		switch (NumberFormat.ParseInt(s, false, out v)) {
 		case 0:
@@ -131,7 +131,7 @@ struct Int64 {
 	public const int64 MinValue = -9223372036854775807 - 1;
 	public static void ToString(int64 self, String outStr) { NumberFormat.FormatInt(outStr, (int64)self, false, 64, ""); }
 	public static void ToString(int64 self, String outStr, String format) { NumberFormat.FormatInt(outStr, (int64)self, false, 64, format); }
-	public static Result<int64, ParseError> Parse(String s) {
+	public static Result<int64, ParseError> Parse(StringView s) {
 		int64 v = 0;
 		switch (NumberFormat.ParseInt(s, true, out v)) {
 		case 0:
@@ -175,7 +175,7 @@ struct UInt64 {
 	public const uint64 MinValue = 0;
 	public static void ToString(uint64 self, String outStr) { NumberFormat.FormatInt(outStr, (int64)self, true, 64, ""); }
 	public static void ToString(uint64 self, String outStr, String format) { NumberFormat.FormatInt(outStr, (int64)self, true, 64, format); }
-	public static Result<uint64, ParseError> Parse(String s) {
+	public static Result<uint64, ParseError> Parse(StringView s) {
 		int64 v = 0;
 		switch (NumberFormat.ParseInt(s, false, out v)) {
 		case 0:
@@ -200,11 +200,17 @@ struct UInt64 {
 	public static bool Equals(uint64 self, uint64 other) { return self == other; }
 }
 
+/// N34: the culture argument of `ToString(s, format, provider)`: accepted and
+/// not used (numbers format the same everywhere).
+interface IFormatProvider {}
+
 struct Float {
 	public const float MaxValue = 3.40282347E+38f;
 	public const float MinValue = -3.40282347E+38f;
 	public const float PositiveInfinity = 1.0f / 0.0f;
 	public const float NegativeInfinity = -1.0f / 0.0f;
+	public const float NegativeZero = -0.0f;
+	public const float Epsilon = 1.401298E-45f;
 	public const float NaN = 0.0f / 0.0f;
 	public static bool IsNaN(float self) { return self != self; }
 	public static bool IsInfinity(float self) { return self == PositiveInfinity || self == NegativeInfinity; }
@@ -212,11 +218,13 @@ struct Float {
 	public static bool IsNegative(float self) { return BitConverter.Convert<float, int32>(self) < 0; }
 	public static void ToString(float self, String outStr) { NumberFormat.FormatFloat(outStr, (double)self, 32, ""); }
 	public static void ToString(float self, String outStr, String format) { NumberFormat.FormatFloat(outStr, (double)self, 32, format); }
-	public static Result<float, ParseError> Parse(String s) {
+	public static void ToString(float self, String outStr, String format, IFormatProvider provider) { NumberFormat.FormatFloat(outStr, (double)self, 32, format); }
+	public static Result<float, ParseError> Parse(StringView s) {
 		double v = 0;
-		if (!NumberFormat.ParseFloat(s, out v)) { return .Err(.InvalidChar); }
+		if (!NumberFormat.ParseFloat(s.Ptr, s.Length, 32, out v)) { return .Err(.InvalidChar); }
 		return .Ok((float)v);
 	}
+
 	public static int GetHashCode(float self) { return (int)self ^ (int)(self * 65536.0f); }
 	public static bool Equals(float self, float other) { return self == other; }
 }
@@ -225,6 +233,8 @@ struct Double {
 	public const double MinValue = -1.7976931348623157E+308;
 	public const double PositiveInfinity = 1.0 / 0.0;
 	public const double NegativeInfinity = -1.0 / 0.0;
+	public const double NegativeZero = -0.0;
+	public const double Epsilon = 4.9406564584124654E-324;
 	public const double NaN = 0.0 / 0.0;
 	public static bool IsNaN(double self) { return self != self; }
 	public static bool IsInfinity(double self) { return self == PositiveInfinity || self == NegativeInfinity; }
@@ -232,17 +242,19 @@ struct Double {
 	public static bool IsNegative(double self) { return BitConverter.Convert<double, int64>(self) < 0; }
 	public static void ToString(double self, String outStr) { NumberFormat.FormatFloat(outStr, (double)self, 64, ""); }
 	public static void ToString(double self, String outStr, String format) { NumberFormat.FormatFloat(outStr, (double)self, 64, format); }
-	public static Result<double, ParseError> Parse(String s) {
+	public static void ToString(double self, String outStr, String format, IFormatProvider provider) { NumberFormat.FormatFloat(outStr, (double)self, 64, format); }
+	public static Result<double, ParseError> Parse(StringView s) {
 		double v = 0;
-		if (!NumberFormat.ParseFloat(s, out v)) { return .Err(.InvalidChar); }
+		if (!NumberFormat.ParseFloat(s.Ptr, s.Length, 64, out v)) { return .Err(.InvalidChar); }
 		return .Ok((double)v);
 	}
+
 	public static int GetHashCode(double self) { return (int)self ^ (int)(self * 65536.0); }
 	public static bool Equals(double self, double other) { return self == other; }
 }
 struct Boolean {
 	public static void ToString(bool self, String outStr) { outStr.Append(self); }
-	public static Result<bool, ParseError> Parse(String s) {
+	public static Result<bool, ParseError> Parse(StringView s) {
 		if (s.Equals("true", true)) { return .Ok(true); }
 		if (s.Equals("false", true)) { return .Ok(false); }
 		return .Err(.InvalidChar);

@@ -405,6 +405,9 @@ struct StructTable {
     /// N13: lambdas written `[&] …`: their env holds each capture's address,
     /// so the body reads and writes the enclosing local itself.
     lambda_by_ref: RefCell<HashSet<String>>,
+    /// N34: per lambda, the signatures of the delegates it captures, so its
+    /// body can call them.
+    lambda_cap_sigs: RefCell<HashMap<String, Vec<(String, (IrType, Vec<IrType>))>>>,
     /// N13: per lambda, the element type of each `ref`/`out` parameter (from
     /// the delegate type it was assigned to); such a param is the address.
     lambda_ref_params: RefCell<HashMap<String, Vec<Option<IrType>>>>,
@@ -433,6 +436,9 @@ struct StructTable {
     /// everywhere is one struct, fields named "0", "1", …). A pre-pass over
     /// type positions registers them; `lower_ty_env` resolves a `Tuple` here.
     tuples: HashMap<String, StructId>,
+    /// N34: the signature of the delegate a method returns, by the method's
+    /// symbol: `let f = MakeAction(); f();`.
+    ret_dlg_sigs: HashMap<String, (IrType, Vec<IrType>)>,
     /// N30: a named tuple shape's element names (`(int x, int y)`), by its
     /// struct; a named shape is its own struct (key `codes|x,y`), so names
     /// travel with the type. `t.x` reads the element `x` names.
@@ -1081,7 +1087,7 @@ impl StructTable {
                     ArgShape::Concrete(a) => type_affinity(*f, *a),
                     ArgShape::Pending(kind) => {
                         if pending_shape_compatible(*kind, *f, self) {
-                            1
+                            AFFINITY_STEP
                         } else {
                             continue 'ctor; // incompatible pending slot → disqualify
                         }
@@ -1184,6 +1190,9 @@ type GenMethodDecls<'a> = HashMap<(Option<StructId>, String), Vec<(&'a Member, &
 #[derive(Clone, Debug, Default)]
 struct GenShape {
     arity: usize,
+    /// N34: the parameters before the first with a default value; a call may
+    /// leave the others out.
+    required: usize,
     /// N25: the last parameter is `params`: a call may pass any number of
     /// arguments for it.
     variadic: bool,
@@ -1315,6 +1324,7 @@ fn gen_shapes_of(gmethods: &GenMethodDecls) -> HashMap<String, Vec<GenShape>> {
             out.entry(name.clone()).or_default().push(GenShape {
                 variadic: params.last().is_some_and(|p| matches!(p.modifier, Some((ParamModifier::Params, _)))),
                 arity: params.len(),
+                required: params.iter().position(|p| p.default.is_some()).unwrap_or(params.len()),
                 from,
                 nested,
                 fn_from,
@@ -1366,7 +1376,7 @@ fn infer_arg_ty(
             let ty = match strip_parens(callee) {
                 Expr::Generic { base, args, .. } => {
                     let Expr::Ident(n) = strip_parens(base) else { return None };
-                    let argtys: Vec<IrType> = args.iter().map(|a| lower_ty_env(a, src, t, env)).collect();
+                    let argtys: Vec<IrType> = args.iter().map(|a| tuple_elem_ty(a, src, t, env)).collect();
                     t.ty_of(&mangle_generic(n.text(src), &argtys))?
                 }
                 Expr::Ident(n) => t.ty_of(n.text(src))?,
@@ -1397,6 +1407,14 @@ fn infer_arg_ty(
 /// N8: infer `name`'s type arguments from `args` — the first declaration of
 /// that name whose value arity matches and whose every type parameter is
 /// named by some value parameter with an inferable argument.
+/// N34: `e` is written `=> e`: a method reference (the parser keeps only the
+/// path).
+fn is_arrow_ref(e: &Expr, src: &str) -> bool {
+    let e = strip_parens(e);
+    matches!(e, Expr::Ident(_) | Expr::Member { .. })
+        && src.get(..e.span().lo as usize).is_some_and(|s| s.trim_end().ends_with("=>"))
+}
+
 fn infer_targs(
     name: &str,
     args: &[Expr],
@@ -1405,7 +1423,10 @@ fn infer_targs(
     env: &[(String, IrType)],
     lookup: &dyn Fn(&str) -> Option<IrType>,
 ) -> Option<Vec<IrType>> {
-    t.gen_shapes.get(name)?.iter().filter(|g| g.arity == args.len() || (g.variadic && args.len() + 1 >= g.arity)).find_map(|g| {
+    let shapes = t.gen_shapes.get(name)?;
+    let full = shapes.iter().filter(|g| g.arity == args.len() || (g.variadic && args.len() + 1 >= g.arity));
+    let short = shapes.iter().filter(|g| !g.variadic && (g.required..g.arity).contains(&args.len()));
+    full.chain(short).find_map(|g| {
         let tys = g.from
             .iter()
             .enumerate()
@@ -1417,6 +1438,12 @@ fn infer_targs(
                 Some(ix) if matches!(lambda_core(&args[*ix]), Expr::Lambda { .. }) => {
                     Some(IrType::Struct(t.func_struct))
                 }
+                // N34: likewise `=> M` / `=> obj.M`, and `=> obj` of an
+                // object with an `Invoke` (the parser drops the arrow).
+                Some(ix) if is_arrow_ref(&args[*ix], src) => match infer_arg_ty(&args[*ix], src, t, env, lookup) {
+                    Some(IrType::Ptr) => Some(IrType::Ptr),
+                    _ => Some(IrType::Struct(t.func_struct)),
+                },
                 Some(ix) => infer_arg_ty(&args[*ix], src, t, env, lookup),
                 // N21: `Dictionary<K, V> d` given a `Dictionary<int, float>`
                 // or a class derived from one: K and V from its type arguments.
@@ -2140,7 +2167,7 @@ fn register_tuple_type_env(ty: &AstType, src: &str, t: &mut StructTable, env: Ty
             for e in elems {
                 register_tuple_type_env(e, src, t, env);
             }
-            let etys: Vec<IrType> = elems.iter().map(|e| lower_ty_env(e, src, t, env)).collect();
+            let etys: Vec<IrType> = elems.iter().map(|e| tuple_elem_ty(e, src, t, env)).collect();
             register_tuple_shape_named(&etys, &tuple_type_names(names, src), t);
         }
         AstType::Sized { .. } => {
@@ -3378,7 +3405,7 @@ fn record_inst<'a>(
     for a in args {
         use_in_type(a, src, generics, gmethods, t, seen, monos, env);
     }
-    let argtys: Vec<IrType> = args.iter().map(|a| lower_ty_env(a, src, t, env)).collect();
+    let argtys: Vec<IrType> = args.iter().map(|a| tuple_elem_ty(a, src, t, env)).collect();
     record_inst_tys(name, decl, decl_src, &argtys, generics, gmethods, t, seen, monos);
 }
 
@@ -3485,7 +3512,7 @@ fn record_method_inst<'a>(
     if targs.iter().any(|a| targ_is_abstract(a, src, t, env)) {
         return;
     }
-    let argtys: Vec<IrType> = targs.iter().map(|a| lower_ty_env(a, src, t, env)).collect();
+    let argtys: Vec<IrType> = targs.iter().map(|a| tuple_elem_ty(a, src, t, env)).collect();
     record_method_inst_tys(name, argtys, generics, gmethods, t, seen, monos, env, owner);
 }
 
@@ -3631,7 +3658,7 @@ fn record_method_inst_tys<'a>(
             is_instance,
             variadic,
             param_fn_sigs: fn_param_sigs,
-            defaults: Vec::new(),
+            defaults: param_default_texts(params, mdecl_src),
         },
     );
     t.gen_method_monos.push(GenMethodMono {
@@ -4438,7 +4465,7 @@ fn instance_recv_owner(
         } => {
             if let Some((name, args)) = generic_new_parts(operand, src) {
                 let argtys: Vec<IrType> =
-                    args.iter().map(|a| lower_ty_env(a, src, t, env)).collect();
+                    args.iter().map(|a| tuple_elem_ty(a, src, t, env)).collect();
                 let mangled = mangle_generic(name, &argtys);
                 if let Some(ty) = t.ty_of(&mangled) {
                     return id_of(ty);
@@ -4754,6 +4781,23 @@ fn register_field_fn_sigs(items: &[Item], src: &str, t: &mut StructTable) {
                     }
                 }
                 Member::Field { name, ty, .. } => {
+                    // N34: a field of a type parameter constrained to a
+                    // delegate is callable; not when the delegate's own types
+                    // name a type parameter (the signature would differ per
+                    // instance).
+                    let by_where = td
+                        .constraints
+                        .iter()
+                        .filter(|w| w.name.text(src) == ty.span().text(src))
+                        .flat_map(|w| &w.constraints)
+                        .find(|c| {
+                            let txt = c.span().text(src);
+                            matches!(c, AstType::Function { is_delegate: true, .. })
+                                && !txt
+                                    .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                                    .any(|w| td.generic_params.iter().any(|g| g.name.text(src) == w))
+                        });
+                    let ty = by_where.unwrap_or(ty);
                     let sig = match ty {
                         AstType::Function { is_delegate: true, .. } => ret_fn_sig_of_ty(ty, src, t, &[]),
                         _ => delegate_sig_of(ty, src, t, &[]),
@@ -5866,6 +5910,9 @@ fn fill_members_at(
                     param_fn_sigs: fn_param_sigs,
                     defaults: param_default_texts(params, src),
                 };
+                if let Some(rs) = local_fn_sig_ty(return_ty, src, t, env) {
+                    t.ret_dlg_sigs.insert(sig.full_name.clone(), rs);
+                }
                 // N11: a static method whose first parameter is `this T` is
                 // also callable as `recv.M(…)` on a `T` receiver.
                 if !is_instance
@@ -6845,6 +6892,14 @@ fn collect_lambdas_expr<'a>(
             }
         }
         Expr::Named { value, .. } => collect_lambdas_expr(value, src, structs, inline),
+        // N34: a lambda in an interpolated-string hole.
+        Expr::Interp { parts, .. } => {
+            for p in parts {
+                if let InterpPart::Hole(h) = p {
+                    collect_lambdas_expr(h, src, structs, inline);
+                }
+            }
+        }
         _ => {}
     }
 }
@@ -7360,6 +7415,7 @@ fn expr_has_lambda(e: &Expr) -> bool {
         Expr::Block { stmts, value, .. } => {
             stmts.iter().any(stmt_has_lambda_or_localfn) || value.as_deref().is_some_and(expr_has_lambda)
         }
+        Expr::Interp { parts, .. } => parts.iter().any(|p| matches!(p, InterpPart::Hole(h) if expr_has_lambda(h))),
         _ => false,
     }
 }
@@ -10451,6 +10507,60 @@ fn lambda_captures_by_ref(span: Span, src: &str) -> bool {
     before[open..].contains('&')
 }
 
+/// N34: a tuple's element or a type argument: a delegate keeps its `$Func` (code and target), as
+/// a delegate field does.
+fn tuple_elem_ty(e: &AstType, src: &str, t: &StructTable, env: TyEnv) -> IrType {
+    let is_dlg = match e {
+        AstType::Function { is_delegate, .. } => *is_delegate,
+        _ => !t.fn_typedefs.contains(e.span().text(src).trim()) && delegate_sig_of(e, src, t, env).is_some(),
+    };
+    if is_dlg { IrType::Struct(t.func_struct) } else { lower_ty_env(e, src, t, env) }
+}
+
+/// N34: the 8-byte words a captured value takes in a closure's env. Each had
+/// one, so a struct of more than 8 bytes ran into the next.
+fn capture_words(t: &StructTable, ty: IrType) -> i128 {
+    ty_layout(t, ty).0.div_ceil(8).max(1) as i128
+}
+
+/// N34: whether the lambda at `span` has no `new`, `scope` or capture clause
+/// before it.
+fn is_bare_lambda(span: Span, src: &str) -> bool {
+    let before = src.get(..span.lo as usize).unwrap_or("").trim_end();
+    let word = before.rsplit(|c: char| !(c.is_alphanumeric() || c == '_')).next().unwrap_or("");
+    !before.ends_with([']', ':']) && !matches!(word, "new" | "scope" | "append")
+}
+
+/// N34: whether `body` assigns to the local `name`, a field or an element of
+/// it, or passes it by `ref`, `out` or `mut`.
+fn body_assigns(body: &Stmt, name: &str, src: &str) -> bool {
+    fn root(mut e: &Expr) -> &Expr {
+        loop {
+            match e {
+                Expr::Member { base, .. } | Expr::Index { base, .. } => e = base,
+                Expr::Paren { inner, .. } => e = inner,
+                _ => return e,
+            }
+        }
+    }
+    let mut found = false;
+    for_each_stmt_expr(body, &mut |e| {
+        walk_exprs(e, &mut |x| {
+            let place = match x {
+                Expr::Assign { target, .. } => target,
+                Expr::PostInc { operand, .. }
+                | Expr::PostDec { operand, .. }
+                | Expr::Unary { op: UnOp::PreInc | UnOp::PreDec | UnOp::AddrOf, operand, .. }
+                | Expr::Prefix { kw: PrefixKw::Ref | PrefixKw::Out | PrefixKw::Mut, operand, .. } => operand,
+                _ => return true,
+            };
+            found |= matches!(root(place), Expr::Ident(s) if s.text(src) == name);
+            true
+        });
+    });
+    found
+}
+
 /// N13: the lambda under parentheses and a `new`/`scope` allocation.
 fn lambda_core(mut e: &Expr) -> &Expr {
     loop {
@@ -11231,7 +11341,7 @@ fn pick_overload_shapes<'s>(
         // count. Only the fixed leading params are scored, and a variadic match
         // takes a flat penalty so an exact non-variadic overload wins a tie.
         let (fixed, penalty) = match c.variadic {
-            Some(_) if arg_shapes.len() + 1 >= formal.len() => (formal.len() - 1, 1),
+            Some(_) if arg_shapes.len() + 1 >= formal.len() => (formal.len() - 1, AFFINITY_STEP),
             Some(_) => continue,
             None if formal.len() == arg_shapes.len() => (formal.len(), 0),
             // N10: omitted trailing params that all have defaults.
@@ -11240,7 +11350,7 @@ fn pick_overload_shapes<'s>(
                 && (arg_shapes.len()..formal.len())
                     .all(|i| c.defaults.get(i).is_some_and(|d| d.is_some())) =>
             {
-                (arg_shapes.len(), 1)
+                (arg_shapes.len(), AFFINITY_STEP)
             }
             None => continue,
         };
@@ -11256,7 +11366,7 @@ fn pick_overload_shapes<'s>(
                     if pending_shape_compatible(*kind, *f, structs)
                         || int_enum_param_has_case(structs, c, k, *kind)
                     {
-                        1
+                        AFFINITY_STEP
                     } else {
                         continue 'cand; // incompatible pending slot → disqualify
                     }
@@ -11275,18 +11385,27 @@ fn pick_overload_shapes<'s>(
 /// exact match beats a same-category match (int↔int of any width, float↔float,
 /// pointer↔pointer) beats no relation. So an `int` argument prefers an `int`
 /// parameter over a `String` one even when neither is the exact width.
+///
+/// N34: a struct on either side may convert (a string literal to a
+/// `StringView`), which beats types no conversion joins: `v.IndexOf("beta")`
+/// picked `IndexOf(char8)`. The steps are 16 apart so that conversions only
+/// break ties.
 fn type_affinity(f: IrType, a: IrType) -> u32 {
     if f == a {
-        2
+        2 * AFFINITY_STEP
     } else if (f.is_int() && a.is_int())
         || (f.is_float() && a.is_float())
         || (f.is_pointer() && a.is_pointer())
     {
+        AFFINITY_STEP
+    } else if matches!(f, IrType::Struct(_)) || matches!(a, IrType::Struct(_)) {
         1
     } else {
         0
     }
 }
+
+const AFFINITY_STEP: u32 = 16;
 
 /// The source symbol of a binary operator, for matching a user-defined
 /// `operator <sym>` overload. `None` for operators that don't overload this way
@@ -12232,7 +12351,16 @@ fn lower_method(
             // *through* it, mutating the caller's variable. The bound value type
             // is the pointee, so an ordinary read/assign sees the value.
             if is_by_ref(p) {
-                let pointee = lower_ty_env(&p.ty, src, structs, env);
+                let mut pointee = lower_ty_env(&p.ty, src, structs, env);
+                // N34: `out Action a`: the caller's delegate, callable here.
+                let is_dlg = match &p.ty {
+                    AstType::Function { is_delegate, .. } => *is_delegate,
+                    t => !structs.fn_typedefs.contains(t.span().text(src)),
+                };
+                if is_dlg && let Some(sig) = local_fn_sig_ty(&p.ty, src, structs, env) {
+                    pointee = IrType::Struct(structs.func_struct);
+                    lw.fn_sigs.insert(nm.text(src).to_string(), sig);
+                }
                 lw.bind(
                     nm.text(src),
                     Value::Param((i + base) as u32),
@@ -12378,15 +12506,17 @@ fn emit_closure(
     } else {
         lw.fb.elem_addr(Value::Param(0), IrType::U8, Value::int(-1, IrType::I64))
     };
-    let by_ref = structs.lambda_by_ref.borrow().contains(name);
-    for (i, (n, t)) in caps.iter().enumerate() {
-        // N14: word 0 of the env is `CLOSURE_ENV_MAGIC`.
-        let addr = lw.fb.elem_addr(
-            self_env.clone(),
-            IrType::Ptr,
-            Value::int(i as i128 + 1, IrType::I64),
-        );
+    if let Some(sigs) = structs.lambda_cap_sigs.borrow().get(name) {
+        lw.fn_sigs.extend(sigs.iter().cloned());
+    }
+    let all_by_ref = structs.lambda_by_ref.borrow().contains(name);
+    // N14: word 0 of the env is `CLOSURE_ENV_MAGIC`.
+    let mut word = 1;
+    for (n, t) in caps.iter() {
+        let addr = lw.fb.elem_addr(self_env.clone(), IrType::Ptr, Value::int(word, IrType::I64));
         // N13: a `[&]` env slot holds the enclosing local's address.
+        let by_ref = all_by_ref || structs.lambda_by_ref.borrow().contains(&format!("{name}\0{n}"));
+        word += if by_ref { 1 } else { capture_words(structs, *t) };
         let addr = if by_ref { lw.fb.load(addr, IrType::Ptr) } else { addr };
         // N17: a local function of the enclosing frame the body calls: the
         // capture is (the address of) a word holding its env.
@@ -14111,6 +14241,19 @@ impl<'a> Lowerer<'a> {
                 } else if let Some(sig) = ty.as_ref().and_then(|t| delegate_sig_of(t, src, self.structs, self.env)) {
                     // N4/DE-T1: a named-delegate local is callable like `function`.
                     self.fn_sigs.insert(name.text(src).to_string(), sig);
+                } else if let Some(Expr::Ident(n)) = init.as_ref().map(strip_parens)
+                    && let Some(sig) = self.fn_sigs.get(n.text(src)).cloned()
+                    && ty.as_ref().is_none_or(|t| {
+                        self.env.iter().any(|(g, _)| g == t.span().text(src))
+                    })
+                {
+                    // N34: `T copy = val;` / `var copy = val;` of a delegate.
+                    self.fn_sigs.insert(name.text(src).to_string(), sig);
+                } else if ty.is_none()
+                    && let Some(Expr::Call { callee, .. }) = init.as_ref()
+                    && let Some(sig) = self.call_ret_dlg_sig(callee, src)
+                {
+                    self.fn_sigs.insert(name.text(src).to_string(), sig);
                 } else if ty.is_none()
                     && let Some(Expr::Call { callee, .. }) = init.as_ref()
                     && let Expr::Ident(cs) = &**callee
@@ -14119,6 +14262,19 @@ impl<'a> Lowerer<'a> {
                     // N13: `var act = Outer();` where the local function
                     // `Outer` returns a delegate or `function`: `act()` calls it.
                     self.fn_sigs.insert(name.text(src).to_string(), sig);
+                }
+                // N34: the delegates in a tuple, `(int, Action) pair`:
+                // `pair.1()` (under the key `pair.1`).
+                if let Some(AstType::Tuple { elems, names, .. }) = ty {
+                    for (k, et) in elems.iter().enumerate() {
+                        if let Some(sig) = local_fn_sig_ty(et, src, self.structs, self.env) {
+                            let v = name.text(src);
+                            if let Some(Some(n)) = names.get(k) {
+                                self.fn_sigs.insert(format!("{v}.{}", n.text(src)), sig.clone());
+                            }
+                            self.fn_sigs.insert(format!("{v}.{k}"), sig);
+                        }
+                    }
                 }
                 // N13: a lambda behind `scope`/`new` (`delegate int(int a) d =
                 // scope [&] (a) => …;`) takes its param types from the local.
@@ -16037,7 +16193,7 @@ impl<'a> Lowerer<'a> {
         // N30: `M<T>(…)`: the parameter of M's monomorph.
         if let Expr::Generic { base, args, .. } = strip_parens(callee) {
             let name = generic_callee_name(base, src)?;
-            let tys: Vec<IrType> = args.iter().map(|a| lower_ty_env(a, src, self.structs, self.env)).collect();
+            let tys: Vec<IrType> = args.iter().map(|a| tuple_elem_ty(a, src, self.structs, self.env)).collect();
             let codes = type_codes(&tys);
             let mut found: Vec<IrType> = self
                 .structs
@@ -16391,7 +16547,10 @@ impl<'a> Lowerer<'a> {
             return (self.coerce(n, IrType::I64, IrType::I32), IrType::I32);
         }
         match e {
-            Expr::Int(s) => (Value::int(parse_int(s.text(src)), IrType::I64), IrType::I64),
+            Expr::Int(s) => {
+                let ty = int_literal_ty(parse_int(s.text(src)));
+                (Value::int(parse_int(s.text(src)), ty), ty)
+            }
             // N20: an `f`-suffixed literal is a `float` (it was a `double`, so
             // `f == 1.2f` compared 1.2f widened against 1.2).
             Expr::Float(s) if s.text(src).ends_with(['f', 'F']) => {
@@ -16483,10 +16642,30 @@ impl<'a> Lowerer<'a> {
                 if by_ref {
                     self.structs.lambda_by_ref.borrow_mut().insert(name.clone());
                 }
+                let by_refs: Vec<bool> = if by_ref {
+                    vec![true; caps.len()]
+                } else if is_bare_lambda(*span, src) {
+                    // N34: a lambda without `scope` or `new` is used by the
+                    // call it is passed to: what it assigns is the local
+                    // itself (it used to change a copy).
+                    caps.iter().map(|(n, _, _)| n != "this" && !n.starts_with('$') && body_assigns(body, n, src)).collect()
+                } else {
+                    vec![false; caps.len()]
+                };
+                for ((n, _, _), _) in caps.iter().zip(&by_refs).filter(|(_, r)| **r) {
+                    self.structs.lambda_by_ref.borrow_mut().insert(format!("{name}\0{n}"));
+                }
                 self.structs.lambda_captures.borrow_mut().insert(
                     name.clone(),
                     caps.iter().map(|(n, _, t)| (n.clone(), *t)).collect(),
                 );
+                let sigs = self
+                    .fn_sigs
+                    .iter()
+                    .filter(|(k, _)| caps.iter().any(|(n, _, _)| n == k.split('.').next().unwrap_or(k)))
+                    .map(|(k, s)| (k.clone(), s.clone()))
+                    .collect();
+                self.structs.lambda_cap_sigs.borrow_mut().insert(name.clone(), sigs);
                 let code = self.fb.global_addr(name);
                 if caps.is_empty() {
                     // Non-capturing: a bare code `Ptr`. It coerces to
@@ -16500,7 +16679,11 @@ impl<'a> Lowerer<'a> {
                 // `$self[i]`.
                 // N14: word 0 is `CLOSURE_ENV_MAGIC` (so `delete` can tell an
                 // owned env from a bound object); capture `i` is word `i + 1`.
-                let words = caps.len() as i128 + 1;
+                let words = 1 + caps
+                    .iter()
+                    .zip(&by_refs)
+                    .map(|((_, _, t), r)| if *r { 1 } else { capture_words(self.structs, *t) })
+                    .sum::<i128>();
                 // N14: the env is named by the lambda's site, so a leaked
                 // closure is reported as `<function> @ file:line`.
                 let env = self.heap_alloc(
@@ -16511,14 +16694,16 @@ impl<'a> Lowerer<'a> {
                 );
                 self.fb.store(env.clone(), Value::int(CLOSURE_ENV_MAGIC, IrType::I64));
                 self.last_closure_env = Some(env.clone());
+                let mut word = 1;
                 for (i, (_n, slot, ty)) in caps.iter().enumerate() {
                     let dst = self.fb.elem_addr(
                         env.clone(),
                         IrType::Ptr,
-                        Value::int(i as i128 + 1, IrType::I64),
+                        Value::int(word, IrType::I64),
                     );
+                    word += if by_refs[i] { 1 } else { capture_words(self.structs, *ty) };
                     // N13: `[&]` stores the local's address, not its value.
-                    let val = if by_ref { slot.clone() } else { self.fb.load(slot.clone(), *ty) };
+                    let val = if by_refs[i] { slot.clone() } else { self.fb.load(slot.clone(), *ty) };
                     self.fb.store(dst, val);
                 }
                 // `Func$ {code = global_addr($lambdaN), target = env}`, built in a
@@ -17392,7 +17577,7 @@ impl<'a> Lowerer<'a> {
                 if let AstType::Tuple { elems: tys, names, .. } = ty {
                     // N30: a named shape met first here: the next round has it.
                     let nm = tuple_type_names(names, src);
-                    let etys: Vec<IrType> = tys.iter().map(|e| lower_ty_env(e, src, self.structs, self.env)).collect();
+                    let etys: Vec<IrType> = tys.iter().map(|e| tuple_elem_ty(e, src, self.structs, self.env)).collect();
                     if !nm.is_empty() && !self.structs.tuples.contains_key(&tuple_key(&etys, &nm)) {
                         self.note_missing_tuple_named(&etys, &nm);
                     }
@@ -17401,7 +17586,7 @@ impl<'a> Lowerer<'a> {
                     && !matches!(to, IrType::Struct(_))
                 {
                     // Not registered yet: the next lowering round has it.
-                    let etys: Vec<IrType> = tys.iter().map(|e| lower_ty_env(e, src, self.structs, self.env)).collect();
+                    let etys: Vec<IrType> = tys.iter().map(|e| tuple_elem_ty(e, src, self.structs, self.env)).collect();
                     self.note_missing_tuple(&etys);
                     let _ = self.expr(operand, src);
                     return (Value::Const(Const::Zero(IrType::Ptr)), IrType::Ptr);
@@ -18740,7 +18925,7 @@ impl<'a> Lowerer<'a> {
                 };
                 let argtys: Vec<IrType> = args
                     .iter()
-                    .map(|a| lower_ty_env(a, src, self.structs, self.env))
+                    .map(|a| tuple_elem_ty(a, src, self.structs, self.env))
                     .collect();
                 mangle_generic(s.text(src), &argtys)
             }
@@ -21412,7 +21597,7 @@ impl<'a> Lowerer<'a> {
         if let Some((name, args)) = generic_new_parts(operand, src) {
             let argtys: Vec<IrType> = args
                 .iter()
-                .map(|a| lower_ty_env(a, src, self.structs, self.env))
+                .map(|a| tuple_elem_ty(a, src, self.structs, self.env))
                 .collect();
             let mangled = mangle_generic(name, &argtys);
             if let Some(IrType::Ref(id)) = self.structs.ty_of(&mangled) {
@@ -22780,6 +22965,19 @@ impl<'a> Lowerer<'a> {
                 }
                 InterpPart::Hole(e) => {
                     let (v, t) = self.expr(e, src);
+                    // N34: `{x:X4}`, `{x,8}` (the format used to be dropped).
+                    if let Some((align, spec)) = hole_format(e, src) {
+                        let fa = self.structs.by_name.get("FormatArg").copied();
+                        let nf = self.structs.by_name.get("NumberFormat").copied();
+                        let sig = nf
+                            .and_then(|nf| self.structs.methods[nf.0 as usize].get("AppendArgFormat")?.first().cloned());
+                        if let (Some(fa), Some(sig)) = (fa, sig) {
+                            let arg = self.make_format_arg(v, t, IrType::Struct(fa));
+                            let args = vec![s.clone(), arg, Value::str(spec.to_string()), Value::int(align as i128, IrType::I64)];
+                            self.fb.call(sig.full_name, args, IrType::Void);
+                            continue;
+                        }
+                    }
                     match t {
                         IrType::Ref(rid) if rid == id => {
                             self.append_to_string(s.clone(), id, v, IrType::Ref(id));
@@ -23767,7 +23965,7 @@ impl<'a> Lowerer<'a> {
                 };
                 let argtys: Vec<IrType> = args
                     .iter()
-                    .map(|a| lower_ty_env(a, src, self.structs, self.env))
+                    .map(|a| tuple_elem_ty(a, src, self.structs, self.env))
                     .collect();
                 let mangled = mangle_generic(name.text(src), &argtys);
                 self.structs.by_name.get(&mangled).copied()
@@ -23977,7 +24175,7 @@ impl<'a> Lowerer<'a> {
     ) -> Option<(Value, IrType)> {
         let argtys: Vec<IrType> = targs
             .iter()
-            .map(|a| lower_ty_env(a, src, self.structs, self.env))
+            .map(|a| tuple_elem_ty(a, src, self.structs, self.env))
             .collect();
         self.lower_generic_call_tys(base, mname, &argtys, args, src)
     }
@@ -24078,7 +24276,12 @@ impl<'a> Lowerer<'a> {
         let formal_len = sig.params.len() - leading;
         let arity_ok = match sig.variadic {
             Some(_) => args.len() + 1 >= formal_len, // fixed params + a (possibly empty) T[]
-            None => args.len() == formal_len,
+            None => {
+                args.len() == formal_len
+                    // N34: the parameters left out have defaults.
+                    || (args.len() < formal_len
+                        && (args.len()..formal_len).all(|i| sig.defaults.get(i).is_some_and(|d| d.is_some())))
+            }
         };
         if !arity_ok {
             return None;
@@ -24124,6 +24327,7 @@ impl<'a> Lowerer<'a> {
                     let pt = sig.params.get(leading + i).copied().unwrap_or(ty);
                     call_args.push(self.coerce(v, ty, pt));
                 }
+                self.append_defaults(&sig, args.len(), &mut call_args);
             }
         }
         // Hard assert (doc §5.4 / §7): the assembled operand count must exactly
@@ -24277,7 +24481,7 @@ impl<'a> Lowerer<'a> {
         let Expr::Ident(n) = &**gb else {
             return None;
         };
-        let argtys: Vec<IrType> = args.iter().map(|a| lower_ty_env(a, src, self.structs, self.env)).collect();
+        let argtys: Vec<IrType> = args.iter().map(|a| tuple_elem_ty(a, src, self.structs, self.env)).collect();
         match self.structs.ty_of(&mangle_generic(n.text(src), &argtys))? {
             IrType::Ref(id) | IrType::Struct(id) => Some(id),
             _ => None,
@@ -25090,13 +25294,48 @@ impl<'a> Lowerer<'a> {
         };
         let Expr::Member { base, name, .. } = &member else { return None };
         let fname = name.text(src);
-        let sig = self.structs.field_dlg_sigs.get(fname)?.clone()?;
+        let of_tuple = match strip_parens(base) {
+            Expr::Ident(b) => self.fn_sigs.get(&format!("{}.{fname}", b.text(src))).cloned(),
+            _ => None,
+        };
+        let sig = match of_tuple {
+            Some(sig) => sig,
+            None => self.structs.field_dlg_sigs.get(fname)?.clone()?,
+        };
         let owner = self.expr_struct_id(base, src)?;
-        let field = self.structs.defs[owner.0 as usize].fields.iter().find(|f| f.name == fname)?;
+        let field = &self.structs.defs[owner.0 as usize].fields[field_pos(self.structs, owner, fname)?];
         if field.ty != IrType::Struct(self.structs.func_struct) {
             return None;
         }
         Some((member, sig))
+    }
+
+    /// N34: the signature of the delegate that the method `callee` names
+    /// returns, when every overload agrees.
+    fn call_ret_dlg_sig(&self, callee: &Expr, src: &str) -> Option<(IrType, Vec<IrType>)> {
+        let (start, name) = match callee {
+            Expr::Ident(n) if self.lookup(n.text(src)).is_none() => (self.cur_type, n.text(src)),
+            Expr::Member { base, name, conditional: false, .. } => {
+                let ty = match &**base {
+                    Expr::Ident(b) if self.lookup(b.text(src)).is_none() => {
+                        self.structs.by_name.get(b.text(src)).copied()
+                    }
+                    _ => None,
+                };
+                (ty.or_else(|| self.expr_struct_id(base, src)), name.text(src))
+            }
+            _ => return None,
+        };
+        let mut cur = start;
+        while let Some(id) = cur {
+            if let Some(sigs) = self.structs.methods[id.0 as usize].get(name) {
+                let mut rets = sigs.iter().map(|s| self.structs.ret_dlg_sigs.get(&s.full_name));
+                let first = rets.next()??;
+                return rets.all(|r| r == Some(first)).then(|| first.clone());
+            }
+            cur = self.structs.bases[id.0 as usize];
+        }
+        None
     }
 
     /// N24: call a delegate-typed field: load its code and target and call
@@ -25130,6 +25369,14 @@ impl<'a> Lowerer<'a> {
         // parameter types from the field.
         if matches!(op, AssignOp::Assign)
             && let Some((_, sig)) = self.delegate_field_of(target, src)
+        {
+            self.record_inline_lambda_sigs(&[Some(sig)], std::slice::from_ref(value));
+        }
+        // N34: likewise one assigned to a delegate local or `out` parameter.
+        if matches!(op, AssignOp::Assign)
+            && let Expr::Ident(n) = strip_parens(target)
+            && self.lookup(n.text(src)).is_some()
+            && let Some(sig) = self.fn_sigs.get(n.text(src)).cloned()
         {
             self.record_inline_lambda_sigs(&[Some(sig)], std::slice::from_ref(value));
         }
@@ -25917,6 +26164,21 @@ fn undef(ty: IrType) -> Value {
     Value::Const(Const::Undef(ty))
 }
 
+/// N34: what follows the expression of an interpolated-string hole: its
+/// alignment and its format text (`{x,-8:F2}`). `None` for neither.
+fn hole_format<'a>(e: &Expr, src: &'a str) -> Option<(i64, &'a str)> {
+    let rest = src.get(e.span().hi as usize..)?;
+    let rest = rest[..rest.find('}')?].trim_start();
+    if let Some(spec) = rest.strip_prefix(':') {
+        return Some((0, spec));
+    }
+    let (align, spec) = match rest.strip_prefix(',')?.split_once(':') {
+        Some((a, s)) => (a, s),
+        None => (&rest[1..], ""),
+    };
+    Some((align.trim().parse().ok()?, spec))
+}
+
 /// Decode a char-literal token (`'A'`, `'\n'`, `'\''`, …) to its code value.
 /// Common C escapes; otherwise the first character's scalar value.
 fn decode_char_literal(raw: &str) -> i128 {
@@ -26621,7 +26883,7 @@ fn lower_ty_env(ty: &AstType, src: &str, structs: &StructTable, env: TyEnv) -> I
             let args: Vec<IrType> = segments[0]
                 .args
                 .iter()
-                .map(|a| lower_ty_env(a, src, structs, env))
+                .map(|a| tuple_elem_ty(a, src, structs, env))
                 .collect();
             let mangled = mangle_generic(name, &args);
             if let Some(t) = structs.ty_of(&mangled) {
@@ -26708,7 +26970,7 @@ fn lower_ty_env(ty: &AstType, src: &str, structs: &StructTable, env: TyEnv) -> I
         AstType::Tuple { elems, names, .. } => {
             let etys: Vec<IrType> = elems
                 .iter()
-                .map(|e| lower_ty_env(e, src, structs, env))
+                .map(|e| tuple_elem_ty(e, src, structs, env))
                 .collect();
             // N30: a named shape is its own struct; an unregistered one
             // falls back to the unnamed shape (its names then do not resolve,
@@ -26828,7 +27090,10 @@ fn const_field_init(init: &Expr, fty: IrType, src: &str) -> Option<Const> {
 fn attr_arg_const(arg: &Expr, src: &str) -> Option<Const> {
     match arg {
         // No target field type: int/char args fold to the uniform i64 slot.
-        Expr::Int(s) => Some(Const::Int(parse_int(s.text(src)), IrType::I64)),
+        Expr::Int(s) => {
+            let v = parse_int(s.text(src));
+            Some(Const::Int(v, int_literal_ty(v)))
+        }
         Expr::Char(s) => Some(Const::Int(decode_char_literal(s.text(src)), IrType::I64)),
         Expr::Bool(s) => Some(Const::Bool(s.text(src) == "true")),
         Expr::Str(s) => Some(Const::Str(decode_string_literal(s.text(src)))),
@@ -26869,6 +27134,12 @@ fn collect_attr_data(attrs: &[Attribute], src: &str) -> Vec<AttrDataRaw> {
             Some(AttrDataRaw { name, args })
         })
         .collect()
+}
+
+/// N34: an integer literal is an `int`, or a `uint64` when only that holds
+/// it (`(float)9223372586610589697UL` converted a negative number).
+fn int_literal_ty(v: i128) -> IrType {
+    if v > i64::MAX as i128 { IrType::U64 } else { IrType::I64 }
 }
 
 fn parse_int(text: &str) -> i128 {

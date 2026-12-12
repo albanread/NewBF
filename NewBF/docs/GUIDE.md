@@ -505,7 +505,18 @@ constant's name is not supported. `comptype(F(…))` works when `F` only
 returns one `typeof(X)`. `T[3]` works in a generic type
 (`const_generic_type.bf`). A `var` or `let` field takes the type of its `new`
 or literal; any other initializer is an error that asks for the type
-(`var_field.bf`). A comptime
+(`var_field.bf`). `{x:X4}`, `{x,-8:F2}` in an interpolated string are
+formatted (they used to lose the format); `ToString(s, "R", null)` is the
+shortest round-trip text of a float (`interp_format.bf`). `Parse` takes a
+`StringView`, which has `Substring`, `IndexOf`, `Trim`, `Split` and friends,
+all without copying (`string_view_parts.bf`). A delegate can be called from
+another lambda that captures it, from a tuple (`pair.1()`), a field of a
+type parameter, an `out` parameter or a method's result held by `let`; a bare
+lambda argument (no `scope`) assigns the caller's own locals
+(`delegate_capture_call.bf`). A delegate is a type argument too, but a call
+through an element (`List<Action> l; l[0]()`) is not done. A call of a generic
+method may leave out parameters with defaults (`generic_default_args.bf`).
+A comptime
 generator that uses a member another generator emits waits for the round
 that has it.
 
@@ -541,7 +552,7 @@ the ROSLIN table.
 - `sqrt`, `sqrtf`, `pow`, `powf`, `fma`, `fmaf`, `floor`, `floorf`, `ceil`, `ceilf`, `round`, `roundf` — libm (Math.bf)
 - `sin`, `sinf`, `cos`, `cosf`, `tan`, `tanf`, `atan2`, `atan2f`, `exp`, `expf`, `log`, `logf` — libm (Math.bf)
 - `newbf_console_write`, `newbf_console_read_byte` — runtime console (Console.bf)
-- `newbf_f64_format`, `newbf_f64_parse` — runtime number formatting (Format.bf)
+- `newbf_f64_format`, `newbf_f64_parse`, `newbf_f32_parse` — runtime number formatting (Format.bf)
 - `newbf_file_open`, `newbf_file_read`, `newbf_file_write`, `newbf_file_close` — runtime files (IO.bf)
 - `newbf_path_kind`, `newbf_path_delete`, `newbf_temp_dir`, `newbf_process_id` — runtime paths (IO.bf)
 - `newbf_dir_create`, `newbf_dir_open`, `newbf_dir_next`, `newbf_dir_close` — runtime directories (IO.bf)
