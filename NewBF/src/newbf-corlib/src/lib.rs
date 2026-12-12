@@ -24,6 +24,7 @@ pub fn prelude() -> &'static [(&'static str, &'static str)] {
         // N27: System.Interop's C type aliases (c_int, c_long, …).
         ("Interop.bf", include_str!("../bf/Interop.bf")),
         ("Format.bf", include_str!("../bf/Format.bf")),
+        ("FormatObjects.bf", include_str!("../bf/FormatObjects.bf")),
         // System.Reflection.FieldInfo — a reflected field's metadata (RF-T6). A
         // value `struct` whose layout mirrors the emitted `%struct.FieldInfo`.
         // `Type.mFields` is `FieldInfo*`, so it must register BEFORE `Type.bf`.
@@ -119,6 +120,7 @@ pub fn left_out_unless(file: &str) -> Option<&'static [&'static str]> {
     Some(match file {
         "Numerics.bf" => &["float4", "int32_4", "bool4"],
         "RefCounted.bf" => &["RefCounted"],
+        "FormatObjects.bf" => &["params"],
         "Random.bf" => &["Random", "gRand"],
         "Diagnostics.bf" => &["Debug", "Stopwatch", "Thread"],
         "IO.bf" => &["File", "Directory", "Stream", "Path", "Environment", "Encoding"],
@@ -136,8 +138,83 @@ pub fn left_out_unless(file: &str) -> Option<&'static [&'static str]> {
     })
 }
 
+/// N38: methods of the prelude that neither it nor the compiler calls. A
+/// program whose text has none of these names is compiled without them: most
+/// programs use few, and lowering them all is a good part of a small compile.
+/// The test below holds the list to that.
+pub const UNUSED_METHODS: &[&str] = &[
+    "AddRange", "Answer", "CStr", "ChangeExtension", "Clamp", "Collect", "CompareTo", "ContainsKey",
+    "CreateDirectory", "Enumerate", "Exists", "First", "GetAllocSize", "GetArgCount",
+    "GetCustomAttributeCount", "GetDirectories", "GetDirectoryPath", "GetExecutableFilePath", "GetExtension",
+    "GetFileName", "GetFileNameWithoutExtension", "GetFiles", "GetFullPath", "GetMethodCount", "GetOffset",
+    "GetParamCount", "GetParamName", "GetProcessId", "GetSize", "GetStrArg", "GetSymbol", "GetTempPath",
+    "GetTimestamp", "GetTotalAllocSize", "GetTypeId", "IgnoreError", "IsControl", "IsFinite", "IsInfinity",
+    "IsLetterOrDigit", "IsLower", "IsNaN", "IsNegative", "IsNullOrEmpty", "IsNumber", "IsUpper",
+    "IsWhiteSpace", "Last", "Load", "MoveMask", "Parse", "PopBack", "PopFront", "RSqrt", "ReadLine",
+    "ReadToEnd", "RemoveAtFast", "RemoveFast", "RemoveRange", "Reset", "Restart", "Reverse", "Select", "Sign",
+    "Sleep", "Sort", "StartNew", "Stop", "Store", "StrEq", "ToArray", "Trim",
+];
+
 #[cfg(test)]
 mod tests {
+    /// A name of [`UNUSED_METHODS`] may stand in the corlib only where a public
+    /// method of that name is declared (no virtual one, no interface's), and in
+    /// no string of the compiler.
+    #[test]
+    fn unused_methods_are_unused() {
+        fn read(dir: &std::path::Path, ext: &str, out: &mut Vec<(String, String)>) {
+            for e in std::fs::read_dir(dir).unwrap() {
+                let p = e.unwrap().path();
+                if p.is_dir() {
+                    read(&p, ext, out);
+                } else if p.extension().and_then(|x| x.to_str()) == Some(ext) && !p.ends_with("newbf-corlib/src/lib.rs") {
+                    out.push((p.file_name().unwrap().to_string_lossy().into(), std::fs::read_to_string(&p).unwrap()));
+                }
+            }
+        }
+        let here = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let (mut bf, mut rs) = (Vec::new(), Vec::new());
+        read(&here.join("bf"), "bf", &mut bf);
+        read(&here.join(".."), "rs", &mut rs);
+        let word = |c: char| c.is_alphanumeric() || c == '_';
+        let is_word = |text: &str, at: usize, n: usize| {
+            !text[..at].ends_with(word) && !text[at + n..].starts_with(word)
+        };
+        let mut bad = Vec::new();
+        for name in super::UNUSED_METHODS {
+            let mut declared = 0;
+            for (file, text) in &bf {
+                for (i, line) in text.lines().enumerate() {
+                    let code = line.split("//").next().unwrap_or("");
+                    for (at, _) in code.match_indices(name).filter(|(at, _)| is_word(code, *at, name.len())) {
+                        let before: Vec<&str> = code[..at].split_whitespace().collect();
+                        let decl = before.first() == Some(&"public")
+                            && !before.iter().any(|w| matches!(*w, "virtual" | "override" | "abstract" | "extern" | "=>" | "{"))
+                            && code[..at].ends_with(' ')
+                            && code[at + name.len()..].starts_with(['(', '<']);
+                        declared += decl as usize;
+                        if !decl {
+                            bad.push(format!("{file}:{}: uses `{name}`", i + 1));
+                        }
+                    }
+                }
+            }
+            if declared == 0 {
+                bad.push(format!("no method `{name}` in the corlib"));
+            }
+            for (file, text) in &rs {
+                for (i, line) in text.lines().enumerate() {
+                    for part in line.split('"').skip(1).step_by(2).filter(|p| !p.contains(' ')) {
+                        if part.match_indices(name).any(|(at, _)| is_word(part, at, name.len())) {
+                            bad.push(format!("{file}:{}: names `{name}`", i + 1));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
+    }
+
     /// N12: every C symbol the corlib links by `[LinkName]` is listed in
     /// docs/GUIDE.md ("C symbols the corlib links"), and every corlib
     /// `extern` carries a `[LinkName]`, so a new outside symbol is a

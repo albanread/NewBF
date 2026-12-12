@@ -10922,6 +10922,28 @@ fn local_fn_body(body: &Stmt) -> MethodBody {
     }
 }
 
+/// Take the methods called `names` out of the types of a prelude file.
+fn drop_methods(items: &mut [Item], src: &str, names: &HashSet<&str>) {
+    for it in items {
+        match it {
+            Item::Namespace { body: Some(b), .. } => drop_methods(b, src, names),
+            Item::Type(td) => drop_members(&mut td.members, src, names),
+            _ => {}
+        }
+    }
+}
+
+fn drop_members(members: &mut Vec<Member>, src: &str, names: &HashSet<&str>) {
+    members.retain_mut(|m| match m {
+        Member::Method { name, .. } => !names.contains(name.text(src)),
+        Member::Nested(td) => {
+            drop_members(&mut td.members, src, names);
+            true
+        }
+        _ => true,
+    });
+}
+
 pub fn lower_program(files: &[SourceFile<'_>], _program: &Program) -> Module {
     LOWER_DIAGS.with(|d| d.borrow_mut().clear());
     // Prepend the corlib prelude as source — parsed, then composed at the AST
@@ -10930,13 +10952,31 @@ pub fn lower_program(files: &[SourceFile<'_>], _program: &Program) -> Module {
     let t_lp = std::time::Instant::now();
     let prelude = newbf_corlib::prelude();
     // N35: a file few programs need is left empty for the others.
-    let names = |w: &&str| files.iter().any(|f| f.src.contains(*w));
+    // N38: a word on a line of comment does not count.
+    let comment = |src: &str, at: usize| {
+        let line = src[..at].rfind('\n').map_or(0, |n| n + 1);
+        src[line..at].trim_start().starts_with("//")
+    };
+    let names = |w: &&str| files.iter().any(|f| f.src.match_indices(*w).any(|(at, _)| !comment(f.src, at)));
+    // N38: nor are the methods that only a program could call, and this one
+    // does not name. (A large program names most, and one that asks for the
+    // methods of a type gets them all.)
+    let unused: HashSet<&str> = if files.iter().map(|f| f.src.len()).sum::<usize>() > 200_000
+        || files.iter().any(|f| f.src.contains("GetMethod"))
+    {
+        HashSet::default()
+    } else {
+        let named = |w: &&str| files.iter().any(|f| f.src.contains(*w));
+        newbf_corlib::UNUSED_METHODS.iter().copied().filter(|w| !named(w)).collect()
+    };
     let prelude_units: Vec<CompUnit> = prelude
         .iter()
         .enumerate()
         .map(|(i, ns)| {
             let left_out = newbf_corlib::left_out_unless(ns.0).is_some_and(|ws| !ws.iter().any(names));
-            parse_file(if left_out { "" } else { ns.1 }, FileId(10_000u32 + i as u32)).0
+            let mut unit = parse_file(if left_out { "" } else { ns.1 }, FileId(10_000u32 + i as u32)).0;
+            drop_methods(&mut unit.items, ns.1, &unused);
+            unit
         })
         .collect();
     // N38: a namespace's `static { }` blocks are one.
@@ -26441,8 +26481,8 @@ impl<'a> Lowerer<'a> {
 
     /// N38: `n` objects at `p` as the arguments of a format.
     fn object_format_args(&mut self, p: Value, n: Value, elem: IrType) -> Option<Value> {
-        let &nf = self.structs.by_name.get("NumberFormat")?;
-        let fill = self.structs.methods[nf.0 as usize].get("FormatObjects")?.first()?.full_name.clone();
+        let &nf = self.structs.by_name.get("FormatObjects")?;
+        let fill = self.structs.methods[nf.0 as usize].get("Fill")?.first()?.full_name.clone();
         let arr = self.params_array(n.clone(), elem);
         self.fb.call(fill, vec![p, n, arr.clone()], IrType::Void);
         Some(arr)
