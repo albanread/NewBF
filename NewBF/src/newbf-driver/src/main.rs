@@ -125,8 +125,17 @@ fn main() {
             // the Sprint 01 demo works either way.
             println!("newbf-driver {VERSION_BANNER}");
         }
-        Some(Command::Compile { input, output }) => compile(&input, output.as_deref()),
-        Some(Command::Run { input }) => run(&input),
+        Some(Command::Compile { input, output }) => {
+            newbf_sema::set_bounds_checks(false);
+            compile(&input, output.as_deref())
+        }
+        Some(Command::Run { input }) => {
+            // N38: the debug driver's `run` also checks indices, as
+            // upstream's debug build does. `NEWBF_CHECKS=1` (or 0) decides
+            // for `run` and `compile`, whatever the driver.
+            newbf_sema::set_bounds_checks(cfg!(debug_assertions));
+            run(&input)
+        }
         Some(Command::Repl) => {
             eprintln!("repl: not yet implemented (SPRINTS.md phase 3)");
         }

@@ -32,8 +32,10 @@ use newbf_parser::{
 use crate::Program;
 use crate::build::SourceFile;
 
+mod bounds;
 mod defer;
 mod names;
+pub use bounds::set_bounds_checks;
 
 /// Whether a registered type is a value `struct` (inline aggregate), a `class`
 /// (heap object referenced by pointer), or an `interface` (a nominal,
@@ -2237,6 +2239,7 @@ fn register_tuples_in_stmt(stmt: &Stmt, src: &str, t: &mut StructTable) {
             }
             register_tuples_in_stmt(body, src, t);
         }
+        Stmt::Switch { arms, .. } => arms.iter().flat_map(|a| &a.body).for_each(|s| register_tuples_in_stmt(s, src, t)),
         Stmt::Defer { body, .. } => register_tuples_in_stmt(body, src, t),
         // IT-T2 (R8): `yield return e;`/`yield break;` declare no typed local and
         // carry only an `Expr` (no `Type`), so — exactly like `Stmt::Return`,
@@ -4746,6 +4749,25 @@ fn collect_insts_stmt<'a>(
             collect_insts_stmt(
                 body, src, generics, gmethods, t, seen, monos, env, cur_owner, locals,
             );
+        }
+        // N38: the arms of a `switch`; each is a scope of its own.
+        Stmt::Switch { scrutinee, arms, .. } => {
+            let mut heads = vec![scrutinee];
+            heads.extend(arms.iter().flat_map(|a| a.pattern.iter().chain(&a.extra).chain(&a.guard)));
+            for e in heads {
+                collect_insts_expr(
+                    e, src, generics, gmethods, t, seen, monos, env, cur_owner, locals,
+                );
+            }
+            for a in arms {
+                let mark = locals.len();
+                for s in &a.body {
+                    collect_insts_stmt(
+                        s, src, generics, gmethods, t, seen, monos, env, cur_owner, locals,
+                    );
+                }
+                locals.truncate(mark);
+            }
         }
         Stmt::Defer { body, .. } => collect_insts_stmt(
             body, src, generics, gmethods, t, seen, monos, env, cur_owner, locals,
@@ -7590,6 +7612,11 @@ fn collect_lambdas_stmt<'a>(
         // `Stmt::LocalFunction`, which this walker also never descended into
         // (it fell to the wildcard). Intentional no-op for behavior preservation.
         Stmt::MixinDecl { .. } => {}
+        Stmt::Switch { arms, .. } => {
+            for s in arms.iter().flat_map(|a| &a.body) {
+                collect_lambdas_stmt(s, src, structs, emits, inline);
+            }
+        }
         // N13: a lambda inside a local function body.
         Stmt::LocalFunction { body, .. } => collect_lambdas_stmt(body, src, structs, emits, inline),
         _ => {}
@@ -7659,6 +7686,7 @@ fn local_fn_bodies<'a>(stmt: &'a Stmt, out: &mut Vec<&'a Stmt>) {
         | Stmt::For { body, .. }
         | Stmt::ForEach { body, .. }
         | Stmt::Defer { body, .. } => local_fn_bodies(body, out),
+        Stmt::Switch { arms, .. } => arms.iter().flat_map(|a| &a.body).for_each(|s| local_fn_bodies(s, out)),
         _ => {}
     }
 }
@@ -7739,6 +7767,17 @@ pub(crate) fn for_each_stmt_expr<'a>(stmt: &'a Stmt, f: &mut dyn FnMut(&'a Expr)
             for_each_stmt_expr(body, f);
         }
         Stmt::Defer { body, .. } => for_each_stmt_expr(body, f),
+        Stmt::Switch { scrutinee, arms, .. } => {
+            f(scrutinee);
+            for a in arms {
+                for e in a.pattern.iter().chain(&a.extra).chain(&a.guard) {
+                    f(e);
+                }
+                for s in &a.body {
+                    for_each_stmt_expr(s, f);
+                }
+            }
+        }
         // IT-T2 (R8): feed the yielded expression to `f` (mirrors `Stmt::Return`'s
         // value), so an inline lambda / generic call inside `yield return f(x =>
         // …)` is reached by every `for_each_stmt_expr`-driven collector (e.g.
@@ -8077,6 +8116,11 @@ fn collect_local_fns_stmt<'a>(
         | Stmt::For { body, .. }
         | Stmt::ForEach { body, .. }
         | Stmt::Defer { body, .. } => collect_local_fns_stmt(body, src, structs, emits),
+        Stmt::Switch { arms, .. } => {
+            for s in arms.iter().flat_map(|a| &a.body) {
+                collect_local_fns_stmt(s, src, structs, emits);
+            }
+        }
         // IT-T2 (R8): a `yield` form carries only an expression (no statement),
         // so it can host no local-function declaration. No-op.
         Stmt::YieldReturn { .. } | Stmt::YieldBreak { .. } => {}
@@ -8234,6 +8278,7 @@ fn collect_mixins_stmt(stmt: &Stmt, src_file: usize, src: &str, t: &mut StructTa
         | Stmt::For { body, .. }
         | Stmt::ForEach { body, .. }
         | Stmt::Defer { body, .. } => collect_mixins_stmt(body, src_file, src, t),
+        Stmt::Switch { arms, .. } => arms.iter().flat_map(|a| &a.body).for_each(|s| collect_mixins_stmt(s, src_file, src, t)),
         Stmt::LocalFunction { body, .. } => collect_mixins_stmt(body, src_file, src, t),
         // IT-T2 (R8): a `yield` form carries only an expression and can host no
         // statement-scope mixin declaration. No-op.
@@ -8332,24 +8377,6 @@ fn stmt_has_lambda_or_localfn(stmt: &Stmt) -> bool {
         }
     });
     found
-}
-
-/// Recursively test whether a statement tree contains a `Stmt::LocalFunction`.
-fn stmt_contains_localfn(stmt: &Stmt) -> bool {
-    match stmt {
-        Stmt::LocalFunction { .. } => true,
-        Stmt::Block { stmts, .. } => stmts.iter().any(stmt_contains_localfn),
-        Stmt::Locals { decls, .. } => decls.iter().any(stmt_contains_localfn),
-        Stmt::If { then, els, .. } => {
-            stmt_contains_localfn(then) || els.as_deref().is_some_and(stmt_contains_localfn)
-        }
-        Stmt::While { body, .. }
-        | Stmt::DoWhile { body, .. }
-        | Stmt::For { body, .. }
-        | Stmt::ForEach { body, .. }
-        | Stmt::Defer { body, .. } => stmt_contains_localfn(body),
-        _ => false,
-    }
 }
 
 /// Recursively test whether an expression tree contains an `Expr::Lambda`.
@@ -8908,6 +8935,12 @@ fn collect_body_local_names(stmt: &Stmt, src: &str, out: &mut HashSet<String>) {
             }
             collect_body_local_names(body, src, out)
         }
+        Stmt::Switch { arms, .. } => {
+            for a in arms {
+                a.pattern.iter().chain(&a.extra).for_each(|p| pattern_names(p, src, out));
+                a.body.iter().for_each(|s| collect_body_local_names(s, src, out));
+            }
+        }
         Stmt::Defer { body, .. } => collect_body_local_names(body, src, out),
         _ => {}
     }
@@ -8920,6 +8953,21 @@ fn collect_body_local_names(stmt: &Stmt, src: &str, out: &mut HashSet<String>) {
 /// free-name gate must not treat them as free. Walks the boolean structure a
 /// condition can take (`&&`/`||`/`!`/parens/`not case`), since a case-test can
 /// appear under those without changing that `e` is bound for the guarded branch.
+/// N38: the names a `switch` arm's pattern binds.
+fn pattern_names(p: &Expr, src: &str, out: &mut HashSet<String>) {
+    for b in enum_pattern(p, src).into_iter().flat_map(|(_, binds)| binds) {
+        out.insert(b.text(src).to_string());
+    }
+    let mut words = p.span().text(src).split(|c: char| !(c.is_alphanumeric() || c == '_')).filter(|w| !w.is_empty());
+    while let Some(w) = words.next() {
+        if matches!(w, "let" | "var")
+            && let Some(n) = words.next()
+        {
+            out.insert(n.to_string());
+        }
+    }
+}
+
 fn collect_case_bind_names(e: &Expr, src: &str, out: &mut HashSet<String>) {
     match e {
         Expr::Binary {
@@ -15675,6 +15723,112 @@ impl<'a> Lowerer<'a> {
         found
     }
 
+    /// The statements of a block, or of a `switch` arm, in their own scope.
+    fn block(&mut self, stmts: &[Stmt], src: &str) {
+        self.scopes.push(HashMap::default());
+        self.defers.push(Vec::new());
+        self.scope_allocs.push((self.fb.current_block(), Vec::new()));
+        // N16: a block's local functions are in scope from its start,
+        // so one may call a sibling declared after it. Its names shadow
+        // outer ones (overloads are gathered per block).
+        for st in stmts {
+            if let Stmt::LocalFunction { name, .. } = st {
+                self.lf_by_name.remove(name.text(src));
+            }
+        }
+        for st in stmts {
+            if let Stmt::LocalFunction { return_ty, name, params, generic_params, .. } = st {
+                if generic_params.is_empty() {
+                    self.preregister_local_fn(*name, return_ty, params, src);
+                } else {
+                    self.preregister_gen_local_fn(*name, src);
+                }
+            }
+        }
+        // N17: a block's `const` locals are hoisted to its start, and so
+        // is each local function whose body names no other local of
+        // the block: its env (the addresses of what it captures) can
+        // be built at once, so a call before its declaration works.
+        let mut hoisted: HashSet<Span> = HashSet::default();
+        let mut block_locals: HashSet<&str> = HashSet::default();
+        {
+            for st in stmts {
+                if let Stmt::Locals { decls, .. } = st {
+                    for d in decls {
+                        if let Stmt::Local { name, .. } = d {
+                            block_locals.insert(name.text(src));
+                        }
+                    }
+                }
+            }
+            for d in stmts {
+                if let Stmt::Local { span, name, .. } = d {
+                    if span.text(src).trim_start().starts_with("const ") {
+                        self.stmt(d, src);
+                        hoisted.insert(*span);
+                    } else {
+                        block_locals.insert(name.text(src));
+                    }
+                }
+            }
+        }
+        for st in stmts {
+            if let Stmt::LocalFunction { span, body, .. } = st
+                && !body
+                    .span()
+                    .text(src)
+                    .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                    .any(|w| block_locals.contains(w))
+            {
+                self.stmt(st, src);
+                hoisted.insert(*span);
+            }
+        }
+        for (k, st) in stmts.iter().enumerate() {
+            if hoisted.contains(&st.span()) {
+                continue;
+            }
+            self.stmt(st, src);
+            if !self.defer_lists.is_empty() {
+                self.adopt_allocs();
+            }
+            if self.terminated {
+                // N16: a local function declared after the block's
+                // `return` is still emitted (an earlier statement may
+                // call it): record its captures; it has no env.
+                for rest in &stmts[k + 1..] {
+                    if let Stmt::LocalFunction { name, params, body, .. } = rest
+                        && let Some(sym) = self.lf_sym(name)
+                    {
+                        let pnames: Vec<Span> = params.iter().filter_map(|p| p.name).collect();
+                        let caps = self.detect_captures(body, &pnames, src);
+                        self.structs.local_fn_caps.borrow_mut().insert(
+                            sym.clone(),
+                            caps.iter().map(|(n, _, t)| (n.clone(), *t)).collect(),
+                        );
+                        self.local_fn_declared(&sym, *name, !caps.is_empty(), src);
+                    }
+                }
+                break;
+            }
+        }
+        // Normal exit (fall-through): run this block's `defer`s in reverse,
+        // then free its `scope` allocations. If a `return`/`break` already
+        // terminated the block, it ran its own cleanup, so skip here.
+        if !self.terminated {
+            if self.defers.len() == self.dtor_exit_depth {
+                self.emit_dtor_exit();
+            }
+            let defs = self.defers.last().cloned().unwrap_or_default();
+            let from = self.scope_allocs.len().saturating_sub(1);
+            self.run_cleanups(defs, from, src);
+        }
+        self.scope_allocs.pop();
+        self.defers.pop();
+        self.end_defers(self.scope_allocs.len());
+        self.scopes.pop();
+    }
+
     fn stmt_inner(&mut self, s: &Stmt, src: &str) {
         if self.terminated {
             return;
@@ -15692,114 +15846,13 @@ impl<'a> Lowerer<'a> {
             return;
         }
         match s {
-            Stmt::Block { stmts, .. } => {
-                self.scopes.push(HashMap::default());
-                self.defers.push(Vec::new());
-                self.scope_allocs.push((self.fb.current_block(), Vec::new()));
-                // N16: a block's local functions are in scope from its start,
-                // so one may call a sibling declared after it. Its names shadow
-                // outer ones (overloads are gathered per block).
-                for st in stmts {
-                    if let Stmt::LocalFunction { name, .. } = st {
-                        self.lf_by_name.remove(name.text(src));
-                    }
-                }
-                for st in stmts {
-                    if let Stmt::LocalFunction { return_ty, name, params, generic_params, .. } = st {
-                        if generic_params.is_empty() {
-                            self.preregister_local_fn(*name, return_ty, params, src);
-                        } else {
-                            self.preregister_gen_local_fn(*name, src);
-                        }
-                    }
-                }
-                // N17: a block's `const` locals are hoisted to its start, and so
-                // is each local function whose body names no other local of
-                // the block: its env (the addresses of what it captures) can
-                // be built at once, so a call before its declaration works.
-                let mut hoisted: HashSet<Span> = HashSet::default();
-                let mut block_locals: HashSet<&str> = HashSet::default();
-                {
-                    for st in stmts {
-                        if let Stmt::Locals { decls, .. } = st {
-                            for d in decls {
-                                if let Stmt::Local { name, .. } = d {
-                                    block_locals.insert(name.text(src));
-                                }
-                            }
-                        }
-                    }
-                    for d in stmts {
-                        if let Stmt::Local { span, name, .. } = d {
-                            if span.text(src).trim_start().starts_with("const ") {
-                                self.stmt(d, src);
-                                hoisted.insert(*span);
-                            } else {
-                                block_locals.insert(name.text(src));
-                            }
-                        }
-                    }
-                }
-                for st in stmts {
-                    if let Stmt::LocalFunction { span, body, .. } = st
-                        && !body
-                            .span()
-                            .text(src)
-                            .split(|c: char| !(c.is_alphanumeric() || c == '_'))
-                            .any(|w| block_locals.contains(w))
-                    {
-                        self.stmt(st, src);
-                        hoisted.insert(*span);
-                    }
-                }
-                for (k, st) in stmts.iter().enumerate() {
-                    if hoisted.contains(&st.span()) {
-                        continue;
-                    }
-                    self.stmt(st, src);
-                    if !self.defer_lists.is_empty() {
-                        self.adopt_allocs();
-                    }
-                    if self.terminated {
-                        // N16: a local function declared after the block's
-                        // `return` is still emitted (an earlier statement may
-                        // call it): record its captures; it has no env.
-                        for rest in &stmts[k + 1..] {
-                            if let Stmt::LocalFunction { name, params, body, .. } = rest
-                                && let Some(sym) = self.lf_sym(name)
-                            {
-                                let pnames: Vec<Span> = params.iter().filter_map(|p| p.name).collect();
-                                let caps = self.detect_captures(body, &pnames, src);
-                                self.structs.local_fn_caps.borrow_mut().insert(
-                                    sym.clone(),
-                                    caps.iter().map(|(n, _, t)| (n.clone(), *t)).collect(),
-                                );
-                                self.local_fn_declared(&sym, *name, !caps.is_empty(), src);
-                            }
-                        }
-                        break;
-                    }
-                }
-                // Normal exit (fall-through): run this block's `defer`s in reverse,
-                // then free its `scope` allocations. If a `return`/`break` already
-                // terminated the block, it ran its own cleanup, so skip here.
-                if !self.terminated {
-                    if self.defers.len() == self.dtor_exit_depth {
-                        self.emit_dtor_exit();
-                    }
-                    let defs = self.defers.last().cloned().unwrap_or_default();
-                    let from = self.scope_allocs.len().saturating_sub(1);
-                    self.run_cleanups(defs, from, src);
-                }
-                self.scope_allocs.pop();
-                self.defers.pop();
-                self.end_defers(self.scope_allocs.len());
-                self.scopes.pop();
-            }
+            Stmt::Block { stmts, .. } => self.block(stmts, src),
             // N22: `fallthrough;` continues into the next arm's body.
             Stmt::Expr { expr: Expr::Ident(sp), .. } if sp.text(src) == "fallthrough" => {
                 match self.fallthrough.last().copied() {
                     Some(Some(next)) => {
+                        let depth = self.loops.last().map_or(0, |l| l.2);
+                        self.exit_cleanups(depth, src);
                         self.fb.br(next);
                         self.terminated = true;
                     }
@@ -17333,12 +17386,7 @@ impl<'a> Lowerer<'a> {
                 for i in 0..arms.len() {
                     self.switch(body_blocks[i]);
                     self.fallthrough.push(body_blocks.get(i + 1).copied());
-                    for s in &arms[i].body {
-                        self.stmt(s, src);
-                        if self.terminated {
-                            break;
-                        }
-                    }
+                    self.block(&arms[i].body, src);
                     self.fallthrough.pop();
                     if !self.terminated {
                         self.fb.br(exit);
@@ -18240,6 +18288,19 @@ impl<'a> Lowerer<'a> {
                 self.caps_expr(iter, src, bound, seen, caps);
                 bound.insert(name.text(src).to_string());
                 self.caps_stmt(body, src, bound, seen, caps);
+            }
+            Stmt::Switch { scrutinee, arms, .. } => {
+                self.caps_expr(scrutinee, src, bound, seen, caps);
+                for a in arms {
+                    let mut inner = bound.clone();
+                    a.pattern.iter().chain(&a.extra).for_each(|p| pattern_names(p, src, &mut inner));
+                    for e in a.pattern.iter().chain(&a.extra).chain(&a.guard) {
+                        self.caps_expr(e, src, &mut inner, seen, caps);
+                    }
+                    for s in &a.body {
+                        self.caps_stmt(s, src, &mut inner, seen, caps);
+                    }
+                }
             }
             // IT-T2 (R8): a yielded expression can reference caller locals (a
             // lambda body could contain a `yield return capturedVar`), so flow
@@ -21754,7 +21815,7 @@ impl<'a> Lowerer<'a> {
             {
                 // N11: `a[i]` on a fixed-size array: the element in place.
                 let id = self.expr_struct_id(base, src)?;
-                let (elem, _) = self.structs.sized_info[&id];
+                let (elem, n) = self.structs.sized_info[&id];
                 let addr = match self.lvalue(base, src) {
                     Some((a, _)) => a,
                     None => {
@@ -21764,8 +21825,9 @@ impl<'a> Lowerer<'a> {
                         slot
                     }
                 };
-                let (iv, it) = self.index_value(&args[0], src);
-                let iv = self.coerce(iv, it, IrType::I64);
+                let len = Value::int(n as i128, IrType::I64);
+                let iv = self.index_from(&args[0], |_| len, src);
+                self.check_sized(&iv, n, args[0].span(), src);
                 Some((self.fb.elem_addr(addr, elem, iv), elem))
             }
             // N12: `Make()[i]` — a bare call returning a fixed-size array:
@@ -21779,12 +21841,13 @@ impl<'a> Lowerer<'a> {
                     && self.structs.sized_info.contains_key(&id)
                     && cands.iter().all(|c| c.ret == IrType::Struct(id)) =>
             {
-                let (elem, _) = self.structs.sized_info[&id];
+                let (elem, n) = self.structs.sized_info[&id];
                 let (v, t) = self.expr(base, src);
                 let slot = self.fb.alloca(t);
                 self.fb.store(slot.clone(), v);
-                let (iv, it) = self.index_value(&args[0], src);
-                let iv = self.coerce(iv, it, IrType::I64);
+                let len = Value::int(n as i128, IrType::I64);
+                let iv = self.index_from(&args[0], |_| len, src);
+                self.check_sized(&iv, n, args[0].span(), src);
                 Some((self.fb.elem_addr(slot, elem, iv), elem))
             }
             Expr::Index { base, args, .. } => {
@@ -21792,9 +21855,21 @@ impl<'a> Lowerer<'a> {
                     return self.ref_index(base, args, src);
                 };
                 let idx_expr = args.first()?;
+                if let Expr::Unary { op: UnOp::FromEnd, .. } = strip_parens(idx_expr)
+                    && !self.is_array_expr(base, src)
+                {
+                    self.diag_at(idx_expr.span(), src, "`^` counts from the end, and a pointer has no length");
+                }
                 let (basev, _bt) = self.expr(base, src);
-                let (iv, it) = self.index_value(idx_expr, src);
-                let mut iv = self.coerce(iv, it, IrType::I64);
+                let arr = basev.clone();
+                let mut iv = self.index_from(
+                    idx_expr,
+                    |s| {
+                        let hdr = s.fb.elem_addr(arr, IrType::U8, Value::int(-8, IrType::I64));
+                        s.fb.load(hdr, IrType::I64)
+                    },
+                    src,
+                );
                 // N12: `a[i, j, …]` on a multi-dimensional array: row-major,
                 // each later index scaled by the stored dimension lengths.
                 for (d, ix) in args.iter().enumerate().skip(1) {
@@ -21805,6 +21880,7 @@ impl<'a> Lowerer<'a> {
                     let m = self.fb.bin(IrBin::Mul, iv, dl, IrType::I64);
                     iv = self.fb.bin(IrBin::Add, m, jv, IrType::I64);
                 }
+                self.check_array(base, &basev, &iv, idx_expr.span(), src);
                 Some((self.fb.elem_addr(basev, elem, iv), elem))
             }
             _ => None,
@@ -21836,10 +21912,12 @@ impl<'a> Lowerer<'a> {
         }
         let elem = *self.structs.ret_elems.get(&sig.full_name)?;
         let (body, _) = self.struct_base(base, src)?;
-        let mut call_args = vec![body];
+        let mut call_args = vec![body.clone()];
         for (a, &pt) in args.iter().zip(&sig.params[1..]) {
             let (v, t) = self.lower_arg_targeted(pt, a, src).unwrap_or_else(|| self.expr(a, src));
-            call_args.push(self.coerce(v, t, pt));
+            let v = self.coerce(v, t, pt);
+            self.check_seq(owner, &body, &(v.clone(), pt), a.span(), src);
+            call_args.push(v);
         }
         Some((self.fb.call(sig.full_name, call_args, IrType::Ptr), elem))
     }
@@ -23408,12 +23486,7 @@ impl<'a> Lowerer<'a> {
                 self.enum_pat_outs(&slot, id, pat, None, src);
             }
             self.fallthrough.push(body_blocks.get(i + 1).copied());
-            for s in &arms[i].body {
-                self.stmt(s, src);
-                if self.terminated {
-                    break;
-                }
-            }
+            self.block(&arms[i].body, src);
             self.fallthrough.pop();
             if !self.terminated {
                 self.fb.br(exit);
@@ -24154,6 +24227,22 @@ impl<'a> Lowerer<'a> {
     }
 
     /// N11: an index expression; `arr[(.)n]` casts `n` to `int`.
+    /// N38: an array's index: a number, or `^n` from the end (a pointer has
+    /// none, and `is_array_expr` is the caller's to ask of one).
+    fn index_from(&mut self, e: &Expr, len: impl FnOnce(&mut Self) -> Value, src: &str) -> Value {
+        let (e, from_end) = match strip_parens(e) {
+            Expr::Unary { op: UnOp::FromEnd, operand, .. } => (&**operand, true),
+            _ => (e, false),
+        };
+        let (v, t) = self.index_value(e, src);
+        let v = self.coerce(v, t, IrType::I64);
+        if !from_end {
+            return v;
+        }
+        let n = len(self);
+        self.fb.bin(IrBin::Sub, n, v, IrType::I64)
+    }
+
     fn index_value(&mut self, e: &Expr, src: &str) -> (Value, IrType) {
         if matches!(strip_parens(e), Expr::Cast { ty: AstType::Var(_), .. })
             && let Some(r) = self.lower_arg_targeted(IrType::I64, e, src)
@@ -24736,6 +24825,7 @@ impl<'a> Lowerer<'a> {
             let la = self.fb.field_addr(sp.clone(), sid, li as u32);
             self.fb.store(la, n);
             let r = self.index_range_value(op, lhs, rhs, src)?;
+            self.check_seq(sid, &sp, &r, arg.span(), src);
             let getter = self.structs.methods[sid.0 as usize]
                 .get("get_this")?
                 .iter()
@@ -24788,6 +24878,9 @@ impl<'a> Lowerer<'a> {
     ) -> Option<(Value, IrType)> {
         let (body_ptr, owner) = self.struct_base(base, src)?;
         let arg_tys: Vec<IrType> = arg_vals.iter().map(|(_, t)| *t).collect();
+        if let [arg] = arg_vals.as_slice() {
+            self.check_seq(owner, &body_ptr, arg, base.span(), src);
+        }
         let acc = self.mut_bucket(owner, "get_this", base, src);
         let getter = match self.structs.methods[owner.0 as usize]
             .get(&acc)
@@ -24860,6 +24953,9 @@ impl<'a> Lowerer<'a> {
     ) -> Option<(Value, IrType)> {
         let (body_ptr, owner) = self.struct_base(base, src)?;
         let arg_vals: Vec<(Value, IrType)> = args.iter().map(|a| self.expr(a, src)).collect();
+        if let [arg] = arg_vals.as_slice() {
+            self.check_seq(owner, &body_ptr, arg, base.span(), src);
+        }
         let arg_tys: Vec<IrType> = arg_vals
             .iter()
             .map(|(_, t)| *t)
@@ -24915,6 +25011,9 @@ impl<'a> Lowerer<'a> {
     ) -> Option<(Value, IrType)> {
         let (body_ptr, owner) = self.struct_base(base, src)?;
         let arg_vals: Vec<(Value, IrType)> = args.iter().map(|a| self.expr(a, src)).collect();
+        if let [arg] = arg_vals.as_slice() {
+            self.check_seq(owner, &body_ptr, arg, base.span(), src);
+        }
         let arg_tys: Vec<IrType> = arg_vals.iter().map(|(_, t)| *t).collect();
         let getter = self.structs.methods[owner.0 as usize]
             .get("get_this")

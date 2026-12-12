@@ -42,6 +42,7 @@ fn main() {
     // The whole point of this runner: the quarantining stomp guard is ON, so a
     // post-delete read faults (decommitted page) and a double-free aborts.
     newbf_llvm::set_guard_mode(GuardMode::Stomp);
+    newbf_sema::set_bounds_checks(true);
 
     let mut args = std::env::args().skip(1);
     let mode = args.next().unwrap_or_default();

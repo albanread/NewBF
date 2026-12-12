@@ -88,6 +88,7 @@ fn run_corpus_programs_produce_expected_values() {
     // child-process harness's job; here Stomp must simply stay value-correct).
     newbf_llvm::install_crash_handler();
     newbf_llvm::set_guard_mode(GuardMode::Stomp);
+    newbf_sema::set_bounds_checks(true);
 
     let dir = corpus_dir();
     let mut paths: Vec<PathBuf> = std::fs::read_dir(&dir)

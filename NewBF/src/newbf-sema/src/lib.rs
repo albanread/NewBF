@@ -45,7 +45,7 @@ mod user_types;
 pub use api::{ApiImport, ResolvedApi, discover_extern_methods, resolve_apis};
 pub use build::SourceFile;
 pub use intern::{Interner, Symbol};
-pub use lower::{MIXIN_JOB, clear_mixin_texts, lower_program, set_mixin_text};
+pub use lower::{MIXIN_JOB, clear_mixin_texts, lower_program, set_bounds_checks, set_mixin_text};
 pub use mixin_fold::COMPUTED as MIXIN_GENERATOR;
 pub use model::{
     AccessorDef, AttrRef, BodyKind, DefGraph, DelegateSig, EnumCaseDef, FieldDef, MemberDef,

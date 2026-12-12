@@ -231,3 +231,23 @@ fn event_dispose_balanced_exits_clean_with_zero_live() {
     let (code, err) = run_child_captured("leakcheck", "event_dispose_balanced.bf");
     assert_eq!(code, 0, "event_dispose_balanced: expected clean exit, got {code}: {err}");
 }
+
+/// N38: an index outside a `T[]`, a fixed-size array, a `List`, a `Span` or a
+/// `String` stops the program and names the index, the length and the line.
+#[cfg(unix)]
+#[test]
+fn an_index_out_of_range_stops_the_program_and_names_its_line() {
+    let src = std::fs::read_to_string(guard_corpus_dir().join("index_out_of_range.bf")).expect("program");
+    let dir = std::env::temp_dir();
+    for (which, want) in [(3, 3), (3, 3), (3, 3), (1, 1), (-1, 1), (3, 3), (3, 3), (3, 1), (4, 3), (3, 3)].iter().enumerate() {
+        let path = dir.join(format!("newbf_index_{}_{which}.bf", std::process::id()));
+        std::fs::write(&path, src.replace("Test(0);", &format!("Test({which});"))).expect("write");
+        let out = Command::new(env!("CARGO_BIN_EXE_guard_runner")).arg("run").arg(&path).output().expect("runs");
+        let _ = std::fs::remove_file(&path);
+        let line = 12 + which;
+        let msg = format!("_{which}.bf:{line}: error: index {} is out of range: the length is {}", want.0, want.1);
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.contains(&msg), "case {which}: wanted `{msg}`, got:\n{text}");
+        assert!(!out.status.success(), "case {which} must stop");
+    }
+}

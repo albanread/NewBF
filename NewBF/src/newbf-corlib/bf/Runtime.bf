@@ -36,6 +36,42 @@ static class Runtime
 		if (!cond)
 			FatalError(msg);
 	}
+
+	// N38: what sema calls before `a[i]` in a build that checks indices
+	// (upstream's `Internal.ThrowIndexOutOfRange`); `at` is `file:line`.
+	static void CheckIndex(int i, int n, char8* at)
+	{
+		if ((uint)i >= (uint)n)
+			IndexFail(i, n, at);
+	}
+
+	static void CheckIndexOf(Index i, int n, char8* at)
+	{
+		CheckIndex(i.Get(n), n, at);
+	}
+
+	static void CheckRange(IndexRange r, int n, char8* at)
+	{
+		int start = r.mStart.Get(n);
+		int end = r.mEnd.Get(n);
+		if (r.mIsClosed)
+			end++;
+		if ((uint)end > (uint)n)
+			IndexFail(end, n, at);
+		if ((uint)start > (uint)end)
+			IndexFail(start, n, at);
+	}
+
+	static void IndexFail(int i, int n, char8* at)
+	{
+		String s = scope String();
+		s.Append(at);
+		s.Append(": error: index ");
+		i.ToString(s);
+		s.Append(" is out of range: the length is ");
+		n.ToString(s);
+		FatalError(s);
+	}
 }
 
 struct ComptimeFieldInfo
