@@ -135,7 +135,8 @@ class Dictionary<K, V> {
 	}
 
 	public V this[K key] {
-		get { return this.GetValueOrDefault(key); }
+		// N37: a missing key stops the program, as upstream's.
+		get { return *this.ref_this(key); }
 		set {
 			int i = this.Find(key);
 			if (i >= 0) {
@@ -144,6 +145,13 @@ class Dictionary<K, V> {
 				this.Insert(key, value);
 			}
 		}
+	}
+
+	// N37: the value's place (upstream's indexer returns `ref TValue`).
+	public V* ref_this(K key) {
+		int i = this.Find(key);
+		if (i < 0) { Runtime.FatalError("Key not found"); }
+		return this.mValues + i;
 	}
 
 	public KeyEnumerator<K, V> Keys {

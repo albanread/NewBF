@@ -87,6 +87,9 @@ class List<T> : IEnumerable<T> {
 		get { return this.mItems[i]; }
 		set { this.mItems[i] = value; }
 	}
+	// N37: the element's place (upstream's indexer returns `ref T`).
+	public T* ref_this(int i) { return this.mItems + i; }
+	public T* ref_this(Index index) { return this.mItems + index.Get(this.mCount); }
 	// N36: `list[^1]`.
 	public T this[Index index] {
 		get { return this.mItems[index.Get(this.mCount)]; }

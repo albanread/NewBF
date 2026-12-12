@@ -4,7 +4,7 @@
 // `{index[,alignment][:format]}`, `{{` / `}}` for literal braces; a positive
 // alignment right-aligns in that width, a negative one left-aligns. Numeric
 // formats: `X`/`x` hex, `D` decimal, both with an optional minimum digit
-// count (`X8`, `D3`); `F`/`f` fixed-point with a decimal count (default 2).
+// count (`X8`, `D3`); for the rest see `FormatOther`.
 //
 // Upstream takes `params Object[]` and boxes each argument; here the
 // compiler wraps each `params FormatArg[]` argument in
@@ -157,7 +157,7 @@ class NumberFormat {
 	// fit (the buffer was 64 bytes, which cut `1e70:F2` short).
 	public static void AppendFloat(String outStr, double v, int32 prec) {
 		int32 cap = 400;
-		if (prec > 64) { cap = cap + prec; }
+		if (prec > 64) { cap = cap + prec % 10000; }
 		char8* buf = Internal.Malloc((int)cap);
 		int32 n = NumberFormat.F64Format(v, prec, buf, cap);
 		for (int32 i = 0; i < n; i++) { outStr.Append(buf[i]); }
@@ -190,12 +190,123 @@ class NumberFormat {
 		return n;
 	}
 
-	// The fixed-point decimal count of a `F`/`f` spec, or -1 (shortest).
-	static int32 FloatPrec(String spec) {
-		if (spec.Length() > 0 && (spec[0] == 'F' || spec[0] == 'f')) {
-			return (int32)NumberFormat.SpecDigits(spec, 2);
+	// N37: the formats beside `X`, `D` and `R`, with upstream's answers
+	// (NumberFormatter.bf): `F2` fixed-point, `N2` the same in groups of
+	// three, `P1` per cent, `E6` exponential, and the patterns `0`, `#`, `.`
+	// and `,` (`0.00`, `#,##0.##`). What is none of them stops the program
+	// with its text, as upstream's "The specified format is invalid"; it was
+	// ignored.
+	static void BadFormat(String spec) {
+		String msg = scope String("The specified format is invalid: ");
+		msg.Append(spec);
+		Runtime.FatalError(msg);
+	}
+
+	// `-12.50`: an integer (`bits` 0 or 1 for an unsigned one) or a float.
+	static void AppendFixed(String outStr, int64 i, double v, int32 bits, int32 prec) {
+		if (bits > 1) {
+			// The runtime's: +10000 a float32, which has 7 digits, not 15.
+			int32 how = prec;
+			if (bits == 32) { how = prec + 10000; }
+			NumberFormat.AppendFloat(outStr, v, how);
+			return;
 		}
-		return -1;
+		if (bits == 1) { NumberFormat.AppendUInt(outStr, (uint64)i, 0); } else { NumberFormat.AppendInt(outStr, i, 0); }
+		if (prec > 0) { outStr.Append('.'); }
+		for (int32 k = 0; k < prec; k++) { outStr.Append('0'); }
+	}
+
+	// `text` (as AppendFixed gives it) with a `,` between groups of three
+	// digits, at least `minInt` digits before the point (0: no lone `0`) and
+	// no zeros at the end beyond `minDec` decimals.
+	static void AppendGrouped(String outStr, String text, bool group, int minInt, int minDec) {
+		int at = 0;
+		int n = text.Length();
+		if (n > 0 && text[0] == '-') { outStr.Append('-'); at = 1; }
+		int dot = at;
+		while (dot < n && text[dot] != '.') { dot++; }
+		int digits = dot - at;
+		if (minInt == 0 && digits == 1 && text[at] == '0') { at++; digits = 0; }
+		int total = digits;
+		if (minInt > total) { total = minInt; }
+		for (int left = total; left > 0; left--) {
+			if (left > digits) { outStr.Append('0'); } else { outStr.Append(text[dot - left]); }
+			if (group && left > 1 && (left - 1) % 3 == 0) { outStr.Append(','); }
+		}
+		int end = n;
+		while (end > dot + 1 + minDec && text[end - 1] == '0') { end--; }
+		if (end <= dot + 1) { return; }
+		for (int k = dot; k < end; k++) { outStr.Append(text[k]); }
+	}
+
+	// `0.00`, `#,##0.##`: false when `spec` is no such pattern.
+	static bool FormatPattern(String outStr, int64 i, double v, int32 bits, String spec) {
+		int minInt = 0;
+		int dec = 0;
+		int minDec = 0;
+		bool group = false;
+		bool point = false;
+		for (int k = 0; k < spec.Length(); k++) {
+			char8 c = spec[k];
+			if (c == '.' && !point) {
+				point = true;
+			} else if (c == ',' && !point && k > 0 && k + 1 < spec.Length() && spec[k + 1] != '.') {
+				group = true;
+			} else if (c == '0' || c == '#') {
+				if (point) {
+					dec++;
+					if (c == '0') { minDec = dec; }
+				} else if (c == '0' || minInt > 0) {
+					minInt++;
+				}
+			} else {
+				return false;
+			}
+		}
+		String text = scope String();
+		NumberFormat.AppendFixed(text, i, v, bits, (int32)dec);
+		NumberFormat.AppendGrouped(outStr, text, group, minInt, minDec);
+		return true;
+	}
+
+	// `bits`: 0 a signed integer, 1 an unsigned one, 32 or 64 a float.
+	static void FormatOther(String outStr, int64 i, double v, int32 bits, String spec) {
+		char8 c = spec[0];
+		if (c >= 'a' && c <= 'z') { c = (char8)((int)c - 32); }
+		int prec = NumberFormat.SpecDigits(spec, -1);
+		if (c >= 'A' && c <= 'Z' && prec < 0 && spec.Length() > 1) { NumberFormat.BadFormat(spec); }
+		if (c == 'F') {
+			if (prec < 0) { prec = 2; }
+			NumberFormat.AppendFixed(outStr, i, v, bits, (int32)prec);
+		} else if (c == 'N') {
+			if (prec < 0) { prec = 2; }
+			String text = scope String();
+			NumberFormat.AppendFixed(text, i, v, bits, (int32)prec);
+			NumberFormat.AppendGrouped(outStr, text, true, 1, prec);
+		} else if (c == 'P') {
+			if (prec < 0) { prec = 2; }
+			String text = scope String();
+			if (bits > 1) {
+				NumberFormat.AppendFixed(text, i, v * 100, bits, (int32)prec);
+			} else {
+				NumberFormat.AppendFixed(text, i * 100, v, bits, (int32)prec);
+			}
+			NumberFormat.AppendGrouped(outStr, text, true, 1, prec);
+			outStr.Append(" %");
+		} else if (c == 'E') {
+			if (prec < 0) { prec = 6; }
+			double d = v;
+			if (bits == 0) { d = (double)i; } else if (bits == 1) { d = (double)(uint64)i; }
+			// The runtime's: +20000 is the exponential format.
+			int32 how = (int32)prec + 20000;
+			if (bits == 32) { how = how + 10000; }
+			String text = scope String();
+			NumberFormat.AppendFloat(text, d, how);
+			if (spec[0] == 'e') { text.Replace("E", "e"); }
+			outStr.Append(text);
+		} else if (!NumberFormat.FormatPattern(outStr, i, v, bits, spec)) {
+			NumberFormat.BadFormat(spec);
+		}
 	}
 
 	public static void FormatInt(String outStr, int64 v, bool unsigned, int32 bits, String spec) {
@@ -205,12 +316,8 @@ class NumberFormat {
 			uint64 u = (uint64)v;
 			if (bits < 64) { u = u & (((uint64)1 << (uint64)bits) - 1); }
 			NumberFormat.AppendHex(outStr, u, NumberFormat.SpecDigits(spec, 0), c == 'X');
-		} else if (c == 'F' || c == 'f') {
-			if (unsigned) {
-				NumberFormat.AppendFloat(outStr, (double)(uint64)v, NumberFormat.FloatPrec(spec));
-			} else {
-				NumberFormat.AppendFloat(outStr, (double)v, NumberFormat.FloatPrec(spec));
-			}
+		} else if (c != 'D' && c != 'd' && !(c == 'G' && spec.Length() == 1)) {
+			NumberFormat.FormatOther(outStr, v, 0, unsigned ? 1 : 0, spec);
 		} else if (unsigned) {
 			NumberFormat.AppendUInt(outStr, (uint64)v, NumberFormat.SpecDigits(spec, 0));
 		} else {
@@ -219,11 +326,19 @@ class NumberFormat {
 	}
 
 	public static void FormatFloat(String outStr, double v, int32 bits, String spec) {
-		int32 prec = NumberFormat.FloatPrec(spec);
-		if (prec < 0 && bits == 32) { prec = -2; }
+		int32 prec = -1;
+		if (bits == 32) { prec = -2; }
 		if (spec.Length() > 0 && spec[0] == 'R') {
 			prec = -3;
 			if (bits == 32) { prec = -4; }
+		} else if (spec.Length() > 0 && spec != "G") {
+			if (v != v || v - v != 0) {
+				// NaN and the infinities have one text.
+				NumberFormat.AppendFloat(outStr, v, -1);
+				return;
+			}
+			NumberFormat.FormatOther(outStr, 0, v, bits == 32 ? 32 : 64, spec);
+			return;
 		}
 		NumberFormat.AppendFloat(outStr, v, prec);
 	}

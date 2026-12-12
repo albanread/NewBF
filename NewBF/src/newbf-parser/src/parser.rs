@@ -2170,6 +2170,7 @@ impl<'a> Parser<'a> {
                 let body = Box::new(self.stmt());
                 return Stmt::ForEach {
                     span: self.finish(lo),
+                    ty: None,
                     name,
                     iter,
                     body,
@@ -2184,6 +2185,7 @@ impl<'a> Parser<'a> {
             let body = Box::new(self.stmt());
             return Stmt::ForEach {
                 span: self.finish(lo),
+                ty: None,
                 name,
                 iter,
                 body,
@@ -2207,6 +2209,7 @@ impl<'a> Parser<'a> {
                     let body = Box::new(self.stmt());
                     return Stmt::ForEach {
                         span: self.finish(lo),
+                        ty: None,
                         name,
                         iter,
                         body,
@@ -2217,12 +2220,10 @@ impl<'a> Parser<'a> {
         }
 
         // Typed for-each: `(Type IDENT in EXPR)` — e.g. `for (int i in 0..<10)`.
-        // (The binding type is dropped for now, like the count-loop below;
-        // a later sprint records it on `ForEach`.)
         {
             let save = self.save();
             let _ = self.eat_kw(Keyword::Var) || self.eat_kw(Keyword::Let);
-            let _ty = self.ty();
+            let ty = self.ty();
             if self.diagnostics.len() == save.diag_len
                 && self.at(TokenKind::Ident)
                 && self.nth_kind(1) == TokenKind::Keyword(Keyword::In)
@@ -2234,6 +2235,7 @@ impl<'a> Parser<'a> {
                 let body = Box::new(self.stmt());
                 return Stmt::ForEach {
                     span: self.finish(lo),
+                    ty: Some(ty),
                     name,
                     iter,
                     body,
@@ -2247,14 +2249,15 @@ impl<'a> Parser<'a> {
         {
             let save = self.save();
             let _ = self.eat_kw(Keyword::Var) || self.eat_kw(Keyword::Let);
-            if self.at(TokenKind::Ident) && self.nth_kind(1) == TokenKind::Lt {
+            if self.at(TokenKind::Ident) && matches!(self.nth_kind(1), TokenKind::Lt | TokenKind::Le) {
                 let name = self.bump().span;
-                self.bump(); // <
+                self.bump(); // < or <=
                 let iter = self.expr();
                 self.expect(TokenKind::RParen, "`)` after for count-loop");
                 let body = Box::new(self.stmt());
                 return Stmt::ForEach {
                     span: self.finish(lo),
+                    ty: None,
                     name,
                     iter,
                     body,
@@ -2269,18 +2272,19 @@ impl<'a> Parser<'a> {
         {
             let save = self.save();
             let _ = self.eat_kw(Keyword::Var) || self.eat_kw(Keyword::Let);
-            let _ty = self.ty();
+            let ty = self.ty();
             if self.diagnostics.len() == save.diag_len
                 && self.at(TokenKind::Ident)
-                && self.nth_kind(1) == TokenKind::Lt
+                && matches!(self.nth_kind(1), TokenKind::Lt | TokenKind::Le)
             {
                 let name = self.bump().span;
-                self.bump(); // <
+                self.bump(); // < or <=
                 let iter = self.expr();
                 self.expect(TokenKind::RParen, "`)` after for count-loop");
                 let body = Box::new(self.stmt());
                 return Stmt::ForEach {
                     span: self.finish(lo),
+                    ty: Some(ty),
                     name,
                     iter,
                     body,
@@ -2301,6 +2305,7 @@ impl<'a> Parser<'a> {
                     let body = Box::new(self.stmt());
                     return Stmt::ForEach {
                         span: self.finish(lo),
+                        ty: None,
                         name: Span::new(self.file, lo, lo),
                         iter,
                         body,

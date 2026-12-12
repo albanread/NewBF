@@ -11,6 +11,7 @@ struct StringView {
 		this.mLength = 0;
 	}
 	public this(String s) {
+		if (s === null) { return; }
 		this.mPtr = s.Ptr();
 		this.mLength = s.Length();
 	}

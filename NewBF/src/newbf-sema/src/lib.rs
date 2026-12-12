@@ -36,6 +36,7 @@ mod const_generic;
 mod mixin_fold;
 mod const_type;
 mod ref_ret;
+mod using_stmt;
 mod nested_lift;
 mod by_addr;
 mod user_types;

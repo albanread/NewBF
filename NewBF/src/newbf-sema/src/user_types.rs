@@ -549,11 +549,11 @@ mod tests {
     #[test]
     fn what_is_not_known_is_an_error() {
         for (body, want) in [
-            ("static Object F(int i) => i; public static int32 Main() { return F(1) == null ? 1 : 0; }", "boxed on the stack"),
-            ("static Object F(int i) { return i; } public static int32 Main() { return F(1) == null ? 1 : 0; }", "boxed on the stack"),
+            ("static Object F(int i) => i; public static int32 Main() { return F(1) == null ? 1 : 0; }", "boxed for this method only"),
+            ("static Object F(int i) { return i; } public static int32 Main() { return F(1) == null ? 1 : 0; }", "boxed for this method only"),
             ("public static int32 Main() { int i = 1; int* p = &i; Object o = p; return o == null ? 1 : 0; }", "cannot box a pointer"),
             ("public static int32 Main() { Object o = 1; return o is int[] ? 1 : 0; }", "cannot test an `Object`"),
-            ("enum E { A } static bool Is<T>(Object o) => o is T; public static int32 Main() { return Is<E>(E.A) ? 1 : 0; }", "cannot tell a boxed `E`"),
+            ("enum E { A } static bool Is<T>(Object o) => o is T; public static int32 Main() { return Is<E>(E.A) || Is<int8>(E.A) ? 1 : 0; }", "cannot tell which to show or box"),
             ("class H { public delegate void(ref int a) mA ~ delete _; public delegate void(ref float a) mB ~ delete _; } public static int32 Main() { let h = scope H(); h.mA = new (x) => { x += 1; }; return 0; }", "cannot tell whether a parameter of this lambda"),
         ] {
             let src = format!("using System; class Program {{ {body} }}");

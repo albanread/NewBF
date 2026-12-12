@@ -99,6 +99,10 @@ struct Span<T>
 		set { mPtr[index] = value; }
 	}
 
+	// N37: the element's place (upstream's indexer returns `ref T`).
+	public T* ref_this(int index) { return mPtr + index; }
+	public T* ref_this(Index index) { return mPtr + index.Get(mLength); }
+
 	// N36: `span[^1]`.
 	public T this[Index index]
 	{

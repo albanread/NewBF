@@ -13,6 +13,7 @@ class Console {
 	}
 
 	public static void Write(String s) {
+		if (s === null) { return; }
 		Console.WriteBytes(s.Ptr(), s.Length());
 	}
 
@@ -66,6 +67,26 @@ class Console {
 		NumberFormat.AppendArg(s, a);
 		if (line) { s.Append('\n'); }
 		Console.Write(s);
+	}
+
+	// N37: as `WriteLine` of them (an int was taken for a String).
+	public static void Write(int n) {
+		Console.Write(scope $"{n}");
+	}
+	public static void Write(uint64 n) {
+		Console.Write(scope $"{n}");
+	}
+	public static void WriteLine(uint64 n) {
+		Console.WriteLine(scope $"{n}");
+	}
+	public static void Write(float f) {
+		Console.Write(scope $"{f}");
+	}
+	public static void Write(double d) {
+		Console.Write(scope $"{d}");
+	}
+	public static void Write(bool b) {
+		Console.Write(scope $"{b}");
 	}
 
 	// N7: composite formatting (Format.bf), upstream's `Write(fmt, args)`.

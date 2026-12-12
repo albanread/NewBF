@@ -27,6 +27,14 @@ class String {
 		Internal.MemCpy(this.mPtr, s.mPtr, n);
 		this.mLength = n;
 	}
+	// N37: a copy of a view.
+	public this(StringView s) {
+		int n = s.mLength;
+		this.mCapacity = n + 1;
+		this.mPtr = Internal.Malloc(this.mCapacity);
+		Internal.MemCpy(this.mPtr, s.mPtr, n);
+		this.mLength = n;
+	}
 	// N30: an empty string with room for `capacity` chars (upstream's
 	// `String(int count)`; declared after the `char8*` one, which a literal
 	// uses).
@@ -41,6 +49,7 @@ class String {
 	public int Length() { return this.mLength; }
 	// N7: upstream's `Length` is a property; NewBF keeps the method beside it.
 	public int Length { get { return this.mLength; } }
+	public bool IsEmpty { get { return this.mLength == 0; } }
 	public char8 CharAt(int i) { return this.mPtr[i]; }
 	// Indexer: `s[i]` is the i-th char (read-only). Assumes a valid index.
 	public char8 this[int i] { get { return this.mPtr[i]; } }
@@ -64,7 +73,9 @@ class String {
 	}
 
 	// Value equality: same length and same bytes.
+	// N37: `a == b` calls this, so either may be null.
 	public bool Equals(String other) {
+		if (this == null || other == null) { return this == null && other == null; }
 		if (this.mLength != other.Length()) { return false; }
 		for (int i = 0; i < this.mLength; i++) {
 			if (this.mPtr[i] != other.CharAt(i)) { return false; }
@@ -74,11 +85,28 @@ class String {
 
 	// N9: equality with `n` raw chars (`s == "lit"` lowers to this).
 	public bool EqualsChars(char8* p, int n) {
+		if (this == null) { return false; }
 		if (this.mLength != n) { return false; }
 		for (int i = 0; i < n; i++) {
 			if (this.mPtr[i] != p[i]) { return false; }
 		}
 		return true;
+	}
+
+	// N37: the same for NUL-ended chars (`var t = "lit"; s == t`), and for two
+	// such texts.
+	public bool EqualsCStr(char8* p) {
+		if (this == null || p == null) { return this == null && p == null; }
+		for (int i = 0; i < this.mLength; i++) {
+			if (p[i] == 0 || this.mPtr[i] != p[i]) { return false; }
+		}
+		return p[this.mLength] == 0;
+	}
+	public static bool SameCStr(char8* a, char8* b) {
+		if (a == null || b == null) { return a == null && b == null; }
+		int i = 0;
+		while (a[i] != 0 && a[i] == b[i]) { i++; }
+		return a[i] == b[i];
 	}
 
 	// N7: content hash (djb2 over the bytes), consistent with Equals.
@@ -274,6 +302,8 @@ class String {
 	}
 	// Append `true`/`false`. Selected over the other overloads by argument type;
 	// useful for interpolation holes (`$"ok={flag}"`).
+	public void Append(double v) { NumberFormat.AppendFloat(this, v, -1); }
+	public void Append(float v) { NumberFormat.AppendFloat(this, v, -2); }
 	public void Append(bool b) {
 		if (b) {
 			this.Append('t'); this.Append('r'); this.Append('u'); this.Append('e');

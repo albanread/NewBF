@@ -35,6 +35,11 @@ pub(crate) fn ref_return_edits(inputs: &[(&str, &CompUnit)]) -> Vec<Edits> {
             });
         }
     }
+    for (fi, (src, unit)) in inputs.iter().enumerate() {
+        if src.contains("ref ") {
+            each_type(&unit.items, &mut |td| index_places(td, src, &props, &methods, &mut out[fi]));
+        }
+    }
     if props.is_empty() && methods.is_empty() {
         return out;
     }
@@ -57,6 +62,68 @@ pub(crate) fn ref_return_edits(inputs: &[(&str, &CompUnit)]) -> Vec<Edits> {
         each_type(&unit.items, &mut |td| type_edits(td, src, &props, &methods, &mut out[fi]));
     }
     out
+}
+
+/// N37: an indexer that returns a reference (`ref T this[int i]`) gets a
+/// method beside it, `T* ref_this(int i)`, that gives the place: `l[0].x = 7`,
+/// `l[0].Inc()` and `ref l[0]` go through it (`Lowerer::ref_index`).
+fn index_places(td: &TypeDecl, src: &str, props: &HashSet<&str>, methods: &HashSet<&str>, out: &mut Edits) {
+    if td.kind == newbf_parser::TypeKind::Interface {
+        return;
+    }
+    for m in &td.members {
+        let Member::Property { span, modifiers, ty, accessors, index_params, .. } = m else { continue };
+        if index_params.is_empty() || !modifiers.iter().any(|(m, _)| *m == Modifier::Ref) {
+            continue;
+        }
+        let Some(get) = accessors.iter().find(|a| a.kind == AccessorKind::Get) else { continue };
+        let mut refs: Vec<usize> = Vec::new();
+        let mut address = |e: &Expr| {
+            if let Expr::Prefix { kw: PrefixKw::Ref, span, .. } = e {
+                refs.push(span.lo as usize);
+            }
+        };
+        let (body, arrow) = match &get.body {
+            MethodBody::Expr(e) => {
+                address(e);
+                (e.span(), true)
+            }
+            MethodBody::Block(s) => {
+                returns(s, &mut address);
+                (s.span(), false)
+            }
+            MethodBody::None => continue,
+        };
+        let text = body.text(src);
+        if props.iter().chain(methods).any(|n| text.contains(n)) {
+            continue;
+        }
+        let mut copy = String::new();
+        let mut at = body.lo as usize;
+        for &lo in &refs {
+            copy.push_str(&src[at..lo]);
+            copy.push('&');
+            at = lo + "ref".len();
+        }
+        copy.push_str(&src[at..body.hi as usize]);
+        let params: Vec<&str> = index_params.iter().map(|p| p.span.text(src)).collect();
+        let mutates = get.modifiers.iter().any(|(m, _)| *m == Modifier::Mut);
+        let hi = span.hi as usize;
+        let code = format!(
+            " public {}* ref_this({}) {}{}{}",
+            ty.span().text(src),
+            params.join(", "),
+            if mutates { "mut " } else { "" },
+            if arrow { "=> " } else { "" },
+            copy.replace('\n', " "),
+        );
+        // A line comment would swallow the rest of the one line.
+        if !code.contains("//") {
+            // The getter itself gives the value.
+            out.extend(refs.iter().map(|&lo| (lo, lo + "ref".len(), String::new())));
+            out.push((hi, hi, format!("{code}{}", if arrow { ";" } else { "" })));
+        }
+    }
 }
 
 /// Whether `m` returns a reference: a property (`true`) or a method.

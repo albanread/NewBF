@@ -518,6 +518,8 @@ pub enum Stmt {
     /// `for (var name in iter) body` (for-each)
     ForEach {
         span: Span,
+        /// N37: the variable's declared type (`for (int32 i in …)`).
+        ty: Option<Type>,
         name: Span,
         iter: Expr,
         body: Box<Stmt>,

@@ -366,6 +366,11 @@ impl FunctionBuilder {
 
     // ── terminators (close the current block) ─────────────────────────────
 
+    /// The blocks that end in a `ret`.
+    pub fn ret_blocks(&self) -> Vec<BlockId> {
+        (0..self.blocks.len() as u32).map(BlockId).filter(|b| matches!(self.blocks[b.0 as usize].term, Terminator::Ret(_))).collect()
+    }
+
     pub fn ret(&mut self, val: Option<Value>) {
         let b = &mut self.blocks[self.current.0 as usize];
         b.term = Terminator::Ret(val);

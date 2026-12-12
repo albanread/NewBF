@@ -308,7 +308,10 @@ pub unsafe extern "C" fn newbf_f64_format(v: f64, prec: i32, buf: *mut u8, cap: 
     } else if v.is_infinite() {
         if v > 0.0 { "Infinity".to_string() } else { "-Infinity".to_string() }
     } else if prec >= 0 {
-        format!("{:.*}", prec as usize, v)
+        // N37: as upstream, of the 15 (a float32: 7) digits the type holds.
+        let how = prec / 10000;
+        let digits = if how & 1 == 1 { 7 } else { 15 };
+        rounded_text(v, digits, (prec % 10000) as usize, how & 2 != 0)
     } else if prec == -4 {
         let f = v as f32;
         round_trip_text(format!("{f:e}"), format!("{f}"), 7)
@@ -331,6 +334,63 @@ pub unsafe extern "C" fn newbf_f64_format(v: f64, prec: i32, buf: *mut u8, cap: 
     let n = s.len().min(cap as usize);
     unsafe { core::ptr::copy_nonoverlapping(s.as_ptr(), buf, n) };
     n as i32
+}
+
+/// N37: `v` rounded to `digits` significant digits, then, half away from
+/// zero, to `prec` decimals (upstream's NumberFormatter): `1.555` is `1.56`.
+/// `exp`: as `1.56E+003`.
+fn rounded_text(v: f64, digits: usize, prec: usize, exp: bool) -> String {
+    let s = format!("{:.*e}", digits - 1, v.abs());
+    let (m, e) = s.split_once('e').unwrap_or((&s, "0"));
+    let mut d: Vec<u8> = m.bytes().filter(|b| *b != b'.').map(|b| b - b'0').collect();
+    // The digits before the point.
+    let mut point = e.parse::<i64>().unwrap_or(0) + 1;
+    let keep = if exp { prec as i64 + 1 } else { point + prec as i64 };
+    if keep < d.len() as i64 {
+        let up = keep >= 0 && d[keep as usize] >= 5;
+        d.truncate(keep.max(0) as usize);
+        if up {
+            let mut i = d.len();
+            loop {
+                if i == 0 {
+                    d.insert(0, 1);
+                    point += 1;
+                    break;
+                }
+                i -= 1;
+                if d[i] < 9 {
+                    d[i] += 1;
+                    break;
+                }
+                d[i] = 0;
+            }
+        }
+    }
+    let at = |i: i64| if i >= 0 && (i as usize) < d.len() { (d[i as usize] + b'0') as char } else { '0' };
+    let mut out = String::new();
+    if v < 0.0 {
+        out.push('-');
+    }
+    if exp {
+        out.push(at(0));
+        if prec > 0 {
+            out.push('.');
+            out.extend((1..=prec as i64).map(at));
+        }
+        let x = if v == 0.0 { 0 } else { point - 1 };
+        out.push_str(&format!("E{}{:03}", if x < 0 { '-' } else { '+' }, x.abs()));
+        return out;
+    }
+    if point <= 0 {
+        out.push('0');
+    } else {
+        out.extend((0..point).map(at));
+    }
+    if prec > 0 {
+        out.push('.');
+        out.extend((0..prec as i64).map(|i| at(point + i)));
+    }
+    out
 }
 
 /// Parse `len` bytes at `p` (trimmed of ASCII whitespace) as a float into
