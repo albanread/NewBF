@@ -307,15 +307,16 @@ fn fallthrough_from_last_arm_is_a_diagnostic() {
 /// to skip it silently, dropping the member.
 #[test]
 fn member_declaration_in_initializer_is_a_diagnostic() {
-    // N30: with no constructor arguments this is an anonymous subclass (see
-    // anon_subclass_append.bf); with arguments it is not supported yet.
-    let src = "class T { public int mA; public this(int a) { mA = a; } }\nclass Program {\n\tpublic static int32 Main() { let t = new T(3) { public int mB = 5; }; delete t; return 0; }\n}\n";
+    // N30, N34: an anonymous subtype (see anon_subclass_append.bf and
+    // init_members_anon.bf), except with constructor arguments to a generic
+    // base, which is not supported.
+    let src = "class T<U> { public U mA; public this(U a) { mA = a; } }\nclass Program {\n\tpublic static int32 Main() { let t = new T<int>(3) { public int mB = 5; }; delete t; return 0; }\n}\n";
     let (unit, _) = parse_file(src, FileId(0));
     let files = [SourceFile { file: FileId(0), src, unit: &unit, name: "m.bf" }];
     let (module, emit) = newbf_comptime::run_emission(&files).expect("emission runs");
     let all: Vec<&String> = module.diagnostics.iter().chain(emit.diagnostics.iter()).collect();
     assert!(
-        all.iter().any(|d| d.contains("m.bf:3") && d.contains("inside an initializer")),
+        all.iter().any(|d| d.contains("m.bf:3") && d.contains("member declarations in this initializer")),
         "expected an initializer diagnostic, got {all:?}"
     );
 }
@@ -451,6 +452,27 @@ fn foreach_over_non_iterable_is_a_diagnostic() {
     let (_module, emit) = newbf_comptime::run_emission(&files).expect("emission returns Ok");
     assert!(
         emit.diagnostics.iter().any(|d| d.contains("iter.bf:6") && d.contains("cannot iterate over `a`")),
+        "{:?}",
+        emit.diagnostics
+    );
+}
+
+/// N34: constructor arguments no constructor takes are a diagnostic. `new`
+/// used to run no constructor then, leaving every field zero.
+#[test]
+fn constructor_arguments_that_fit_nothing_are_a_diagnostic() {
+    let src = "class Box {\n\tpublic int mV;\n\tpublic this(int v) { mV = v; }\n}\nclass Program {\n\
+               \tpublic static int32 Main() {\n\
+               \t\tBox b = scope Box(1, 2);\n\
+               \t\treturn (int32)b.mV;\n\
+               \t}\n\
+               }\n";
+    let (unit, pdiags) = parse_file(src, FileId(0));
+    assert!(pdiags.is_empty(), "parse diagnostics: {pdiags:?}");
+    let files = [SourceFile { file: FileId(0), src, unit: &unit, name: "ctor.bf" }];
+    let (_module, emit) = newbf_comptime::run_emission(&files).expect("emission returns Ok");
+    assert!(
+        emit.diagnostics.iter().any(|d| d.contains("ctor.bf:7") && d.contains("no constructor of the type takes these arguments")),
         "{:?}",
         emit.diagnostics
     );

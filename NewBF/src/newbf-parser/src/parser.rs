@@ -851,42 +851,29 @@ impl<'a> Parser<'a> {
         self.bump(); // {
         while !self.at(TokenKind::RBrace) && !self.at(TokenKind::Eof) {
             let before = self.pos;
-            // Anonymous-extension initializer content — member declarations
-            // (`new T() { public int mB = 5; }`) or a nested block — isn't an
-            // expression. Skip the remainder of the brace group.
-            if matches!(
-                self.kind(),
-                TokenKind::LBrace
-                    | TokenKind::Keyword(
-                        Keyword::Public
-                            | Keyword::Private
-                            | Keyword::Protected
-                            | Keyword::Internal
-                            | Keyword::Static
-                            | Keyword::Const
-                            | Keyword::ReadOnly
-                            | Keyword::Volatile
-                    )
-            ) {
-                // N10: keep an error entry so sema reports it where the
-                // initializer is lowered (not a silently dropped member).
-                let sp = self.cur().span;
-                entries.push(Expr::Error(sp));
-                let mut depth = 1i32;
-                while depth > 0 && !self.at(TokenKind::Eof) {
-                    match self.kind() {
-                        TokenKind::LBrace => depth += 1,
-                        TokenKind::RBrace => {
-                            depth -= 1;
-                            if depth == 0 {
-                                break;
-                            }
-                        }
-                        _ => {}
-                    }
-                    self.bump();
+            // Anonymous-extension content (N34): member declarations come
+            // first, then blocks and entries. The declarations are one
+            // `Expr::Error` entry spanning them all; sema's source pre-pass
+            // moves them into an anonymous subtype, and where it cannot the
+            // error entry is a diagnostic at the initializer's lowering.
+            if entries.is_empty() && self.at_init_member() {
+                let lo = self.start();
+                while self.at_init_member() && self.init_member() {}
+                if self.pos != before {
+                    entries.push(Expr::Error(self.finish(lo)));
+                    continue;
                 }
-                break;
+            }
+            // A block entry: `{ _.mB += 1000; }`.
+            if self.at(TokenKind::LBrace) {
+                let lo = self.start();
+                entries.push(self.block_expr(lo));
+                if !self.eat(TokenKind::Comma) && !self.at(TokenKind::RBrace) {
+                    self.error("expected `,` or `}` after an initializer entry");
+                    self.skip_to_init_close();
+                    break;
+                }
+                continue;
             }
             // Indexed collection-initializer entry: `[key] = value`.
             // N33: kept as `Assign { target: Index { base: Ident(<empty>),
@@ -917,26 +904,11 @@ impl<'a> Parser<'a> {
                 entries.push(self.expr());
             }
             if !self.eat(TokenKind::Comma) {
-                // Object/collection elements are comma-separated and end at
-                // `}`. Anything else after an element means this is an
-                // anonymous-extension initializer whose body holds members /
-                // statements (`{ (int,float) Get() => …; int this[…] … }`) —
-                // skip the remainder of the brace group.
+                // Entries are comma-separated and end at `}`. Anything else
+                // is kept as an error entry, never silently dropped.
                 if !self.at(TokenKind::RBrace) {
-                    let mut depth = 1i32;
-                    while depth > 0 && !self.at(TokenKind::Eof) {
-                        match self.kind() {
-                            TokenKind::LBrace => depth += 1,
-                            TokenKind::RBrace => {
-                                depth -= 1;
-                                if depth == 0 {
-                                    break;
-                                }
-                            }
-                            _ => {}
-                        }
-                        self.bump();
-                    }
+                    entries.push(Expr::Error(self.cur().span));
+                    self.skip_to_init_close();
                 }
                 break;
             }
@@ -946,6 +918,91 @@ impl<'a> Parser<'a> {
         }
         self.expect(TokenKind::RBrace, "`}` to close initializer");
         entries
+    }
+
+    /// Skip to the `}` that closes the current initializer (not consumed).
+    fn skip_to_init_close(&mut self) {
+        let mut depth = 1i32;
+        while !self.at(TokenKind::Eof) {
+            match self.kind() {
+                TokenKind::LBrace => depth += 1,
+                TokenKind::RBrace => {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            self.bump();
+        }
+    }
+
+    /// N34: whether an initializer's next item can be a member declaration:
+    /// it starts with a member modifier, or a `;` ends it before any `,` or
+    /// the closing `}` (an entry never holds a `;` outside its own braces),
+    /// or it reads `Type name (`.
+    fn at_init_member(&self) -> bool {
+        match self.kind() {
+            TokenKind::LBrace | TokenKind::RBrace | TokenKind::Eof => return false,
+            TokenKind::Keyword(
+                Keyword::Public
+                | Keyword::Private
+                | Keyword::Protected
+                | Keyword::Internal
+                | Keyword::Static
+                | Keyword::Const
+                | Keyword::ReadOnly
+                | Keyword::Volatile
+                | Keyword::Override
+                | Keyword::Virtual,
+            ) => return true,
+            TokenKind::Ident
+                if self.nth_kind(1) == TokenKind::Ident && self.nth_kind(2) == TokenKind::LParen =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+        let mut depth = 0i32;
+        for t in &self.toks[self.pos..] {
+            match t.kind {
+                TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace => depth += 1,
+                TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace => {
+                    depth -= 1;
+                    if depth < 0 {
+                        return false;
+                    }
+                }
+                TokenKind::Semicolon if depth == 0 => return true,
+                TokenKind::Comma if depth == 0 => return false,
+                TokenKind::Eof => return false,
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// N34: parse one member declaration of an initializer and drop its tree
+    /// (its text is what the pre-pass uses). `false`, with nothing consumed,
+    /// when it is not one.
+    fn init_member(&mut self) -> bool {
+        let save = self.save();
+        let (extra, hoisted) = (self.extra_members.len(), self.hoisted_items.len());
+        let before = self.pos;
+        let prev = std::mem::replace(&mut self.suppress_init, false);
+        let diags = self.diagnostics.len();
+        let m = self.member(TypeKind::Class);
+        self.suppress_init = prev;
+        self.extra_members.truncate(extra);
+        self.hoisted_items.truncate(hoisted);
+        self.primary_params = None;
+        self.saw_trailing_mut = None;
+        if self.pos == before || matches!(m, Member::Error(_)) || self.diagnostics.len() != diags {
+            self.restore(save);
+            return false;
+        }
+        true
     }
 
     fn arg_list(&mut self, close: TokenKind) -> Vec<Expr> {

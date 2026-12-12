@@ -1,9 +1,9 @@
-**Totals: 44/78 files compiled; 81/81 `[Test]` methods passed** (the total counts only files that compiled).
+**Totals: 45/78 files compiled; 82/82 `[Test]` methods passed** (the total counts only files that compiled).
 
 | file | compiled? | passed / total | first diagnostic |
 |---|---|---|---|
 | Aliases.bf | yes | 2 / 2 |  |
-| Anonymous.bf | no | 0 / 0 | Anonymous.bf:73: error: member declarations, blocks and '[k] = v' entries inside an initializer are not supported yet (in 'Anonymous.TestBasics') |
+| Anonymous.bf | yes | 1 / 1 |  |
 | Append.bf | yes | 0 / 0 |  |
 | AppendDebugInfo.bf | no | 0 / 0 | AppendDebugInfo.bf:77: error: 'new:alloc': 'alloc' is not an allocator (its type has no 'AllocObject', 'AllocTyped', 'Alloc' or 'Free' method) (in 'AppendDebugI |
 | Arrays.bf | yes | 1 / 1 |  |

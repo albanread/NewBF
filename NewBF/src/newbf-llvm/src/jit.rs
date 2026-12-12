@@ -110,7 +110,7 @@ fn take_error(err: LLVMErrorRef) -> String {
 /// shows as a body-less declaration after the LLVM-side prune and makes
 /// [`jit_module`] emit the whole module instead, so the walk only has to be
 /// right in the common case to save time, never to be correct.
-fn ir_reachable<'a>(ir: &'a IrModule, roots: &[&str]) -> std::collections::HashSet<&'a str> {
+pub fn ir_reachable<'a>(ir: &'a IrModule, roots: &[&str]) -> std::collections::HashSet<&'a str> {
     use std::collections::{HashMap, HashSet};
     let funcs: HashMap<&str, &newbf_ir::Function> =
         ir.funcs.iter().filter(|f| !f.is_extern).map(|f| (f.name.as_str(), f)).collect();

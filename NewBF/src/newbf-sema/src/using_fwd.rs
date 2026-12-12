@@ -75,6 +75,9 @@ pub(crate) struct TInfo {
     /// parameter count, static), for comptime `GetMethod`/`GetMethods`
     /// (method_fold.rs).
     pub(crate) methods: Vec<(String, usize, bool)>,
+    /// N34: every instance constructor the type declares: its parameters'
+    /// text, the arguments that forward them, its parameter count.
+    pub(crate) ctors: Vec<(String, String, usize)>,
 }
 
 #[derive(Clone, Debug)]
@@ -122,6 +125,24 @@ fn written_using(src: &str, lo: u32, ty_lo: u32) -> bool {
 
 pub(crate) fn join(prefix: &str, name: &str) -> String {
     if prefix.is_empty() { name.to_string() } else { format!("{prefix}.{name}") }
+}
+
+/// The text of a parameter list and of the arguments that pass it on.
+fn forward_params(params: &[newbf_parser::Param], src: &str) -> Option<(String, String)> {
+    let mut ps = Vec::new();
+    let mut args = Vec::new();
+    for p in params {
+        let pn = p.name?;
+        ps.push(p.span.text(src).to_string());
+        let pre = match p.modifier {
+            Some((ParamModifier::Ref, _)) => "ref ",
+            Some((ParamModifier::Out, _)) => "out ",
+            Some((ParamModifier::In, _)) => "in ",
+            _ => "",
+        };
+        args.push(format!("{pre}{}", pn.text(src)));
+    }
+    Some((ps.join(", "), args.join(", ")))
 }
 
 impl UsingIndex {
@@ -187,6 +208,7 @@ impl UsingIndex {
         e.own.extend(info.own);
         e.attrs.extend(info.attrs);
         e.methods.extend(info.methods);
+        e.ctors.extend(info.ctors);
         e.names.extend(info.names);
         e.usings.extend(info.usings);
     }
@@ -270,25 +292,17 @@ impl UsingIndex {
                 {
                     return;
                 }
-                let mut ps = Vec::new();
-                let mut args = Vec::new();
-                for p in params {
-                    let Some(pn) = p.name else { return };
-                    ps.push(p.span.text(src).to_string());
-                    let pre = match p.modifier {
-                        Some((ParamModifier::Ref, _)) => "ref ",
-                        Some((ParamModifier::Out, _)) => "out ",
-                        Some((ParamModifier::In, _)) => "in ",
-                        _ => "",
-                    };
-                    args.push(format!("{pre}{}", pn.text(src)));
-                }
+                let Some((ps, args)) = forward_params(params, src) else { return };
                 let ret = anon.unwrap_or_else(|| return_ty.span().text(src).to_string());
                 info.own.push(Offer {
                     name: mname,
                     is_static: has_mod(modifiers, Modifier::Static),
-                    kind: OfferKind::Method { ret, params: ps.join(", "), args: args.join(", ") },
+                    kind: OfferKind::Method { ret, params: ps, args },
                 });
+            }
+            Member::Constructor { modifiers, params, .. } if !has_mod(modifiers, Modifier::Static) => {
+                let Some((ps, args)) = forward_params(params, src) else { return };
+                info.ctors.push((ps, args, params.len()));
             }
             Member::EnumCase { name, .. } => {
                 info.names.insert(name.text(src).to_string());
@@ -303,6 +317,10 @@ impl UsingIndex {
 
     pub(crate) fn info(&self, key: &str) -> Option<&TInfo> {
         self.types.get(key)
+    }
+
+    pub(crate) fn is_struct(&self, key: &str) -> bool {
+        self.types.get(key).is_some_and(|i| i.kind == Some(TypeKind::Struct))
     }
 
     pub(crate) fn is_class(&self, key: &str) -> bool {

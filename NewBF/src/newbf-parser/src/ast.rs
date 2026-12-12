@@ -371,8 +371,9 @@ pub enum Expr {
     },
     /// An object/collection initializer applied to a base: `new T() { a = 1 }`,
     /// `.{ a = 1, b = 2 }`, `Type { a = 1 }`. `entries` holds each captured
-    /// element expression (a field set `a = 1` is an [`Expr::Assign`]); complex
-    /// member-declaration bodies are captured as no entries.
+    /// element expression (a field set `a = 1` is an [`Expr::Assign`], a
+    /// `{ _.a = 1; }` block an [`Expr::Block`] with no value). Leading member
+    /// declarations are one [`Expr::Error`] spanning them all (N34).
     Initializer {
         span: Span,
         base: Box<Expr>,

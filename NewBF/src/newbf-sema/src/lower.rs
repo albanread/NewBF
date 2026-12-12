@@ -8532,6 +8532,8 @@ struct GenCx {
     ns: String,
     /// N30: the program's `IOnFieldInit` attributes, by type name.
     fappliers: std::rc::Rc<HashMap<String, Applier>>,
+    /// N31's type index, for an anonymous subtype's base (N34).
+    types: std::rc::Rc<crate::using_fwd::UsingIndex>,
 }
 
 /// N29: an attribute type implementing `IComptimeTypeApply`: what an
@@ -9105,15 +9107,24 @@ fn collect_append_edits(td: &TypeDecl, src: &str, cx: &mut GenCx, edits: &mut Ve
     }
 }
 
-/// N30: anonymous subclasses. `scope Owner() { public override void
-/// ToString(String s) { … } }` (an initializer whose body declares members)
-/// becomes `scope __NewBFAnon_<file>_<n>()`, and `class __NewBFAnon_<file>_<n>
-/// : Owner { … }` is declared in the type the expression is in, so the base
-/// and the members' names resolve as they did. The members are joined onto
-/// one line (comments dropped) and the expression keeps its newlines, so line
-/// numbers after it do not move. Only a base constructed with no arguments,
-/// in a non-generic type, is rewritten; any other stays an error.
-fn collect_anon_class_edits(td: &TypeDecl, src: &str, cx: &mut GenCx, edits: &mut Vec<SrcEdit>) {
+/// N34: whether a call with `given` explicit arguments fits `ctor`, the
+/// parameters after them having defaults.
+fn takes_with_defaults(ctor: &MethodSig, given: usize) -> bool {
+    let n = ctor.params.len().saturating_sub(1);
+    ctor.variadic.is_none() && n > given && (given..n).all(|i| matches!(ctor.defaults.get(i), Some(Some(_))))
+}
+
+/// N30, N34: anonymous subtypes. `scope Owner(args) { public override void
+/// ToString(String s) { … } entries }` (an initializer that starts with
+/// member declarations) becomes `scope __NewBFAnon_<file>_<n>(args) {
+/// entries }`, and `class __NewBFAnon_<file>_<n> : Owner { … }` (a `struct`
+/// over a struct) is declared in the type the expression is in, so the base
+/// and the members' names resolve as they did. With constructor arguments
+/// the subtype forwards each of the base's constructors. The members are
+/// joined onto one line (comments dropped) and their place keeps its
+/// newlines, so line numbers do not move. In a generic type, or with
+/// arguments to a generic base, the initializer stays an error.
+fn collect_anon_class_edits(td: &TypeDecl, owner: &str, src: &str, cx: &mut GenCx, edits: &mut Vec<SrcEdit>) {
     if !td.generic_params.is_empty() || !matches!(td.kind, TypeKind::Class | TypeKind::Struct) {
         return;
     }
@@ -9144,15 +9155,26 @@ fn collect_anon_class_edits(td: &TypeDecl, src: &str, cx: &mut GenCx, edits: &mu
     }
     let mut decls = String::new();
     for e in &found {
-        let Expr::Initializer { span, base, entries } = e else { continue };
+        let Expr::Initializer { base, entries, .. } = e else { continue };
         let Expr::Call { callee, args, .. } = &**base else { continue };
         let Some(Expr::Error(first)) = entries.first() else { continue };
-        if !args.is_empty() || !matches!(**callee, Expr::Ident(_) | Expr::Member { .. } | Expr::Generic { .. }) {
+        if !matches!(**callee, Expr::Ident(_) | Expr::Member { .. } | Expr::Generic { .. }) {
             continue;
         }
-        let (lo, hi) = (first.lo as usize, span.hi as usize - 1);
-        if src.as_bytes().get(hi) != Some(&b'}') || lo > hi {
-            continue;
+        let (lo, hi) = (first.lo as usize, first.hi as usize);
+        let cs = callee.span();
+        let base_text = &src[cs.lo as usize..cs.hi as usize];
+        let base_key = cx.types.resolve(owner, base_text);
+        let mut ctors = String::new();
+        let name = format!("__NewBFAnon_{}_{}", cx.file, cx.next);
+        if !args.is_empty() {
+            let Some(info) = base_key.as_deref().and_then(|k| cx.types.info(k)) else { continue };
+            for (ps, fwd, _) in &info.ctors {
+                ctors.push_str(&format!("public this({ps}) : base({fwd}) {{ }} "));
+            }
+            if ctors.is_empty() {
+                continue;
+            }
         }
         let body = &src[lo..hi];
         let toks = newbf_lexer::lex(body, FileId(0));
@@ -9161,13 +9183,11 @@ fn collect_anon_class_edits(td: &TypeDecl, src: &str, cx: &mut GenCx, edits: &mu
             .filter(|t| !t.kind.is_trivia() && t.kind != newbf_lexer::TokenKind::Eof)
             .map(|t| &body[t.span.lo as usize..t.span.hi as usize])
             .collect();
-        let name = format!("__NewBFAnon_{}_{}", cx.file, cx.next);
         cx.next += 1;
-        let cs = callee.span();
-        decls.push_str(&format!(" class {name} : {} {{ {} }} ", &src[cs.lo as usize..cs.hi as usize], joined.join(" ")));
-        let removed = &src[span.lo as usize..span.hi as usize];
-        let nl = "\n".repeat(removed.matches('\n').count());
-        edits.push(SrcEdit { lo: span.lo as usize, hi: span.hi as usize, text: format!("{name}(){nl}") });
+        let kw = if base_key.as_deref().is_some_and(|k| cx.types.is_struct(k)) { "struct" } else { "class" };
+        decls.push_str(&format!(" {kw} {name} : {base_text} {{ {ctors}{} }} ", joined.join(" ")));
+        edits.push(SrcEdit { lo: cs.lo as usize, hi: cs.hi as usize, text: name + &"\n".repeat(base_text.matches('\n').count()) });
+        edits.push(SrcEdit { lo, hi, text: "\n".repeat(body.matches('\n').count()) });
     }
     if !decls.is_empty() {
         edits.push(SrcEdit { lo: close - 1, hi: close - 1, text: decls });
@@ -9184,7 +9204,7 @@ fn collect_type_generator_edits(td: &TypeDecl, owner: &str, src: &str, cx: &mut 
     // Pre-order (an outer type's initializers before its nested types').
     collect_static_init_edit(td, owner, src, cx, edits);
     collect_apply_edits(td, src, cx, edits);
-    collect_anon_class_edits(td, src, cx, edits);
+    collect_anon_class_edits(td, owner, src, cx, edits);
     collect_append_edits(td, src, cx, edits);
     collect_method_apply_edits(td, owner, src, cx, edits);
     collect_field_apply_edits(td, src, cx, edits);
@@ -9456,7 +9476,7 @@ fn rewrite_generators(inputs: &[(&str, &CompUnit)]) -> Vec<(usize, String, CompU
     let fappliers = std::rc::Rc::new(fappliers);
     let mappliers = std::rc::Rc::new(mappliers);
     // N31: `using` members and anonymous member types (using_fwd.rs).
-    let using_ix = crate::using_fwd::UsingIndex::build(inputs);
+    let using_ix = std::rc::Rc::new(crate::using_fwd::UsingIndex::build(inputs));
     let mut using_rw = crate::using_fwd::UsingRewrite::new(&using_ix);
     // N33: const generic methods, copied per value (const_generic.rs).
     let mut cg_edits = crate::const_generic::const_generic_edits(inputs);
@@ -9482,6 +9502,7 @@ fn rewrite_generators(inputs: &[(&str, &CompUnit)]) -> Vec<(usize, String, CompU
             mappliers: mappliers.clone(),
             ns: String::new(),
             fappliers: fappliers.clone(),
+            types: using_ix.clone(),
         };
         collect_file_generator_edits(&unit.items, src, &mut cx, &mut edits);
         if !cx.appended.is_empty() {
@@ -20636,10 +20657,47 @@ impl<'a> Lowerer<'a> {
             bid = self.structs.bases[b.0 as usize];
         }
         for &b in chain.iter().rev() {
-            if let Some(ctor) = self.structs.ctor_for(b, 0) {
-                self.fb.call(ctor.full_name, vec![this.clone()], IrType::Void);
+            let ctor = self.structs.ctor_for(b, 0).or_else(|| {
+                self.structs.ctors[b.0 as usize].iter().find(|c| takes_with_defaults(c, 0)).cloned()
+            });
+            if let Some(ctor) = ctor {
+                let mut call_args = vec![this.clone()];
+                self.append_defaults(&ctor, 0, &mut call_args);
+                self.fb.call(ctor.full_name, call_args, IrType::Void);
             }
         }
+    }
+
+    /// Run the constructor of `id` that takes `args` (none of them a pending
+    /// dot-form) on the object at `this`: the same-arity one whose parameter
+    /// types fit best (N9), else one whose remaining parameters have defaults
+    /// (N34: it used to run none, leaving the fields zero). Arguments that no
+    /// constructor takes are an error.
+    fn run_plain_ctor(&mut self, this: Value, id: StructId, args: &[Expr], src: &str) {
+        let vals: Vec<(Value, IrType)> = args.iter().map(|a| self.expr(a, src)).collect();
+        let tys: Vec<IrType> = vals.iter().map(|(_, t)| *t).collect();
+        let ctor = self.structs.ctor_for_tys(id, &tys).or_else(|| {
+            let cands: Vec<MethodSig> = self.structs.ctors[id.0 as usize]
+                .iter()
+                .filter(|c| takes_with_defaults(c, args.len()))
+                .cloned()
+                .collect();
+            pick_overload_dflt(&cands, &tys, true).cloned()
+        });
+        let Some(ctor) = ctor else {
+            if let (Some(f), Some(l)) = (args.first(), args.last()) {
+                let sp = Span { hi: l.span().hi, ..f.span() };
+                self.diag_at(sp, src, "no constructor of the type takes these arguments");
+            }
+            return;
+        };
+        let mut call_args = vec![this];
+        for (i, (v, t)) in vals.into_iter().enumerate() {
+            let pt = ctor.params.get(i + 1).copied().unwrap_or(t);
+            call_args.push(self.coerce(v, t, pt));
+        }
+        self.append_defaults(&ctor, args.len(), &mut call_args);
+        self.fb.call(ctor.full_name, call_args, IrType::Void);
     }
 
     /// N20: a constructor's chain, `: base(args)` or `: this(args)`, runs
@@ -22464,7 +22522,7 @@ impl<'a> Lowerer<'a> {
             }
             let (obj, t) = self.lower_new(base, src);
             if let IrType::Ref(id) = t {
-                self.assign_init_fields(obj.clone(), id, entries, src);
+                self.assign_init_fields(obj.clone(), id, entries, false, src);
             }
             return (obj, t);
         }
@@ -22547,6 +22605,11 @@ impl<'a> Lowerer<'a> {
             let n_args = ctor_args(operand).len();
             let same_arity: Vec<&MethodSig> =
                 self.structs.ctors[id.0 as usize].iter().filter(|c| c.params.len() == n_args + 1).collect();
+            let same_arity = if same_arity.is_empty() {
+                self.structs.ctors[id.0 as usize].iter().filter(|c| takes_with_defaults(c, n_args)).collect()
+            } else {
+                same_arity
+            };
             let chained =
                 !same_arity.is_empty() && same_arity.iter().all(|c| self.structs.ctor_chained.contains(&c.full_name));
             if !chained {
@@ -22575,18 +22638,8 @@ impl<'a> Lowerer<'a> {
                     call_args.extend(self.finish_args(&formal, None, partial, args, src, &ctor.defaults.clone()));
                     self.fb.call(ctor.full_name, call_args, IrType::Void);
                 }
-            } else if self.structs.ctor_for(id, args.len()).is_some() {
-                // N9: lower the arguments, then pick the same-arity ctor whose
-                // parameter types fit them best.
-                let vals: Vec<(Value, IrType)> = args.iter().map(|a| self.expr(a, src)).collect();
-                let tys: Vec<IrType> = vals.iter().map(|(_, t)| *t).collect();
-                let ctor = self.structs.ctor_for_tys(id, &tys).expect("an arity match exists");
-                let mut call_args = vec![p.clone()];
-                for (i, (v, t)) in vals.into_iter().enumerate() {
-                    let pt = ctor.params.get(i + 1).copied().unwrap_or(t);
-                    call_args.push(self.coerce(v, t, pt));
-                }
-                self.fb.call(ctor.full_name, call_args, IrType::Void);
+            } else {
+                self.run_plain_ctor(p.clone(), id, args, src);
             }
             return (p, IrType::Ref(id));
         }
@@ -23226,18 +23279,8 @@ impl<'a> Lowerer<'a> {
                 call_args.extend(self.finish_args(&formal, None, partial, args, src, &ctor.defaults.clone()));
                 self.fb.call(ctor.full_name, call_args, IrType::Void);
             }
-        } else if self.structs.ctor_for(id, args.len()).is_some() {
-            // N9: lower the arguments, then pick the same-arity ctor whose
-            // parameter types fit them best.
-            let vals: Vec<(Value, IrType)> = args.iter().map(|a| self.expr(a, src)).collect();
-            let tys: Vec<IrType> = vals.iter().map(|(_, t)| *t).collect();
-            let ctor = self.structs.ctor_for_tys(id, &tys).expect("an arity match exists");
-            let mut call_args = vec![slot.clone()];
-            for (i, (v, t)) in vals.into_iter().enumerate() {
-                let pt = ctor.params.get(i + 1).copied().unwrap_or(t);
-                call_args.push(self.coerce(v, t, pt));
-            }
-            self.fb.call(ctor.full_name, call_args, IrType::Void);
+        } else {
+            self.run_plain_ctor(slot.clone(), id, args, src);
         }
         (self.fb.load(slot, ty), ty)
     }
@@ -23341,7 +23384,7 @@ impl<'a> Lowerer<'a> {
                 }
             }
         };
-        self.assign_init_fields(obj.clone(), id, entries, src);
+        self.assign_init_fields(obj.clone(), id, entries, is_value, src);
         if is_value {
             (self.fb.load(obj, IrType::Struct(id)), IrType::Struct(id))
         } else {
@@ -23354,7 +23397,7 @@ impl<'a> Lowerer<'a> {
     /// matching field (an object initializer); a bare value entry is added via the
     /// type's `Add` method when it has one (a collection initializer, e.g.
     /// `new List<int>() { 1, 2, 3 }`). Unrecognized entries are ignored.
-    fn assign_init_fields(&mut self, obj: Value, id: StructId, entries: &[Expr], src: &str) {
+    fn assign_init_fields(&mut self, obj: Value, id: StructId, entries: &[Expr], is_value: bool, src: &str) {
         let fields: Vec<(String, IrType)> = self.structs.defs[id.0 as usize]
             .fields
             .iter()
@@ -23366,8 +23409,23 @@ impl<'a> Lowerer<'a> {
                 self.diag_at(
                     *sp,
                     src,
-                    "member declarations, blocks and `[k] = v` entries inside an initializer are not supported yet",
+                    "member declarations in this initializer are not supported: they need a named base type whose constructors NewBF can forward, in a non-generic type",
                 );
+                continue;
+            }
+            // N34: a block entry runs with `_` the object itself.
+            if let Expr::Block { stmts, value: None, span } = entry {
+                let (slot, ty) = if is_value {
+                    (obj.clone(), IrType::Struct(id))
+                } else {
+                    let slot = self.fb.alloca(IrType::Ref(id));
+                    self.fb.store(slot.clone(), obj.clone());
+                    (slot, IrType::Ref(id))
+                };
+                self.scopes.push(HashMap::new());
+                self.bind("_", slot, ty, None);
+                self.lower_block_expr(stmts, None, *span, src);
+                self.scopes.pop();
                 continue;
             }
             // N33: a compound entry (`mB += 10`) on a field reads and
@@ -23465,7 +23523,14 @@ impl<'a> Lowerer<'a> {
                 self.fb.call(sig.full_name, call_args, sig.ret);
             } else if let Some(cands) = &add_sigs {
                 // Collection initializer: `obj.Add(entry)`.
-                let (v, vt) = self.expr(entry, src);
+                // N34: one `Add`: a `.(…)` or `(.)x` entry takes its type.
+                let only = match cands.as_slice() {
+                    [m] if m.is_instance && m.params.len() == 2 => Some(m.params[1]),
+                    _ => None,
+                };
+                let (v, vt) = only
+                    .and_then(|pt| self.lower_arg_targeted(pt, entry, src))
+                    .unwrap_or_else(|| self.expr(entry, src));
                 if let Some(sig) = pick_overload_dflt(cands, &[vt], true).cloned() {
                     let arg = self.coerce(v, vt, sig.params[1]);
                     let mut call_args = vec![obj.clone(), arg];

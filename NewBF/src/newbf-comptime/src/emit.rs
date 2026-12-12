@@ -516,8 +516,16 @@ fn run_emission_inner(
 
         // (f) Fixpoint reached if nothing new was emitted this round.
         if new_units.is_empty() {
+            // N34: a generator still waiting (see `run_generators`) never ran;
+            // say so unless the module's own diagnostics already do.
+            let mut diagnostics = Vec::new();
+            if module.diagnostics.is_empty() {
+                diagnostics.extend(module.emit_jobs.iter().filter(|j| !generators_ready(&module, &[j])).map(|j| {
+                    format!("comptime: generator `{}` was not run: it uses a value NewBF could not compute", j.symbol)
+                }));
+            }
             let final_module = strip_emitter_and_shim(module);
-            return Ok((final_module, EmitOutcome { rounds, diagnostics: Vec::new() }));
+            return Ok((final_module, EmitOutcome { rounds, diagnostics }));
         }
 
         // Splice each new emission as an owned `extension Owner { … }` unit and
@@ -594,6 +602,17 @@ fn run_generators(module: &IrModule) -> Result<Vec<(i32, String)>, String> {
             .then_with(|| a.symbol.cmp(&b.symbol))
     });
 
+    // N34: a generator that reaches a function this round could not lower (a
+    // member another generator has yet to emit, or an error) would run on
+    // undefined values: it waits for a later round. If it never becomes
+    // ready, the module's own diagnostics are the report.
+    if !generators_ready(module, &jobs) {
+        jobs.retain(|j| generators_ready(module, &[j]));
+        if jobs.is_empty() {
+            return Ok(Vec::new());
+        }
+    }
+
     let mut sandbox = module.clone();
     // $ct_emit_run() { gen0(); gen1(); … }  — a void wrapper that calls each
     // generator with no user args (the §3.3 invocation recipe).
@@ -643,6 +662,17 @@ fn run_generators(module: &IrModule) -> Result<Vec<(i32, String)>, String> {
     }
 
     Ok(drain_emit_sink())
+}
+
+/// N34: whether no function `jobs` reach has a reachable undefined operand.
+fn generators_ready(module: &IrModule, jobs: &[&newbf_ir::EmitJob]) -> bool {
+    let roots: Vec<&str> = jobs.iter().map(|j| j.symbol.as_str()).collect();
+    let reached = newbf_llvm::ir_reachable(module, &roots);
+    module
+        .funcs
+        .iter()
+        .filter(|f| reached.contains(f.name.as_str()))
+        .all(|f| newbf_ir::undef_uses(f).is_empty())
 }
 
 /// The host emit shims sema may emit inside a `[Comptime, EmitGenerator]` body:

@@ -420,8 +420,7 @@ compile time on each field it is on; its `FieldInfo` has `Name` and
 and an `IComptimeTypeApply` attribute on a generic type run for each
 instance and emit into the generic type; instances that emit different
 text are an error (`comptime_generic_owner.bf`). `s.AppendF($"…")` keeps
-`{{ }}` escapes. Still missing: anonymous subclasses whose base takes
-constructor arguments, per-instance comptime text.
+`{{ }}` escapes. Still missing: per-instance comptime text.
 
 **N31 additions**: `using` fields and properties forward their type's
 public members: `cd.mC0 = 123` through `public using ClassC mC;`, methods
@@ -484,6 +483,19 @@ N33 it stored the right-hand side alone). A fixed-size array
 converts to a `Span<T>` over its own storage, `int[?](a, b)` builds one,
 `sizeof(decltype(e))` works, `==` on arrays of a class uses its `<=>`, and
 a generic call in a member mixin is inferred (`sized_array_n33.bf`).
+
+N34: an initializer may start with member declarations; they make an
+anonymous subtype of the base, a class or a struct, whose constructor takes
+the base's arguments: `var sc = StructC(456) { public int mB = 567; {
+_.mB += 1000; }, mB += 10000 };` (`sc.mB` is readable through the `var`).
+A block entry `{ … }` runs in order with `_` the new object, with or without
+member declarations; a single-argument `Add` gives a `.(…)` or `(.)x` entry
+its type (`init_members_anon.bf`). Not in a generic type, nor with
+constructor arguments to a generic base. `new C()` runs a constructor whose
+parameters all have defaults (`this(int a = 3)`; it used to run none), and
+constructor arguments that fit no constructor are an error. A comptime
+generator that uses a member another generator emits waits for the round
+that has it.
 
 **Comptime and reflection**: `[Comptime]` evaluation, `EmitTypeBody`
 generators, `typeof`, field and method reflection (`comptime_*`,
@@ -642,9 +654,8 @@ a fixed-size array with `for (int i < a.Count)`.
   `string_trim.bf`.)
 - **Object initializers** take fields, settable properties and `Add`
   entries (`.() { mB = 345, ValC = 456, 567.8f, 789 }`,
-  `default_params_initializer.bf`). Anything else is a diagnostic. A member
-  *declaration* inside an initializer (`new T() { public int mB = 5; }`) is
-  still skipped by the parser.
+  `default_params_initializer.bf`), `[k] = v`, and blocks and member
+  declarations (N34 above). Anything else is a diagnostic.
 - **Default parameter values** (`F(int a, int b = 5)`, then `F(1)`) work for
   methods and constructors. The default is re-read from its source text at
   each call, so it should be a constant or a static name.
