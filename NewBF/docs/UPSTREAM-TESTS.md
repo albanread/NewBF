@@ -1,4 +1,4 @@
-**Totals: 43/78 files compiled; 75/75 `[Test]` methods passed** (the total counts only files that compiled).
+**Totals: 44/78 files compiled; 81/81 `[Test]` methods passed** (the total counts only files that compiled).
 
 | file | compiled? | passed / total | first diagnostic |
 |---|---|---|---|
@@ -63,7 +63,7 @@
 | ScopeStackMark.bf | yes | 1 / 1 |  |
 | Scopes.bf | yes | 4 / 4 |  |
 | ShortCircuit.bf | yes | 1 / 1 |  |
-| SizedArrays.bf | no | 0 / 0 | SizedArrays.bf:106: error: cannot infer the type arguments of generic method 'SumAll' from these arguments; write them explicitly ('SumAll<…>(…)') (in 'SizedArr |
+| SizedArrays.bf | yes | 6 / 6 |  |
 | Spaceship.bf | yes | 1 / 1 |  |
 | Strings.bf | no | 0 / 0 | Strings.bf:26: error: no method 'ToConstNativeW' matching these arguments on '"Test"' (in 'Strings.TestBasics') |
 | StructInit.bf | yes | 0 / 0 |  |

@@ -63,6 +63,17 @@ pub struct FunctionBuilder {
 }
 
 impl FunctionBuilder {
+    /// N33: the address `v` was loaded from, when `v` is a `load`'s result.
+    pub fn load_source(&self, v: &Value) -> Option<Value> {
+        match v {
+            Value::Inst(id) => match &self.insts.get(id.0 as usize)?.kind {
+                InstKind::Load { ptr } => Some(ptr.clone()),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     /// The callee's name when `v` is the result of a direct call.
     pub fn call_callee_of(&self, v: &Value) -> Option<&str> {
         match v {

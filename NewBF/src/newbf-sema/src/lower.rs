@@ -1841,6 +1841,18 @@ fn register_tuples_in_type(td: &TypeDecl, src: &str, t: &mut StructTable) {
                     register_tuples_in_stmt(s, src, t);
                 }
             }
+            // N33: a non-generic member mixin's local types (`int[2] two`).
+            Member::Mixin { params, body: MethodBody::Block(s), generic_params, .. } if generic_params.is_empty() => {
+                for p in params {
+                    register_tuple_type(&p.ty, src, t);
+                }
+                register_tuples_in_stmt(s, src, t);
+                let mut es = Vec::new();
+                collect_stmt_exprs(s, &mut es);
+                for e in es {
+                    register_literal_tuples(e, src, t);
+                }
+            }
             Member::Property {
                 ty, index_params, ..
             } => {
@@ -2000,6 +2012,12 @@ fn register_literal_tuples(e: &Expr, src: &str, t: &mut StructTable) {
         Expr::Call { callee, args, .. } => {
             // N27: `float[2](a, b)` names the fixed-size array type it builds.
             if let Some(ty) = sized_ctor_type(callee) {
+                // N33: `int[?](11, 12)`: the length is the argument count.
+                if let AstType::Sized { size, .. } = &ty
+                    && size.span().text(src).trim() == "?"
+                {
+                    INFERRED_LENS.with(|m| m.borrow_mut().insert((src.as_ptr() as usize, size.span().lo), args.len() as u64));
+                }
                 register_tuple_type(&ty, src, t);
             }
             let es: Vec<&Expr> = args.iter().filter(|a| cascade_arg(a, src)).collect();
@@ -2032,7 +2050,12 @@ fn register_literal_tuples(e: &Expr, src: &str, t: &mut StructTable) {
 /// checks that `T` names a type and not a value.
 fn sized_ctor_type(callee: &Expr) -> Option<AstType> {
     let Expr::Index { span, base, args } = strip_parens(callee) else { return None };
-    let (Expr::Ident(n), [size @ Expr::Int(_)]) = (&**base, args.as_slice()) else { return None };
+    // N33: also `T[?](…)` (the parser's `?` placeholder; `sized_len` reads
+    // the length recorded for it).
+    let (Expr::Ident(n), [size]) = (&**base, args.as_slice()) else { return None };
+    if !matches!(size, Expr::Int(_)) && size.span().hi.saturating_sub(size.span().lo) != 1 {
+        return None;
+    }
     Some(AstType::Sized {
         span: *span,
         inner: Box::new(AstType::Path { span: *n, segments: vec![TypeSeg { name: *n, args: vec![] }] }),
@@ -3786,6 +3809,15 @@ fn collect_insts_type<'a>(
                         s, src, generics, gmethods, t, seen, monos, env, cur_owner, &mut locals,
                     );
                 }
+            }
+            // N33: a non-generic member mixin's body demands instantiations
+            // too (it is spliced where it is called, a generic call in it
+            // inferred there: SizedArrays.bf's `SumAll(two)` in a mixin).
+            Member::Mixin { params, body: MethodBody::Block(s), generic_params, .. } if generic_params.is_empty() => {
+                let mut locals = param_locals(params, src, t, env);
+                collect_insts_stmt(
+                    s, src, generics, gmethods, t, seen, monos, env, cur_owner, &mut locals,
+                );
             }
             // N6: a property's type and accessor bodies demand instantiations
             // too (`KeyValuePair<K, V> Current { get { … } }` in a generic
@@ -7932,7 +7964,8 @@ fn body_escapes_caller_loop(body: &MethodBody) -> bool {
 /// args ARE walked. `Expr::DotIdent`/`Expr::This` are not bare value idents here.
 fn expr_has_free_name(e: &Expr, bound: &HashSet<String>, src: &str) -> bool {
     match e {
-        Expr::Ident(s) => !bound.contains(s.text(src)),
+        // N33: `default` (a value, not a caller local).
+        Expr::Ident(s) => !bound.contains(s.text(src)) && s.text(src) != "default",
         // A member access `base.name`: only the BASE is a value position; `name`
         // is a member, not a caller local. The base's freeness recurses.
         Expr::Member { base, .. } => expr_has_free_name(base, bound, src),
@@ -16315,7 +16348,12 @@ impl<'a> Lowerer<'a> {
                 }
             }
             Expr::SizeOf { ty, kw, .. } => {
-                let it = lower_ty_env(ty, src, self.structs, self.env);
+                // N33: `sizeof(decltype(e))` is the size of `e`'s type (`e`
+                // is lowered for its type, as `decltype(e) x` does).
+                let it = match ty {
+                    AstType::Computed { kind: ComputedKind::Decltype, expr, .. } => self.expr(expr, src).1,
+                    _ => lower_ty_env(ty, src, self.structs, self.env),
+                };
                 let sized = matches!(it, IrType::Struct(id) if self.structs.sized_info.contains_key(&id));
                 let (size, align) = ty_layout(self.structs, it);
                 let n = match kw {
@@ -17626,9 +17664,24 @@ impl<'a> Lowerer<'a> {
             let ra = self.fb.field_addr(rs.clone(), sid, i as u32);
             let lv = self.fb.load(la, fty);
             let rv = self.fb.load(ra, fty);
-            let e = match fty {
-                IrType::Struct(inner) => self.struct_eq(lv, rv, inner),
-                IrType::Float { .. } => self.fb.cmp(CmpPred::FOeq, lv, rv),
+            // N33: an element or field type with its own `operator==` (or
+            // `<=>`) compares with it, as upstream's (`ClassA[2] == …`).
+            let user = if matches!(fty, IrType::Struct(_) | IrType::Ref(_)) {
+                if let Some((v, vt)) = self.try_operator_overload("==", lv.clone(), fty, rv.clone(), fty) {
+                    Some(self.coerce_bool(v, vt))
+                } else if let Some((v, vt)) = self.try_operator_overload("<=>", lv.clone(), fty, rv.clone(), fty) {
+                    let z = zero_of(vt);
+                    Some(self.fb.cmp(CmpPred::Eq, v, z))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let e = match (user, fty) {
+                (Some(e), _) => e,
+                (None, IrType::Struct(inner)) => self.struct_eq(lv, rv, inner),
+                (None, IrType::Float { .. }) => self.fb.cmp(CmpPred::FOeq, lv, rv),
                 _ => self.fb.cmp(CmpPred::Eq, lv, rv),
             };
             acc = self.fb.bin(IrBin::And, acc, e, IrType::Bool);
@@ -18767,6 +18820,18 @@ impl<'a> Lowerer<'a> {
         e: &Expr,
         src: &str,
     ) -> Option<(Value, IrType)> {
+        // N33: a fixed-size array where a `Span<T>` of its element is wanted
+        // (`Span<int> span = val1;`): a span over the array's own storage.
+        if let IrType::Struct(sid) = target
+            && self.span_elem(sid).is_some()
+            && let Some(aid) = self.expr_struct_id(e, src)
+            && self.structs.sized_info.contains_key(&aid)
+            && let Some((place, IrType::Struct(lid))) = self.lvalue(e, src)
+            && lid == aid
+            && let Some(v) = self.sized_place_to_span(place, aid, sid)
+        {
+            return Some((v, target));
+        }
         if let Some(inner) = self.alloc_method_ref(e, src) {
             self.last_closure_env = None;
             if self.invoker_object(inner, src).is_some()
@@ -19776,6 +19841,24 @@ impl<'a> Lowerer<'a> {
     /// A `foreach` variable. N9: `for (var (k, v) in d)` (the name span is the
     /// whole `(k, v)`) binds each name to the element's field in order (a
     /// `KeyValuePair`'s `key`/`value`, a tuple's items).
+    /// N33: a `Span<T>` (struct `sid`) over the fixed-size array (struct
+    /// `aid`) at `place`, when the element types agree.
+    fn sized_place_to_span(&mut self, place: Value, aid: StructId, sid: StructId) -> Option<Value> {
+        let (aelem, n) = *self.structs.sized_info.get(&aid)?;
+        if self.span_elem(sid)? != aelem {
+            return None;
+        }
+        let fields = &self.structs.defs[sid.0 as usize].fields;
+        let pi = fields.iter().position(|f| f.name == "mPtr")?;
+        let li = fields.iter().position(|f| f.name == "mLength")?;
+        let sp = self.fb.alloca(IrType::Struct(sid));
+        let pa = self.fb.field_addr(sp.clone(), sid, pi as u32);
+        self.fb.store(pa, place);
+        let la = self.fb.field_addr(sp.clone(), sid, li as u32);
+        self.fb.store(la, Value::int(n as i128, IrType::I64));
+        Some(self.fb.load(sp, IrType::Struct(sid)))
+    }
+
     /// N24: the `T` of a `Span<T>` monomorph.
     fn span_elem(&self, id: StructId) -> Option<IrType> {
         self.structs
@@ -25275,6 +25358,25 @@ impl<'a> Lowerer<'a> {
     fn coerce(&mut self, v: Value, from: IrType, to: IrType) -> Value {
         if from == to {
             return v;
+        }
+        // N33: a fixed-size array to a `Span<T>` of its element: over the
+        // storage it was read from (a call argument `First(val1)`), or a
+        // copy when it is a temporary.
+        if let (IrType::Struct(aid), IrType::Struct(sid)) = (from, to)
+            && self.structs.sized_info.contains_key(&aid)
+            && self.span_elem(sid).is_some()
+        {
+            let place = match self.fb.load_source(&v) {
+                Some(p) => p,
+                None => {
+                    let slot = self.fb.alloca(from);
+                    self.fb.store(slot.clone(), v.clone());
+                    slot
+                }
+            };
+            if let Some(sv) = self.sized_place_to_span(place, aid, sid) {
+                return sv;
+            }
         }
         // N13: into a `Nullable<T>`: `null` is the empty value, a `U?` is
         // converted member by member, anything else is wrapped as present.

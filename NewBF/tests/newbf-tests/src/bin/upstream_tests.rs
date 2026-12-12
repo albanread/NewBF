@@ -304,6 +304,25 @@ fn child(path: &Path, skip: usize) {
             return;
         }
     };
+    // N33: a program's static initializers are called from its `Main`; the
+    // tests have none, so run them here first, in their order.
+    let mut inits: Vec<(String, String)> = module
+        .funcs
+        .iter()
+        .filter(|f| !f.is_extern)
+        .filter_map(|f| {
+            let i = f.name.rfind(".__newbf_sinit_")?;
+            Some((f.name[i..].to_string(), f.name.clone()))
+        })
+        .collect();
+    inits.sort();
+    for (_, n) in &inits {
+        if let Some(a) = jit.lookup(n) {
+            // SAFETY: a synthesized static initializer is `static void()`.
+            let f: extern "C" fn() = unsafe { std::mem::transmute::<usize, extern "C" fn()>(a as usize) };
+            f();
+        }
+    }
     let mut tests = Vec::new();
     find_tests(&unit.items, &src, "", &mut tests);
     say(format!("TOTAL {}", tests.len()));
