@@ -163,6 +163,9 @@ struct EnumMethod {
 
 #[derive(Default)]
 struct StructTable {
+    /// N27: non-generic `typealias Name = T;` (namespace-level or a member
+    /// of a non-generic type), by simple name, resolved to T's IR type.
+    aliases: HashMap<String, IrType>,
     /// N23: per value struct, the interfaces it lists (transitively
     /// flattened); filled with the classes' `iface_bases`.
     struct_ifaces: HashMap<StructId, Vec<StructId>>,
@@ -657,6 +660,11 @@ impl StructTable {
             register_struct_names(&f.unit.items, "", f.src, &mut t);
             register_enums(&f.unit.items, f.src, &mut t);
         }
+        // N27: type aliases (`typealias c_int = int32;`), once the type names
+        // are known; again after the monomorphs and tuples (step 3b).
+        for f in files {
+            register_aliases(&f.unit.items, f.src, &mut t);
+        }
         // N8: which member names have an int-backed enum type (methods'
         // return types, fields, properties) — so a bare `.Case` compared with
         // `x.Kind()` / `mKind` resolves against that enum.
@@ -740,6 +748,9 @@ impl StructTable {
         //     (step 3), not filled fields, so here is early enough.
         for f in files {
             register_tuples(&f.unit.items, f.src, &mut t);
+        }
+        for f in files {
+            register_aliases(&f.unit.items, f.src, &mut t);
         }
         // 3c. N4/DE-T1: named concrete delegate signatures, before any member
         //     signature or `event` field is filled.
@@ -914,6 +925,7 @@ impl StructTable {
                 // a class so coercion/ABI treat it uniformly as `ptr`.
                 StructKind::Ref | StructKind::Interface => IrType::Ref(id),
             })
+            .or_else(|| self.aliases.get(name).copied())
     }
 
     /// The constructor of `id` taking `arity` explicit args (its `params`
@@ -1557,6 +1569,48 @@ fn register_mono(t: &mut StructTable, mangled: &str, kind: StructKind) -> Struct
 /// `Struct(id)` whose fields are named "0", "1", … . Generic *templates* are
 /// skipped (their tuples carry unresolved `T`s; monomorphs would need their own
 /// registration — a follow-on).
+/// N27: record every non-generic `typealias` whose target is a plain type
+/// (not `comptype(…)`), at namespace level or in a non-generic type, by its
+/// simple name. A later declaration of a name wins (user code follows the
+/// corlib). A name that is also a real type keeps the type (`ty_of`).
+fn register_aliases(items: &[Item], src: &str, t: &mut StructTable) {
+    fn plain(ty: &AstType) -> bool {
+        match ty {
+            AstType::Computed { .. } | AstType::Anonymous(_) => false,
+            AstType::Pointer { inner, .. } | AstType::Nullable { inner, .. } | AstType::Array { inner, .. } => plain(inner),
+            _ => true,
+        }
+    }
+    fn alias(name: &Span, gps: &[GenericParam], target: &AstType, src: &str, t: &mut StructTable) {
+        if !gps.is_empty() || !plain(target) {
+            return;
+        }
+        let ty = lower_ty_env(target, src, t, &[]);
+        t.aliases.insert(name.text(src).to_string(), ty);
+    }
+    fn in_type(td: &TypeDecl, src: &str, t: &mut StructTable) {
+        if !td.generic_params.is_empty() {
+            return;
+        }
+        let _sg = crate::scope::enter_decl(td);
+        for m in &td.members {
+            match m {
+                Member::TypeAlias { name, generic_params, target, .. } => alias(name, generic_params, target, src, t),
+                Member::Nested(inner) => in_type(inner, src, t),
+                _ => {}
+            }
+        }
+    }
+    for item in items {
+        match item {
+            Item::Namespace { body: Some(body), .. } => register_aliases(body, src, t),
+            Item::TypeAlias { name, generic_params, target, .. } => alias(name, generic_params, target, src, t),
+            Item::Type(td) => in_type(td, src, t),
+            _ => {}
+        }
+    }
+}
+
 fn register_tuples(items: &[Item], src: &str, t: &mut StructTable) {
     for item in items {
         match item {
@@ -14677,6 +14731,21 @@ impl<'a> Lowerer<'a> {
                     let m = self.fb.bin(IrBin::And, x, f.clone(), IrType::I64);
                     return (self.fb.cmp(CmpPred::Eq, m, f), IrType::Bool);
                 }
+                // N27: `e.ToString(str)` of an int-backed enum (with no
+                // ToString of its own) appends the case's name, or the number
+                // when no case has the value.
+                if let Expr::Member { base, name, .. } = &**callee
+                    && name.text(src) == "ToString"
+                    && args.len() == 1
+                    && let Some(en) = self.enum_of_expr(base, src)
+                    && self.structs.enums.contains_key(&en)
+                    && !self.structs.by_name.get(&en).is_some_and(|&id| {
+                        self.structs.methods[id.0 as usize].contains_key("ToString")
+                    })
+                    && let Some(r) = self.enum_to_string(base, &args[0], &en, src)
+                {
+                    return r;
+                }
                 // N24: `mAct(args)` / `obj.mAct(args)` of a delegate-typed field.
                 if let Some(r) = self.try_delegate_field_call(callee, args, src) {
                     return r;
@@ -15211,8 +15280,9 @@ impl<'a> Lowerer<'a> {
             // Member read (`obj.field` / `ref.field`): load the resolved field;
             // degrade if the base isn't a known struct/reference place.
             Expr::Member { base, name, .. } => {
-                // N14: `e.Underlying` of an int-backed enum value is its value.
-                if name.text(src) == "Underlying"
+                // N14: `e.Underlying` of an int-backed enum value is its value
+                // (N27: `UnderlyingRef` too, read as a value).
+                if matches!(name.text(src), "Underlying" | "UnderlyingRef")
                     && let Some(en) = self.enum_of_expr(base, src)
                     && self.structs.enums.contains_key(&en)
                 {
@@ -16043,6 +16113,14 @@ impl<'a> Lowerer<'a> {
                 Some((v, elem))
             }
             Expr::Member { base, name, .. } => {
+                // N27: `e.UnderlyingRef` (and `e.Underlying` as a place) of an
+                // int-backed enum is the enum's own storage.
+                if matches!(name.text(src), "UnderlyingRef" | "Underlying")
+                    && let Some(en) = self.enum_of_expr(base, src)
+                    && self.structs.enums.contains_key(&en)
+                {
+                    return self.lvalue(base, src);
+                }
                 // A `static` field is a mutable global addressed as `Type.Field`.
                 // Resolving it here — before the instance-field path — makes
                 // reads, plain assignment, and compound assignment all work,
@@ -21308,6 +21386,44 @@ impl<'a> Lowerer<'a> {
             return Some((r, sig.ret));
         }
         None
+    }
+
+    /// N27: `e.ToString(out)` of the int-backed enum `en`: one compare per
+    /// distinct case value (when cases share a value, the alphabetically
+    /// first name; upstream takes the first declared), the number otherwise.
+    fn enum_to_string(&mut self, base: &Expr, out: &Expr, en: &str, src: &str) -> Option<(Value, IrType)> {
+        let sid = *self.structs.by_name.get("String")?;
+        let app_s = self.structs.methods[sid.0 as usize]
+            .get("Append")
+            .and_then(|c| pick_overload(c, &[IrType::Ptr], true))
+            .cloned()?;
+        let app_i = self.structs.methods[sid.0 as usize]
+            .get("Append")
+            .and_then(|c| pick_overload(c, &[IrType::I64], true))
+            .cloned()?;
+        let mut cases: Vec<(i64, String)> =
+            self.structs.enums[en].iter().map(|(n, v)| (*v, n.clone())).collect();
+        cases.sort();
+        cases.dedup_by_key(|c| c.0);
+        let (x, xt) = self.expr(base, src);
+        let x = self.coerce(x, xt, IrType::I64);
+        let (o, ot) = self.expr(out, src);
+        let o = self.coerce(o, ot, IrType::Ref(sid));
+        let done = self.fb.create_block("enumstr.done");
+        for (v, n) in cases {
+            let hit = self.fb.create_block("enumstr.hit");
+            let next = self.fb.create_block("enumstr.next");
+            let c = self.fb.cmp(CmpPred::Eq, x.clone(), Value::int(v as i128, IrType::I64));
+            self.fb.cond_br(c, hit, next);
+            self.fb.switch_to(hit);
+            self.fb.call(app_s.full_name.clone(), vec![o.clone(), Value::str(n)], IrType::Void);
+            self.fb.br(done);
+            self.fb.switch_to(next);
+        }
+        self.fb.call(app_i.full_name.clone(), vec![o, x], IrType::Void);
+        self.fb.br(done);
+        self.fb.switch_to(done);
+        Some((Value::int(0, IrType::I32), IrType::Void))
     }
 
     /// N27: a property of a primitive value (`f.IsNaN`): the corlib's

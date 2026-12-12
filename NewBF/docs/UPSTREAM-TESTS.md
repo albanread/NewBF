@@ -1,4 +1,4 @@
-**Totals: 30/78 files compiled; 44/44 `[Test]` methods passed** (the total counts only files that compiled).
+**Totals: 31/78 files compiled; 46/48 `[Test]` methods passed** (the total counts only files that compiled).
 
 | file | compiled? | passed / total | first diagnostic |
 |---|---|---|---|
@@ -20,7 +20,7 @@
 | Defaults.bf | yes | 1 / 1 |  |
 | Delegates.bf | no | 0 / 0 | Delegates.bf:278: error: undefined value reaches code: stored value is undef:ptr (in 'Delegates.TestCasting') |
 | EmittedInterfaces.bf | no | 0 / 0 | EmittedInterfaces.bf:17: error: no method 'EmitAddInterface' matching these arguments on 'Compiler' (in 'EmittedInterfaces.WidgetAttribute.ApplyToType') |
-| Enums.bf | no | 0 / 0 | Enums.bf:327: error: undefined value reaches code: inttoptr is undef:i64 (in 'Enums.TestCrepr') |
+| Enums.bf | yes | 2 / 4 | crashed or hung: Enums.TestPayloads |
 | Expressions.bf | no | 0 / 0 | Expressions.bf:15: error: the name '{ |
 | ExtensionMethods.bf | yes | 1 / 1 |  |
 | Extensions.bf | no | 0 / 0 | Extensions.bf:347: error: cannot assign to 'ta.mTVal': not a storable place (in 'Extensions.TestTClass') |

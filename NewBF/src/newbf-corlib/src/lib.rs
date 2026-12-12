@@ -21,6 +21,8 @@ pub fn prelude() -> &'static [(&'static str, &'static str)] {
         // N27: System.StringView, a pointer and length (after String).
         ("StringView.bf", include_str!("../bf/StringView.bf")),
         ("Primitives.bf", include_str!("../bf/Primitives.bf")),
+        // N27: System.Interop's C type aliases (c_int, c_long, …).
+        ("Interop.bf", include_str!("../bf/Interop.bf")),
         ("Format.bf", include_str!("../bf/Format.bf")),
         // System.Reflection.FieldInfo — a reflected field's metadata (RF-T6). A
         // value `struct` whose layout mirrors the emitted `%struct.FieldInfo`.
