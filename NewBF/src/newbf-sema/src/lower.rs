@@ -16049,6 +16049,15 @@ impl<'a> Lowerer<'a> {
                     if let Some(&ty) = self.structs.statics.get(&sym) {
                         return Some((self.fb.global_addr(sym), ty));
                     }
+                    // N27: `int32.MaxValue` is `Int32.MaxValue`.
+                    if let Some(sn) = prim_struct_name(s.text(src))
+                        && self.lookup(s.text(src)).is_none()
+                    {
+                        let sym = format!("{sn}.{}", name.text(src));
+                        if let Some(&ty) = self.structs.statics.get(&sym) {
+                            return Some((self.fb.global_addr(sym), ty));
+                        }
+                    }
                 }
                 // N21: a type named in the current scope (`Foo` through a
                 // `using`, `NsB.Foo`) whose symbol prefix is not its name.
@@ -18319,6 +18328,15 @@ impl<'a> Lowerer<'a> {
         let dotted = format!("{}.{name}", p.join("."));
         if let Some(&ty) = self.structs.statics.get(&dotted) {
             return Some((dotted, ty));
+        }
+        // N27: `int32.MaxValue` is `Int32.MaxValue` (the corlib struct).
+        if let [kw] = p.as_slice()
+            && let Some(sn) = prim_struct_name(kw)
+        {
+            let sym = format!("{sn}.{name}");
+            if let Some(&ty) = self.structs.statics.get(&sym) {
+                return Some((sym, ty));
+            }
         }
         if let Some(reg) = crate::scope::rn_path(&p)
             && let Some(&id) = self.structs.by_name.raw(&reg)
@@ -22134,6 +22152,21 @@ impl<'a> Lowerer<'a> {
             && self.structs.by_name.get("String") == Some(&rid)
         {
             return self.construct_string(v);
+        }
+        // N27: a string literal (`char8*`) where a `StringView` is expected is
+        // viewed in place: its pointer and length.
+        if from == IrType::Ptr
+            && let IrType::Struct(sid) = to
+            && self.structs.by_name.get("StringView") == Some(&sid)
+        {
+            let n = self.fb.call("StringView.CStrLen".to_string(), vec![v.clone()], IrType::I64);
+            let slot = self.fb.alloca(to);
+            self.fb.store(slot.clone(), zero_of(to));
+            let fa = self.fb.field_addr(slot.clone(), sid, 0);
+            self.fb.store(fa, v);
+            let fl = self.fb.field_addr(slot.clone(), sid, 1);
+            self.fb.store(fl, n);
+            return self.fb.load(slot, to);
         }
         // FV-T3 (§5.4): a bare code `Ptr` (a non-capturing lambda address or a
         // static method-ref `$mref$` thunk) crossing into a `Func$`-typed slot /

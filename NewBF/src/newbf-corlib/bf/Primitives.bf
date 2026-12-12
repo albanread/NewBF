@@ -7,6 +7,8 @@
 // (they are the same 64-bit IR type).
 
 struct Int8 {
+	public const int8 MaxValue = 127;
+	public const int8 MinValue = -128;
 	public static void ToString(int8 self, String outStr) { NumberFormat.FormatInt(outStr, (int64)self, false, 8, ""); }
 	public static void ToString(int8 self, String outStr, String format) { NumberFormat.FormatInt(outStr, (int64)self, false, 8, format); }
 	public static Result<int8, ParseError> Parse(String s) {
@@ -25,6 +27,8 @@ struct Int8 {
 }
 
 struct UInt8 {
+	public const uint8 MaxValue = 255;
+	public const uint8 MinValue = 0;
 	public static void ToString(uint8 self, String outStr) { NumberFormat.FormatInt(outStr, (int64)self, true, 8, ""); }
 	public static void ToString(uint8 self, String outStr, String format) { NumberFormat.FormatInt(outStr, (int64)self, true, 8, format); }
 	public static Result<uint8, ParseError> Parse(String s) {
@@ -43,6 +47,8 @@ struct UInt8 {
 }
 
 struct Int16 {
+	public const int16 MaxValue = 32767;
+	public const int16 MinValue = -32768;
 	public static void ToString(int16 self, String outStr) { NumberFormat.FormatInt(outStr, (int64)self, false, 16, ""); }
 	public static void ToString(int16 self, String outStr, String format) { NumberFormat.FormatInt(outStr, (int64)self, false, 16, format); }
 	public static Result<int16, ParseError> Parse(String s) {
@@ -61,6 +67,8 @@ struct Int16 {
 }
 
 struct UInt16 {
+	public const uint16 MaxValue = 65535;
+	public const uint16 MinValue = 0;
 	public static void ToString(uint16 self, String outStr) { NumberFormat.FormatInt(outStr, (int64)self, true, 16, ""); }
 	public static void ToString(uint16 self, String outStr, String format) { NumberFormat.FormatInt(outStr, (int64)self, true, 16, format); }
 	public static Result<uint16, ParseError> Parse(String s) {
@@ -79,6 +87,8 @@ struct UInt16 {
 }
 
 struct Int32 {
+	public const int32 MaxValue = 2147483647;
+	public const int32 MinValue = -2147483648;
 	public static void ToString(int32 self, String outStr) { NumberFormat.FormatInt(outStr, (int64)self, false, 32, ""); }
 	public static void ToString(int32 self, String outStr, String format) { NumberFormat.FormatInt(outStr, (int64)self, false, 32, format); }
 	public static Result<int32, ParseError> Parse(String s) {
@@ -97,6 +107,8 @@ struct Int32 {
 }
 
 struct UInt32 {
+	public const uint32 MaxValue = 4294967295;
+	public const uint32 MinValue = 0;
 	public static void ToString(uint32 self, String outStr) { NumberFormat.FormatInt(outStr, (int64)self, true, 32, ""); }
 	public static void ToString(uint32 self, String outStr, String format) { NumberFormat.FormatInt(outStr, (int64)self, true, 32, format); }
 	public static Result<uint32, ParseError> Parse(String s) {
@@ -115,6 +127,8 @@ struct UInt32 {
 }
 
 struct Int64 {
+	public const int64 MaxValue = 9223372036854775807;
+	public const int64 MinValue = -9223372036854775807 - 1;
 	public static void ToString(int64 self, String outStr) { NumberFormat.FormatInt(outStr, (int64)self, false, 64, ""); }
 	public static void ToString(int64 self, String outStr, String format) { NumberFormat.FormatInt(outStr, (int64)self, false, 64, format); }
 	public static Result<int64, ParseError> Parse(String s) {
@@ -132,6 +146,8 @@ struct Int64 {
 }
 
 struct UInt64 {
+	public const uint64 MaxValue = 0xFFFFFFFFFFFFFFFF;
+	public const uint64 MinValue = 0;
 	public static void ToString(uint64 self, String outStr) { NumberFormat.FormatInt(outStr, (int64)self, true, 64, ""); }
 	public static void ToString(uint64 self, String outStr, String format) { NumberFormat.FormatInt(outStr, (int64)self, true, 64, format); }
 	public static Result<uint64, ParseError> Parse(String s) {
@@ -149,6 +165,8 @@ struct UInt64 {
 }
 
 struct Float {
+	public const float MaxValue = 3.40282347E+38f;
+	public const float MinValue = -3.40282347E+38f;
 	public static void ToString(float self, String outStr) { NumberFormat.FormatFloat(outStr, (double)self, 32, ""); }
 	public static void ToString(float self, String outStr, String format) { NumberFormat.FormatFloat(outStr, (double)self, 32, format); }
 	public static Result<float, ParseError> Parse(String s) {
@@ -160,6 +178,8 @@ struct Float {
 	public static bool Equals(float self, float other) { return self == other; }
 }
 struct Double {
+	public const double MaxValue = 1.7976931348623157E+308;
+	public const double MinValue = -1.7976931348623157E+308;
 	public static void ToString(double self, String outStr) { NumberFormat.FormatFloat(outStr, (double)self, 64, ""); }
 	public static void ToString(double self, String outStr, String format) { NumberFormat.FormatFloat(outStr, (double)self, 64, format); }
 	public static Result<double, ParseError> Parse(String s) {

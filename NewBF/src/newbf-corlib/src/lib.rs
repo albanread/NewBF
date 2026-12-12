@@ -18,6 +18,8 @@ pub fn prelude() -> &'static [(&'static str, &'static str)] {
     &[
         ("Internal.bf", include_str!("../bf/Internal.bf")),
         ("String.bf", include_str!("../bf/String.bf")),
+        // N27: System.StringView, a pointer and length (after String).
+        ("StringView.bf", include_str!("../bf/StringView.bf")),
         ("Primitives.bf", include_str!("../bf/Primitives.bf")),
         ("Format.bf", include_str!("../bf/Format.bf")),
         // System.Reflection.FieldInfo — a reflected field's metadata (RF-T6). A
