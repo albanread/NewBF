@@ -778,7 +778,9 @@ interface, and those of the interfaces it inherits, are called through it.
 **Number widths** (N37, `int_widths.bf`, `field_inits.bf`, `loop_types.bf`):
 the result of an operator has the width upstream gives it, a field
 initializer is converted to the field's type (`double r = 1;`), and a loop
-variable has its declared type (`for (int32 x in list)`).
+variable has its declared type (`for (int32 x in list)`). `var n;` where `n`
+is a parameter or a local makes a copy that can be changed
+(`cross_numbers.bf`).
 
 `int[0]` is an empty fixed-size array (N23, `sized_zero_len.bf`). A
 `foreach` over a collection NewBF cannot iterate is an error (N23); it used

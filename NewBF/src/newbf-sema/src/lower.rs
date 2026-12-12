@@ -1571,6 +1571,13 @@ fn infer_arg_ty(
         Expr::Ident(s) => lookup(s.text(src)),
         // N14: `this` of a class is `Ref(class)` (both lookups answer it).
         Expr::This(_) => lookup("this"),
+        // N37: `E.Case` of a plain enum.
+        Expr::Member { base, name, conditional: false, .. } => {
+            let Expr::Ident(n) = strip_parens(base) else { return None };
+            let n = n.text(src);
+            let case = lookup(n).is_none() && t.enums.get(n).is_some_and(|c| c.contains_key(name.text(src)));
+            if case { t.ty_of(n) } else { None }
+        }
         Expr::Prefix {
             kw: PrefixKw::Ref | PrefixKw::Out | PrefixKw::Mut,
             operand,
@@ -14897,12 +14904,47 @@ impl<'a> Lowerer<'a> {
         if !self.structs.gen_shapes.contains_key(name) {
             return None;
         }
+        // N37: the arguments' types, where they can be told: `F(1.5)` is not a
+        // call of `F(int)` beside `F<T>(T)`.
+        let argtys: Vec<Option<IrType>> = {
+            let lookup = |n: &str| self.infer_name_ty(n);
+            args.iter()
+                .map(|a| match strip_parens(a) {
+                    Expr::Float(_) | Expr::Bool(_) | Expr::Ident(_) | Expr::Member { .. } | Expr::Call { .. } | Expr::Prefix { .. } => {
+                        infer_arg_ty(a, src, self.structs, self.env, &lookup)
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        let enums: Vec<Option<String>> =
+            args.iter().map(|a| self.quiet_name_of(a, src).filter(|n| self.structs.enums.contains_key(n.as_str()))).collect();
+        let fits = |p: IrType, a: IrType| match (p, a) {
+            _ if p == a => true,
+            (IrType::Int { .. }, IrType::Float { .. } | IrType::Bool) => false,
+            (IrType::Bool, IrType::Int { .. } | IrType::Float { .. }) => false,
+            (IrType::Float { .. }, IrType::Bool) => false,
+            (IrType::Ref(_), IrType::Ref(_) | IrType::Int { .. } | IrType::Float { .. } | IrType::Bool) => type_affinity(p, a) > 0,
+            (IrType::Int { .. } | IrType::Float { .. } | IrType::Bool, IrType::Ref(_)) => false,
+            _ => true,
+        };
         let plain = |id: StructId| -> bool {
             let mut cur = Some(id);
             while let Some(c) = cur {
                 // N35: one that takes this many arguments.
                 let takes = |m: &MethodSig| {
-                    let n = m.params.len() - usize::from(m.is_instance);
+                    let me = usize::from(m.is_instance);
+                    let n = m.params.len() - me;
+                    let goes = |(a, p): (&Option<IrType>, &IrType)| a.is_none_or(|a| fits(*p, a));
+                    if m.variadic.is_none() && !argtys.iter().zip(&m.params[me..]).all(goes) {
+                        return false;
+                    }
+                    let other = |(k, e): (usize, &Option<String>)| {
+                        e.is_some() && m.params.get(me + k).is_some_and(|p| p.is_int()) && names::param_enum(self.structs, &m.full_name, k) != *e
+                    };
+                    if m.variadic.is_none() && enums.iter().enumerate().any(other) {
+                        return false;
+                    }
                     m.variadic.is_some()
                         || args.len() == n
                         || args.len() < n && (args.len()..n).all(|i| matches!(m.defaults.get(i), Some(Some(_))))
@@ -15770,6 +15812,14 @@ impl<'a> Lowerer<'a> {
                         self.bind(nm, local, et, pe);
                     }
                 }
+            }
+            // N37: `var n;` where `n` is a parameter or a local is a copy of
+            // it that can be changed.
+            Stmt::Local { span, ty: ty @ (None | Some(AstType::Var(_))), name, init: None, is_let: false }
+                if self.lookup(name.text(src)).is_some() =>
+            {
+                let init = Some(Expr::Ident(*name));
+                self.stmt(&Stmt::Local { span: *span, ty: ty.clone(), name: *name, init, is_let: false }, src);
             }
             Stmt::Local { ty, name, init, is_let, .. } => {
                 if let (Some(ty), Some(e)) = (ty, init) {
