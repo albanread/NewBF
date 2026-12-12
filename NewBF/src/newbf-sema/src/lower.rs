@@ -8006,6 +8006,7 @@ pub fn lower_program(files: &[SourceFile<'_>], _program: &Program) -> Module {
     // Prepend the corlib prelude as source — parsed, then composed at the AST
     // and lowered once with the user program (STDLIB.md). The prelude units are
     // owned here for the duration of lowering.
+    let t_lp = std::time::Instant::now();
     let prelude = newbf_corlib::prelude();
     let prelude_units: Vec<CompUnit> = prelude
         .iter()
@@ -8085,7 +8086,11 @@ pub fn lower_program(files: &[SourceFile<'_>], _program: &Program) -> Module {
             .map(|f| (f.src.as_ptr() as usize, f.src.len(), f.name.to_string()))
             .collect()
     });
+    newbf_ir::phase_time("  lower: prelude parse+generators", t_lp);
+    let t_ph = std::time::Instant::now();
     let mut structs = StructTable::build(&all);
+    newbf_ir::phase_time("  lower: StructTable::build", t_ph);
+    let t_ph = std::time::Instant::now();
     // Collect anonymous lambdas (paramless, target-typed) before lowering: each
     // gets a `$lambdaN` symbol recorded by span (so `Expr::Lambda` lowers to its
     // address) and its body is queued to emit as a free function below.
@@ -8133,9 +8138,13 @@ pub fn lower_program(files: &[SourceFile<'_>], _program: &Program) -> Module {
             init: structs.static_inits.get(sym).cloned(),
         });
     }
+    newbf_ir::phase_time("  lower: lambdas+layout+meta", t_ph);
     for f in &all {
+        let t_f = std::time::Instant::now();
         lower_items(&f.unit.items, "", f.src, f.name, &structs, &mut m);
+        newbf_ir::phase_time(&format!("    lower_items {}", f.name), t_f);
     }
+    let t_ph = std::time::Instant::now();
     // CMV2-T1.5: a `[Comptime]` method is compile-time-only (stripped from the
     // final program), so it is not part of its type's reflected method set —
     // neither in the comptime sandbox nor at runtime. `m.comptime` is filled
@@ -8171,6 +8180,8 @@ pub fn lower_program(files: &[SourceFile<'_>], _program: &Program) -> Module {
     // a real instance method — `this_ty = Ref(owner)` (so `lower_method` spills a
     // leading `this` and `this.field` / bare sibling calls in the body resolve)
     // and the owner's method table is its `sigs`.
+    newbf_ir::phase_time("  lower: type monos", t_ph);
+    let t_ph = std::time::Instant::now();
     let mut gmethods: GenMethodDecls = HashMap::new();
     for f in &all {
         index_generic_methods(&f.unit.items, f.src, &structs, &mut gmethods);
@@ -8266,6 +8277,8 @@ pub fn lower_program(files: &[SourceFile<'_>], _program: &Program) -> Module {
     // known), so a lambda inside a local function and a local function inside
     // a lambda both see their enclosing captures. A lambda whose site never
     // lowered is emitted on a final pass with no captures, as before.
+    newbf_ir::phase_time("  lower: method monos", t_ph);
+    let t_ph = std::time::Instant::now();
     let mut lam_done: HashSet<String> = HashSet::new();
     let mut final_pass = false;
     // Emit each local (nested) function as a plain free function under its
@@ -8530,6 +8543,8 @@ pub fn lower_program(files: &[SourceFile<'_>], _program: &Program) -> Module {
     }
     // N4: one `{prefix}$destroy` thunk per class with a destructor anywhere in
     // its chain; the backend stores it in the class's ClassVData `mDestroy`.
+    newbf_ir::phase_time("  lower: worklist+thunks", t_ph);
+    let t_ph = std::time::Instant::now();
     emit_destroy_thunks(&structs, &mut m);
     // N4/DE-T0: the hand-emitted `Multicast` verbs (16-byte `$Func` stride).
     emit_multicast_fns(&structs, &mut m);
@@ -8545,6 +8560,7 @@ pub fn lower_program(files: &[SourceFile<'_>], _program: &Program) -> Module {
     if m.diagnostics.is_empty() {
         lint_undefs(&all, &mut m);
     }
+    newbf_ir::phase_time("  lower: tail+lint", t_ph);
     m
 }
 

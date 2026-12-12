@@ -78,8 +78,18 @@ pub fn emit_object_to_memory(ir: &IrModule) -> Result<Vec<u8>, String> {
     // MS-T3b: the AOT path emits the same module the JIT does PLUS a `.CRT$XCU`
     // guard bootstrap (install crash handler + set guard mode + register the
     // alloc-site table) that runs before `main` — see `emit_module_aot`.
+    let t = std::time::Instant::now();
     let module = emit_module_aot(&ctx, ir);
+    newbf_ir::phase_time("  llvm: emit_module_aot", t);
+    let t = std::time::Instant::now();
     crate::sig_lint::check_module(ir, &module)?;
+    newbf_ir::phase_time("  llvm: sig_lint", t);
+    let t = std::time::Instant::now();
+    if std::env::var_os("NEWBF_NO_DCE").is_none() {
+        drop_unreachable(&module)?;
+    }
+    newbf_ir::phase_time("  llvm: drop_unreachable", t);
+    let t = std::time::Instant::now();
     let (tm, triple) = host_target_machine()?;
     // The object's triple + data layout must match the target machine or the
     // linker (and LLVM's own layout assumptions) disagree with the codegen.
@@ -88,7 +98,40 @@ pub fn emit_object_to_memory(ir: &IrModule) -> Result<Vec<u8>, String> {
     let buf = tm
         .write_to_memory_buffer(&module, FileType::Object)
         .map_err(|e| e.to_string())?;
+    newbf_ir::phase_time("  llvm: codegen", t);
     Ok(buf.as_slice().to_vec())
+}
+
+/// N26: an executable needs only `main` and what it reaches. Every compile
+/// lowers the whole corlib; codegen of the functions a program never calls
+/// was ~90% of a hello-sized compile. Every defined function and global
+/// except `main`, the `llvm.*` globals (`llvm.global_ctors` keeps the guard
+/// bootstrap) and anything placed in a named section becomes internal, and
+/// LLVM's GlobalDCE deletes what nothing reaches (a vtable keeps its methods
+/// alive while the vtable itself is reached). `NEWBF_NO_DCE=1` turns it off.
+/// The checks (verify, undef lint, signature check) have already seen the
+/// whole module.
+fn drop_unreachable(module: &inkwell::module::Module<'_>) -> Result<(), String> {
+    use inkwell::module::Linkage;
+    use inkwell::passes::PassBuilderOptions;
+    for f in module.get_functions() {
+        if f.count_basic_blocks() > 0 && f.get_name().to_bytes() != b"main" {
+            f.set_linkage(Linkage::Internal);
+        }
+    }
+    for g in module.get_globals() {
+        let name = g.get_name().to_bytes();
+        if g.get_initializer().is_some()
+            && !name.starts_with(b"llvm.")
+            && g.get_section().is_none()
+        {
+            g.set_linkage(Linkage::Internal);
+        }
+    }
+    let (tm, _) = host_target_machine()?;
+    module
+        .run_passes("globaldce", &tm, PassBuilderOptions::create())
+        .map_err(|e| e.to_string())
 }
 
 /// Lower `ir` and write a native object file to `path` (host target).
@@ -375,6 +418,26 @@ mod tests {
         let _ = std::fs::remove_file(&obj);
         let _ = std::fs::remove_file(&exe);
         let _ = std::fs::remove_file(exe.with_extension("exe.map"));
+    }
+
+    /// N26: a function nothing reaches from `main` is not in the object.
+    #[test]
+    fn unreached_functions_are_dropped() {
+        let mut m = IrModule::new("dce");
+        let mut f = FunctionBuilder::new("n26_never_called_xyz", vec![], IrType::I32);
+        f.ret(Some(newbf_ir::Value::int(1, IrType::I32)));
+        m.add_function(f.finish());
+        let mut f = FunctionBuilder::new("n26_called_abc", vec![], IrType::I32);
+        f.ret(Some(newbf_ir::Value::int(2, IrType::I32)));
+        m.add_function(f.finish());
+        let mut f = FunctionBuilder::new("main", vec![], IrType::I32);
+        let r = f.call("n26_called_abc", vec![], IrType::I32);
+        f.ret(Some(r));
+        m.add_function(f.finish());
+        let obj = emit_object_to_memory(&m).expect("object emits");
+        let has = |s: &[u8]| obj.windows(s.len()).any(|w| w == s);
+        assert!(has(b"main"), "main kept");
+        assert!(!has(b"n26_never_called_xyz"), "an unreached function was emitted");
     }
 
     #[test]

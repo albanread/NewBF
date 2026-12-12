@@ -426,6 +426,7 @@ fn compile(input: &str, output: Option<&str>) {
         std::process::exit(1);
     }
 
+    let t_all = std::time::Instant::now();
     let mut srcs: Vec<String> = Vec::with_capacity(paths.len());
     for path in &paths {
         match std::fs::read_to_string(path) {
@@ -469,7 +470,11 @@ fn compile(input: &str, output: Option<&str>) {
     // `analyze` here feeds Win32 import discovery below (which keys off the
     // user's source, unaffected by emission). Emission re-analyzes + re-lowers
     // internally.
+    newbf_ir::phase_time("read+parse user", t_all);
+    let t = std::time::Instant::now();
     let program = newbf_sema::analyze(&files);
+    newbf_ir::phase_time("analyze (driver)", t);
+    let t = std::time::Instant::now();
 
     // Drive comptime member emission to a fixpoint before codegen (CB-T4):
     // analyze + lower + splice emitted `extension`s + strip the emitter/shim,
@@ -494,6 +499,8 @@ fn compile(input: &str, output: Option<&str>) {
         std::process::exit(1);
     }
 
+    newbf_ir::phase_time("emission (analyze+lower)", t);
+    let t = std::time::Instant::now();
     // Evaluate `[Comptime]` functions and fold their call sites into literals
     // (then drop them) before codegen — they are compile-time-only.
     if let Err(e) = newbf_comptime::fold_comptime(&mut module) {
@@ -501,6 +508,8 @@ fn compile(input: &str, output: Option<&str>) {
         std::process::exit(1);
     }
 
+    newbf_ir::phase_time("fold_comptime", t);
+    let t = std::time::Instant::now();
     // Discover the Win32 APIs the program imports, resolve them against the
     // oracle, and collect the import libs the linker needs for the IAT.
     let imports = newbf_sema::discover_extern_methods(&program);
@@ -533,16 +542,22 @@ fn compile(input: &str, output: Option<&str>) {
         newbf_llvm::obj_extension()
     ));
 
+    newbf_ir::phase_time("imports+stub", t);
+    let t = std::time::Instant::now();
     if let Err(e) = newbf_llvm::emit_object(&module, &obj) {
         eprintln!("compile: emitting object failed: {e}");
         std::process::exit(1);
     }
+    newbf_ir::phase_time("emit_object", t);
+    let t = std::time::Instant::now();
     let lib_refs: Vec<&str> = import_libs.iter().map(String::as_str).collect();
     if let Err(e) = newbf_llvm::link_executable(&[obj.as_path()], &exe, &lib_refs) {
         eprintln!("compile: link failed: {e}");
         std::process::exit(1);
     }
     let _ = std::fs::remove_file(&obj);
+    newbf_ir::phase_time("link", t);
+    newbf_ir::phase_time("total", t_all);
 
     if !import_libs.is_empty() {
         eprintln!(

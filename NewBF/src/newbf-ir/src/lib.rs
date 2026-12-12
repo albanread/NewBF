@@ -295,3 +295,13 @@ mod tests {
         assert!(out.contains("%3 = fadd f64 %2, 1.5"), "{out}");
     }
 }
+
+/// N26: `NEWBF_TIME=1` prints each compile phase's wall time to stderr.
+/// `phase_time("label", start)` reports the time since `start`.
+pub fn phase_time(label: &str, start: std::time::Instant) {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    if *ON.get_or_init(|| std::env::var_os("NEWBF_TIME").is_some()) {
+        eprintln!("[time] {label}: {:.1} ms", start.elapsed().as_secs_f64() * 1000.0);
+    }
+}
