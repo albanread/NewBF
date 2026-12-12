@@ -1,4 +1,4 @@
-**Totals: 57/79 files compiled; 141/147 `[Test]` methods passed** (the total counts only files that compiled).
+**Totals: 58/79 files compiled; 147/153 `[Test]` methods passed** (the total counts only files that compiled).
 
 | file | compiled? | passed / total | first diagnostic |
 |---|---|---|---|
@@ -11,7 +11,7 @@
 | Boxing.bf | no | 0 / 0 | Boxing.bf:74: error: cannot resolve '.Create(valA)': NewBF found no member, method or value for it (in 'Boxing.TestBasics') |
 | Cascades.bf | yes | 1 / 1 |  |
 | Comptime.bf | no | 0 / 0 | Comptime.bf:572: error: cannot resolve 'typeof(ClassB).GetField("mA").Value.GetValue<int>(null, var': NewBF found no member, method or value for it (in 'Comptim |
-| ConstEval.bf | no | 0 / 0 | ConstEval.bf:18: error: cannot resolve '.C("InnerTest")': NewBF found no member, method or value for it (in 'ConstEval.EnumA.Inner.__newbf_sinit_00045_00001') |
+| ConstEval.bf | no | 0 / 0 | ConstEval.bf:18: error: cannot resolve '.C("InnerTest")': NewBF found no member, method or value for it (in 'ConstEval.EnumA.Inner.__newbf_sinit_00046_00001') |
 | ConstExprs.bf | no | 0 / 0 | ConstExprs.bf:156: error: no method 'GetGenericArg' matching these arguments on '(type as SpecializedGenericType)' (in 'ConstExprs.GetConstArg') |
 | ConstraintReification.bf | no | 0 / 0 | ConstraintReification.bf:41: error: cannot resolve 'Type.[Friend]GetType((.)typeId)': NewBF found no member, method or value for it (in 'ConstraintReification.G |
 | Constraints.bf | yes | 2 / 2 |  |
@@ -59,7 +59,7 @@
 | Properties.bf | yes | 1 / 1 |  |
 | Reflection.bf | no | 0 / 0 | Reflection.bf:292: error: cannot resolve 'defaultType = defaultType.UnderlyingType': NewBF found no member, method or value for it (in 'Reflection.ClassF.__newb |
 | Reflection2.bf | no | 0 / 0 | Reflection2.bf:14: error: undefined value reaches code: cmp ne is undef:i64 (in 'Reflection2.RemovePtr') |
-| ReflectionInvoke.bf | no | 0 / 0 | ReflectionInvoke.bf:81: error: no method 'GetMethods' matching these arguments on 'type' (in 'ReflectionInvoke.Method') |
+| ReflectionInvoke.bf | yes | 6 / 6 |  |
 | ScopeStackMark.bf | yes | 1 / 1 |  |
 | Scopes.bf | yes | 4 / 4 |  |
 | ShortCircuit.bf | yes | 1 / 1 |  |

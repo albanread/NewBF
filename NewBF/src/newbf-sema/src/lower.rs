@@ -25956,6 +25956,10 @@ impl<'a> Lowerer<'a> {
         {
             self.diag_at(ty.span(), src, &format!("the type `{}` does not exist in the current context", seg.name.text(src)));
         }
+        // N38: it was the unknown type, the same for all of them.
+        if matches!(ty, AstType::Pointer { .. } | AstType::Array { .. }) {
+            self.diag_at(ty.span(), src, "`typeof` of a pointer or an array is not supported");
+        }
         // Non-class / unresolved → the registry sentinel (never null).
         (self.fb.global_addr(TYPE_UNKNOWN_GLOBAL.to_string()), result_ty)
     }
