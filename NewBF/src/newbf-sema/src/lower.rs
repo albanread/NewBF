@@ -252,6 +252,11 @@ struct StructTable {
     has_arrow_op: bool,
     /// N35: some class converts to another by an operator of its own.
     has_class_conv: bool,
+    /// N35: the operators marked `[Commutable]`, and the conversions marked
+    /// `explicit`, by symbol.
+    commutable: HashSet<String>,
+    const_texts: HashMap<(StructId, String), String>,
+    explicit_ops: HashSet<String>,
     /// N35: methods of a monomorph whose own `where` clauses its type
     /// arguments do not meet, by (type, file, offset): they do not exist.
     absent_methods: HashSet<(StructId, u32, u32)>,
@@ -4471,7 +4476,20 @@ fn collect_insts_expr<'a>(
         Expr::Member { base, .. } => collect_insts_expr(
             base, src, generics, gmethods, t, seen, monos, env, cur_owner, locals,
         ),
-        Expr::Binary { lhs, rhs, .. } => {
+        Expr::Binary { op, lhs, rhs, .. } => {
+            // N35: `a + b` with a generic `operator+<T2>(Self a, T2 b)`.
+            if let Some(sym) = operator_symbol(*op)
+                && let name = format!("operator{sym}")
+                && t.gen_shapes.contains_key(name.as_str())
+            {
+                let lookup = |n: &str| {
+                    locals.iter().rev().find(|(ln, _)| ln == n).map(|(_, ty)| *ty).or_else(|| member_ty_of(t, cur_owner?, n, true))
+                };
+                let args = [(**lhs).clone(), (**rhs).clone()];
+                if let Some((owner, tys)) = generic_operator(&name, &args, src, t, env, &lookup) {
+                    record_method_inst_tys(&name, tys, generics, gmethods, t, seen, monos, env, Some(owner));
+                }
+            }
             collect_insts_expr(
                 lhs, src, generics, gmethods, t, seen, monos, env, cur_owner, locals,
             );
@@ -6112,6 +6130,13 @@ fn fill_members_at(
             }
             // N12: a field destructor gives the type a `$dtor` (synthesized
             // when it declares no `~this()`).
+            // N35: the text of a `const String`, for `cA + "b"` in constants.
+            Member::Field { name, modifiers, init: Some(e), .. }
+                if modifiers.iter().any(|(mo, _)| matches!(mo, Modifier::Const))
+                    && let Some(s) = const_text(e, src, &|n| t.const_texts.get(&(id, n.to_string())).cloned()) =>
+            {
+                t.const_texts.insert((id, name.text(src).to_string()), s);
+            }
             Member::Field { dtor: Some(_), modifiers, .. }
                 if !modifiers.iter().any(|(mo, _)| matches!(mo, Modifier::Static | Modifier::Const)) =>
             {
@@ -6181,11 +6206,27 @@ fn fill_members_at(
                         .get(&nm)
                         .is_some_and(|b| !b.is_empty())
                     {
-                        format!("{base}${}", type_codes(&explicit))
+                        let s = format!("{base}${}", type_codes(&explicit));
+                        // N35: conversions may differ in their result only.
+                        if nm.starts_with("operator")
+                            && t.methods[id.0 as usize][&nm].iter().any(|m| m.full_name == s || m.params == explicit)
+                        {
+                            format!("{s}$r{}", type_codes(&[lower_value_ty(return_ty, src, t, env)]))
+                        } else {
+                            s
+                        }
                     } else {
                         base
                     }
                 };
+                if nm.starts_with("operator") {
+                    if attributes.iter().any(|a| a.span.text(src).contains("Commutable")) {
+                        t.commutable.insert(full_name.clone());
+                    }
+                    if nm.ends_with("explicit") || modifiers.iter().any(|(m, _)| *m == Modifier::Explicit) {
+                        t.explicit_ops.insert(full_name.clone());
+                    }
+                }
                 let is_instance = !modifiers
                     .iter()
                     .any(|(mo, _)| matches!(mo, Modifier::Static));
@@ -6292,7 +6333,9 @@ fn fill_members_at(
                         .insert((id, iface_id, nm.clone()), sig.clone());
                 }
                 let bucket = t.methods[id.0 as usize].entry(nm).or_default();
-                if !bucket.iter().any(|s| s.params == sig.params) {
+                // N35: conversions may differ in their result only.
+                let by_ret = name.text(src).starts_with("operator");
+                if !bucket.iter().any(|s| s.params == sig.params && (!by_ret || s.ret == sig.ret)) {
                     bucket.push(sig);
                 }
             }
@@ -12055,6 +12098,31 @@ fn operator_symbol(op: AstBin) -> Option<&'static str> {
     })
 }
 
+/// Whether the method name `key` (`operator +`, `operator+`) is `operator<sym>`.
+fn operator_is(key: &str, sym: &str) -> bool {
+    key.strip_prefix("operator").is_some_and(|r| r.trim() == sym || r.split_whitespace().collect::<String>() == sym)
+}
+
+/// N35: how well a number of type `from` goes into one of type `to`: the
+/// same 100, a wider integer (the nearest best), a narrower one, a float;
+/// `None` for a float into an integer and for anything not a number.
+fn numeric_rank(from: IrType, to: IrType) -> Option<u32> {
+    if from == to && (from.is_int() || from.is_float()) {
+        return Some(100);
+    }
+    let (f, t) = (u32::from(from.bit_width()), u32::from(to.bit_width()));
+    match (from, to) {
+        (IrType::Bool, _) | (_, IrType::Bool) => None,
+        _ if from.is_int() && to.is_int() => {
+            let sign = if from.is_signed() == to.is_signed() { 0 } else { 3 };
+            Some(if t >= f { 80 - (t - f) / 8 - sign } else { 60 - (f - t) / 8 - sign })
+        }
+        _ if from.is_int() && to.is_float() => Some(45 + f / 16),
+        _ if from.is_float() && to.is_float() => Some(if t >= f { 78 } else { 44 }),
+        _ => None,
+    }
+}
+
 /// The source symbol of a prefix unary operator, for matching a user-defined
 /// one-arg `operator <sym>`. `None` for prefixes that don't overload this way.
 fn unary_operator_symbol(op: UnOp) -> Option<&'static str> {
@@ -12380,6 +12448,8 @@ fn lower_type_at(
                                 &s.params[..]
                             };
                             formal == explicit.as_slice()
+                                && (!key.starts_with("operator")
+                                    || s.ret == lower_value_ty(return_ty, src, structs, env))
                         })
                     })
                     .map(|s| s.full_name.clone()))
@@ -13263,6 +13333,12 @@ struct Lowerer<'a> {
     /// N25: the pointee of a pointer-valued instruction whose expression has
     /// no name to look up (`obj.Ptr + i`).
     inst_elems: HashMap<newbf_ir::InstId, IrType>,
+    /// N35: a written cast is being converted ([`Self::coerce_cast`]).
+    explicit_conv: bool,
+    /// N35: the texts of the `const String` locals, by name with their slot.
+    const_texts: HashMap<String, (Value, String)>,
+    /// N35: a `===` is being lowered: fields compare by identity too.
+    strict_eq: bool,
     /// N14: the env of the closure the last capturing lambda built.
     last_closure_env: Option<Value>,
     /// N11: the class a target-typed `new .(…)` / `scope .(…)` constructs.
@@ -13443,6 +13519,9 @@ impl<'a> Lowerer<'a> {
             ret_arr_elem: None,
             last_addr_elem: None,
             inst_elems: HashMap::new(),
+            explicit_conv: false,
+            const_texts: HashMap::new(),
+            strict_eq: false,
             last_closure_env: None,
             new_target: None,
             cur_type,
@@ -14849,7 +14928,18 @@ impl<'a> Lowerer<'a> {
                         _ => None,
                     })
                     .or(init_elem);
+                let text = match (ty, init) {
+                    (Some(t), Some(e))
+                        if src.get(..t.span().lo as usize).is_some_and(|b| b.trim_end().ends_with("const")) =>
+                    {
+                        self.const_text_of(e, src)
+                    }
+                    _ => None,
+                };
                 self.bind(name.text(src), slot.clone(), slot_ty, elem);
+                if let Some(s) = text {
+                    self.const_texts.insert(name.text(src).to_string(), (slot.clone(), s));
+                }
                 // MS-T4: if this local was initialized from a `scope T()` and the
                 // scope lowering pushed a new tracking entry onto the top frame,
                 // tag that entry with this local's storage slot so an explicit
@@ -18617,8 +18707,12 @@ impl<'a> Lowerer<'a> {
                     let _ = self.expr(operand, src);
                     return (Value::Const(Const::Zero(IrType::Ptr)), IrType::Ptr);
                 }
+                // N35: an enum's own `explicit operator Other(Self self)`.
+                if let Some(r) = self.enum_cast_operator(ty, to, operand, src) {
+                    return (r, to);
+                }
                 let (v, vt) = self.expr(operand, src);
-                (self.coerce(v, vt, to), to)
+                (self.coerce_cast(v, vt, to), to)
             }
             // Bare `.Case` (a `DotIdent`) — a payloadless payload-enum case
             // shorthand (`IntOpt x = .None`). Constructs the unique owning enum.
@@ -18970,7 +19064,7 @@ impl<'a> Lowerer<'a> {
             let rv = self.fb.load(ra, fty);
             // N33: an element or field type with its own `operator==` (or
             // `<=>`) compares with it, as upstream's (`ClassA[2] == …`).
-            let user = if matches!(fty, IrType::Struct(_) | IrType::Ref(_)) {
+            let user = if !self.strict_eq && matches!(fty, IrType::Struct(_) | IrType::Ref(_)) {
                 if let Some((v, vt)) = self.try_operator_overload("==", lv.clone(), fty, rv.clone(), fty) {
                     Some(self.coerce_bool(v, vt))
                 } else if let Some((v, vt)) = self.try_operator_overload("<=>", lv.clone(), fty, rv.clone(), fty) {
@@ -19130,7 +19224,28 @@ impl<'a> Lowerer<'a> {
         self.fb.elem_addr(p, elem, n)
     }
 
+    /// N35: the text of a constant string expression.
+    fn const_text_of(&self, e: &Expr, src: &str) -> Option<String> {
+        const_text(e, src, &|n| {
+            if let Some((slot, _)) = self.lookup(n) {
+                return self.const_texts.get(n).filter(|(s, _)| *s == slot).map(|(_, t)| t.clone());
+            }
+            self.structs.const_texts.get(&(self.cur_type?, n.to_string())).cloned()
+        })
+    }
+
     fn binary(&mut self, op: AstBin, lhs: &Expr, rhs: &Expr, src: &str) -> (Value, IrType) {
+        // N35: `"A" + "B"` and `cName + "C"` are constants; two constant
+        // texts are one object when they are equal.
+        if matches!(op, AstBin::Add | AstBin::Eq | AstBin::Ne)
+            && let Some(a) = self.const_text_of(lhs, src)
+            && let Some(b) = self.const_text_of(rhs, src)
+        {
+            return match op {
+                AstBin::Add => (Value::Const(Const::Str(a + &b)), IrType::Ptr),
+                _ => (Value::bool((a == b) == (op == AstBin::Eq)), IrType::Bool),
+            };
+        }
         // N14: `a && b` / `a || b` short-circuit: `b` runs only when `a` does
         // not decide the result (it used to run both sides).
         if matches!(op, AstBin::And | AstBin::Or) {
@@ -19189,6 +19304,28 @@ impl<'a> Lowerer<'a> {
             }
             self.diag_at(lhs.span(), src, &format!("operator `{}` needs integer operands", op.as_str()));
             return (undef(IrType::I64), IrType::I64);
+        }
+        // N35: a generic operator, where no ordinary one fits.
+        if let Some(sym) = operator_symbol(op)
+            && let name = format!("operator{sym}")
+            && self.structs.gen_shapes.contains_key(name.as_str())
+        {
+            let args = [lhs.clone(), rhs.clone()];
+            let found = {
+                let lookup = |n: &str| self.infer_name_ty(n);
+                let ty = |e: &Expr| infer_arg_ty(e, src, self.structs, self.env, &lookup);
+                let plain = matches!((ty(lhs), ty(rhs)), (Some(a), Some(b)) if self.operator_candidate(sym, a, b, false).is_some());
+                if plain { None } else { generic_operator(&name, &args, src, self.structs, self.env, &lookup) }
+            };
+            if let Some((owner, tys)) = found {
+                self.gen_owner_override = Some(owner);
+                let at = Expr::Ident(Span { file: lhs.span().file, lo: lhs.span().hi, hi: rhs.span().lo });
+                let r = self.lower_generic_call_tys(&at, &name, &tys, &args, src);
+                self.gen_owner_override = None;
+                if let Some(r) = r {
+                    return r;
+                }
+            }
         }
         // N8: a bare `.Case` operand resolves against the other operand's
         // int-backed enum (`e == .NotFound`), before the unique-name search.
@@ -19288,13 +19425,17 @@ impl<'a> Lowerer<'a> {
         {
             return (Value::bool((a == b) == (op == AstBin::Eq)), IrType::Bool);
         }
+        let between = src.get(lhs.span().hi as usize..rhs.span().lo as usize).unwrap_or("");
         // N29: `t == (a: 1, b: 2)` compares tuples element by element.
         if matches!(op, AstBin::Eq | AstBin::Ne)
             && let (IrType::Struct(a), IrType::Struct(b)) = (lt, rt)
             && self.is_tuple_struct(a)
             && self.is_tuple_struct(b)
         {
-            let Some(eq) = self.tuple_eq(l.clone(), lt, r.clone(), rt) else {
+            self.strict_eq = between.contains("===") || between.contains("!==");
+            let eq = self.tuple_eq(l.clone(), lt, r.clone(), rt);
+            self.strict_eq = false;
+            let Some(eq) = eq else {
                 self.diag_at(lhs.span(), src, "these tuples cannot be compared: their elements differ in number or have no `==`");
                 return (Value::bool(false), IrType::Bool);
             };
@@ -19350,9 +19491,15 @@ impl<'a> Lowerer<'a> {
         // objects by identity.
         let strict = matches!(op, AstBin::Eq | AstBin::Ne)
             && matches!((lt, rt), (IrType::Struct(a), IrType::Struct(b)) | (IrType::Ref(a), IrType::Ref(b)) if a == b)
-            && src
-                .get(lhs.span().hi as usize..rhs.span().lo as usize)
-                .is_some_and(|t| t.contains("===") || t.contains("!=="));
+            && (between.contains("===") || between.contains("!=="));
+        // N35: `a &+ b` takes an `operator&+` before `operator+`.
+        if let Some(sym) = operator_symbol(op)
+            && between.trim_start().starts_with('&')
+            && sym != "&"
+            && let Some(res) = self.try_operator_overload(&format!("&{sym}"), l.clone(), lt, r.clone(), rt)
+        {
+            return res;
+        }
         if !strict
             && (matches!(lt, IrType::Struct(_) | IrType::Ref(_))
                 || matches!(rt, IrType::Struct(_) | IrType::Ref(_)))
@@ -19406,6 +19553,24 @@ impl<'a> Lowerer<'a> {
                 let res = self.fb.cmp(pred, code, Value::Const(Const::Null));
                 return (res, IrType::Bool);
             }
+        }
+        // N35: a struct with no operator for a number but a conversion to one.
+        let (mut l, mut lt, mut r, mut rt) = (l, lt, r, rt);
+        let number = |t: IrType| t.is_int() || t.is_float();
+        if matches!(lt, IrType::Struct(_)) && number(rt) {
+            let any = |s: &Self| s.user_conversion(lt, IrType::F64, false);
+            if let Some((sig, _)) = self.user_conversion(lt, rt, false).or_else(|| any(self)) {
+                l = self.operator_arg(l, lt, sig.params[0]);
+                l = self.fb.call(sig.full_name, vec![l], sig.ret);
+                lt = sig.ret;
+            }
+        } else if matches!(rt, IrType::Struct(_)) && number(lt)
+            && let Some((sig, _)) =
+                self.user_conversion(rt, lt, false).or_else(|| self.user_conversion(rt, IrType::F64, false))
+        {
+            r = self.operator_arg(r, rt, sig.params[0]);
+            r = self.fb.call(sig.full_name, vec![r], sig.ret);
+            rt = sig.ret;
         }
         match op {
             AstBin::Add
@@ -19504,7 +19669,9 @@ impl<'a> Lowerer<'a> {
             {
                 let IrType::Struct(sid) = lt else { unreachable!() };
                 if matches!(op, AstBin::Eq | AstBin::Ne) {
+                    self.strict_eq = strict;
                     let eq = self.struct_eq(l, r, sid);
+                    self.strict_eq = false;
                     let res = if matches!(op, AstBin::Ne) {
                         self.fb.cmp(CmpPred::Eq, eq, Value::bool(false))
                     } else {
@@ -20016,6 +20183,12 @@ impl<'a> Lowerer<'a> {
             }
             return Some(acc);
         }
+        if self.strict_eq && lt == rt {
+            return Some(match lt {
+                IrType::Struct(s) => self.struct_eq(l, r, s),
+                _ => self.fb.cmp(cmp_pred(AstBin::Eq, lt), l, r),
+            });
+        }
         if matches!(lt, IrType::Struct(_) | IrType::Ref(_)) || matches!(rt, IrType::Struct(_) | IrType::Ref(_)) {
             if let Some((v, vt)) = self.try_operator_overload("==", l.clone(), lt, r.clone(), rt) {
                 return Some(self.coerce_bool(v, vt));
@@ -20023,6 +20196,16 @@ impl<'a> Lowerer<'a> {
             if let Some((v, vt)) = self.try_operator_overload("<=>", l.clone(), lt, r.clone(), rt) {
                 let z = zero_of(vt);
                 return Some(self.fb.cmp(CmpPred::Eq, v, z));
+            }
+            // N35: two strings (a class with `Equals(Self)`) by their value.
+            if let (IrType::Ref(id), IrType::Ref(_)) = (lt, rt)
+                && let Some(eq) = self.structs.methods[id.0 as usize]
+                    .get("Equals")
+                    .and_then(|c| pick_overload(c, &[rt], true))
+                    .cloned()
+            {
+                let other = self.coerce(r, rt, eq.params[1]);
+                return Some(self.fb.call(eq.full_name, vec![l, other], IrType::Bool));
             }
             if matches!(lt, IrType::Ref(_) | IrType::Ptr) && matches!(rt, IrType::Ref(_) | IrType::Ptr) {
                 return Some(self.fb.cmp(CmpPred::Eq, l, r));
@@ -20048,42 +20231,132 @@ impl<'a> Lowerer<'a> {
         r: Value,
         rt: IrType,
     ) -> Option<(Value, IrType)> {
-        let want = format!("operator{sym}");
-        let mut found: Option<MethodSig> = None;
-        for ty in [lt, rt] {
-            let id = match ty {
-                IrType::Struct(id) | IrType::Ref(id) => id,
-                _ => continue,
+        // N35: the overloads of both operands' types are weighed together,
+        // then those of a `[Commutable]` operator with the operands swapped,
+        // then for a comparison the negation of the opposite one.
+        let mirror = |s: &'static str| match s {
+            "<" => ">",
+            ">" => "<",
+            "<=" => ">=",
+            ">=" => "<=",
+            s => s,
+        };
+        let (known, opposite): (&'static str, Option<&'static str>) = match sym {
+            "==" => ("==", Some("!=")),
+            "!=" => ("!=", Some("==")),
+            "<" => ("<", Some(">=")),
+            ">=" => (">=", Some("<")),
+            ">" => (">", Some("<=")),
+            "<=" => ("<=", Some(">")),
+            _ => ("", None),
+        };
+        for (want, negate) in [(Some(sym), false), (opposite, true)] {
+            let Some(want) = want else { continue };
+            let swapped_sym = match opposite {
+                Some(o) if negate => mirror(o),
+                Some(_) => mirror(known),
+                None => sym,
             };
-            // Among this type's `operator<sym>` overloads, pick the one whose two
-            // parameters best fit the operand types — so `String + String` and
-            // `String + char8` resolve to their respective overloads instead of
-            // whichever was registered first (which would coerce a `char8` into a
-            // `String` reference and dereference garbage).
-            let mut best: Option<(MethodSig, u32)> = None;
+            let direct = self.operator_candidate(want, lt, rt, false);
+            let swapped = self.operator_candidate(swapped_sym, rt, lt, true);
+            let (sig, args) = match (direct, swapped) {
+                (Some((a, x)), Some((_, y))) if x >= y => (a, [(l.clone(), lt), (r.clone(), rt)]),
+                (Some((a, _)), None) => (a, [(l.clone(), lt), (r.clone(), rt)]),
+                (_, Some((b, _))) => (b, [(r.clone(), rt), (l.clone(), lt)]),
+                (None, None) => continue,
+            };
+            let vals: Vec<Value> =
+                args.into_iter().zip(&sig.params).map(|((v, t), p)| self.operator_arg(v, t, *p)).collect();
+            let res = self.fb.call(sig.full_name.clone(), vals, sig.ret);
+            if negate {
+                let b = self.coerce_bool(res, sig.ret);
+                return Some((self.fb.cmp(CmpPred::Eq, b, Value::bool(false)), IrType::Bool));
+            }
+            return Some((res, sig.ret));
+        }
+        None
+    }
+
+    /// The `operator <sym>` of `a`'s or `b`'s type that best takes `(a, b)`,
+    /// and how well.
+    fn operator_candidate(&self, sym: &str, a: IrType, b: IrType, commutable: bool) -> Option<(MethodSig, u32)> {
+        if commutable && self.structs.commutable.is_empty() {
+            return None;
+        }
+        let mut best: Option<(&MethodSig, u32)> = None;
+        let mut seen = None;
+        for ty in [a, b] {
+            let (IrType::Struct(id) | IrType::Ref(id)) = ty else { continue };
+            if seen == Some(id) {
+                continue;
+            }
+            seen = Some(id);
             for (key, sigs) in &self.structs.methods[id.0 as usize] {
-                if key.split_whitespace().collect::<String>() != want {
+                if !operator_is(key, sym) {
                     continue;
                 }
                 for s in sigs.iter().filter(|s| !s.is_instance && s.params.len() == 2) {
-                    let score = type_affinity(s.params[0], lt) + type_affinity(s.params[1], rt);
-                    if best.as_ref().is_none_or(|(_, bs)| score > *bs) {
-                        best = Some((s.clone(), score));
+                    if commutable && !self.structs.commutable.contains(&s.full_name) {
+                        continue;
+                    }
+                    let (Some(x), Some(y)) = (self.operand_rank(a, s.params[0]), self.operand_rank(b, s.params[1])) else {
+                        continue;
+                    };
+                    if best.is_none_or(|(_, r)| x + y > r) {
+                        best = Some((s, x + y));
                     }
                 }
             }
-            if let Some((sig, _)) = best {
-                found = Some(sig);
+        }
+        best.map(|(s, r)| (s.clone(), r))
+    }
+
+    /// N35: the instance operator (`void operator+=(T v) mut`, `void
+    /// operator++() mut`) named `name` of the type of the place `slot`, on
+    /// that place. `arg` is its operand.
+    fn instance_operator(&mut self, name: &str, slot: Value, ty: IrType, arg: Option<(Value, IrType)>) -> bool {
+        let (IrType::Struct(id) | IrType::Ref(id)) = ty else { return false };
+        let mut best: Option<(MethodSig, u32)> = None;
+        let mut cur = Some(id);
+        while let Some(c) = cur {
+            for (key, sigs) in &self.structs.methods[c.0 as usize] {
+                if !operator_is(key, name) {
+                    continue;
+                }
+                for s in sigs.iter().filter(|s| s.is_instance && s.params.len() == 1 + arg.iter().len()) {
+                    let Some(rank) = arg.as_ref().map_or(Some(100), |(_, t)| self.operand_rank(*t, s.params[1])) else {
+                        continue;
+                    };
+                    if best.as_ref().is_none_or(|(_, r)| rank > *r) {
+                        best = Some((s.clone(), rank));
+                    }
+                }
+            }
+            if best.is_some() {
                 break;
             }
+            cur = self.structs.bases[c.0 as usize];
         }
-        let sig = found?;
-        let a = self.coerce(l, lt, sig.params[0]);
-        let b = self.coerce(r, rt, sig.params[1]);
-        Some((
-            self.fb.call(sig.full_name.clone(), vec![a, b], sig.ret),
-            sig.ret,
-        ))
+        let Some((sig, _)) = best else { return false };
+        let recv = if matches!(ty, IrType::Ref(_)) { self.fb.load(slot, ty) } else { slot };
+        let mut args = vec![recv];
+        if let Some((v, t)) = arg {
+            args.push(self.operator_arg(v, t, sig.params[1]));
+        }
+        self.fb.call(sig.full_name.clone(), args, sig.ret);
+        true
+    }
+
+    /// Whether `ty` (a struct or class) declares an instance `operator<sym>`:
+    /// the type of its one operand when they all take the same.
+    fn instance_operator_param(&self, sym: &str, ty: IrType) -> Option<IrType> {
+        let (IrType::Struct(id) | IrType::Ref(id)) = ty else { return None };
+        let mut tys = self.structs.methods[id.0 as usize]
+            .iter()
+            .filter(|(k, _)| operator_is(k, sym))
+            .flat_map(|(_, v)| v.iter().filter(|s| s.is_instance && s.params.len() == 2).map(|s| s.params[1]));
+        let first = tys.next()?;
+        tys.all(|t| t == first).then_some(first)
     }
 
     /// Resolve `<sym> v` to a user-defined one-arg `operator <sym>` on `v`'s type.
@@ -20111,7 +20384,7 @@ impl<'a> Lowerer<'a> {
             }
         }
         let sig = found?;
-        let a = self.coerce(v, t, sig.params[0]);
+        let a = self.operator_arg(v, t, sig.params[0]);
         Some((
             self.fb.call(sig.full_name.clone(), vec![a], sig.ret),
             sig.ret,
@@ -20248,7 +20521,7 @@ impl<'a> Lowerer<'a> {
             let (v, vt) = self
                 .lower_arg_targeted(target, operand, src)
                 .unwrap_or_else(|| self.expr(operand, src));
-            return Some((self.coerce(v, vt, target), target));
+            return Some((self.coerce_cast(v, vt, target), target));
         }
         if let Some(r) = self.dot_static(target, e, src) {
             return Some(r);
@@ -27102,6 +27375,16 @@ impl<'a> Lowerer<'a> {
             self.fb.store(slot, rhs.clone());
             return (rhs, ty);
         }
+        // N35: `v += .(…)`: the operand's type is the operator's, else `v`'s.
+        if let Some(sym) = compound_op(op).and_then(operator_symbol)
+            && arg_is_pending(value, src)
+            && let Some((slot, ty @ (IrType::Struct(_) | IrType::Ref(_)))) = self.lvalue(target, src)
+        {
+            let want = self.instance_operator_param(&format!("{sym}="), ty).unwrap_or(ty);
+            if let Some((rhs, rhs_ty)) = self.lower_arg_targeted(want, value, src) {
+                return self.assign_place(op, slot, ty, target, rhs, rhs_ty, src);
+            }
+        }
         // N19: `obj.P = .(…)` on a property: target-type the value by the
         // setter's parameter (the owner resolved without emitting code).
         let set_ty = match target {
@@ -27172,65 +27455,86 @@ impl<'a> Lowerer<'a> {
         (v, vt)
     }
 
+    /// [`Self::assign_value`] into the place `slot` of type `ty`.
+    #[allow(clippy::too_many_arguments)]
+    fn assign_place(&mut self, op: AssignOp, slot: Value, ty: IrType, target: &Expr, rhs: Value, rhs_ty: IrType, src: &str) -> (Value, IrType) {
+        // N24: `p += n` / `p -= n` on a typed pointer steps by elements.
+        if ty == IrType::Ptr
+            && matches!(op, AssignOp::Add | AssignOp::Sub)
+            && matches!(rhs_ty, IrType::Int { .. })
+            && let Some(elem) = self.ptr_elem_of(target, src)
+        {
+            let cur = self.fb.load(slot.clone(), IrType::Ptr);
+            let v = self.ptr_offset(cur, elem, rhs, rhs_ty, matches!(op, AssignOp::Sub));
+            self.fb.store(slot, v.clone());
+            return (v, IrType::Ptr);
+        }
+        // N35: `v op= w` of a struct or class: its `operator op`, else
+        // its `operator op=` on the place.
+        if matches!(ty, IrType::Struct(_) | IrType::Ref(_))
+            && let Some(sym) = compound_op(op).and_then(operator_symbol)
+        {
+            let cur = self.fb.load(slot.clone(), ty);
+            if let Some((res, t)) = self.try_operator_overload(sym, cur, ty, rhs.clone(), rhs_ty) {
+                let res = self.coerce(res, t, ty);
+                self.fb.store(slot, res.clone());
+                return (res, ty);
+            }
+            if self.instance_operator(&format!("{sym}="), slot.clone(), ty, Some((rhs.clone(), rhs_ty))) {
+                return (self.fb.load(slot, ty), ty);
+            }
+        }
+        let rhs = self.coerce(rhs, rhs_ty, ty);
+        // `a ??= b`: store `b` only when `a` is currently null; the result is
+        // the final value of `a`. (`b` is eagerly evaluated, as with the other
+        // compound forms.) Only the local/field slot path is handled here.
+        if matches!(op, AssignOp::NullCoalesce) {
+            let cur = self.fb.load(slot.clone(), ty);
+            // N13: an empty `Nullable<T>` is "null".
+            let is_null = if nullable_inner(self.structs, ty).is_some() {
+                let (has, _) = self.nullable_parts(cur.clone(), ty);
+                self.fb.cmp(CmpPred::Eq, has, Value::bool(false))
+            } else {
+                self.fb.cmp(CmpPred::Eq, cur.clone(), zero_of(ty))
+            };
+            let from = self.fb.current_block();
+            let assign_b = self.fb.create_block("nca.assign");
+            let join_b = self.fb.create_block("nca.join");
+            self.fb.cond_br(is_null, assign_b, join_b);
+            self.switch(assign_b);
+            self.fb.store(slot.clone(), rhs.clone());
+            self.fb.br(join_b);
+            self.switch(join_b);
+            let r = self.fb.phi(vec![(from, cur), (assign_b, rhs)], ty);
+            return (r, ty);
+        }
+        let stored = match compound_op(op) {
+            Some(astbin) => {
+                let cur = self.fb.load(slot.clone(), ty);
+                // A struct/class `v op= w` uses the `operator op` overload if
+                // defined; scalars take the numeric `arith` path.
+                if matches!(ty, IrType::Struct(_) | IrType::Ref(_))
+                    && let Some(sym) = operator_symbol(astbin)
+                    && let Some((res, _)) =
+                        self.try_operator_overload(sym, cur.clone(), ty, rhs.clone(), ty)
+                {
+                    res
+                } else {
+                    self.arith(astbin, cur, rhs, ty)
+                }
+            }
+            None => rhs, // plain `=`
+        };
+        self.fb.store(slot, stored.clone());
+        (stored, ty)
+    }
+
     /// The tail of [`Self::assign`]: store an evaluated value into `target`.
     fn assign_value(&mut self, op: AssignOp, target: &Expr, rhs: Value, rhs_ty: IrType, src: &str) -> (Value, IrType) {
         // Resolve the target to a place (local slot or struct field). The
         // stored value takes the place's type so later loads stay consistent.
         if let Some((slot, ty)) = self.lvalue(target, src) {
-            // N24: `p += n` / `p -= n` on a typed pointer steps by elements.
-            if ty == IrType::Ptr
-                && matches!(op, AssignOp::Add | AssignOp::Sub)
-                && matches!(rhs_ty, IrType::Int { .. })
-                && let Some(elem) = self.ptr_elem_of(target, src)
-            {
-                let cur = self.fb.load(slot.clone(), IrType::Ptr);
-                let v = self.ptr_offset(cur, elem, rhs, rhs_ty, matches!(op, AssignOp::Sub));
-                self.fb.store(slot, v.clone());
-                return (v, IrType::Ptr);
-            }
-            let rhs = self.coerce(rhs, rhs_ty, ty);
-            // `a ??= b`: store `b` only when `a` is currently null; the result is
-            // the final value of `a`. (`b` is eagerly evaluated, as with the other
-            // compound forms.) Only the local/field slot path is handled here.
-            if matches!(op, AssignOp::NullCoalesce) {
-                let cur = self.fb.load(slot.clone(), ty);
-                // N13: an empty `Nullable<T>` is "null".
-                let is_null = if nullable_inner(self.structs, ty).is_some() {
-                    let (has, _) = self.nullable_parts(cur.clone(), ty);
-                    self.fb.cmp(CmpPred::Eq, has, Value::bool(false))
-                } else {
-                    self.fb.cmp(CmpPred::Eq, cur.clone(), zero_of(ty))
-                };
-                let from = self.fb.current_block();
-                let assign_b = self.fb.create_block("nca.assign");
-                let join_b = self.fb.create_block("nca.join");
-                self.fb.cond_br(is_null, assign_b, join_b);
-                self.switch(assign_b);
-                self.fb.store(slot.clone(), rhs.clone());
-                self.fb.br(join_b);
-                self.switch(join_b);
-                let r = self.fb.phi(vec![(from, cur), (assign_b, rhs)], ty);
-                return (r, ty);
-            }
-            let stored = match compound_op(op) {
-                Some(astbin) => {
-                    let cur = self.fb.load(slot.clone(), ty);
-                    // A struct/class `v op= w` uses the `operator op` overload if
-                    // defined; scalars take the numeric `arith` path.
-                    if matches!(ty, IrType::Struct(_) | IrType::Ref(_))
-                        && let Some(sym) = operator_symbol(astbin)
-                        && let Some((res, _)) =
-                            self.try_operator_overload(sym, cur.clone(), ty, rhs.clone(), ty)
-                    {
-                        res
-                    } else {
-                        self.arith(astbin, cur, rhs, ty)
-                    }
-                }
-                None => rhs, // plain `=`
-            };
-            self.fb.store(slot, stored.clone());
-            return (stored, ty);
+            return self.assign_place(op, slot, ty, target, rhs, rhs_ty, src);
         }
         // Indexer assignment `obj[i] = v` → `set_this(obj, i, v)`.
         if matches!(op, AssignOp::Assign)
@@ -27472,6 +27776,21 @@ impl<'a> Lowerer<'a> {
                 self.fb.store(slot, next.clone());
                 return (if pre { next } else { cur }, ty);
             }
+            // N35: `static T operator++(T v)` / `void operator++() mut`.
+            if matches!(ty, IrType::Struct(_) | IrType::Ref(_)) {
+                let sym = if delta > 0 { "++" } else { "--" };
+                let next = if let Some((v, t)) = self.try_unary_operator_overload(sym, cur.clone(), ty) {
+                    let v = self.coerce(v, t, ty);
+                    self.fb.store(slot, v.clone());
+                    v
+                } else if self.instance_operator(sym, slot.clone(), ty, None) {
+                    self.fb.load(slot, ty)
+                } else {
+                    self.diag_at(operand.span(), src, &format!("this type has no `operator{sym}`"));
+                    undef(ty)
+                };
+                return (if pre { next } else { cur }, ty);
+            }
             let (op, one) = if ty.is_float() {
                 (IrBin::FAdd, Value::float(delta as f64, ty))
             } else {
@@ -27522,6 +27841,38 @@ impl<'a> Lowerer<'a> {
         self.fb.store(slot.clone(), v);
         let code_addr = self.fb.field_addr(slot, fid, 0);
         self.fb.load(code_addr, IrType::Ptr)
+    }
+
+    /// [`Self::coerce`] of a written cast: `explicit` operators take part.
+    fn coerce_cast(&mut self, v: Value, from: IrType, to: IrType) -> Value {
+        let was = std::mem::replace(&mut self.explicit_conv, true);
+        let r = self.coerce(v, from, to);
+        self.explicit_conv = was;
+        r
+    }
+
+    /// N35: `(Other)e` of an enum `e` that declares the conversion.
+    fn enum_cast_operator(&mut self, ty: &AstType, to: IrType, operand: &Expr, src: &str) -> Option<Value> {
+        if self.structs.enum_methods.is_empty() {
+            return None;
+        }
+        let en = self.enum_of_expr(operand, src)?;
+        let name = ty.span().text(src).trim();
+        let m = self
+            .structs
+            .enum_methods
+            .get(&en)?
+            .iter()
+            .find(|m| {
+                m.is_static
+                    && m.params.len() == 1
+                    && m.ret == to
+                    && m.name.strip_prefix("operator").is_some_and(|r| r.trim() == name)
+            })?
+            .clone();
+        let (v, t) = self.expr_enum_hinted(operand, Some(&en), src);
+        let a = self.coerce(v, t, m.params[0]);
+        Some(self.fb.call(m.sym, vec![a], m.ret))
     }
 
     fn coerce(&mut self, v: Value, from: IrType, to: IrType) -> Value {
@@ -27637,6 +27988,14 @@ impl<'a> Lowerer<'a> {
             && let Some(&p) = self.structs.prim_backed.get(&id)
             && (to.is_int() || to.is_float())
         {
+            // N35: its own conversion operators first; in a cast the number
+            // it is made of is one more candidate.
+            if let Some((_, rank)) = self.user_conversion(from, to, self.explicit_conv)
+                && (!self.explicit_conv || numeric_rank(p, to).is_none_or(|r| r + 100 <= rank))
+                && let Some(r) = self.try_conversion_operator(v.clone(), from, to)
+            {
+                return r;
+            }
             let slot = self.fb.alloca(from);
             self.fb.store(slot.clone(), v);
             let fa = self.fb.field_addr(slot, id, 0);
@@ -27791,44 +28150,101 @@ impl<'a> Lowerer<'a> {
     /// or `from`'s type. Exact parameter match first, then one the value
     /// converts to by a numeric or pointer cast.
     fn try_conversion_operator(&mut self, v: Value, from: IrType, to: IrType) -> Option<Value> {
-        let owners: Vec<StructId> = [to, from]
-            .iter()
-            .filter_map(|t| match t {
-                IrType::Struct(id) | IrType::Ref(id) => Some(*id),
-                _ => None,
-            })
-            .collect();
-        let mut exact = None;
-        let mut loose = None;
-        for id in owners {
+        let (sig, _) = self.user_conversion(from, to, self.explicit_conv)?;
+        let was = std::mem::replace(&mut self.explicit_conv, false);
+        let a = self.operator_arg(v, from, sig.params[0]);
+        let r = self.fb.call(sig.full_name.clone(), vec![a], sig.ret);
+        let r = self.coerce(r, sig.ret, to);
+        self.explicit_conv = was;
+        Some(r)
+    }
+
+    /// The conversion operator that best takes `from` to `to`, and how well
+    /// (200: both types as declared). N35: its result may be another number
+    /// type than the one wanted, the nearest is taken; one marked `explicit`
+    /// counts outside a cast only when there is no other.
+    fn user_conversion(&self, from: IrType, to: IrType, explicit: bool) -> Option<(MethodSig, u32)> {
+        let mut best: Option<(&MethodSig, u32)> = None;
+        for owner in [to, from] {
+            let (IrType::Struct(id) | IrType::Ref(id)) = owner else { continue };
             for (key, sigs) in &self.structs.methods[id.0 as usize] {
-                let k: String = key.split_whitespace().collect();
-                let Some(rest) = k.strip_prefix("operator") else { continue };
-                if !rest.starts_with(|c: char| c.is_alphabetic() || c == '_') {
+                let Some(rest) = key.strip_prefix("operator") else { continue };
+                if !rest.trim_start().starts_with(|c: char| c.is_alphabetic() || c == '_') {
                     continue;
                 }
                 for sig in sigs {
-                    if sig.is_instance || sig.params.len() != 1 || sig.ret != to {
+                    if sig.is_instance || sig.params.len() != 1 {
                         continue;
                     }
                     let p = sig.params[0];
-                    if p == from {
-                        exact.get_or_insert_with(|| sig.clone());
-                    } else if (p.is_int() || p.is_float() || p.is_pointer())
-                        && (from.is_int() || from.is_float() || from.is_pointer())
+                    let takes = match (from, p) {
+                        _ if p == from => 100,
+                        // `ref Self`: passed where it is.
+                        (IrType::Struct(_), IrType::Ptr) if owner == from => 95,
                         // N25: an object is not an array or a raw pointer (a
                         // `List<T>` went through `Span<T>(T[])` and read garbage).
-                        && !matches!(p, IrType::Ref(_))
-                        && !matches!(from, IrType::Ref(_))
-                    {
-                        loose.get_or_insert_with(|| sig.clone());
+                        (IrType::Ref(_), _) | (_, IrType::Ref(_)) => continue,
+                        _ => match numeric_rank(from, p) {
+                            Some(r) => r,
+                            None if p.is_pointer() && from.is_pointer() => 30,
+                            None => continue,
+                        },
+                    };
+                    let gives = if sig.ret == to {
+                        100
+                    } else if owner == from && let Some(r) = numeric_rank(sig.ret, to) {
+                        r
+                    } else {
+                        continue;
+                    };
+                    let mut rank = takes + gives;
+                    if !explicit && self.structs.explicit_ops.contains(&sig.full_name) {
+                        rank /= 4;
+                    }
+                    if best.is_none_or(|(b, r)| rank > r || (rank == r && sig.full_name < b.full_name)) {
+                        best = Some((sig, rank));
                     }
                 }
             }
         }
-        let sig = exact.or(loose)?;
-        let a = self.coerce(v, from, sig.params[0]);
-        Some(self.fb.call(sig.full_name.clone(), vec![a], sig.ret))
+        best.map(|(s, r)| (s.clone(), r))
+    }
+
+    /// An operand for an operator's parameter: by address for a `ref` one.
+    fn operator_arg(&mut self, v: Value, t: IrType, param: IrType) -> Value {
+        if param == IrType::Ptr && matches!(t, IrType::Struct(_)) {
+            return self.fb.load_source(&v).unwrap_or_else(|| {
+                let slot = self.fb.alloca(t);
+                self.fb.store(slot.clone(), v);
+                slot
+            });
+        }
+        self.coerce(v, t, param)
+    }
+
+    /// N35: how well an operand of type `from` suits an operator's parameter
+    /// `to`; `None` when it does not.
+    fn operand_rank(&self, from: IrType, to: IrType) -> Option<u32> {
+        if from == to {
+            return Some(100);
+        }
+        if let Some(r) = numeric_rank(from, to) {
+            return Some(r);
+        }
+        match (from, to) {
+            (IrType::Struct(_), IrType::Ptr) => return Some(90),
+            (IrType::Struct(a), IrType::Struct(b)) | (IrType::Ref(a), IrType::Ref(b)) if self.class_is_a(a, b) => {
+                return Some(85);
+            }
+            (IrType::Ref(_), IrType::Ref(b)) if is_interface(self.structs, b) => return Some(60),
+            (IrType::Ref(_), IrType::Ptr) => return Some(40),
+            (IrType::Ptr, IrType::Ref(_)) => return Some(35),
+            _ => {}
+        }
+        if self.user_conversion(from, to, false).is_some() {
+            return Some(20);
+        }
+        (from.is_pointer() && matches!(to, IrType::Struct(_))).then_some(5)
     }
 }
 
@@ -28604,6 +29020,45 @@ fn mangle_generic_method(
 /// The method name of a generic-call callee base — `Name` for a bare
 /// `Name<Args>(…)` and `Type.Name` qualified call alike. Generic methods use
 /// global-name mangling (no owner), so both resolve to the same monomorph.
+/// N35: the text of a constant string: literals and names `named` knows,
+/// joined by `+`.
+fn const_text(e: &Expr, src: &str, named: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+    match strip_parens(e) {
+        Expr::Str(s) => Some(decode_string_literal(s.text(src))),
+        Expr::Ident(n) => named(n.text(src)),
+        Expr::Binary { op: AstBin::Add, lhs, rhs, .. } => {
+            Some(const_text(lhs, src, named)? + &const_text(rhs, src, named)?)
+        }
+        _ => None,
+    }
+}
+
+/// N35: the type that declares the generic operator `name` for the operands
+/// `args`, and its inferred type arguments.
+fn generic_operator(
+    name: &str,
+    args: &[Expr; 2],
+    src: &str,
+    t: &StructTable,
+    env: TyEnv,
+    lookup: &dyn Fn(&str) -> Option<IrType>,
+) -> Option<(StructId, Vec<IrType>)> {
+    let tys = infer_targs(name, args, src, t, env, lookup)?;
+    let key = (name.to_string(), type_codes(&tys));
+    let ids: Vec<StructId> = args
+        .iter()
+        .filter_map(|a| match infer_arg_ty(a, src, t, env, lookup) {
+            Some(IrType::Struct(id) | IrType::Ref(id)) => Some(id),
+            _ => None,
+        })
+        .collect();
+    ids.iter()
+        .copied()
+        .find(|id| t.gen_method_sigs.contains_key(&(Some(*id), key.0.clone(), key.1.clone())))
+        .or(ids.first().copied())
+        .map(|id| (id, tys))
+}
+
 fn generic_callee_name<'b>(base: &'b Expr, src: &'b str) -> Option<&'b str> {
     match base {
         Expr::Ident(s) => Some(s.text(src)),

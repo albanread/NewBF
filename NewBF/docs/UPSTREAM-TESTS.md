@@ -1,4 +1,4 @@
-**Totals: 51/78 files compiled; 115/116 `[Test]` methods passed** (the total counts only files that compiled).
+**Totals: 52/78 files compiled; 121/122 `[Test]` methods passed** (the total counts only files that compiled).
 
 | file | compiled? | passed / total | first diagnostic |
 |---|---|---|---|
@@ -52,7 +52,7 @@
 | Numerics.bf | no | 0 / 0 | Numerics.bf:119: error: cannot assign to '*outPtr': not a storable place (in 'Numerics.StackLocalVector') |
 | Objects.bf | yes | 2 / 2 |  |
 | Opaques.bf | yes | 1 / 1 |  |
-| Operators.bf | no | 0 / 0 | Operators.bf:540: error: undefined value reaches code: cmp sge is undef:i64 (in 'Operators.TestBasics') |
+| Operators.bf | yes | 6 / 6 |  |
 | Params.bf | no | 0 / 0 | Params.bf:20: error: no method 'GetGenericArgType' matching these arguments on 'methodInfo' (in 'Params.StringFormatAttribute.OnMethodInit') |
 | Precedence.bf | yes | 1 / 1 |  |
 | Program.bf | yes | 0 / 0 |  |

@@ -566,6 +566,14 @@ type argument does not meet is not there. `Bin<Thing>.Make(3, 4)` and
 `Bin<Thing> b = .Make(3, 4)` infer a static generic method's type arguments
 (`generic_static_infer.bf`). A character literal above `0xFF` is a `char16`,
 above `0xFFFF` a `char32`.
+Operators (`operator_resolution.bf`): the overloads of both operands' types
+are weighed together; `[Commutable]` ones also with the operands swapped; a
+comparison with no operator of its own is the negation of its opposite;
+`ref` operands are passed where they are; `&+`, `&-` and `&*` take their own
+operator first; `operator+<T2>` is generic; `++`/`--` and `v op= w` use
+`operator++` and `operator op=` (a static `operator op` comes first). A
+conversion takes the nearest number type, and an `explicit` one counts only
+in a cast. `const String` sums (`cA + "b"`) are constants.
 
 **Comptime and reflection**: `[Comptime]` evaluation, `EmitTypeBody`
 generators, `typeof`, field and method reflection (`comptime_*`,

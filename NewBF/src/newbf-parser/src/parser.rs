@@ -3851,7 +3851,13 @@ impl<'a> Parser<'a> {
             self.bump(); // operator
             // Consume the operator name up to `(` — symbols, or a type /
             // keyword for conversion ops (`operator implicit`, `operator T`).
-            while !self.at(TokenKind::LParen) && !self.at(TokenKind::Eof) {
+            // N35: a `<` after the symbol opens type parameters
+            // (`operator+<T2>(…)`).
+            let first = self.pos;
+            while !self.at(TokenKind::LParen)
+                && !self.at(TokenKind::Eof)
+                && !(self.pos > first && self.at(TokenKind::Lt) && self.nth_kind(1) == TokenKind::Ident)
+            {
                 self.bump();
             }
             self.finish(op_lo)
