@@ -10729,6 +10729,8 @@ struct Lowerer<'a> {
     /// N25: the owner a bare generic call resolves in first (a generic
     /// extension method called on its receiver).
     gen_owner_override: Option<StructId>,
+    /// N25: the `if` being lowered already has its own `scope` frame.
+    if_scope_frame: bool,
     lf_early: HashSet<String>,
     /// N13: a local function's delegate/`function` return signature, so a
     /// `var` initialized by calling it is callable by name.
@@ -10857,6 +10859,7 @@ impl<'a> Lowerer<'a> {
             want_fn: None,
             want_fn_any: false,
             gen_owner_override: None,
+            if_scope_frame: false,
             lf_early: HashSet::new(),
             local_fn_ret_sigs: HashMap::new(),
             scope_allocs: vec![(BlockId(0), Vec::new())],
@@ -12189,9 +12192,29 @@ impl<'a> Lowerer<'a> {
                 self.run_cleanups(defs, 0, src);
                 self.ret(v);
             }
+            // N25: a `scope` allocation in an `if` condition lives until the
+            // end of the `if` statement, as upstream (it lived to the end of
+            // the enclosing block, so its destructor ran late).
+            Stmt::If { cond, .. }
+                if !self.if_scope_frame
+                    && cond.span().text(src).split(|c: char| !c.is_alphanumeric() && c != '_').any(|w| w == "scope") =>
+            {
+                self.defers.push(Vec::new());
+                self.scope_allocs.push((self.fb.current_block(), Vec::new()));
+                self.if_scope_frame = true;
+                self.stmt(s, src);
+                self.if_scope_frame = false;
+                if !self.terminated {
+                    let from = self.scope_allocs.len().saturating_sub(1);
+                    self.run_cleanups(Vec::new(), from, src);
+                }
+                self.scope_allocs.pop();
+                self.defers.pop();
+            }
             Stmt::If {
                 cond, then, els, ..
             } => {
+                self.if_scope_frame = false;
                 let (cv, ct) = self.expr(cond, src);
                 let cond_v = self.coerce_bool(cv, ct);
                 let then_b = self.fb.create_block("if.then");

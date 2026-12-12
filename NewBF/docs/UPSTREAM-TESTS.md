@@ -1,4 +1,4 @@
-**Totals: 25/78 files compiled; 24/25 `[Test]` methods passed** (the total counts only files that compiled).
+**Totals: 25/78 files compiled; 25/25 `[Test]` methods passed** (the total counts only files that compiled).
 
 | file | compiled? | passed / total | first diagnostic |
 |---|---|---|---|
@@ -61,7 +61,7 @@
 | Reflection2.bf | no | 0 / 0 | Reflection2.bf:14: error: undefined value reaches code: cmp ne is undef:i64 (in 'Reflection2.RemovePtr') |
 | ReflectionInvoke.bf | no | 0 / 0 | ReflectionInvoke.bf:81: error: no method 'GetMethods' matching these arguments on 'type' (in 'ReflectionInvoke.Method') |
 | ScopeStackMark.bf | no | 0 / 0 | ScopeStackMark.bf:17: error: the name 'GC' does not exist in the current context (in 'ScopeStackMark.Item.$dtor') |
-| Scopes.bf | yes | 3 / 4 |  |
+| Scopes.bf | yes | 4 / 4 |  |
 | ShortCircuit.bf | yes | 1 / 1 |  |
 | SizedArrays.bf | no | 0 / 0 | SizedArrays.bf:106: error: cannot infer the type arguments of generic method 'SumAll' from these arguments; write them explicitly ('SumAll<…>(…)') (in 'SizedArr |
 | Spaceship.bf | yes | 1 / 1 |  |
