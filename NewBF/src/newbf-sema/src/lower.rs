@@ -15243,6 +15243,8 @@ impl<'a> Lowerer<'a> {
                                 self.try_bound_method_ref(base, name.text(src), src)
                             {
                                 r
+                            } else if let Some(r) = self.prim_property(base, name.text(src), src) {
+                                r
                             } else {
                                 (undef(IrType::I64), IrType::I64)
                             }
@@ -15332,7 +15334,9 @@ impl<'a> Lowerer<'a> {
             // aggregate / void there is no meaningful kernel lowering, so
             // yield a typed `undef` instead of an integer op that lies about
             // its result type.
-            UnOp::Neg if t.is_float() => (self.fb.bin(IrBin::FSub, zero_of(t), v, t), t),
+            // N27: `-x` is `-0.0 - x` (an IEEE negation): `0.0 - x` made
+            // `-0.0f` positive zero.
+            UnOp::Neg if t.is_float() => (self.fb.bin(IrBin::FSub, Value::float(-0.0, t), v, t), t),
             UnOp::Neg if t.is_int() => (self.fb.bin(IrBin::Sub, zero_of(t), v, t), t),
             UnOp::BitNot if t.is_int() => (self.fb.bin(IrBin::Xor, v, Value::int(-1, t), t), t),
             UnOp::Neg | UnOp::BitNot => (undef(t), t),
@@ -17729,10 +17733,14 @@ impl<'a> Lowerer<'a> {
 
     fn static_method_ref(&mut self, id: StructId, name: &str) -> Option<(Value, IrType)> {
         {
-            if let Some(sig) = self.structs.methods[id.0 as usize]
-                .get(name)
-                .and_then(|c| c.iter().find(|s| !s.is_instance))
-            {
+            // N27: an overloaded name (`=> Math.Pow`) takes the overload whose
+            // parameters are the target function type's.
+            let want = self.want_fn.as_ref().map(|w| w.1.clone());
+            if let Some(sig) = self.structs.methods[id.0 as usize].get(name).and_then(|c| {
+                want.as_ref()
+                    .and_then(|w| c.iter().find(|s| !s.is_instance && s.params == *w))
+                    .or_else(|| c.iter().find(|s| !s.is_instance))
+            }) {
                 // FV-T4: a static method `Type.M` has no `$self` param, so calling
                 // it through the uniform `code(target, args…)` convention would
                 // shift every argument by one. Wrap it in a de-duplicated
@@ -21302,6 +21310,15 @@ impl<'a> Lowerer<'a> {
         None
     }
 
+    /// N27: a property of a primitive value (`f.IsNaN`): the corlib's
+    /// primitive struct declares it as `static R IsNaN(float self)`.
+    fn prim_property(&mut self, base: &Expr, name: &str, src: &str) -> Option<(Value, IrType)> {
+        if self.is_type_name_expr(base, src) || self.expr_struct_id(base, src).is_some() {
+            return None;
+        }
+        self.lower_builtin_receiver_call(base, name, &[], src)
+    }
+
     /// N7: methods on a receiver that has no method table of its own.
     /// - A primitive (`x.GetHashCode()`, `n.ToString(s)`): the corlib's
     ///   primitive struct (`Int32`, `Int64`, `Float`, `Boolean`, …, as upstream
@@ -23176,6 +23193,37 @@ fn ext_finit_suffix(td: &TypeDecl) -> String {
 /// isn't a compile-time literal (a call / `new` / enum-const default — applied
 /// at construction later, a follow-on).
 fn const_field_init(init: &Expr, fty: IrType, src: &str) -> Option<Const> {
+    // N27: float arithmetic on literals folds (`1.0f / 0.0f` is
+    // `PositiveInfinity`), in the field's width; otherwise the initializer
+    // ran from `Main` only, and code reached another way read zero.
+    if fty.is_float()
+        && let Expr::Binary { op: op @ (AstBin::Add | AstBin::Sub | AstBin::Mul | AstBin::Div), lhs, rhs, .. } = init
+    {
+        let num = |c: Const| match c {
+            Const::Float(v, _) => Some(v),
+            Const::Int(v, _) => Some(v as f64),
+            _ => None,
+        };
+        let a = num(const_field_init(lhs, fty, src)?)?;
+        let b = num(const_field_init(rhs, fty, src)?)?;
+        let v = if fty.bit_width() == 32 {
+            let (a, b) = (a as f32, b as f32);
+            (match op {
+                AstBin::Add => a + b,
+                AstBin::Sub => a - b,
+                AstBin::Mul => a * b,
+                _ => a / b,
+            }) as f64
+        } else {
+            match op {
+                AstBin::Add => a + b,
+                AstBin::Sub => a - b,
+                AstBin::Mul => a * b,
+                _ => a / b,
+            }
+        };
+        return Some(Const::Float(v, fty));
+    }
     match init {
         Expr::Int(s) => Some(Const::Int(parse_int(s.text(src)), fty)),
         Expr::Float(s) => Some(Const::Float(parse_float(s.text(src)), fty)),

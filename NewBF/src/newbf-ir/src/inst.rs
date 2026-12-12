@@ -119,6 +119,7 @@ pub enum CmpPred {
     Ugt,
     Uge,
     FOeq,
+    /// `!=` on floats: true when unordered (NaN) or not equal (LLVM `une`).
     FOne,
     FOlt,
     FOle,

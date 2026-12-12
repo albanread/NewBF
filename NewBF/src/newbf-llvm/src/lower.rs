@@ -1488,7 +1488,9 @@ impl<'ctx> Codegen<'ctx, '_> {
             let r = self.as_float(r);
             let p = match pred {
                 CmpPred::FOeq => FloatPredicate::OEQ,
-                CmpPred::FOne => FloatPredicate::ONE,
+                // N27: Beef's `!=` is true when either side is NaN (the
+                // negation of `==`): unordered-or-not-equal.
+                CmpPred::FOne => FloatPredicate::UNE,
                 CmpPred::FOlt => FloatPredicate::OLT,
                 CmpPred::FOle => FloatPredicate::OLE,
                 CmpPred::FOgt => FloatPredicate::OGT,

@@ -167,6 +167,13 @@ struct UInt64 {
 struct Float {
 	public const float MaxValue = 3.40282347E+38f;
 	public const float MinValue = -3.40282347E+38f;
+	public const float PositiveInfinity = 1.0f / 0.0f;
+	public const float NegativeInfinity = -1.0f / 0.0f;
+	public const float NaN = 0.0f / 0.0f;
+	public static bool IsNaN(float self) { return self != self; }
+	public static bool IsInfinity(float self) { return self == PositiveInfinity || self == NegativeInfinity; }
+	public static bool IsFinite(float self) { return !(self != self) && !(self == PositiveInfinity || self == NegativeInfinity); }
+	public static bool IsNegative(float self) { return BitConverter.Convert<float, int32>(self) < 0; }
 	public static void ToString(float self, String outStr) { NumberFormat.FormatFloat(outStr, (double)self, 32, ""); }
 	public static void ToString(float self, String outStr, String format) { NumberFormat.FormatFloat(outStr, (double)self, 32, format); }
 	public static Result<float, ParseError> Parse(String s) {
@@ -180,6 +187,13 @@ struct Float {
 struct Double {
 	public const double MaxValue = 1.7976931348623157E+308;
 	public const double MinValue = -1.7976931348623157E+308;
+	public const double PositiveInfinity = 1.0 / 0.0;
+	public const double NegativeInfinity = -1.0 / 0.0;
+	public const double NaN = 0.0 / 0.0;
+	public static bool IsNaN(double self) { return self != self; }
+	public static bool IsInfinity(double self) { return self == PositiveInfinity || self == NegativeInfinity; }
+	public static bool IsFinite(double self) { return !(self != self) && !(self == PositiveInfinity || self == NegativeInfinity); }
+	public static bool IsNegative(double self) { return BitConverter.Convert<double, int64>(self) < 0; }
 	public static void ToString(double self, String outStr) { NumberFormat.FormatFloat(outStr, (double)self, 64, ""); }
 	public static void ToString(double self, String outStr, String format) { NumberFormat.FormatFloat(outStr, (double)self, 64, format); }
 	public static Result<double, ParseError> Parse(String s) {
@@ -207,4 +221,14 @@ enum ParseError {
 	case NoValue;
 	case Overflow;
 	case InvalidChar;
+}
+
+// N27: upstream's BitConverter.Convert<TFrom, TTo> (BeefLibs corlib
+// BitConverter.bf, MIT, Copyright (c) 2019 BeefyTech LLC): the bits of a
+// value read as another type of the same size.
+static class BitConverter {
+	public static TTo Convert<TFrom, TTo>(TFrom from) {
+		TFrom f = from;
+		return *(TTo*)&f;
+	}
 }

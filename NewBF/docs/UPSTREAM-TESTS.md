@@ -1,4 +1,4 @@
-**Totals: 29/78 files compiled; 41/41 `[Test]` methods passed** (the total counts only files that compiled).
+**Totals: 30/78 files compiled; 44/44 `[Test]` methods passed** (the total counts only files that compiled).
 
 | file | compiled? | passed / total | first diagnostic |
 |---|---|---|---|
@@ -14,7 +14,7 @@
 | ConstEval.bf | no | 0 / 0 | ConstEval.bf:87: error: cannot iterate over 'numList.Split(',')': NewBF knows no enumerator for its type (in 'ConstEval.GetSorted') |
 | ConstExprs.bf | no | 0 / 0 | ConstExprs.bf:120: error: no enum has a case named '.CONST' (in 'ConstExprs.TestBasics') |
 | ConstraintReification.bf | no | 0 / 0 | ConstraintReification.bf:39: error: undefined value reaches code: cmp sge is undef:i64 (in 'ConstraintReification.GetRuntimeType') |
-| Constraints.bf | no | 0 / 0 | Constraints.bf:35: error: cannot iterate over 'param1': NewBF knows no enumerator for its type (in 'Constraints.Method2$pS84') |
+| Constraints.bf | no | 0 / 0 | Constraints.bf:35: error: cannot iterate over 'param1': NewBF knows no enumerator for its type (in 'Constraints.Method2$pS85') |
 | CrashCatcher.bf | yes | 0 / 0 |  |
 | CustomObjectAlloc.bf | yes | 1 / 1 |  |
 | Defaults.bf | yes | 1 / 1 |  |
@@ -42,7 +42,7 @@
 | LocalFunctions.bf | yes | 13 / 13 |  |
 | Lookups.bf | no | 0 / 0 | Lookups.bf:16: error: the name 'global' does not exist in the current context (in '{.Main') |
 | Loops.bf | no | 0 / 0 | Loops.bf:115: error: operator '...' is not supported on these operands (in 'Loops.TestBasics') |
-| MathIntrinsics.bf | no | 0 / 0 | MathIntrinsics.bf:79: error: undefined value reaches code: cmp slt is undef:i64 (in 'MathIntrinsics.TestSpecialValues') |
+| MathIntrinsics.bf | yes | 3 / 3 |  |
 | MemoryIntrinsics.bf | yes | 1 / 1 |  |
 | MethodCalls.bf | no | 0 / 0 | MethodCalls.bf:286: error: cannot infer the type arguments of generic method 'AddFloats' from these arguments; write them explicitly ('AddFloats<…>(…)') (in 'Me |
 | MethodSelection.bf | no | 0 / 0 | MethodSelection.bf:135: error: the name 'Handler' does not exist in the current context (in 'MethodSelection.TestBasics') |
