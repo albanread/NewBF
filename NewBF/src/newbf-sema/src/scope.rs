@@ -346,6 +346,29 @@ pub(crate) fn full_of(td: &TypeDecl) -> Option<String> {
     SCOPES.with(|c| c.borrow().decls.get(&(td.name.file.0, td.name.lo)).cloned())
 }
 
+/// N30: the full (namespace-qualified) name of the type registered as
+/// `reg`, when exactly one type is.
+pub(crate) fn full_by_reg(reg: &str, owner: Option<&str>) -> Option<String> {
+    SCOPES.with(|c| {
+        let s = c.borrow();
+        // A name written in the current scope (else in `owner`, a registered
+        // name): the type it denotes.
+        let scope = STACK.with(|st| st.borrow().last().cloned()).or_else(|| {
+            let o = owner?;
+            s.types.iter().find(|(_, i)| i.reg == o).map(|(f, _)| f.clone())
+        });
+        if let Some(f) = match scope {
+            Some(sc) => s.lookup(&sc, reg, 0),
+            None => s.global(reg),
+        } {
+            return Some(f);
+        }
+        let mut it = s.types.iter().filter(|(_, i)| i.reg == reg).map(|(f, _)| f.clone());
+        let first = it.next()?;
+        it.next().is_none().then_some(first)
+    })
+}
+
 /// The name `td` is registered under (its simple name unless that clashes).
 pub(crate) fn reg_name(td: &TypeDecl, src: &str) -> String {
     SCOPES.with(|c| {

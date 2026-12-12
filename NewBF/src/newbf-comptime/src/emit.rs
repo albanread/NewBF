@@ -436,6 +436,45 @@ fn run_emission_inner(
         // (e) Resolve + normalize + dedup; splice each NEW emission as an
         //     `extension`. Process in a deterministic order so the next round's
         //     StructId assignment (and thus any further emission) is reproducible.
+        // N30: the monomorphs of one generic type emit into one extension of
+        // it, so they must emit the same text; text that depends on the type
+        // arguments is not supported (it would give every instance one
+        // instance's members).
+        {
+            let generic: HashSet<&str> = module
+                .emit_jobs
+                .iter()
+                .filter_map(|j| j.owner_qual_name.split_once('\u{1}').map(|(_, t)| t))
+                .collect();
+            let mut per_id: HashMap<i32, Vec<String>> = HashMap::new();
+            for (id, text) in &emissions {
+                per_id.entry(*id).or_default().push(normalize(text));
+            }
+            let mut by_target: HashMap<&str, Vec<Vec<String>>> = HashMap::new();
+            for (id, mut texts) in per_id {
+                if let Some(q) = id_to_qual.get(&id)
+                    && generic.contains(q.as_str())
+                {
+                    texts.sort();
+                    by_target.entry(q.as_str()).or_default().push(texts);
+                }
+            }
+            for (q, sets) in by_target {
+                if sets.windows(2).any(|w| w[0] != w[1]) {
+                    let final_module = strip_emitter_and_shim(module);
+                    return Ok((
+                        final_module,
+                        EmitOutcome {
+                            rounds,
+                            diagnostics: vec![format!(
+                                "comptime: the instances of generic type `{q}` emit different members; \
+                                 emission that depends on the type arguments is not supported yet"
+                            )],
+                        },
+                    ));
+                }
+            }
+        }
         let mut new_units: Vec<(String, String)> = Vec::new();
         for (owner_id, text) in emissions {
             // Account every emitted byte toward the byte cap *before* dedup, so a
@@ -519,14 +558,16 @@ fn owner_id_to_qual(module: &IrModule) -> HashMap<i32, String> {
     }
     let mut map: HashMap<i32, String> = HashMap::new();
     for job in &module.emit_jobs {
-        let simple = job
-            .owner_qual_name
-            .rsplit('.')
-            .next()
-            .unwrap_or(&job.owner_qual_name);
+        // N30: a generic type's monomorph is `Mono\u{1}Generic<T>`: found by
+        // its monomorph name, it emits into an extension of the generic type.
+        let (key, target) = match job.owner_qual_name.split_once('\u{1}') {
+            Some((k, t)) => (k, t),
+            None => (job.owner_qual_name.as_str(), job.owner_qual_name.as_str()),
+        };
+        let simple = key.rsplit('.').next().unwrap_or(key);
         // N29: a type registered under its full name (a clash: `Ns.{`).
-        if let Some(&id) = name_to_id.get(job.owner_qual_name.as_str()).or_else(|| name_to_id.get(simple)) {
-            map.insert(id, job.owner_qual_name.clone());
+        if let Some(&id) = name_to_id.get(key).or_else(|| name_to_id.get(simple)) {
+            map.insert(id, target.to_string());
         }
     }
     map

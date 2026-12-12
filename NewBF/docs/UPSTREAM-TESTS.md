@@ -1,4 +1,4 @@
-**Totals: 39/78 files compiled; 60/60 `[Test]` methods passed** (the total counts only files that compiled).
+**Totals: 40/78 files compiled; 62/62 `[Test]` methods passed** (the total counts only files that compiled).
 
 | file | compiled? | passed / total | first diagnostic |
 |---|---|---|---|
@@ -73,7 +73,7 @@
 | TrackedAlloc.bf | yes | 0 / 0 |  |
 | Tuples.bf | yes | 3 / 3 |  |
 | TypeLookup.bf | yes | 0 / 0 |  |
-| TypeNames.bf | no | 0 / 0 | TypeNames.bf:32: error: no method 'GetFullName' matching these arguments on 'typeof' (in 'TypeNames.TestNames') |
+| TypeNames.bf | yes | 2 / 2 |  |
 | TypedAllocatorMixins.bf | no | 0 / 0 | TypedAllocatorMixins.bf:45: error: 'new:ScopedAllocTyped!': mixin allocators are not supported yet (in 'TypedAllocatorMixins.AllocateList') |
 | Unions.bf | yes | 1 / 1 |  |
 | UsingField.bf | no | 0 / 0 | UsingField.bf:58: error: the name 'mX' does not exist in the current context (in 'UsingField.Vector2.$ctor2') |

@@ -393,9 +393,35 @@ where T : I { … }`, adds its fields and members to the monomorphs whose
 arguments meet its interface bounds (`generic_extensions.bf`).
 `System.Collections.List<int>`; `{ ("Abc", 123) }` on a dictionary. A
 `String` static initialized from a literal holds it (it was null).
-Still missing: named tuple elements (`t.x` of `(int x, int y)`), block
-expressions (`if ({ …; cond })`), anonymous subclasses (`scope Owner() {
-override … }`), `append` allocations in constructors.
+
+**N30 additions**: named tuple elements: `(int x, int y)` and `(x: 3, y:
+4)` keep their names, `t.x` reads and writes the element (`t.0` still
+works), and a tuple converts to any tuple of as many elements, named or
+not (`tuple_named.bf`). Block expressions: `if ({ var o = scope Object();
+n > 9 })`, `int v = { int a = 5; a * 10 }`; the block's `scope` objects
+and `defer`s end with it (`block_expr.bf`). `nameof(x)` (the last name of
+its argument), two constant strings compare by text, `M(.. scope .())`
+constructs the parameter's class, `new Object()` / `scope Object()`
+(`nameof_cascade_new.bf`). Anonymous subclasses, `scope Owner() { public
+override int Kind() => 2; }` (constructed with no arguments); an `append`
+field is an object its owner makes and deletes (`append String mB =
+.(1024);`); `append T[n]*` in a constructor is zeroed memory that lives as
+long as the object (`anon_subclass_append.bf`). `IComptimeMethodApply`:
+`ApplyToMethod` runs at compile time on each non-generic method it is on;
+its `MethodInfo` has `ParamCount`, `GetParamName(i)`, `ReturnType` and
+prints as `Ns.Type.Name(int a, int b)`, and `Compiler.EmitMethodEntry` /
+`EmitMethodExit` add code that runs on entry and on return (the result is
+`@return`; the code sees the parameters by value)
+(`comptime_method_apply.bf`). `IOnFieldInit`: `OnFieldInit` runs at
+compile time on each field it is on; its `FieldInfo` has `Name` and
+`DeclaringType` (`comptime_on_field_init.bf`). An `[OnCompile]` generator
+and an `IComptimeTypeApply` attribute on a generic type run for each
+instance and emit into the generic type; instances that emit different
+text are an error (`comptime_generic_owner.bf`). `s.AppendF($"…")` keeps
+`{{ }}` escapes. Still missing: `using` fields (`using public Coords
+mCoords;` forwarding `mX`), anonymous subclasses whose base takes
+constructor arguments, `GetCustomAttribute<T>()`, per-instance comptime
+text.
 
 **Comptime and reflection**: `[Comptime]` evaluation, `EmitTypeBody`
 generators, `typeof`, field and method reflection (`comptime_*`,

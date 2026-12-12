@@ -8562,7 +8562,8 @@ fn collect_appliers_of(items: &[Item], src: &str, kind: (&str, &str, usize), out
 /// `ApplyToType`'s body there, so `Compiler.EmitTypeBody(type, …)` and
 /// `EmitAddInterface(type, …)` emit into the type.
 fn collect_apply_edits(td: &TypeDecl, src: &str, cx: &mut GenCx, edits: &mut Vec<SrcEdit>) {
-    if !td.generic_params.is_empty() || !matches!(td.kind, TypeKind::Class | TypeKind::Struct | TypeKind::Enum) {
+    // N30: a generic type too: its generator runs per monomorph.
+    if !matches!(td.kind, TypeKind::Class | TypeKind::Struct | TypeKind::Enum) {
         return;
     }
     let close = td.span.hi as usize;
@@ -11385,13 +11386,31 @@ fn lower_type_at(
                 // namespace's `static { }` block, is not run yet.
                 // N29: a namespace's `static { }` block emits too, into
                 // `extension Ns.{ … }` (its full name).
+                // N30: one whose own type is the only generic level runs per
+                // monomorph and emits into `extension Owner<T> { … }` (the same
+                // text from every monomorph is one extension; text that
+                // differs between them conflicts, which is reported).
+                let generic_owner = if new_prefix.matches('$').count() == 1
+                    && !td.generic_params.is_empty()
+                    && let Some(mono) = new_prefix.strip_suffix('.')
+                    && let Some(base) = mono.split('$').next()
+                    && !mono.split('$').nth(1).is_some_and(|r| r.contains('.'))
+                {
+                    let ps: Vec<&str> = td.generic_params.iter().map(|g| g.name.text(src)).collect();
+                    Some(format!("{mono}\u{1}{base}<{}>", ps.join(", ")))
+                } else {
+                    None
+                };
                 let on_compile_in_generic = !has_emit_generator_attr(attributes, src)
                     && has_on_compile_attr(attributes, src)
-                    && new_prefix.contains('$');
+                    && new_prefix.contains('$')
+                    && generic_owner.is_none();
                 let emit_owner = if comptime_emitter_of(attributes, src) && !on_compile_in_generic {
                     // The owner's qualified name is `new_prefix` minus its
                     // trailing `.` (e.g. `Demo.Vec2.` → `Demo.Vec2`).
-                    let owner_qual_name = if td.name.text(src) == "{" {
+                    let owner_qual_name = if let Some(g) = generic_owner {
+                        g
+                    } else if td.name.text(src) == "{" {
                         crate::scope::full_of(td).unwrap_or_else(|| "{".to_string())
                     } else {
                         new_prefix.strip_suffix('.').unwrap_or(new_prefix).to_string()
@@ -15862,7 +15881,15 @@ impl<'a> Lowerer<'a> {
                 let targeted = match strip_parens(a) {
                     Expr::Prefix { kw: PrefixKw::New | PrefixKw::Scope, operand, .. } if is_dot_new_operand(operand, src) => {
                         let k = new_args.len();
-                        self.callee_param_ty(callee, args.len(), k, src).and_then(|pt| self.lower_arg_targeted(pt, a, src))
+                        // `typeof(T).GetFullName(.. scope .())` appends to a String.
+                        let full_name = matches!(&**callee, Expr::Member { base, name, .. }
+                            if name.text(src) == "GetFullName" && matches!(strip_parens(base), Expr::TypeOf { .. }));
+                        let pt = if full_name {
+                            self.structs.by_name.get("String").map(|&sid| IrType::Ref(sid))
+                        } else {
+                            self.callee_param_ty(callee, args.len(), k, src)
+                        };
+                        pt.and_then(|pt| self.lower_arg_targeted(pt, a, src))
                     }
                     _ => None,
                 };
@@ -16189,6 +16216,33 @@ impl<'a> Lowerer<'a> {
                     };
                     // A string literal's value, as `"x"` is.
                     return (Value::str(name.to_string()), IrType::Ptr);
+                }
+                // N30: `typeof(T).GetFullName(str)` appends T's full name, which
+                // is known here.
+                if let Expr::Member { base, name, conditional: false, .. } = &**callee
+                    && name.text(src) == "GetFullName"
+                    && let Expr::TypeOf { ty, .. } = strip_parens(base)
+                    && let [arg] = args.as_slice()
+                    && let Some(sid) = self.structs.by_name.get("String").copied()
+                {
+                    let Some(full) = self.type_full_name(ty, src) else {
+                        self.diag_at(ty.span(), src, "`GetFullName` of this type is not supported yet");
+                        return (undef(IrType::I64), IrType::I64);
+                    };
+                    let cascade = cascade_arg(arg, src);
+                    let (b, bt) = match self.lower_arg_targeted(IrType::Ref(sid), arg, src) {
+                        Some(r) => r,
+                        None => self.expr(arg, src),
+                    };
+                    if bt != IrType::Ref(sid) {
+                        self.diag_at(arg.span(), src, "`GetFullName` needs a `String` to append to");
+                        return (undef(IrType::I64), IrType::I64);
+                    }
+                    self.append_to_string(b.clone(), sid, Value::str(full), IrType::Ptr);
+                    if cascade {
+                        return (b, bt);
+                    }
+                    return (Value::Const(Const::Undef(IrType::Void)), IrType::Void);
                 }
                 // N30: `s.AppendF($"…")`: an interpolated string as the
                 // format is its text (upstream turns it into a format and
@@ -17211,6 +17265,106 @@ impl<'a> Lowerer<'a> {
             acc = self.fb.bin(IrBin::And, acc, e, IrType::Bool);
         }
         acc
+    }
+
+    /// N30: a type's full name as upstream's `Type.GetFullName` writes it
+    /// (`Ns.Outer.Box<int32>`, `(int32 a, float b)`, `int32[2][3]`, `T*`),
+    /// from the type as written. `None` for a type NewBF cannot name.
+    fn type_full_name(&mut self, ty: &AstType, src: &str) -> Option<String> {
+        Some(match ty {
+            AstType::Path { segments, .. } => {
+                const PRIMS: &[&str] = &[
+                    "int", "uint", "int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64",
+                    "float", "double", "bool", "char8", "char16", "char32", "void",
+                ];
+                let first = segments.first()?.name.text(src);
+                if segments.len() == 1 && segments[0].args.is_empty() && PRIMS.contains(&first) {
+                    return Some(first.to_string());
+                }
+                let full = match crate::scope::full_by_reg(first, self.fn_owner().as_deref()) {
+                    Some(f) => f,
+                    None if PRIMS.contains(&first) => first.to_string(),
+                    None => return None,
+                };
+                let mut out = full;
+                for (k, seg) in segments.iter().enumerate() {
+                    if k > 0 {
+                        out.push('.');
+                        out.push_str(seg.name.text(src));
+                    }
+                    if !seg.args.is_empty() {
+                        let mut args = Vec::new();
+                        for a in &seg.args {
+                            args.push(self.type_full_name(a, src)?);
+                        }
+                        out.push_str(&format!("<{}>", args.join(", ")));
+                    }
+                }
+                out
+            }
+            AstType::Pointer { inner, .. } => format!("{}*", self.type_full_name(inner, src)?),
+            AstType::Array { inner, rank, .. } => {
+                format!("{}[{}]", self.type_full_name(inner, src)?, ",".repeat(rank.saturating_sub(1) as usize))
+            }
+            AstType::Sized { inner, size, .. } => format!("{}[{}]", self.type_full_name(inner, src)?, size.span().text(src).trim()),
+            AstType::Tuple { elems, names, .. } => {
+                let mut parts = Vec::new();
+                for (i, e) in elems.iter().enumerate() {
+                    let n = self.type_full_name(e, src)?;
+                    parts.push(match names.get(i).copied().flatten() {
+                        Some(nm) => format!("{n} {}", nm.text(src)),
+                        None => n,
+                    });
+                }
+                format!("({})", parts.join(", "))
+            }
+            AstType::Computed { kind: ComputedKind::Decltype, expr, .. } => {
+                let (_, t) = self.expr(expr, src);
+                self.ir_type_full_name(t)?
+            }
+            _ => return None,
+        })
+    }
+
+    /// N30: the registered name of the type whose method is being lowered
+    /// (the function's symbol up to its last `.`).
+    fn fn_owner(&self) -> Option<String> {
+        let n = self.fb.name();
+        let n = n.split('(').next().unwrap_or(n);
+        n.rsplit_once('.').map(|(o, _)| o.to_string())
+    }
+
+    /// N30: [`Self::type_full_name`] of a lowered type (a `decltype`): `int`
+    /// for a 64-bit integer, names kept on a named tuple.
+    fn ir_type_full_name(&self, t: IrType) -> Option<String> {
+        Some(match t {
+            IrType::Bool => "bool".into(),
+            IrType::Int { bits: 64, signed: true } => "int".into(),
+            IrType::Int { bits: 64, signed: false } => "uint".into(),
+            IrType::Int { bits, signed } => format!("{}int{bits}", if signed { "" } else { "u" }),
+            IrType::Float { bits: 32 } => "float".into(),
+            IrType::Float { .. } => "double".into(),
+            IrType::Struct(id) | IrType::Ref(id) if self.is_tuple_struct(id) => {
+                let names = self.structs.tuple_names.get(&id);
+                let mut parts = Vec::new();
+                for (i, f) in self.structs.defs[id.0 as usize].fields.iter().enumerate() {
+                    let n = self.ir_type_full_name(f.ty)?;
+                    parts.push(match names.and_then(|v| v.get(i)).filter(|s| !s.is_empty()) {
+                        Some(nm) => format!("{n} {nm}"),
+                        None => n,
+                    });
+                }
+                format!("({})", parts.join(", "))
+            }
+            IrType::Struct(id) | IrType::Ref(id) => {
+                let n = &self.structs.defs[id.0 as usize].name;
+                if n.contains('$') {
+                    return None;
+                }
+                crate::scope::full_by_reg(n, self.fn_owner().as_deref()).unwrap_or_else(|| n.clone())
+            }
+            _ => return None,
+        })
     }
 
     /// N23: the type a `typeof(T)` operand names, for `typeof(A) ==

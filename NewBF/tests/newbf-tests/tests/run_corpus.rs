@@ -320,6 +320,22 @@ fn member_declaration_in_initializer_is_a_diagnostic() {
     );
 }
 
+/// N30: the instances of a generic type emit into one extension of it, so
+/// an `[OnCompile]` generator whose text depends on the type arguments is a
+/// diagnostic, not one instance's members given to all.
+#[test]
+fn generic_emission_that_differs_per_instance_is_a_diagnostic() {
+    let src = "class Program {\n\tstruct Box<T> {\n\t\t[OnCompile(.TypeInit), Comptime]\n\t\tpublic static void Gen() { Compiler.EmitTypeBody(typeof(Self), scope $\"public int S() => {sizeof(T)};\"); }\n\t}\n\tpublic static int32 Main() { Box<int> b = .(); Box<int8> c = .(); return (int32)(b.S() + c.S()); }\n}\n";
+    let (unit, _) = parse_file(src, FileId(0));
+    let files = [SourceFile { file: FileId(0), src, unit: &unit, name: "g.bf" }];
+    let (module, emit) = newbf_comptime::run_emission(&files).expect("emission runs");
+    let all: Vec<&String> = module.diagnostics.iter().chain(emit.diagnostics.iter()).collect();
+    assert!(
+        all.iter().any(|d| d.contains("emit different members")),
+        "expected a per-instance emission diagnostic, got {all:?}"
+    );
+}
+
 /// N19: no silent defaults. A call that resolves to nothing used to lower to
 /// an `undef` that the undef lint never saw when the value was discarded (an
 /// expression statement): the program compiled and the call never ran. An
