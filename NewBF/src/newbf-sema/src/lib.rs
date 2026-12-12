@@ -35,6 +35,7 @@ mod method_fold;
 mod const_generic;
 mod mixin_fold;
 mod const_type;
+mod ref_ret;
 
 pub use api::{ApiImport, ResolvedApi, discover_extern_methods, resolve_apis};
 pub use build::SourceFile;

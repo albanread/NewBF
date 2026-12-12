@@ -1,4 +1,4 @@
-**Totals: 50/78 files compiled; 114/115 `[Test]` methods passed** (the total counts only files that compiled).
+**Totals: 51/78 files compiled; 115/116 `[Test]` methods passed** (the total counts only files that compiled).
 
 | file | compiled? | passed / total | first diagnostic |
 |---|---|---|---|
@@ -29,7 +29,7 @@
 | FuncRefs.bf | yes | 5 / 5 |  |
 | Functions.bf | yes | 7 / 7 |  |
 | Generics.bf | no | 0 / 0 | Generics.bf:466: error: the name 'LibA0' does not exist in the current context (in 'Generics.TestBasics') |
-| Generics2.bf | no | 0 / 0 | Generics2.bf:78: error: the name 'mComparer' does not exist in the current context (an outside symbol needs an 'extern' with '[LinkName]') (in 'TestFunc$R5S109. |
+| Generics2.bf | no | 0 / 0 | :117: error: the name 'iterator0' does not exist in the current context (in 'Generics2.SequenceEquals$R111S115i32') |
 | Globals.bf | no | 0 / 0 | Globals.bf:124: error: the name 'LibSpace' does not exist in the current context (in 'Globals.TestBasics') |
 | Helper.bf | yes | 0 / 0 |  |
 | Indexers.bf | yes | 1 / 1 |  |
@@ -52,12 +52,12 @@
 | Numerics.bf | no | 0 / 0 | Numerics.bf:119: error: cannot assign to '*outPtr': not a storable place (in 'Numerics.StackLocalVector') |
 | Objects.bf | yes | 2 / 2 |  |
 | Opaques.bf | yes | 1 / 1 |  |
-| Operators.bf | no | 0 / 0 | Operators.bf:735: error: this compound assignment has no operator for the property's type (in 'Operators.TestBasics') |
+| Operators.bf | no | 0 / 0 | Operators.bf:540: error: undefined value reaches code: cmp sge is undef:i64 (in 'Operators.TestBasics') |
 | Params.bf | no | 0 / 0 | Params.bf:20: error: no method 'GetGenericArgType' matching these arguments on 'methodInfo' (in 'Params.StringFormatAttribute.OnMethodInit') |
 | Precedence.bf | yes | 1 / 1 |  |
 | Program.bf | yes | 0 / 0 |  |
 | Properties.bf | yes | 1 / 1 |  |
-| Reflection.bf | no | 0 / 0 | Reflection.bf:290: error: no method 'GetType' matching these arguments on 'mDefaultValue' (in 'Reflection.ClassF.__newbf_fapply_36_0') |
+| Reflection.bf | no | 0 / 0 | Reflection.bf:290: error: no method 'GetType' matching these arguments on 'mDefaultValue' (in 'Reflection.ClassF.__newbf_fapply_37_0') |
 | Reflection2.bf | no | 0 / 0 | Reflection2.bf:14: error: undefined value reaches code: cmp ne is undef:i64 (in 'Reflection2.RemovePtr') |
 | ReflectionInvoke.bf | no | 0 / 0 | ReflectionInvoke.bf:81: error: no method 'GetMethods' matching these arguments on 'type' (in 'ReflectionInvoke.Method') |
 | ScopeStackMark.bf | yes | 1 / 1 |  |
@@ -65,7 +65,7 @@
 | ShortCircuit.bf | yes | 1 / 1 |  |
 | SizedArrays.bf | yes | 6 / 6 |  |
 | Spaceship.bf | yes | 1 / 1 |  |
-| Strings.bf | no | 0 / 0 | Strings.bf:26: error: no method 'ToConstNativeW' matching these arguments on '"Test"' (in 'Strings.TestBasics') |
+| Strings.bf | yes | 1 / 1 |  |
 | StructInit.bf | yes | 0 / 0 |  |
 | Structs.bf | no | 0 / 0 | Structs.bf:353: error: cannot infer the type arguments of generic method 'Test' from these arguments; write them explicitly ('Test<…>(…)') (in 'Structs.TestStri |
 | Switches.bf | yes | 2 / 2 |  |

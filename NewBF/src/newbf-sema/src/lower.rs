@@ -245,6 +245,16 @@ struct StructTable {
     /// N25: by mangled symbol, the pointee of a method or getter that returns
     /// `T*`, so `obj.Ptr + i` / `*Get()` step and load by `T`.
     ret_elems: HashMap<String, IrType>,
+    /// N35: the signature of the event a method or getter returns the address
+    /// of (`Event<Action>*`), by symbol.
+    ret_events: HashMap<String, (IrType, Vec<IrType>)>,
+    /// N35: some type declares `operator->`.
+    has_arrow_op: bool,
+    /// N35: some class converts to another by an operator of its own.
+    has_class_conv: bool,
+    /// N35: methods of a monomorph whose own `where` clauses its type
+    /// arguments do not meet, by (type, file, offset): they do not exist.
+    absent_methods: HashSet<(StructId, u32, u32)>,
     /// Per-id base class (the first class in a type's base list), for single
     /// inheritance: `apply_inheritance` composes the base's fields/methods into
     /// the derived. `None` for roots and value structs.
@@ -1049,6 +1059,14 @@ impl StructTable {
         //     in its (grown, null-padded) vtable at the interface's slot base; the
         //     call site does not dispatch through it yet (that is IT-T5).
         apply_itables(&mut t);
+        t.has_class_conv = t.methods.iter().any(|m| {
+            m.iter().any(|(k, v)| {
+                k.starts_with("operator ")
+                    && v.iter().any(|s| !s.is_instance && matches!((&*s.params, s.ret), ([IrType::Ref(_)], IrType::Ref(_))))
+            })
+        });
+        t.has_arrow_op =
+            t.methods.iter().any(|m| m.keys().any(|k| k.starts_with("operator") && k.ends_with("->")));
         // MX-T2: collect every declared mixin into `t.mixins` (collection only —
         // expansion is MX-T3). Runs last, after `by_name` is fully populated (so a
         // member mixin's owner id resolves) and `srcs` is filled (so `src_file`
@@ -1483,7 +1501,7 @@ fn infer_arg_ty(
             Some(if txt.ends_with('f') || txt.ends_with('F') { IrType::F32 } else { IrType::F64 })
         }
         Expr::Bool(_) => Some(IrType::Bool),
-        Expr::Char(_) => Some(IrType::U8),
+        Expr::Char(s) => Some(char_literal_ty(decode_char_literal(s.text(src)))),
         // N25: a string literal is a `String` (`Test("s", 1)` infers T).
         Expr::Str(_) => t.ty_of("String"),
         Expr::Ident(s) => lookup(s.text(src)),
@@ -2435,7 +2453,7 @@ fn accessor_is_mut_twin(accessors: &[Accessor], acc: &Accessor) -> bool {
 /// getter returns a reference to its backing field. Reading, writing and
 /// mutating through it all reach that one field, so it is stored as a plain
 /// field named `Name` and has no accessors.
-fn is_ref_auto_prop(modifiers: &[(Modifier, Span)], accessors: &[Accessor]) -> bool {
+pub(crate) fn is_ref_auto_prop(modifiers: &[(Modifier, Span)], accessors: &[Accessor]) -> bool {
     modifiers.iter().any(|(m, _)| matches!(m, Modifier::Ref))
         && !modifiers.iter().any(|(m, _)| matches!(m, Modifier::Static))
         && !accessors.is_empty()
@@ -4357,7 +4375,7 @@ fn collect_insts_gen_call<'a>(
         // concrete-owner `StructId` from the same shapes the call site's
         // `struct_base` resolves (declared local/param, `this`,
         // `this`-field, `new T()`) — R4: identical owner rule both passes.
-        let owner = if let Some(id) = qualified_gen_owner(mbase, src, t) {
+        let owner = if let Some(id) = qualified_gen_owner(mbase, src, env, t) {
             Some(id)
         } else {
             let lookup = |n: &str| locals.iter().find(|(ln, _)| ln == n).map(|(_, ty)| *ty);
@@ -4509,7 +4527,7 @@ fn collect_insts_expr<'a>(
                 // N25: `recv.M(args)` of a generic extension method: infer
                 // with the receiver as the first argument.
                 let ext = match &**callee {
-                    Expr::Member { base: mbase, .. } if qualified_gen_owner(mbase, src, t).is_none() => {
+                    Expr::Member { base: mbase, .. } if qualified_gen_owner(mbase, src, env, t).is_none() => {
                         gen_ext_call(name, mbase, args, src, t, env, &lookup)
                     }
                     _ => None,
@@ -4524,7 +4542,7 @@ fn collect_insts_expr<'a>(
                             record_method_inst_tys(name, tys, generics, gmethods, t, seen, monos, env, owner);
                         }
                         Expr::Member { base: mbase, .. } => {
-                            let owner = if let Some(id) = qualified_gen_owner(mbase, src, t) {
+                            let owner = if let Some(id) = qualified_gen_owner(mbase, src, env, t) {
                                 Some(id)
                             } else {
                                 instance_recv_owner(mbase, src, &lookup, cur_owner, env, t)
@@ -4636,9 +4654,17 @@ fn bare_gen_owner(
 /// `base` is a bare identifier naming a registered type (a static call), else
 /// `None`. Instance receivers (`obj.M<…>`) are GM-A3 territory and fall back to
 /// the `None` bucket here. Kept in lockstep with the call site.
-fn qualified_gen_owner(base: &Expr, src: &str, t: &StructTable) -> Option<StructId> {
+fn qualified_gen_owner(base: &Expr, src: &str, env: TyEnv, t: &StructTable) -> Option<StructId> {
     match base {
         Expr::Ident(s) => t.by_name.get(s.text(src)).copied(),
+        // N35: `Pool<Thing>.Make(3)`: the monomorph's.
+        Expr::Generic { base, args, .. } if matches!(**base, Expr::Ident(_)) => {
+            let argtys: Vec<IrType> = args.iter().map(|a| targ_ty(a, src, t, env)).collect();
+            match t.ty_of(&mangle_generic(base.span().text(src), &argtys))? {
+                IrType::Struct(id) | IrType::Ref(id) => Some(id),
+                _ => None,
+            }
+        }
         _ => None,
     }
 }
@@ -6107,6 +6133,10 @@ fn fill_members_at(
                 if !generic_params.is_empty() {
                     continue;
                 }
+                if !env.is_empty() && method_is_absent(td, m, src, env, t) {
+                    t.absent_methods.insert((id, name.file.0, name.lo));
+                    continue;
+                }
                 let mut nm = name.text(src).to_string();
                 if method_is_mut_twin(td, m, src) {
                     nm.push_str("$mut");
@@ -6180,6 +6210,9 @@ fn fill_members_at(
                 if let AstType::Pointer { inner, .. } = return_ty {
                     let el = lower_ty_env(inner, src, t, env);
                     t.ret_elems.insert(full_name.clone(), el);
+                    if let Some(sig) = event_inner_ty(inner, src).and_then(|d| delegate_sig_of(d, src, t, env)) {
+                        t.ret_events.insert(full_name.clone(), sig);
+                    }
                 }
                 let sig = MethodSig {
                     full_name,
@@ -6326,6 +6359,9 @@ fn fill_members_at(
                         if let AstType::Pointer { inner, .. } = ty {
                             let el = lower_ty_env(inner, src, t, env);
                             t.ret_elems.insert(gname.clone(), el);
+                            if let Some(sig) = event_inner_ty(inner, src).and_then(|d| delegate_sig_of(d, src, t, env)) {
+                                t.ret_events.insert(gname.clone(), sig);
+                            }
                         }
                         let sig = MethodSig {
                             full_name: gname,
@@ -6448,28 +6484,76 @@ fn generic_ext_env(ext: &TypeDecl, src: &str, mono_env: TyEnv) -> Vec<(String, I
 /// N29: whether the monomorph's type arguments meet the extension's `where`
 /// clauses. Only interface bounds are checked (a class or struct must list
 /// the interface); other bounds are taken as met.
+/// N35: whether the method `m` of a generic type is left out of the
+/// monomorph with `env`: its `where` clauses on the type's parameters are not
+/// met, or it has none and another method of its name and parameters has some
+/// that are (upstream takes the one with the closer constraints).
+fn method_is_absent(td: &TypeDecl, m: &Member, src: &str, env: TyEnv, t: &StructTable) -> bool {
+    let Member::Method { name, params, constraints, .. } = m else { return false };
+    if !constraints.is_empty() {
+        return !constraints.iter().all(|w| where_is_met(w, src, env, t));
+    }
+    let same = |ps: &[AstParam]| {
+        ps.len() == params.len()
+            && ps.iter().zip(params).all(|(a, b)| a.ty.span().text(src).trim() == b.ty.span().text(src).trim())
+    };
+    td.members.iter().any(|o| {
+        matches!(o, Member::Method { name: n, params: ps, constraints: cs, generic_params, .. }
+            if !cs.is_empty()
+                && generic_params.is_empty()
+                && n.text(src) == name.text(src)
+                && same(ps)
+                && cs.iter().all(|w| where_is_met(w, src, env, t)))
+    })
+}
+
+/// N35: `where T : new` (a class with a constructor that takes no
+/// arguments), `where T : delegate R(P)` (that signature) and interface
+/// bounds; anything else counts as met.
+fn where_is_met(w: &newbf_parser::WhereClause, src: &str, env: TyEnv, t: &StructTable) -> bool {
+    let Some(&(_, arg)) = env.iter().find(|(n, _)| n == w.name.text(src)) else { return true };
+    w.constraints.iter().all(|c| {
+        if let AstType::Function { .. } = c {
+            return match (t.dlg_sig(arg), delegate_sig_of(c, src, t, env)) {
+                (Some(have), Some(want)) => have == want,
+                (have, _) => have.is_some(),
+            };
+        }
+        if c.span().text(src).trim() == "new"
+            && let IrType::Ref(id) = arg
+            && matches!(t.kinds[id.0 as usize], StructKind::Ref)
+        {
+            let ctors = &t.ctors[id.0 as usize];
+            return ctors.is_empty()
+                || ctors.iter().any(|c| c.params.len() == 1 || c.defaults.iter().all(|d| d.is_some()));
+        }
+        iface_bound_is_met(c, src, env, arg, t)
+    })
+}
+
 fn generic_ext_applies(ext: &TypeDecl, src: &str, env: TyEnv, t: &StructTable) -> bool {
     let _sg = crate::scope::enter_decl(ext);
     ext.constraints.iter().all(|w| {
         let Some((_, arg)) = env.iter().find(|(n, _)| n == w.name.text(src)) else { return true };
-        w.constraints.iter().all(|b| {
-            if !matches!(b, AstType::Path { .. }) {
-                return true;
-            }
-            let IrType::Ref(iid) = lower_ty_env(b, src, t, env) else { return true };
-            if !matches!(t.kinds[iid.0 as usize], StructKind::Interface) {
-                return true;
-            }
-            match *arg {
-                IrType::Ref(cid) => {
-                    cid == iid
-                        || t.iface_bases.get(cid.0 as usize).is_some_and(|v| v.contains(&iid))
-                }
-                IrType::Struct(sid) => t.struct_ifaces.get(&sid).is_some_and(|v| v.contains(&iid)),
-                _ => false,
-            }
-        })
+        w.constraints.iter().all(|b| iface_bound_is_met(b, src, env, *arg, t))
     })
+}
+
+/// Whether the type `arg` lists the interface `b` names (true when `b` is
+/// not an interface).
+fn iface_bound_is_met(b: &AstType, src: &str, env: TyEnv, arg: IrType, t: &StructTable) -> bool {
+    if !matches!(b, AstType::Path { .. }) {
+        return true;
+    }
+    let IrType::Ref(iid) = lower_ty_env(b, src, t, env) else { return true };
+    if !matches!(t.kinds[iid.0 as usize], StructKind::Interface) {
+        return true;
+    }
+    match arg {
+        IrType::Ref(cid) => cid == iid || t.iface_bases.get(cid.0 as usize).is_some_and(|v| v.contains(&iid)),
+        IrType::Struct(sid) => t.struct_ifaces.get(&sid).is_some_and(|v| v.contains(&iid)),
+        _ => false,
+    }
 }
 
 /// N29: add each applicable generic extension's fields and members to the
@@ -9844,7 +9928,13 @@ fn rewrite_generators(inputs: &[(&str, &CompUnit)]) -> Vec<(usize, String, CompU
     // N33: const generic methods, copied per value (const_generic.rs), and
     // N35 the mixins whose text must be computed, also in those copies.
     let stages: [fn(&[(&str, &CompUnit)]) -> Vec<Vec<(usize, usize, String)>>; 4] = [
-        crate::const_type::var_field_edits,
+        |inputs| {
+            let mut edits = crate::const_type::var_field_edits(inputs);
+            for (into, e) in edits.iter_mut().zip(crate::ref_ret::ref_return_edits(inputs)) {
+                into.extend(e);
+            }
+            edits
+        },
         |inputs| {
             let mut edits = crate::const_type::const_type_edits(inputs);
             for (into, e) in edits.iter_mut().zip(crate::mixin_fold::mixin_edits(inputs)) {
@@ -10028,6 +10118,8 @@ pub fn lower_program(files: &[SourceFile<'_>], _program: &Program) -> Module {
     let vectors = ["float4", "int32_4", "bool4"];
     let use_numerics = files.iter().any(|f| vectors.iter().any(|v| f.src.contains(v)))
         && !files.iter().any(|f| declares(&f.unit.items, f.src, &vectors));
+    let use_counted = files.iter().any(|f| f.src.contains("RefCounted"))
+        && !files.iter().any(|f| declares(&f.unit.items, f.src, &["IRefCounted"]));
     let cut_index = |t: &str| -> String {
         let mut out = String::with_capacity(t.len());
         let mut rest = t;
@@ -10047,6 +10139,7 @@ pub fn lower_program(files: &[SourceFile<'_>], _program: &Program) -> Module {
             let text = if (user_range && ns.0 == "Range.bf")
                 || (user_index && ns.0 == "Index.bf")
                 || (!use_numerics && ns.0 == "Numerics.bf")
+                || (!use_counted && ns.0 == "RefCounted.bf")
             {
                 String::new()
             } else if user_index && matches!(ns.0, "Span.bf" | "List.bf") {
@@ -12249,6 +12342,9 @@ fn lower_type_at(
                 if !generic_params.is_empty() {
                     continue;
                 }
+                if owner_id.is_some_and(|id| structs.absent_methods.contains(&(id, name.file.0, name.lo))) {
+                    continue;
+                }
                 // Reuse the table's mangled symbol (it disambiguates overloads)
                 // by matching this overload's explicit parameter types; fall back
                 // to the plain name for unregistered types (generics/interfaces).
@@ -13806,7 +13902,14 @@ impl<'a> Lowerer<'a> {
         let plain = |id: StructId| -> bool {
             let mut cur = Some(id);
             while let Some(c) = cur {
-                if self.structs.methods[c.0 as usize].contains_key(name) {
+                // N35: one that takes this many arguments.
+                let takes = |m: &MethodSig| {
+                    let n = m.params.len() - usize::from(m.is_instance);
+                    m.variadic.is_some()
+                        || args.len() == n
+                        || args.len() < n && (args.len()..n).all(|i| matches!(m.defaults.get(i), Some(Some(_))))
+                };
+                if self.structs.methods[c.0 as usize].get(name).is_some_and(|v| v.iter().any(takes)) {
                     return true;
                 }
                 cur = self.structs.bases[c.0 as usize];
@@ -13823,7 +13926,7 @@ impl<'a> Lowerer<'a> {
                     return None;
                 }
             }
-            Expr::Member { base, name: nspan, .. } if qualified_gen_owner(base, src, self.structs).is_none() && {
+            Expr::Member { base, name: nspan, .. } if qualified_gen_owner(base, src, self.env, self.structs).is_none() && {
                 let lookup = |n: &str| self.infer_name_ty(n);
                 gen_ext_call(name, base, args, src, self.structs, self.env, &lookup).is_some()
             } => {
@@ -13839,7 +13942,7 @@ impl<'a> Lowerer<'a> {
                 return Some((undef(IrType::I64), IrType::I64));
             }
             Expr::Member { base, .. } => {
-                let owner = qualified_gen_owner(base, src, self.structs).or_else(|| {
+                let owner = qualified_gen_owner(base, src, self.env, self.structs).or_else(|| {
                     let lookup = |n: &str| self.infer_name_ty(n);
                     instance_recv_owner(base, src, &lookup, self.cur_type, self.env, self.structs)
                 });
@@ -14055,6 +14158,27 @@ impl<'a> Lowerer<'a> {
         {
             return Some(sig.clone());
         }
+        // N35: `*EventProp`, `*obj.GetEvent()`.
+        if !self.structs.ret_events.is_empty()
+            && let Expr::Unary { op: UnOp::Deref, operand, .. } = strip_parens(target)
+        {
+            let of = |id: StructId, n: &str| {
+                let m = self.structs.methods[id.0 as usize].get(n)?.first()?;
+                self.structs.ret_events.get(&m.full_name).cloned()
+            };
+            let place = |e: &Expr, pre: &str| match e {
+                Expr::Member { base, name, .. } => of(
+                    self.expr_struct_id(base, src).or_else(|| qualified_gen_owner(base, src, self.env, self.structs))?,
+                    &format!("{pre}{}", name.text(src)),
+                ),
+                Expr::Ident(n) => of(self.cur_type?, &format!("{pre}{}", n.text(src))),
+                _ => None,
+            };
+            return match strip_parens(operand) {
+                Expr::Call { callee, .. } => place(strip_parens(callee), ""),
+                e => place(e, "get_"),
+            };
+        }
         if self.structs.events.is_empty() {
             return None;
         }
@@ -14123,7 +14247,11 @@ impl<'a> Lowerer<'a> {
         args: &[Expr],
         src: &str,
     ) -> Option<(Value, IrType)> {
-        if self.structs.events.is_empty() && self.structs.static_events.is_empty() && self.event_locals.is_empty() {
+        if self.structs.events.is_empty()
+            && self.structs.static_events.is_empty()
+            && self.event_locals.is_empty()
+            && self.structs.ret_events.is_empty()
+        {
             return None;
         }
         // N15: `e.Dispose()` of an event frees its subscribers' closures and
@@ -16423,7 +16551,7 @@ impl<'a> Lowerer<'a> {
                     }
                     (*id, None, *name)
                 } else if self.names_type_path(base, src) {
-                    (qualified_gen_owner(base, src, self.structs)?, None, *name)
+                    (qualified_gen_owner(base, src, self.env, self.structs)?, None, *name)
                 } else {
                     (self.expr_struct_id(base, src)?, Some(&**base), *name)
                 }
@@ -17173,6 +17301,13 @@ impl<'a> Lowerer<'a> {
     }
 
     fn expr(&mut self, e: &Expr, src: &str) -> (Value, IrType) {
+        if self.structs.has_arrow_op
+            && let Some(e2) = self.arrow_operator(e, src)
+        {
+            let r = self.expr(&e2, src);
+            self.scopes.pop();
+            return r;
+        }
         // N27: `float[2](a, b)` builds the fixed-size array `float[2]`.
         if let Expr::Call { callee, args, .. } = e
             && let Some(ty) = sized_ctor_type(callee)
@@ -17409,10 +17544,12 @@ impl<'a> Lowerer<'a> {
                 IrType::F64,
             ),
             Expr::Bool(s) => (Value::bool(s.text(src) == "true"), IrType::Bool),
-            Expr::Char(s) => (
-                Value::int(decode_char_literal(s.text(src)), IrType::U8),
-                IrType::U8,
-            ),
+            // N35: the smallest character type that holds it, as upstream.
+            Expr::Char(s) => {
+                let c = decode_char_literal(s.text(src));
+                let ty = char_literal_ty(c);
+                (Value::int(c, ty), ty)
+            }
             Expr::Null(_) => (Value::Const(Const::Null), IrType::Ptr),
             Expr::Str(s) => (Value::str(decode_string_literal(s.text(src))), IrType::Ptr),
             // `$"…{expr}…"` → a freshly-`new`'d `String` with each literal run and
@@ -19456,6 +19593,13 @@ impl<'a> Lowerer<'a> {
     /// stack slot, or a struct field address via `fieldaddr`. `None` for
     /// anything not (yet) a storable place — callers degrade.
     fn lvalue(&mut self, e: &Expr, src: &str) -> Option<(Value, IrType)> {
+        if self.structs.has_arrow_op
+            && let Some(e2) = self.arrow_operator(e, src)
+        {
+            let r = self.lvalue(&e2, src);
+            self.scopes.pop();
+            return r;
+        }
         // N26: `ref M(.. var e)` is the place `e`.
         if let Expr::Call { args, .. } = e {
             let marked: Vec<&Expr> = args.iter().filter(|a| cascade_arg(a, src)).collect();
@@ -19508,8 +19652,13 @@ impl<'a> Lowerer<'a> {
             Expr::This(_) => self.this_slot.clone(),
             // N10: `*p = v` stores through a typed pointer.
             Expr::Unary { op: UnOp::Deref, operand, .. } => {
-                let elem = self.ptr_elem_of(operand, src)?;
-                let (v, _) = self.expr(operand, src);
+                let elem = self.ptr_elem_of(operand, src);
+                if elem.is_none() && matches!(strip_parens(operand), Expr::Cast { .. }) {
+                    return None;
+                }
+                let (v, t) = self.expr(operand, src);
+                // N35: `*Prop` / `*Get()`: the callee's declared pointee.
+                let elem = elem.or_else(|| if t == IrType::Ptr { self.value_ptr_elem(&v) } else { None })?;
                 Some((v, elem))
             }
             Expr::Member { base, name, .. } => {
@@ -20620,6 +20769,41 @@ impl<'a> Lowerer<'a> {
         self.coerce(v, t, param_ty)
     }
 
+    /// N35: `x->M` / `x->M(…)` where `x`'s type declares `operator->`: the
+    /// operator's result in a local (in a scope the caller pops), and the
+    /// member access with that local as its base.
+    fn arrow_operator(&mut self, e: &Expr, src: &str) -> Option<Expr> {
+        let member = |e: &Expr| match e {
+            Expr::Member { base, name, .. }
+                if src.get(base.span().hi as usize..name.lo as usize).is_some_and(|t| t.trim() == "->") =>
+            {
+                Some(((**base).clone(), *name))
+            }
+            _ => None,
+        };
+        let (base, name) = match e {
+            Expr::Call { callee, .. } => member(callee)?,
+            e => member(e)?,
+        };
+        let id = self.expr_struct_id(&base, src)?;
+        if !self.structs.methods[id.0 as usize].contains_key("operator->") {
+            return None;
+        }
+        let (v, t) = self.expr(&base, src);
+        let (v, t) = self.try_unary_operator_overload("->", v, t)?;
+        let elem = self.value_ptr_elem(&v);
+        let slot = self.fb.alloca(t);
+        self.fb.store(slot.clone(), v);
+        let at = Span { file: name.file, lo: base.span().lo, hi: name.lo };
+        self.scopes.push(HashMap::new());
+        self.bind(at.text(src), slot, t, elem);
+        let m = Expr::Member { span: e.span(), base: Box::new(Expr::Ident(at)), name, conditional: false };
+        Some(match e {
+            Expr::Call { span, args, .. } => Expr::Call { span: *span, callee: Box::new(m), args: args.clone() },
+            _ => m,
+        })
+    }
+
     /// N35: the methods or constructors a call with named arguments may mean.
     fn named_call_cands(&self, call: &Expr, src: &str) -> Vec<MethodSig> {
         let Expr::Call { callee, .. } = call else { return Vec::new() };
@@ -20643,7 +20827,7 @@ impl<'a> Lowerer<'a> {
             }
             Expr::Member { base, name, .. } => {
                 let owner = if self.names_type_path(base, src) {
-                    qualified_gen_owner(base, src, self.structs)
+                    qualified_gen_owner(base, src, self.env, self.structs)
                 } else {
                     self.expr_struct_id(base, src)
                 };
@@ -22210,7 +22394,7 @@ impl<'a> Lowerer<'a> {
     fn try_property_get(&mut self, base: &Expr, name: &str, src: &str) -> Option<(Value, IrType)> {
         // N19: `Type.X` on a static property: `Type.get_X()`.
         if self.names_type_path(base, src)
-            && let Some(owner) = qualified_gen_owner(base, src, self.structs)
+            && let Some(owner) = qualified_gen_owner(base, src, self.env, self.structs)
             && let Some(getter) = self.structs.methods[owner.0 as usize]
                 .get(&format!("get_{name}"))
                 .and_then(|c| c.iter().find(|g| !g.is_instance && g.params.is_empty()))
@@ -22758,6 +22942,11 @@ impl<'a> Lowerer<'a> {
                         self.fb.store(slot.clone(), v);
                         Some((slot, id))
                     }
+                    // N35: `"text".Length`: the literal as a String.
+                    IrType::Ptr if matches!(strip_parens(base), Expr::Str(_)) => {
+                        let id = *self.structs.by_name.get("String")?;
+                        Some((self.coerce(v, t, IrType::Ref(id)), id))
+                    }
                     _ => None,
                 }
             }
@@ -22770,6 +22959,16 @@ impl<'a> Lowerer<'a> {
     /// The class id a `new` operand constructs: a generic instantiation
     /// (`new Box<int>()`) resolves to its monomorph, otherwise the plain class.
     fn new_class_id(&self, operand: &Expr, src: &str) -> Option<StructId> {
+        // N35: `new T(a, b)` in generic code: the class `T` stands for.
+        if !self.env.is_empty()
+            && let Some(name) = ctor_class_name(operand, src)
+            && let Some((_, ty)) = self.env.iter().find(|(n, _)| n == name)
+        {
+            return match *ty {
+                IrType::Ref(id) if matches!(self.structs.kinds[id.0 as usize], StructKind::Ref) => Some(id),
+                _ => None,
+            };
+        }
         if let Some((name, args)) = generic_new_parts(operand, src) {
             let argtys: Vec<IrType> = args
                 .iter()
@@ -25557,7 +25756,7 @@ impl<'a> Lowerer<'a> {
             Expr::Member { base: mbase, .. } => {
                 // Qualified static `Type.M<T>(x)`: the receiver names a registered
                 // type. `[by_name[Type], None]` — receiver-less.
-                let qual_static = qualified_gen_owner(mbase, src, self.structs).and_then(|tid| {
+                let qual_static = qualified_gen_owner(mbase, src, self.env, self.structs).and_then(|tid| {
                     [Some(tid), None]
                         .into_iter()
                         .find_map(|o| lookup_sig(self.structs, o))
@@ -27113,7 +27312,7 @@ impl<'a> Lowerer<'a> {
         };
         match strip_parens(target) {
             Expr::Member { base, name, conditional: false, .. } if self.names_type_path(base, src) => {
-                pick(qualified_gen_owner(base, src, self.structs)?, name.text(src))
+                pick(qualified_gen_owner(base, src, self.env, self.structs)?, name.text(src))
             }
             Expr::Ident(s) => {
                 let n = s.text(src);
@@ -27328,6 +27527,16 @@ impl<'a> Lowerer<'a> {
     fn coerce(&mut self, v: Value, from: IrType, to: IrType) -> Value {
         if from == to {
             return v;
+        }
+        // N35: a class with a conversion operator to an unrelated class.
+        if self.structs.has_class_conv
+            && let (IrType::Ref(a), IrType::Ref(b)) = (from, to)
+            && !matches!(v, Value::Const(_))
+            && !self.class_is_a(a, b)
+            && !self.class_is_a(b, a)
+            && let Some(r) = self.try_conversion_operator(v.clone(), from, to)
+        {
+            return r;
         }
         // N33: a fixed-size array to a `Span<T>` of its element: over the
         // storage it was read from (a call argument `First(val1)`), or a
@@ -27573,6 +27782,11 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// Whether class `a` is `b` or derives from it.
+    fn class_is_a(&self, a: StructId, b: StructId) -> bool {
+        std::iter::successors(Some(a), |c| self.structs.bases[c.0 as usize]).any(|c| c == b)
+    }
+
     /// N10: call a conversion operator `operator To(From)` declared on `to`'s
     /// or `from`'s type. Exact parameter match first, then one the value
     /// converts to by a numeric or pointer cast.
@@ -27757,6 +27971,11 @@ fn hole_format<'a>(e: &Expr, src: &'a str) -> Option<(i64, &'a str)> {
 
 /// Decode a char-literal token (`'A'`, `'\n'`, `'\''`, …) to its code value.
 /// Common C escapes; otherwise the first character's scalar value.
+/// The type of a character literal of code `c`.
+fn char_literal_ty(c: i128) -> IrType {
+    IrType::Int { bits: if c > 0xffff { 32 } else if c > 0xff { 16 } else { 8 }, signed: false }
+}
+
 fn decode_char_literal(raw: &str) -> i128 {
     let body = raw.strip_prefix('\'').unwrap_or(raw);
     let body = body.strip_suffix('\'').unwrap_or(body);
@@ -28438,6 +28657,22 @@ fn lower_ty_env(ty: &AstType, src: &str, structs: &StructTable, env: TyEnv) -> I
             // A bare type-parameter resolves through the monomorphization env.
             if let Some((_, t)) = env.iter().find(|(n, _)| n.as_str() == name) {
                 return *t;
+            }
+            // N35: `Self` in a generic type is the monomorph at hand: the
+            // type's parameters stand together in `env`, before or after a
+            // generic method's own.
+            if name == "Self"
+                && let Some(full) = crate::scope::current()
+            {
+                let simple = full.rsplit('.').next().unwrap_or(&full);
+                let args: Vec<IrType> = env.iter().map(|(_, t)| *t).collect();
+                let found = (1..=args.len())
+                    .rev()
+                    .flat_map(|n| [&args[..n], &args[args.len() - n..]])
+                    .find_map(|a| structs.ty_of(&mangle_generic(simple, a)));
+                if let Some(t) = found {
+                    return t;
+                }
             }
             // An int-backed enum type is just `int32`.
             // A payload-bearing enum lowers to its tagged-union struct; a plain

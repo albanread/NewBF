@@ -553,6 +553,19 @@ range (`A<int, -3...3>`, `2...`) or the name of a constant of any type in an
 enclosing type (`A<const cPair>`); `value as T?` and `value is T` of a struct
 or float value are decided by its type (`const_generic_values.bf`).
 `Console.WriteLine` takes a `float` and a `double`.
+A `T[?]` takes its length from text too (`char8[?] a = "Abcd"`, a const
+`String`, `"Test".ToConstNativeW()`; `sized_array_text.bf`). A property or
+method that returns `ref T` names a place: it can be assigned, compound
+assigned, passed by `ref` and, when it is an `Event`, subscribed to
+(`ref_returns.bf`). The corlib has `RefCounted` and `RefCounted<T>`, read
+only when a source names them (`ref_counted.bf`); with them came `operator->`
+(`x->M()` goes to what the operator returns), conversions between two classes
+by an `operator implicit`, `new T(a, b)` in generic code, `Self` in a generic
+type, and `where` clauses on a generic type's methods: one whose clause the
+type argument does not meet is not there. `Bin<Thing>.Make(3, 4)` and
+`Bin<Thing> b = .Make(3, 4)` infer a static generic method's type arguments
+(`generic_static_infer.bf`). A character literal above `0xFF` is a `char16`,
+above `0xFFFF` a `char32`.
 
 **Comptime and reflection**: `[Comptime]` evaluation, `EmitTypeBody`
 generators, `typeof`, field and method reflection (`comptime_*`,

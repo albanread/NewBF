@@ -54,8 +54,116 @@ pub(crate) fn var_field_edits(inputs: &[(&str, &CompUnit)]) -> Vec<Edits> {
                 }
             }
         });
+        if src.contains("[?]") {
+            sized_text_edits(src, &mut out[fi]);
+        }
+    }
+    let mut statics = HashSet::new();
+    for (src, unit) in inputs {
+        generic_statics(&unit.items, src, &mut statics);
+    }
+    let names: HashSet<String> = statics.iter().map(|(_, m)| format!("= .{m}(")).collect();
+    for (fi, (src, _)) in inputs.iter().enumerate() {
+        if names.iter().any(|n| src.contains(n)) {
+            dot_generic_edits(src, &statics, &mut out[fi]);
+        }
     }
     out
+}
+
+/// N35: the initializers that give a `T[?]` its length but are not `.(…)`:
+/// `char8[?] a = "Abcd"` and the name of a `const String` (its bytes),
+/// `"Test".ToConstNativeW()` (its characters and a 0, as `c_wchar`s), and
+/// `int[2](3, 4)`. Each becomes the `.(…)` of its elements.
+fn sized_text_edits(src: &str, out: &mut Edits) {
+    let toks: Vec<Token> = lex(src, FileId(0)).into_iter().filter(|t| !t.kind.is_trivia()).collect();
+    let text = |t: &Token| t.span.text(src);
+    let chars = |it: &mut dyn Iterator<Item = String>| format!(".({})", it.collect::<Vec<_>>().join(", "));
+    for w in 1..toks.len() {
+        let [lb, q, rb, name, eq, rest @ ..] = &toks[w..] else { break };
+        if !(text(lb) == "[" && text(q) == "?" && text(rb) == "]" && name.kind == TokenKind::Ident && text(eq) == "=") {
+            continue;
+        }
+        let Some(end) = rest.iter().position(|t| t.kind == TokenKind::Semicolon) else { continue };
+        let init = &rest[..end];
+        let Some(first) = init.first() else { continue };
+        let words: Vec<&str> = init.iter().skip(1).map(text).collect();
+        let span = (first.span.lo as usize, init[end - 1].span.hi as usize);
+        if first.kind == TokenKind::Str && words == [".", "ToConstNativeW", "(", ")"] {
+            let s = crate::lower::decode_string_literal(text(first));
+            out.push((span.0, span.1, chars(&mut s.chars().chain(['\0']).map(|c| format!("'\\u{{{:x}}}'", c as u32)))));
+        } else if text(&toks[w - 1]) == "char8" && words.is_empty() {
+            let lit = match first.kind {
+                TokenKind::Str => Some(first),
+                TokenKind::Ident => toks.windows(5).find_map(|t| {
+                    (text(&t[0]) == "const" && text(&t[1]) == "String" && text(&t[2]) == text(first) && t[4].kind == TokenKind::Str)
+                        .then_some(&t[4])
+                }),
+                _ => None,
+            };
+            if let Some(l) = lit {
+                let s = crate::lower::decode_string_literal(text(l));
+                out.push((span.0, span.1, chars(&mut s.bytes().map(|b| format!("'\\x{b:02x}'")))));
+            }
+        } else if first.kind == TokenKind::Ident && words.len() > 3 && words[0] == "[" && words[2] == "]" && words[3] == "(" {
+            out.push((span.0, init[3].span.hi as usize, ".".to_string()));
+        }
+    }
+}
+
+/// N35: `Pool<int> p = .Make(3)` where `Make` is a static generic method of
+/// `Pool<T>` becomes `= Pool<int>.Make(3)`: its type arguments come from the
+/// arguments, before anything knows what the dot stands for.
+fn dot_generic_edits(src: &str, statics: &HashSet<(String, String)>, out: &mut Edits) {
+    let toks: Vec<Token> = lex(src, FileId(0)).into_iter().filter(|t| !t.kind.is_trivia()).collect();
+    let text = |i: usize| toks.get(i).map_or("", |t| t.span.text(src));
+    for i in 2..toks.len() {
+        if !(text(i) == "=" && text(i + 1) == "." && text(i + 3) == "(" && text(i - 2) == ">") {
+            continue;
+        }
+        let mut depth = 0;
+        let Some(open) = (0..i - 1).rev().take(64).find(|&j| {
+            depth += match text(j) {
+                ">" => 1,
+                "<" => -1,
+                _ => 0,
+            };
+            depth == 0
+        }) else {
+            continue;
+        };
+        if open > 0 && statics.contains(&(text(open - 1).to_string(), text(i + 2).to_string())) {
+            let ty = &src[toks[open - 1].span.lo as usize..toks[i - 2].span.hi as usize];
+            let at = toks[i + 1].span.lo as usize;
+            out.push((at, at, ty.to_string()));
+        }
+    }
+}
+
+/// The (type, method) names of the generic types' static generic methods.
+fn generic_statics(items: &[Item], src: &str, out: &mut HashSet<(String, String)>) {
+    fn ty(td: &TypeDecl, src: &str, out: &mut HashSet<(String, String)>) {
+        for m in &td.members {
+            match m {
+                Member::Nested(n) => ty(n, src, out),
+                Member::Method { name, modifiers, generic_params, .. }
+                    if !td.generic_params.is_empty()
+                        && !generic_params.is_empty()
+                        && modifiers.iter().any(|(m, _)| *m == Modifier::Static) =>
+                {
+                    out.insert((td.name.text(src).to_string(), name.text(src).to_string()));
+                }
+                _ => {}
+            }
+        }
+    }
+    for i in items {
+        match i {
+            Item::Namespace { body: Some(b), .. } => generic_statics(b, src, out),
+            Item::Type(td) => ty(td, src, out),
+            _ => {}
+        }
+    }
 }
 
 fn init_type(e: &Expr, src: &str) -> Option<String> {

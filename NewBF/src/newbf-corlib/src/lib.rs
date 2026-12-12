@@ -101,6 +101,8 @@ pub fn prelude() -> &'static [(&'static str, &'static str)] {
         ("Runtime.bf", include_str!("../bf/Runtime.bf")),
         // N35: the four-lane vectors; used only by a program that names one.
         ("Numerics.bf", include_str!("../bf/Numerics.bf")),
+        // N35: reference counts; used only by a program that names them.
+        ("RefCounted.bf", include_str!("../bf/RefCounted.bf")),
     ]
 }
 

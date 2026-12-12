@@ -116,6 +116,9 @@ impl Scopes {
                 TypeInfo { reg: simple.clone(), bases, private, file: td.name.file.0, ns: ns.to_string() },
             );
             self.decls.insert((td.name.file.0, td.name.lo), full.clone());
+        } else if td.kind != TypeKind::Extension && !td.generic_params.is_empty() {
+            // N35: `class C<T>` beside `class C`: the same scope.
+            self.decls.insert((td.name.file.0, td.name.lo), full.clone());
         }
         for m in &td.members {
             if let Member::Nested(n) = m {
@@ -438,6 +441,11 @@ pub(crate) fn enter_decl(td: &TypeDecl) -> ScopeGuard {
         Some(f) => enter(f),
         None => ScopeGuard(false),
     }
+}
+
+/// The full name of the type whose scope is the current one.
+pub(crate) fn current() -> Option<String> {
+    STACK.with(|c| c.borrow().last().cloned())
 }
 
 /// Enter the scope of the type with full name `full`.

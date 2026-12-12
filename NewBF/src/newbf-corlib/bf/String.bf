@@ -258,6 +258,12 @@ class String {
 	// Append the decimal rendering of `n` (e.g. -1024 → "-1024"). Selected over
 	// the char8/String overloads by the argument's type. Negative values emit a
 	// leading '-' then the digits of the magnitude; zero emits "0".
+	public void Append(StringView other) {
+		for (int i = 0; i < other.mLength; i = i + 1) {
+			this.Append(other.mPtr[i]);
+		}
+	}
+
 	public void Append(int n) {
 		if (n < 0) {
 			this.Append('-');

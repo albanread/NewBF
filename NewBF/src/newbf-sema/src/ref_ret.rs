@@ -1,0 +1,176 @@
+//! N35: methods and properties that return a reference (`static ref int
+//! Val => ref sVal;`, `ref T At(int i) { return ref mItems[i]; }`), in the
+//! source pre-pass: the member returns a `T*` (`return ref x` is `return &x`)
+//! and each use of it is read through, `(*obj.At(2))`, which is a value and a
+//! place alike: `obj.At(2) += 3`, `ref obj.At(2)`.
+//!
+//! **Decided:** a source rewrite, found by name. A name that is also an
+//! ordinary member of any type in the program (or of corlib) is left alone
+//! and reports what it did before; so is an indexer. The setter of such a
+//! property is dropped: an assignment goes through the reference.
+
+use std::collections::HashSet;
+
+use newbf_parser::{Accessor, AccessorKind, CompUnit, Expr, Member, MethodBody, Modifier, PrefixKw, Stmt, TypeDecl};
+
+use crate::const_type::each_type;
+use crate::lower::{for_each_stmt_expr, is_ref_auto_prop, walk_exprs};
+use crate::mixin_fold::returns;
+
+type Edits = Vec<(usize, usize, String)>;
+
+pub(crate) fn ref_return_edits(inputs: &[(&str, &CompUnit)]) -> Vec<Edits> {
+    let mut out: Vec<Edits> = vec![Vec::new(); inputs.len()];
+    let (mut props, mut methods): (HashSet<&str>, HashSet<&str>) = Default::default();
+    for (src, unit) in inputs {
+        if src.contains("ref ") {
+            each_type(&unit.items, &mut |td| {
+                for m in &td.members {
+                    match ref_member(m) {
+                        Some(true) => props.insert(name_of(m, src)),
+                        Some(false) => methods.insert(name_of(m, src)),
+                        None => false,
+                    };
+                }
+            });
+        }
+    }
+    if props.is_empty() && methods.is_empty() {
+        return out;
+    }
+    for (src, unit) in inputs {
+        each_type(&unit.items, &mut |td| {
+            for m in &td.members {
+                let n = name_of(m, src);
+                match ref_member(m) {
+                    Some(true) => methods.remove(n),
+                    Some(false) => props.remove(n),
+                    None => props.remove(n) | methods.remove(n),
+                };
+            }
+        });
+    }
+    for (fi, (src, unit)) in inputs.iter().enumerate() {
+        if !props.iter().chain(&methods).any(|n| src.contains(n)) {
+            continue;
+        }
+        each_type(&unit.items, &mut |td| type_edits(td, src, &props, &methods, &mut out[fi]));
+    }
+    out
+}
+
+/// Whether `m` returns a reference: a property (`true`) or a method.
+fn ref_member(m: &Member) -> Option<bool> {
+    let is_ref = |ms: &[(Modifier, _)]| ms.iter().any(|(x, _)| *x == Modifier::Ref);
+    match m {
+        Member::Property { modifiers, accessors, index_params, .. } => {
+            (is_ref(modifiers) && index_params.is_empty() && !is_ref_auto_prop(modifiers, accessors)).then_some(true)
+        }
+        Member::Method { modifiers, .. } => is_ref(modifiers).then_some(false),
+        _ => None,
+    }
+}
+
+fn name_of<'a>(m: &Member, src: &'a str) -> &'a str {
+    match m {
+        Member::Property { name, .. } | Member::Method { name, .. } | Member::Field { name, .. } => name.text(src),
+        _ => "",
+    }
+}
+
+fn type_edits(td: &TypeDecl, src: &str, props: &HashSet<&str>, methods: &HashSet<&str>, out: &mut Edits) {
+    for m in &td.members {
+        let named = props.contains(name_of(m, src)) || methods.contains(name_of(m, src));
+        let mut bodies: Vec<&MethodBody> = Vec::new();
+        match m {
+            Member::Method { modifiers, return_ty, body, .. } => {
+                if named {
+                    to_pointer(modifiers, return_ty.span().hi as usize, out);
+                }
+                bodies.push(body);
+            }
+            Member::Property { modifiers, ty, accessors, .. } => {
+                if named {
+                    to_pointer(modifiers, ty.span().hi as usize, out);
+                }
+                for a in accessors {
+                    if named && a.kind == AccessorKind::Set && accessors.len() > 1 {
+                        drop_accessor(a, src, out);
+                    } else {
+                        bodies.push(&a.body);
+                    }
+                }
+            }
+            Member::Constructor { body, .. } | Member::Destructor { body, .. } => bodies.push(body),
+            Member::Field { init: Some(e), .. } => uses(e, src, props, methods, out),
+            _ => {}
+        }
+        for b in bodies {
+            let mut address = |e: &Expr| {
+                if let Expr::Prefix { kw: PrefixKw::Ref, span, .. } = e {
+                    out.push((span.lo as usize, span.lo as usize + "ref".len(), "&".to_string()));
+                }
+            };
+            match b {
+                MethodBody::Expr(e) => {
+                    if named {
+                        address(e);
+                    }
+                    uses(e, src, props, methods, out);
+                }
+                MethodBody::Block(s) => {
+                    if named {
+                        returns(s, &mut address);
+                    }
+                    stmt_uses(s, src, props, methods, out);
+                }
+                MethodBody::None => {}
+            }
+        }
+    }
+}
+
+fn to_pointer(modifiers: &[(Modifier, newbf_lexer::Span)], ty_end: usize, out: &mut Edits) {
+    for (m, sp) in modifiers {
+        if *m == Modifier::Ref {
+            out.push((sp.lo as usize, sp.hi as usize, String::new()));
+        }
+    }
+    out.push((ty_end, ty_end, "*".to_string()));
+}
+
+fn drop_accessor(a: &Accessor, src: &str, out: &mut Edits) {
+    let (lo, mut hi) = (a.span.lo as usize, a.span.hi as usize);
+    let rest = &src[hi..];
+    if rest.trim_start().starts_with(';') {
+        hi += rest.find(';').unwrap_or(0) + 1;
+    }
+    out.push((lo, hi, "\n".repeat(src[lo..hi].matches('\n').count())));
+}
+
+fn stmt_uses(s: &Stmt, src: &str, props: &HashSet<&str>, methods: &HashSet<&str>, out: &mut Edits) {
+    for_each_stmt_expr(s, &mut |e| uses(e, src, props, methods, out));
+}
+
+fn uses(e: &Expr, src: &str, props: &HashSet<&str>, methods: &HashSet<&str>, out: &mut Edits) {
+    let mut f = |x: &Expr| {
+        let hit = match x {
+            Expr::Ident(n) | Expr::Member { name: n, conditional: false, .. } => props.contains(n.text(src)),
+            Expr::Call { callee, .. } => {
+                let mut c = &**callee;
+                while let Expr::Generic { base, .. } = c {
+                    c = base;
+                }
+                matches!(c, Expr::Ident(n) | Expr::Member { name: n, conditional: false, .. } if methods.contains(n.text(src)))
+            }
+            _ => false,
+        };
+        if hit {
+            let sp = x.span();
+            out.push((sp.lo as usize, sp.lo as usize, "(*".to_string()));
+            out.push((sp.hi as usize, sp.hi as usize, ")".to_string()));
+        }
+        true
+    };
+    walk_exprs(e, &mut f);
+}

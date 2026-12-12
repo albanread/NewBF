@@ -285,7 +285,8 @@ pub(crate) fn computed_edits(inputs: &[(&str, &CompUnit)], text_of: &dyn Fn(&str
     out
 }
 
-fn returns(s: &Stmt, f: &mut dyn FnMut(&Expr)) {
+/// Every `return` value of a body.
+pub(crate) fn returns(s: &Stmt, f: &mut dyn FnMut(&Expr)) {
     match s {
         Stmt::Block { stmts, .. } => stmts.iter().for_each(|s| returns(s, f)),
         Stmt::Return { value: Some(e), .. } => f(e),
