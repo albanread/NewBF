@@ -46,3 +46,25 @@ static class GC {
 // object of no fields stands in for upstream's root object.
 class __NewBFObject {
 }
+
+// N30: `append T[n]*` in a constructor. Upstream puts the block inside the
+// object; NewBF allocates it zeroed, links it to the class's hidden chain
+// field (`head`), and that field's destructor frees the chain with the
+// object. Each block starts with a 16-byte link (the previous block).
+static class __NewBFAppendChain {
+	public static void* Alloc(void** head, int size) {
+		void* p = Internal.Malloc(size + 16);
+		Internal.MemSet(p, 0, size + 16);
+		*(void**)p = *head;
+		*head = p;
+		return (uint8*)p + 16;
+	}
+	public static void Free(void* head) {
+		void* p = head;
+		while (p != null) {
+			void* next = *(void**)p;
+			Internal.Free(p);
+			p = next;
+		}
+	}
+}

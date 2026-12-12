@@ -307,7 +307,9 @@ fn fallthrough_from_last_arm_is_a_diagnostic() {
 /// to skip it silently, dropping the member.
 #[test]
 fn member_declaration_in_initializer_is_a_diagnostic() {
-    let src = "class T { public int mA; }\nclass Program {\n\tpublic static int32 Main() { let t = new T() { public int mB = 5; }; delete t; return 0; }\n}\n";
+    // N30: with no constructor arguments this is an anonymous subclass (see
+    // anon_subclass_append.bf); with arguments it is not supported yet.
+    let src = "class T { public int mA; public this(int a) { mA = a; } }\nclass Program {\n\tpublic static int32 Main() { let t = new T(3) { public int mB = 5; }; delete t; return 0; }\n}\n";
     let (unit, _) = parse_file(src, FileId(0));
     let files = [SourceFile { file: FileId(0), src, unit: &unit, name: "m.bf" }];
     let (module, emit) = newbf_comptime::run_emission(&files).expect("emission runs");

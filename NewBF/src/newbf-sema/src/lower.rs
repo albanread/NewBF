@@ -8594,6 +8594,208 @@ fn collect_apply_edits(td: &TypeDecl, src: &str, cx: &mut GenCx, edits: &mut Vec
     }
 }
 
+/// N30: visit `e` and its subexpressions (into lambda and block-expression
+/// bodies), pre-order; `f` returns whether to descend into a node.
+fn walk_exprs<'a>(e: &'a Expr, f: &mut dyn FnMut(&'a Expr) -> bool) {
+    if !f(e) {
+        return;
+    }
+    match e {
+        Expr::Initializer { base, entries, .. } => {
+            walk_exprs(base, f);
+            entries.iter().for_each(|x| walk_exprs(x, f));
+        }
+        Expr::Prefix { operand: x, .. }
+        | Expr::Paren { inner: x, .. }
+        | Expr::Unary { operand: x, .. }
+        | Expr::Cast { operand: x, .. }
+        | Expr::Member { base: x, .. }
+        | Expr::PostInc { operand: x, .. }
+        | Expr::PostDec { operand: x, .. }
+        | Expr::Named { value: x, .. } => walk_exprs(x, f),
+        Expr::Assign { target, value, .. } => {
+            walk_exprs(target, f);
+            walk_exprs(value, f);
+        }
+        Expr::Binary { lhs, rhs, .. } => {
+            walk_exprs(lhs, f);
+            walk_exprs(rhs, f);
+        }
+        Expr::Ternary { cond, then, els, .. } => {
+            walk_exprs(cond, f);
+            walk_exprs(then, f);
+            walk_exprs(els, f);
+        }
+        Expr::Call { callee, args, .. } | Expr::Index { base: callee, args, .. } => {
+            walk_exprs(callee, f);
+            args.iter().for_each(|x| walk_exprs(x, f));
+        }
+        Expr::Tuple { elems, .. } => elems.iter().for_each(|x| walk_exprs(x, f)),
+        Expr::Lambda { body, .. } => for_each_stmt_expr(body, &mut |x| walk_exprs(x, f)),
+        Expr::Block { stmts, value, .. } => {
+            for st in stmts {
+                for_each_stmt_expr(st, &mut |x| walk_exprs(x, f));
+            }
+            if let Some(v) = value {
+                walk_exprs(v, f);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// N30: `append` in a class. An instance `append T mX;` field is an object
+/// the owner makes and deletes: it becomes `T mX = new T() ~ delete _`
+/// (`= .(args)` becomes `new T(args)`; a field destructor it has runs first).
+/// `append T[n]*` in a constructor allocates through `__NewBFAppendChain`
+/// on a hidden field of the class, whose destructor frees the blocks with
+/// the object. Edits stay on their lines.
+fn collect_append_edits(td: &TypeDecl, src: &str, cx: &mut GenCx, edits: &mut Vec<SrcEdit>) {
+    if !td.generic_params.is_empty() || td.kind != TypeKind::Class {
+        return;
+    }
+    let close = td.span.hi as usize;
+    if close == 0 || src.as_bytes().get(close - 1) != Some(&b'}') {
+        return;
+    }
+    let text = |sp: Span| &src[sp.lo as usize..sp.hi as usize];
+    for m in &td.members {
+        let Member::Field { modifiers, ty, name, init, dtor, is_event: false, .. } = m else { continue };
+        if modifiers.iter().any(|(mo, _)| matches!(mo, Modifier::Static)) {
+            continue;
+        }
+        let Some((_, asp)) = modifiers.iter().find(|(mo, _)| matches!(mo, Modifier::Append)) else { continue };
+        let tyt = text(ty.span());
+        let new_init = match init {
+            None => Some(format!("new {tyt}()")),
+            Some(Expr::Call { callee, args, .. }) if matches!(&**callee, Expr::DotIdent { name, .. } if name.text(src) == ".") => {
+                let a: Vec<&str> = args.iter().map(|a| text(a.span())).collect();
+                Some(format!("new {tyt}({})", a.join(", ")))
+            }
+            Some(_) => None,
+        };
+        let Some(new_init) = new_init else { continue };
+        edits.push(SrcEdit { lo: asp.lo as usize, hi: asp.hi as usize, text: " ".repeat((asp.hi - asp.lo) as usize) });
+        match init {
+            None => edits.push(SrcEdit { lo: name.hi as usize, hi: name.hi as usize, text: format!(" = {new_init}") }),
+            Some(e) => edits.push(SrcEdit { lo: e.span().lo as usize, hi: e.span().hi as usize, text: new_init }),
+        }
+        match dtor {
+            None => {
+                let at = init.as_ref().map_or(name.hi, |e| e.span().hi) as usize;
+                edits.push(SrcEdit { lo: at, hi: at, text: " ~ delete _".to_string() });
+            }
+            Some(d) => {
+                let sp = d.span();
+                edits.push(SrcEdit { lo: sp.lo as usize, hi: sp.hi as usize, text: format!("{{ {}; delete _; }}", text(sp).trim_end_matches(';')) });
+            }
+        }
+    }
+    let field = format!("__newbf_append_{}_{}", cx.file, cx.next);
+    let mut used = false;
+    for m in &td.members {
+        let Member::Constructor { body: MethodBody::Block(b), .. } = m else { continue };
+        let mut found: Vec<(Span, String, String)> = Vec::new();
+        let mut f = |x: &'_ Expr| -> bool {
+            if let Expr::Prefix { span, kw: PrefixKw::Append, operand, .. } = x
+                && let Expr::Index { base, args, .. } = &**operand
+                && let [n] = args.as_slice()
+                && src.get(operand.span().hi as usize..span.hi as usize).is_some_and(|t| t.trim_start().starts_with('*'))
+            {
+                found.push((*span, text(base.span()).to_string(), text(n.span()).to_string()));
+                return false;
+            }
+            true
+        };
+        for_each_stmt_expr(b, &mut |x| walk_exprs(x, &mut f));
+        for (sp, t, n) in found {
+            used = true;
+            edits.push(SrcEdit {
+                lo: sp.lo as usize,
+                hi: sp.hi as usize,
+                text: format!("(({t}*)__NewBFAppendChain.Alloc(&{field}, ({n}) * strideof({t})))"),
+            });
+        }
+    }
+    if used {
+        cx.next += 1;
+        edits.push(SrcEdit {
+            lo: close - 1,
+            hi: close - 1,
+            text: format!(" void* {field} = null ~ __NewBFAppendChain.Free(_); "),
+        });
+    }
+}
+
+/// N30: anonymous subclasses. `scope Owner() { public override void
+/// ToString(String s) { … } }` (an initializer whose body declares members)
+/// becomes `scope __NewBFAnon_<file>_<n>()`, and `class __NewBFAnon_<file>_<n>
+/// : Owner { … }` is declared in the type the expression is in, so the base
+/// and the members' names resolve as they did. The members are joined onto
+/// one line (comments dropped) and the expression keeps its newlines, so line
+/// numbers after it do not move. Only a base constructed with no arguments,
+/// in a non-generic type, is rewritten; any other stays an error.
+fn collect_anon_class_edits(td: &TypeDecl, src: &str, cx: &mut GenCx, edits: &mut Vec<SrcEdit>) {
+    if !td.generic_params.is_empty() || !matches!(td.kind, TypeKind::Class | TypeKind::Struct) {
+        return;
+    }
+    let close = td.span.hi as usize;
+    if close == 0 || src.as_bytes().get(close - 1) != Some(&b'}') {
+        return;
+    }
+    let mut found: Vec<Expr> = Vec::new();
+    for m in &td.members {
+        let body = match m {
+            Member::Method { body, .. } | Member::Constructor { body, .. } | Member::Destructor { body, .. } => body,
+            _ => continue,
+        };
+        let mut f = |x: &'_ Expr| -> bool {
+            if let Expr::Initializer { entries, .. } = x
+                && let [Expr::Error(_), ..] = entries.as_slice()
+            {
+                found.push(x.clone());
+                return false;
+            }
+            true
+        };
+        match body {
+            MethodBody::Block(b) => for_each_stmt_expr(b, &mut |x| walk_exprs(x, &mut f)),
+            MethodBody::Expr(x) => walk_exprs(x, &mut f),
+            MethodBody::None => {}
+        }
+    }
+    let mut decls = String::new();
+    for e in &found {
+        let Expr::Initializer { span, base, entries } = e else { continue };
+        let Expr::Call { callee, args, .. } = &**base else { continue };
+        let Some(Expr::Error(first)) = entries.first() else { continue };
+        if !args.is_empty() || !matches!(**callee, Expr::Ident(_) | Expr::Member { .. } | Expr::Generic { .. }) {
+            continue;
+        }
+        let (lo, hi) = (first.lo as usize, span.hi as usize - 1);
+        if src.as_bytes().get(hi) != Some(&b'}') || lo > hi {
+            continue;
+        }
+        let body = &src[lo..hi];
+        let toks = newbf_lexer::lex(body, FileId(0));
+        let joined: Vec<&str> = toks
+            .iter()
+            .filter(|t| !t.kind.is_trivia() && t.kind != newbf_lexer::TokenKind::Eof)
+            .map(|t| &body[t.span.lo as usize..t.span.hi as usize])
+            .collect();
+        let name = format!("__NewBFAnon_{}_{}", cx.file, cx.next);
+        cx.next += 1;
+        let cs = callee.span();
+        decls.push_str(&format!(" class {name} : {} {{ {} }} ", &src[cs.lo as usize..cs.hi as usize], joined.join(" ")));
+        let removed = &src[span.lo as usize..span.hi as usize];
+        let nl = "\n".repeat(removed.matches('\n').count());
+        edits.push(SrcEdit { lo: span.lo as usize, hi: span.hi as usize, text: format!("{name}(){nl}") });
+    }
+    if !decls.is_empty() {
+        edits.push(SrcEdit { lo: close - 1, hi: close - 1, text: decls });
+    }
+}
+
 /// IL-T0: whether a member carries the `[Coroutine]` marker (lazy generator).
 fn has_coroutine_attr(attrs: &[Attribute], src: &str) -> bool {
     attrs.iter().any(|a| attr_simple_name(a, src) == Some("Coroutine"))
@@ -8604,6 +8806,8 @@ fn collect_type_generator_edits(td: &TypeDecl, owner: &str, src: &str, cx: &mut 
     // Pre-order (an outer type's initializers before its nested types').
     collect_static_init_edit(td, owner, src, cx, edits);
     collect_apply_edits(td, src, cx, edits);
+    collect_anon_class_edits(td, src, cx, edits);
+    collect_append_edits(td, src, cx, edits);
     let _sg = crate::scope::enter_decl(td);
     for m in &td.members {
         match m {

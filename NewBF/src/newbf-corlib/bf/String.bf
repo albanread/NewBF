@@ -27,7 +27,16 @@ class String {
 		Internal.MemCpy(this.mPtr, s.mPtr, n);
 		this.mLength = n;
 	}
+	// N30: an empty string with room for `capacity` chars (upstream's
+	// `String(int count)`; declared after the `char8*` one, which a literal
+	// uses).
+	public this(int capacity) {
+		this.mCapacity = capacity < 4 ? 4 : capacity;
+		this.mPtr = Internal.Malloc(this.mCapacity);
+		this.mLength = 0;
+	}
 	public ~this() { Internal.Free(this.mPtr); }
+	public int AllocSize { get { return this.mCapacity; } }
 
 	public int Length() { return this.mLength; }
 	// N7: upstream's `Length` is a property; NewBF keeps the method beside it.
