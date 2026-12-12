@@ -1,4 +1,4 @@
-**Totals: 42/78 files compiled; 74/74 `[Test]` methods passed** (the total counts only files that compiled).
+**Totals: 43/78 files compiled; 75/75 `[Test]` methods passed** (the total counts only files that compiled).
 
 | file | compiled? | passed / total | first diagnostic |
 |---|---|---|---|
@@ -10,11 +10,11 @@
 | Bitfields.bf | yes | 1 / 1 |  |
 | Boxing.bf | no | 0 / 0 | Boxing.bf:75: error: no method 'GetBoxed' matching these arguments on 'saVariant' (in 'Boxing.TestBasics') |
 | Cascades.bf | yes | 1 / 1 |  |
-| Comptime.bf | no | 0 / 0 | Comptime.bf:235: error: the name 'Runtime' does not exist in the current context (in 'Comptime.SerializableAttribute.ApplyToType') |
+| Comptime.bf | no | 0 / 0 | Comptime.bf:354: error: the name 'method' does not exist in the current context (in 'Comptime.ComptimeMethodLookup.Generate') |
 | ConstEval.bf | no | 0 / 0 | ConstEval.bf:87: error: cannot iterate over 'numList.Split(',')': NewBF knows no enumerator for its type (in 'ConstEval.GetSorted') |
 | ConstExprs.bf | no | 0 / 0 | ConstExprs.bf:120: error: no enum has a case named '.CONST' (in 'ConstExprs.TestBasics') |
 | ConstraintReification.bf | no | 0 / 0 | ConstraintReification.bf:39: error: undefined value reaches code: cmp sge is undef:i64 (in 'ConstraintReification.GetRuntimeType') |
-| Constraints.bf | no | 0 / 0 | Constraints.bf:35: error: cannot iterate over 'param1': NewBF knows no enumerator for its type (in 'Constraints.Method2$pS102') |
+| Constraints.bf | no | 0 / 0 | Constraints.bf:35: error: cannot iterate over 'param1': NewBF knows no enumerator for its type (in 'Constraints.Method2$pS109') |
 | CrashCatcher.bf | yes | 0 / 0 |  |
 | CustomObjectAlloc.bf | yes | 1 / 1 |  |
 | Defaults.bf | yes | 1 / 1 |  |
@@ -27,7 +27,7 @@
 | FileHandles.bf | yes | 0 / 0 |  |
 | Floats.bf | no | 0 / 0 | Floats.bf:117: error: no method 'ToString' matching these arguments on 'value' (in 'Floats.RoundTripTest') |
 | FuncRefs.bf | no | 0 / 0 | FuncRefs.bf:101: error: cannot infer the type arguments of generic method 'DoIt' from these arguments; write them explicitly ('DoIt<…>(…)') (in 'FuncRefs.TestA. |
-| Functions.bf | no | 0 / 0 | Functions.bf:332: error: cannot resolve 'funcA = => ClassC.GetC': NewBF found no member, method or value for it (in 'Functions.TestInheritedThis') |
+| Functions.bf | no | 0 / 0 | Functions.bf:441: error: cannot resolve 'func0 = => ClassA.GetB': NewBF found no member, method or value for it (in 'Functions.TestBasics') |
 | Generics.bf | no | 0 / 0 | Generics.bf:460: error: member declarations, blocks and '[k] = v' entries inside an initializer are not supported yet (in 'Generics.TestBasics') |
 | Generics2.bf | no | 0 / 0 | Generics2.bf:73: error: the name 'mComparer' does not exist in the current context (an outside symbol needs an 'extern' with '[LinkName]') (in 'TestFunc$R5p.Che |
 | Globals.bf | no | 0 / 0 | Globals.bf:124: error: the name 'LibSpace' does not exist in the current context (in 'Globals.TestBasics') |
@@ -41,7 +41,7 @@
 | Lambdas.bf | no | 0 / 0 | Lambdas.bf:169: error: this initializer's object has no type NewBF can resolve here (in 'Lambdas.TestClosuresOfAnotherProjectsTypes') |
 | LocalFunctions.bf | yes | 13 / 13 |  |
 | Lookups.bf | yes | 0 / 0 |  |
-| Loops.bf | no | 0 / 0 | Loops.bf:139: error: cannot iterate over 'iList[...]': NewBF knows no enumerator for its type (in 'Loops.TestBasics') |
+| Loops.bf | yes | 1 / 1 |  |
 | MathIntrinsics.bf | yes | 3 / 3 |  |
 | MemoryIntrinsics.bf | yes | 1 / 1 |  |
 | MethodCalls.bf | no | 0 / 0 | MethodCalls.bf:286: error: cannot infer the type arguments of generic method 'AddFloats' from these arguments; write them explicitly ('AddFloats<…>(…)') (in 'Me |
@@ -57,7 +57,7 @@
 | Precedence.bf | yes | 1 / 1 |  |
 | Program.bf | yes | 0 / 0 |  |
 | Properties.bf | yes | 1 / 1 |  |
-| Reflection.bf | no | 0 / 0 | Reflection.bf:290: error: no method 'GetType' matching these arguments on 'mDefaultValue' (in 'Reflection.ClassF.__newbf_fapply_33_0') |
+| Reflection.bf | no | 0 / 0 | Reflection.bf:290: error: no method 'GetType' matching these arguments on 'mDefaultValue' (in 'Reflection.ClassF.__newbf_fapply_35_0') |
 | Reflection2.bf | no | 0 / 0 | Reflection2.bf:14: error: undefined value reaches code: cmp ne is undef:i64 (in 'Reflection2.RemovePtr') |
 | ReflectionInvoke.bf | no | 0 / 0 | ReflectionInvoke.bf:81: error: no method 'GetMethods' matching these arguments on 'type' (in 'ReflectionInvoke.Method') |
 | ScopeStackMark.bf | yes | 1 / 1 |  |

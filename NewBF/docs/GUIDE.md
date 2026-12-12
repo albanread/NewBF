@@ -444,10 +444,25 @@ the other side's type. `f.Invoke(args)` on a function local, `&list[i]`,
 `for (x in sizedArray.GetEnumerator())` (`misc_n31.bf`).
 `int64.Parse(sv, .HexNumber)` / `uint64.Parse` with `NumberStyles`,
 `Int`/`UInt` limits, `T.MinValue` for a type parameter bound to a
-primitive, and `decltype(e) x` locals (`int_parse_styles.bf`). Still missing:
-run-time attribute data for value types, `Type.GetMethods`/`Invoke`,
-`GetGenericArgType`, `^n` indices and slices (`list[1...]`), const generic
-parameters (`params float[C]`).
+primitive, and `decltype(e) x` locals (`int_parse_styles.bf`).
+
+N32: `^n` is an `Index` from the end; a range with an `^n` operand or an
+open end (`1...`, `...^2`, `..<^2`, `...`) is an `IndexRange`; a List, an
+array or a Span indexed by one (or by `a..<b`) gives a `Span<T>`, with
+`Reversed` (`index_slices.bf`; a program's own `Index`/`IndexRange`
+shadows corlib's and takes those indexers away). A `for` over an
+enumerator object calls its `Dispose()` on every exit, and `for (int i <
+n)` reads `n` before each pass (`loop_dispose_count.bf`). In an
+`ApplyToType`, `type.GetFields()` lists the type's declared fields with
+`Name`, `FieldType`, `MemberOffset`, `IsInstanceField` and
+`DeclaringType` (folded at compile time from the declaration), and
+`type.IsUnion` reads the type (`comptime_get_fields.bf`); `Runtime.Assert`
+and `Runtime.FatalError` exist. `[IgnoreErrors(true)] { …; v }` is
+`false` when its block does not compile and `v` otherwise
+(`ignore_errors_block.bf`). Still missing: run-time attribute data for
+value types, `Type.GetMethods`/`Invoke`, `GetGenericArgType`, const
+generic parameters (`params float[C]`), `EmitTypeBody` into a plain enum
+(the emission is dropped without a word).
 
 **Comptime and reflection**: `[Comptime]` evaluation, `EmitTypeBody`
 generators, `typeof`, field and method reflection (`comptime_*`,
@@ -536,9 +551,12 @@ type parameter (`F mAction` with `where F : delegate void()`), and a
 generic extension method called on its receiver.
 
 `typeof(A) == typeof(B)` is decided at compile time (`decltype(e)` is the
-type of `e`; `typeof_compare.bf`). Only classes have run-time `Type`
-metadata yet, so comparing a `Type` value with `typeof` of a non-class type
-is an error (every non-class type shares one placeholder `Type`).
+type of `e`; `typeof_compare.bf`). N32: every primitive, value struct and
+enum named in a `typeof` has its own `Type` (name, `Size`, `IsPrimitive`,
+`IsUnion`, `IsEnum`, `IsValueType`), emitted only for the types a program
+names (`reflect_value_types.bf`). `int` and `int64` are one type in NewBF,
+so they share one `Type` (named `int`). These Types carry no fields or
+methods.
 
 **Switches and loops** (N22). `fallthrough;` continues into the next arm's
 body (`switch_fallthrough.bf`); in the last arm it is an error. `break
