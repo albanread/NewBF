@@ -2,6 +2,15 @@
 // pointer and length of upstream's StringView (BeefLibs corlib String.bf,
 // MIT, Copyright (c) 2019 BeefyTech LLC). A String converts to it
 // implicitly; a string literal is a String, so it converts too.
+enum StringComparison {
+	CurrentCulture = 0,
+	CurrentCultureIgnoreCase = 1,
+	InvariantCulture = 2,
+	InvariantCultureIgnoreCase = 3,
+	Ordinal = 4,
+	OrdinalIgnoreCase = 5
+}
+
 struct StringView {
 	public char8* mPtr;
 	public int mLength;
@@ -103,6 +112,12 @@ struct StringView {
 	}
 	public bool EndsWith(StringView other) {
 		return this.mLength >= other.mLength && this.Substring(this.mLength - other.mLength).Equals(other);
+	}
+	public bool StartsWith(StringView other, StringComparison how) {
+		return this.mLength >= other.mLength && this.Substring(0, other.mLength).Equals(other, ((int)how & 1) != 0);
+	}
+	public bool EndsWith(StringView other, StringComparison how) {
+		return this.mLength >= other.mLength && this.Substring(this.mLength - other.mLength).Equals(other, ((int)how & 1) != 0);
 	}
 	static bool IsSpace(char8 c) {
 		return c == ' ' || (c >= '\t' && c <= '\r');

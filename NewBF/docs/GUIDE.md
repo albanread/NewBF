@@ -613,7 +613,7 @@ the ROSLIN table.
 - `newbf_console_write`, `newbf_console_write_error`, `newbf_console_read_byte` — runtime console (Console.bf)
 - `newbf_f64_format`, `newbf_f64_parse`, `newbf_f32_parse` — runtime number formatting (Format.bf)
 - `newbf_file_open`, `newbf_file_read`, `newbf_file_write`, `newbf_file_close` — runtime files (IO.bf)
-- `newbf_path_kind`, `newbf_path_delete`, `newbf_known_path`, `newbf_process_id` — runtime paths (IO.bf)
+- `newbf_path_kind`, `newbf_path_delete`, `newbf_known_path`, `newbf_program_arg`, `newbf_process_id` — runtime paths and the program's arguments (IO.bf, ProgramArgs.bf)
 - `newbf_tick_micros`, `newbf_sleep_ms` — runtime clock (Diagnostics.bf, Random.bf)
 - `newbf_dir_create`, `newbf_dir_open`, `newbf_dir_next`, `newbf_dir_close` — runtime directories (IO.bf)
 - `__newbf_ct_emit` — the comptime emit shim (Compiler.bf)

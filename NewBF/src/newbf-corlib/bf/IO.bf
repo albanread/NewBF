@@ -394,12 +394,12 @@ class StreamWriter {
 		String nl = scope String("\n");
 		return this.Write(nl);
 	}
-	public Result<bool, FileError> Write(String fmt, params FormatArg[] args) {
+	public Result<bool, FileError> Write(StringView fmt, params FormatArg[] args) {
 		String s = scope String();
 		NumberFormat.AppendFormat(s, fmt, args);
 		return this.Write(s);
 	}
-	public Result<bool, FileError> WriteLine(String fmt, params FormatArg[] args) {
+	public Result<bool, FileError> WriteLine(StringView fmt, params FormatArg[] args) {
 		String s = scope String();
 		NumberFormat.AppendFormat(s, fmt, args);
 		s.Append('\n');

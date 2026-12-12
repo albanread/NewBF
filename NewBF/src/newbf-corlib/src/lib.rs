@@ -104,6 +104,8 @@ pub fn prelude() -> &'static [(&'static str, &'static str)] {
         // N35: reference counts; used only by a program that names them.
         ("RefCounted.bf", include_str!("../bf/RefCounted.bf")),
         ("Random.bf", include_str!("../bf/Random.bf")),
+        ("ProgramArgs.bf", include_str!("../bf/ProgramArgs.bf")),
+        ("BumpAllocator.bf", include_str!("../bf/BumpAllocator.bf")),
         ("Diagnostics.bf", include_str!("../bf/Diagnostics.bf")),
     ]
 }
@@ -118,6 +120,8 @@ pub fn left_out_unless(file: &str) -> Option<&'static [&'static str]> {
         "Random.bf" => &["Random", "gRand"],
         "Diagnostics.bf" => &["Debug", "Stopwatch", "Thread"],
         "IO.bf" => &["File", "Directory", "Stream", "Path", "Environment", "Encoding"],
+        "ProgramArgs.bf" => &["String[]"],
+        "BumpAllocator.bf" => &["BumpAllocator", "ListWithAlloc", "StringWithAlloc"],
         "Pool.bf" | "Handle.bf" => &["Pool", "Handle"],
         "HashSet.bf" => &["HashSet"],
         "Probe.bf" => &["Probe"],

@@ -42,6 +42,9 @@ enum Command {
     Run {
         /// Path to a `.bf` source file or a directory.
         input: String,
+        /// The program's arguments, for a `Main(String[] args)`.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
     },
     /// Start the REPL (the JIT). Lands in phase 3.
     Repl,
@@ -129,7 +132,8 @@ fn main() {
             newbf_sema::set_bounds_checks(false);
             compile(&input, output.as_deref())
         }
-        Some(Command::Run { input }) => {
+        Some(Command::Run { input, args }) => {
+            newbf_runtime::set_program_args(args);
             // N38: the debug driver's `run` also checks indices, as
             // upstream's debug build does. `NEWBF_CHECKS=1` (or 0) decides
             // for `run` and `compile`, whatever the driver.
@@ -656,12 +660,7 @@ fn run(input: &str) {
         std::process::exit(1);
     }
     newbf_ir::phase_time("front end", t_all);
-    let Some(entry) = module
-        .funcs
-        .iter()
-        .find(|f| !f.is_extern && f.name.ends_with(".Main"))
-        .map(|f| (f.name.clone(), f.ret))
-    else {
+    let Some(entry) = program_entry(&mut module) else {
         eprintln!("run: no Main in {input}");
         std::process::exit(1);
     };
@@ -705,18 +704,56 @@ fn run(input: &str) {
     std::process::exit(code);
 }
 
+/// The function to start the program at, and what it returns. N38: a Main that
+/// takes the arguments, or whose result is not an `int32`, gets a nullary one
+/// before it.
+fn program_entry(module: &mut newbf_ir::Module) -> Option<(String, newbf_ir::IrType)> {
+    use newbf_ir::{FunctionBuilder, IrType, Value};
+
+    let main = module.funcs.iter().find(|f| !f.is_extern && f.name.ends_with(".Main"))?;
+    let (name, ret, params) = (main.name.clone(), main.ret, main.params.clone());
+    if params.is_empty() && matches!(ret, IrType::I32 | IrType::Void) {
+        return Some((name, ret));
+    }
+    let takes_args = match params.as_slice() {
+        [] => false,
+        [p] if p.ty == IrType::Ptr && module.funcs.iter().any(|f| f.name == "ProgramArgs.Make") => true,
+        _ => {
+            eprintln!("error: `Main` takes `String[] args` or nothing");
+            std::process::exit(1);
+        }
+    };
+    let mut f = FunctionBuilder::new("$start", vec![], IrType::I32);
+    let args = takes_args.then(|| f.call("ProgramArgs.Make", vec![], IrType::Ptr));
+    let r = f.call(name, args.iter().cloned().collect(), ret);
+    if let Some(a) = args {
+        f.call("ProgramArgs.Delete", vec![a], IrType::Void);
+    }
+    let code = match ret {
+        IrType::I32 => r,
+        IrType::Int { bits: 64, .. } => f.cast(newbf_ir::CastKind::Trunc, r, IrType::I32),
+        IrType::Int { bits: 32, .. } => r,
+        IrType::Int { signed: true, .. } => f.cast(newbf_ir::CastKind::SExt, r, IrType::I32),
+        IrType::Int { .. } => f.cast(newbf_ir::CastKind::ZExt, r, IrType::I32),
+        IrType::Void => Value::int(0, IrType::I32),
+        _ => {
+            eprintln!("error: `Main` returns an integer or nothing");
+            std::process::exit(1);
+        }
+    };
+    f.ret(Some(code));
+    module.add_function(f.finish());
+    Some(("$start".into(), IrType::I32))
+}
+
 /// Emit a C `i32 main()` entry stub forwarding to the Beef entry point (a
 /// lowered `*.Main` function) so the linked exe has the CRT-expected entry.
 /// If the entry returns `int32`, its value becomes the exit code; otherwise
-/// the stub returns 0. (Entry args / wider return types: a later sprint.)
+/// the stub returns 0.
 fn add_main_stub(module: &mut newbf_ir::Module) {
     use newbf_ir::{FunctionBuilder, IrType, Value};
 
-    let entry = module
-        .funcs
-        .iter()
-        .find(|f| !f.is_extern && f.name.ends_with(".Main"))
-        .map(|f| (f.name.clone(), f.ret));
+    let entry = program_entry(module);
 
     let mut f = FunctionBuilder::new("main", vec![], IrType::I32);
     let code = match entry {

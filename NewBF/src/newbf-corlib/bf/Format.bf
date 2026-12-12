@@ -408,22 +408,47 @@ class NumberFormat {
 	}
 
 	/// N35: `AppendF(fmt, params args)` with the caller's own `Span<Object>` or
-	/// `Object[]`. An `Object` here does not know its type, so only an empty
-	/// one can be formatted.
-	public static void CheckObjectArgs(int n) {
-		if (n != 0) { Runtime.FatalError("formatting a span of Object is not supported"); }
+	/// `Object[]`: each as the argument it was before it was boxed.
+	public static void FormatObjects(Object* objs, int n, FormatArg* args) {
+		for (int i = 0; i < n; i++) { args[i] = ObjectArg(objs[i]); }
 	}
 
-	static void BadHoles(String fmt) {
+	static FormatArg Number(int32 kind, int32 bits, int64 v) {
+		FormatArg a = default;
+		a.mKind = kind;
+		a.mBits = bits;
+		a.mInt = v;
+		return a;
+	}
+
+	static FormatArg ObjectArg(Object o) {
+		FormatArg a = default;
+		a.mKind = 5;
+		if (o == null) { return a; }
+		if (o is String) { a.mStr = (String)o; return a; }
+		if (o is int32) { return Number(0, 32, (int32)o); }
+		if (o is int64) { return Number(0, 64, (int64)o); }
+		if (o is uint32) { return Number(1, 32, (uint32)o); }
+		if (o is uint64) { return Number(1, 64, (int64)(uint64)o); }
+		if (o is int16) { return Number(0, 16, (int16)o); }
+		if (o is float) { a.mKind = 2; a.mBits = 32; a.mFloat = (float)o; return a; }
+		if (o is double) { a.mKind = 2; a.mBits = 64; a.mFloat = (double)o; return a; }
+		a.mStr = new String();
+		a.mOwned = true;
+		o.ToString(a.mStr);
+		return a;
+	}
+
+	static void BadHoles(StringView fmt) {
 		String msg = new String("Unhandled error in result: bad format string or too few arguments: ");
 		msg.Append(fmt);
 		Runtime.FatalError(msg);
 	}
 
 	// Upstream's AppendF grammar over `args`; frees the owned renderings.
-	public static void AppendFormat(String outStr, String fmt, FormatArg[] args) {
+	public static void AppendFormat(String outStr, StringView fmt, FormatArg[] args) {
 		int i = 0;
-		int n = fmt.Length();
+		int n = fmt.Length;
 		String spec = scope String();
 		String item = scope String();
 		// N25: `{}` (no index) takes the next argument, as upstream's

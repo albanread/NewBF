@@ -40,8 +40,10 @@ class List<T> : IEnumerable<T> {
 	/// N25: a list converts to a span over its items (upstream's operator).
 	public static implicit operator Span<T>(List<T> list) { return Span<T>(list.mItems, list.mCount); }
 	public T Get(int i) { return this.mItems[i]; }
-	/// N35: upstream's `Front` / `Back` (there a `ref T`; here by value, with
-	/// a setter).
+	/// N35: upstream's `Front` / `Back` (there a `ref T`). N38: `ref_Back` is
+	/// the place `ref l.Back` and `l.Back.mX = v` use.
+	public T* ref_Front() { Runtime.Assert(this.mCount != 0); return this.mItems; }
+	public T* ref_Back() { Runtime.Assert(this.mCount != 0); return this.mItems + (this.mCount - 1); }
 	public T Front
 	{
 		get { Runtime.Assert(this.mCount != 0); return this.mItems[0]; }
@@ -153,6 +155,8 @@ class List<T> : IEnumerable<T> {
 		this.mItems[index] = this.mItems[this.mCount];
 	}
 	public bool IsEmpty { get { return this.mCount == 0; } }
+
+	public void Reserve(int n) { while (this.mCap < n) { this.Grow(); } }
 
 	public void Clear() {
 		this.mCount = 0;

@@ -468,6 +468,7 @@ pub fn corlib_seam_symbols() -> Vec<(&'static str, usize)> {
         ("newbf_dir_open", newbf_dir_open as *const () as usize),
         ("newbf_dir_next", newbf_dir_next as *const () as usize),
         ("newbf_dir_close", newbf_dir_close as *const () as usize),
+        ("newbf_program_arg", newbf_program_arg as *const () as usize),
         ("newbf_known_path", newbf_known_path as *const () as usize),
         ("newbf_tick_micros", newbf_tick_micros as *const () as usize),
         ("newbf_sleep_ms", newbf_sleep_ms as *const () as usize),
@@ -688,6 +689,31 @@ pub unsafe extern "C" fn newbf_known_path(which: i32, buf: *mut u8, cap: i32) ->
     let n = s.len().min(cap as usize);
     unsafe { core::ptr::copy_nonoverlapping(s.as_ptr(), buf, n) };
     n as i32
+}
+
+static PROGRAM_ARGS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+
+/// N38: the arguments of the program a JIT host runs (not the host's own).
+pub fn set_program_args(args: Vec<String>) {
+    let _ = PROGRAM_ARGS.set(args);
+}
+
+/// N38: the program's argument `index` (its own name is not one): its length
+/// in bytes, as many of which as `cap` allows are put in `buf`; -1 past the
+/// last.
+///
+/// # Safety
+/// `buf` must hold `cap` bytes, or be null with a `cap` of 0.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn newbf_program_arg(index: i32, buf: *mut u8, cap: i32) -> i32 {
+    let args = PROGRAM_ARGS
+        .get_or_init(|| std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect());
+    let Some(a) = usize::try_from(index).ok().and_then(|i| args.get(i)) else { return -1 };
+    let n = a.len().min(cap.max(0) as usize);
+    if !buf.is_null() {
+        unsafe { core::ptr::copy_nonoverlapping(a.as_ptr(), buf, n) };
+    }
+    a.len() as i32
 }
 
 /// N38: microseconds of a clock that only goes forward.

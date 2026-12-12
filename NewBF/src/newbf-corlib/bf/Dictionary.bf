@@ -98,6 +98,16 @@ class Dictionary<K, V> {
 		this.Insert(key, value);
 		return true;
 	}
+	// N38: the places of the key and the value; true when `key` is new (both
+	// are then the caller's to fill in, the key with an equal one).
+	public bool TryAdd(K key, out K* keyPtr, out V* valuePtr) {
+		bool isNew = this.Find(key) < 0;
+		if (isNew) { this.Insert(key, default(V)); }
+		int i = this.Find(key);
+		keyPtr = this.mKeys + i;
+		valuePtr = this.mValues + i;
+		return isNew;
+	}
 	// Upstream asserts on a duplicate key; v1 keeps the existing value.
 	public void Add(K key, V value) {
 		this.TryAdd(key, value);

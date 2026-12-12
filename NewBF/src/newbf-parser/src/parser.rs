@@ -1305,6 +1305,18 @@ impl<'a> Parser<'a> {
                 elems: Vec::new(),
             };
         }
+        // N38: `a && (let v = maybe)`, `(V v = e)`: as `if (let v = maybe)`.
+        {
+            let esave = self.save();
+            if let inner @ Expr::CondDecl { .. } = self.cond_expr()
+                && self.at(TokenKind::RParen)
+                && self.diagnostics.len() == esave.diag_len
+            {
+                self.bump();
+                return Expr::Paren { span: self.finish(lo), inner: Box::new(inner) };
+            }
+            self.restore(esave);
+        }
         // Use `arg` so tuple elements can be named (`(x: 3, y: 4)`).
         let inner = self.arg();
         // Tuple literal `(a, b, …)` or lambda params `(a, b) => …`.

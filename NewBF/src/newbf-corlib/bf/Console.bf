@@ -17,12 +17,12 @@ struct ConsoleStream {
 	}
 	public void WriteLine(String s) { Write(s); Write("\n"); }
 	public void WriteLine() { Write("\n"); }
-	public void Write(String fmt, params FormatArg[] args) {
+	public void Write(StringView fmt, params FormatArg[] args) {
 		String s = scope String();
 		NumberFormat.AppendFormat(s, fmt, args);
 		Write(s);
 	}
-	public void WriteLine(String fmt, params FormatArg[] args) {
+	public void WriteLine(StringView fmt, params FormatArg[] args) {
 		String s = scope String();
 		NumberFormat.AppendFormat(s, fmt, args);
 		WriteLine(s);
@@ -108,13 +108,13 @@ class Console {
 	}
 
 	// N7: composite formatting (Format.bf), upstream's `Write(fmt, args)`.
-	public static void Write(String fmt, params FormatArg[] args) {
+	public static void Write(StringView fmt, params FormatArg[] args) {
 		String s = new String();
 		NumberFormat.AppendFormat(s, fmt, args);
 		Console.Write(s);
 		delete s;
 	}
-	public static void WriteLine(String fmt, params FormatArg[] args) {
+	public static void WriteLine(StringView fmt, params FormatArg[] args) {
 		String s = new String();
 		NumberFormat.AppendFormat(s, fmt, args);
 		Console.WriteLine(s);

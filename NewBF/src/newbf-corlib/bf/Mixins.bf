@@ -62,6 +62,11 @@ namespace System
 			}
 		}
 
+		public static void ThrowUnimplemented()
+		{
+			Runtime.FatalError("Not implemented");
+		}
+
 		public static mixin NOP()
 		{
 		}

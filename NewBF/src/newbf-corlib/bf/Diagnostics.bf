@@ -10,12 +10,12 @@ static class Debug {
 	public static void Write(String s) { Console.Error.Write(s); }
 	public static void WriteLine(String s) { Console.Error.WriteLine(s); }
 	public static void WriteLine() { Console.Error.WriteLine(); }
-	public static void Write(String fmt, params FormatArg[] args) {
+	public static void Write(StringView fmt, params FormatArg[] args) {
 		String s = scope String();
 		NumberFormat.AppendFormat(s, fmt, args);
 		Console.Error.Write(s);
 	}
-	public static void WriteLine(String fmt, params FormatArg[] args) {
+	public static void WriteLine(StringView fmt, params FormatArg[] args) {
 		String s = scope String();
 		NumberFormat.AppendFormat(s, fmt, args);
 		Console.Error.WriteLine(s);

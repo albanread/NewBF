@@ -319,6 +319,7 @@ class String {
 		Internal.MemMove(this.mPtr + start, this.mPtr + start + length, this.mLength - start - length);
 		this.mLength = this.mLength - length;
 	}
+	public void Remove(int at) { this.Remove(at, 1); }
 	public void RemoveToEnd(int start) { this.Remove(start, this.mLength - start); }
 	public void RemoveFromEnd(int length) { this.Remove(this.mLength - length, length); }
 	public void Insert(int at, StringView s) {
@@ -327,6 +328,16 @@ class String {
 		r.Append(StringView(this.mPtr + at, this.mLength - at));
 		this.Set(r);
 	}
+	public void Reserve(int n) { while (this.mCapacity < n) { this.Grow(); } }
+	// The text with a NUL after it.
+	public char8* CStr() {
+		if (this.mCapacity == 0) { return this.mPtr; }
+		if (this.mLength >= this.mCapacity) { this.Grow(); }
+		this.mPtr[this.mLength] = (char8)0;
+		return this.mPtr;
+	}
+	public bool StartsWith(StringView other, StringComparison how) { return StringView(this).StartsWith(other, how); }
+	public bool EndsWith(StringView other, StringComparison how) { return StringView(this).EndsWith(other, how); }
 	public int CompareTo(StringView other) { return String.Compare(this, other, false); }
 	// By bytes (letter case folded with `ignoreCase`): < 0, 0 or > 0.
 	public static int Compare(StringView a, StringView b, bool ignoreCase) {
@@ -427,11 +438,11 @@ class String {
 		delete r;
 	}
 	// Upstream `AppendF`: composite formatting (Format.bf).
-	public void AppendF(String fmt, params FormatArg[] args) {
+	public void AppendF(StringView fmt, params FormatArg[] args) {
 		NumberFormat.AppendFormat(this, fmt, args);
 	}
 	// A new String (the caller owns it) holding the formatted text.
-	public static String Format(String fmt, params FormatArg[] args) {
+	public static String Format(StringView fmt, params FormatArg[] args) {
 		String s = new String();
 		NumberFormat.AppendFormat(s, fmt, args);
 		return s;
