@@ -26,7 +26,7 @@ use newbf_lexer::{FileId, Span};
 use newbf_parser::{
     Accessor, AccessorKind, AssignOp, Attribute, BinOp as AstBin, CompUnit, Expr, GenericParam, InterpPart,
     Item, Member, MethodBody, Modifier, Param as AstParam, ParamModifier, PrefixKw, Stmt, SwitchArm,
-    Type as AstType, TypeDecl, TypeKind, UnOp, parse_file, ComputedKind,
+    Type as AstType, TypeDecl, TypeKind, TypeSeg, UnOp, parse_file, ComputedKind,
 };
 
 use crate::Program;
@@ -1588,6 +1588,10 @@ fn register_tuples_in_type(td: &TypeDecl, src: &str, t: &mut StructTable) {
                 register_tuple_type(return_ty, src, t);
                 for p in params {
                     register_tuple_type(&p.ty, src, t);
+                    // N27: a default value's literal shapes (`float[2](…)`).
+                    if let Some(d) = &p.default {
+                        register_literal_tuples(d, src, t);
+                    }
                 }
                 if let MethodBody::Block(s) = body {
                     register_tuples_in_stmt(s, src, t);
@@ -1771,6 +1775,10 @@ fn register_literal_tuples(e: &Expr, src: &str, t: &mut StructTable) {
             }
         }
         Expr::Call { callee, args, .. } => {
+            // N27: `float[2](a, b)` names the fixed-size array type it builds.
+            if let Some(ty) = sized_ctor_type(callee) {
+                register_tuple_type(&ty, src, t);
+            }
             let es: Vec<&Expr> = args.iter().filter(|a| cascade_arg(a, src)).collect();
             if es.len() > 1
                 && let Some(tys) = lit_tys(&es, t)
@@ -1794,6 +1802,19 @@ fn register_literal_tuples(e: &Expr, src: &str, t: &mut StructTable) {
         }
         _ => {}
     }
+}
+
+/// N27: the callee of a fixed-size array construction `T[N](a, b, …)`
+/// (parsed as a call of the index `T[N]`) as the type `T[N]`. The caller
+/// checks that `T` names a type and not a value.
+fn sized_ctor_type(callee: &Expr) -> Option<AstType> {
+    let Expr::Index { span, base, args } = strip_parens(callee) else { return None };
+    let (Expr::Ident(n), [size @ Expr::Int(_)]) = (&**base, args.as_slice()) else { return None };
+    Some(AstType::Sized {
+        span: *span,
+        inner: Box::new(AstType::Path { span: *n, segments: vec![TypeSeg { name: *n, args: vec![] }] }),
+        size: Box::new(size.clone()),
+    })
 }
 
 fn register_tuple_shape(etys: &[IrType], t: &mut StructTable) {
@@ -14233,6 +14254,24 @@ impl<'a> Lowerer<'a> {
     }
 
     fn expr(&mut self, e: &Expr, src: &str) -> (Value, IrType) {
+        // N27: `float[2](a, b)` builds the fixed-size array `float[2]`.
+        if let Expr::Call { callee, args, .. } = e
+            && let Some(ty) = sized_ctor_type(callee)
+            && let AstType::Sized { inner, .. } = &ty
+            && let AstType::Path { span: n, .. } = &**inner
+            && self.lookup(n.text(src)).is_none()
+            && self.names_a_type(n.text(src))
+        {
+            match lower_ty_env(&ty, src, self.structs, self.env) {
+                t @ IrType::Struct(id) if self.structs.sized_info.contains_key(&id) => {
+                    return self.lower_sized_init(t, args, e, src);
+                }
+                _ => {
+                    self.diag_at(e.span(), src, "NewBF cannot build this fixed-size array type here");
+                    return (Value::int(0, IrType::I64), IrType::I64);
+                }
+            }
+        }
         // N25: `new $"…"` is the interpolated String itself (the caller owns
         // it); `scope $"…"` frees it with the enclosing scope.
         if let Expr::Prefix { kw: kw @ (PrefixKw::New | PrefixKw::Scope), operand, .. } = e
