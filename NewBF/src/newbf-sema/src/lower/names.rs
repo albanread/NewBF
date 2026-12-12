@@ -185,6 +185,14 @@ pub(super) fn name_of_ty(ty: &AstType, src: &str, t: &StructTable) -> Option<Str
         return None;
     }
     let n = seg.name.text(src);
+    // N40: of several enums of one name, the one meant here.
+    if let Some(reg) = crate::scope::rn_ty(ty, src)
+        && reg != n
+        && t.enums.raw(&reg).is_some()
+        && t.payload_enums.raw(&reg).is_none()
+    {
+        return Some(reg);
+    }
     name_told(n, t).then(|| n.to_string())
 }
 

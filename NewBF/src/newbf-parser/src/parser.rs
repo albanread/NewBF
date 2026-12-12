@@ -98,12 +98,14 @@ struct Parser<'a> {
     /// each a full `Member::Field` (same type/modifiers/attributes), drained
     /// by the member loop right after the first declarator.
     extra_members: Vec<Member>,
-    /// N14: delegate types declared inside a type, hoisted to the unit's top
-    /// level (generic over the enclosing types' generic params, outermost
+    /// N14: delegate types declared inside a type, hoisted to the end of
+    /// their namespace (generic over the enclosing types' generic params, outermost
     /// first), so `Outer<int8>.Dlg` names the generic delegate `Dlg<int8>`.
     hoisted_items: Vec<Item>,
     /// N14: the generic params of each enclosing type being parsed.
     generic_stack: Vec<Vec<GenericParam>>,
+    /// N40: and their names.
+    owner_stack: Vec<Span>,
     /// N15: the params of a primary constructor `: this(int a)`, taken by
     /// `base_list` for `type_decl`.
     primary_params: Option<Vec<Param>>,
@@ -156,6 +158,7 @@ impl<'a> Parser<'a> {
             extra_members: Vec::new(),
             hoisted_items: Vec::new(),
             generic_stack: Vec::new(),
+            owner_stack: Vec::new(),
             primary_params: None,
             in_field_init: false,
             after_is: false,
@@ -3338,6 +3341,7 @@ impl<'a> Parser<'a> {
             name,
             generic_params,
             params,
+            owner: Vec::new(),
         }
     }
 
@@ -3405,6 +3409,7 @@ impl<'a> Parser<'a> {
                 }
             }
             self.expect(TokenKind::RBrace, "`}` to close namespace");
+            items.append(&mut self.hoisted_items);
             Some(items)
         };
         Item::Namespace {
@@ -3476,8 +3481,10 @@ impl<'a> Parser<'a> {
         }
         let members = if self.eat(TokenKind::LBrace) {
             self.generic_stack.push(generic_params.clone());
+            self.owner_stack.push(name);
             let m = self.members(kind);
             self.generic_stack.pop();
+            self.owner_stack.pop();
             m
         } else {
             self.expect(TokenKind::LBrace, "`{` to open type body");
@@ -3799,7 +3806,7 @@ impl<'a> Parser<'a> {
                 if self.at_kw(Keyword::Delegate) {
                     let it = self.delegate_item(lo, attributes, modifiers);
                     if self.diagnostics.len() == save.diag_len
-                        && let Item::Delegate { span, attributes, modifiers, return_ty, name, generic_params, params } = it
+                        && let Item::Delegate { span, attributes, modifiers, return_ty, name, generic_params, params, .. } = it
                     {
                         let mut gps: Vec<GenericParam> = self.generic_stack.iter().flatten().cloned().collect();
                         gps.extend(generic_params);
@@ -3811,6 +3818,7 @@ impl<'a> Parser<'a> {
                             name,
                             generic_params: gps,
                             params,
+                            owner: self.owner_stack.clone(),
                         });
                         continue;
                     }
@@ -4870,6 +4878,7 @@ impl<'a> Parser<'a> {
             extra_members: Vec::new(),
             hoisted_items: Vec::new(),
             generic_stack: Vec::new(),
+            owner_stack: Vec::new(),
             primary_params: None,
             in_field_init: false,
             after_is: false,

@@ -754,6 +754,9 @@ pub enum Item {
         name: Span,
         generic_params: Vec<GenericParam>,
         params: Vec<Param>,
+        /// N40: the names of the types it is declared in, outermost first
+        /// (the parser puts it after them in their namespace).
+        owner: Vec<Span>,
     },
     /// Top-level / namespace-level type alias: `typealias Name = Type;`
     TypeAlias {

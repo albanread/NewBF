@@ -79,6 +79,11 @@ pub fn emit_module_bodies<'ctx>(
     // otherwise (e.g. a `lower_to_string` call before any target init), so
     // size computation never panics.
     let target_data = host_data_layout();
+    // N40: an `[Align(16)]` is the target's to honour: the default layout
+    // gives a 16-byte word the alignment of 8.
+    if ir.explicit_layouts.values().any(|l| l.align >= 16) {
+        module.set_data_layout(&target_data.get_data_layout());
+    }
     let mut cg = Codegen {
         ctx,
         module: &module,
@@ -241,13 +246,14 @@ impl<'ctx> Codegen<'ctx, '_> {
             let st = self.struct_types[i];
             // N20: opaque storage, `align`-sized words up to the stride.
             if let Some(l) = self.explicit.get(&(i as u32)) {
-                let a = l.align.clamp(1, 8);
+                let a = l.align.clamp(1, 16);
                 let words = l.size.div_ceil(a);
                 let word = match a {
                     1 => self.ctx.i8_type(),
                     2 => self.ctx.i16_type(),
                     4 => self.ctx.i32_type(),
-                    _ => self.ctx.i64_type(),
+                    8 => self.ctx.i64_type(),
+                    _ => self.ctx.i128_type(),
                 };
                 st.set_body(&[word.array_type(words as u32).into()], false);
                 continue;

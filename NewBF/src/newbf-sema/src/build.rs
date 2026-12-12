@@ -121,6 +121,7 @@ impl Builder {
                     name,
                     generic_params,
                     params,
+                    ..
                 } => {
                     let ret = self.lower_type(return_ty, f);
                     let params = self.lower_params(params, f);

@@ -59,6 +59,20 @@ thread_local! {
     /// N40: the type each generic method is declared in, by the file and the
     /// place of its name: an instance is made far from its declaration.
     static MEMBERS: RefCell<HashMap<(u32, u32), String>> = RefCell::new(HashMap::default());
+    /// N40: and that of each lambda and local function, by its symbol.
+    static BODIES: RefCell<HashMap<String, String>> = RefCell::new(HashMap::default());
+}
+
+/// The lambda or local function `sym` is written in the current scope.
+pub(crate) fn note_body(sym: &str) {
+    if let Some(full) = current() {
+        BODIES.with(|m| m.borrow_mut().insert(sym.to_string(), full));
+    }
+}
+
+/// Enter the scope of a function [`note_body`] was told of.
+pub(crate) fn enter_body(sym: &str) -> ScopeGuard {
+    BODIES.with(|m| m.borrow().get(sym).cloned()).map_or(ScopeGuard(false), enter)
 }
 
 /// The generic method named at `name` is declared in the current scope.
@@ -116,9 +130,35 @@ impl Scopes {
                     self.usings.push((span.file.0, ns.clone(), ns_text(target, src)));
                 }
                 Item::Type(td) => self.collect_type(td, &ns, &ns, src, counts, tops),
+                Item::Delegate { name, generic_params, owner, .. } if generic_params.is_empty() => {
+                    let of = owner.iter().fold(ns.clone(), |p, o| join_ns(&p, o.text(src)));
+                    self.collect_fn_type(*name, &of, &ns, src, counts, tops);
+                }
+                Item::TypeAlias { name, generic_params, target: AstType::Function { .. }, .. } if generic_params.is_empty() => {
+                    self.collect_fn_type(*name, &ns, &ns, src, counts, tops);
+                }
                 _ => {}
             }
         }
+    }
+
+    /// N40: a named delegate or function type has a scope and a registered
+    /// name as a class has.
+    fn collect_fn_type(&mut self, name: newbf_lexer::Span, prefix: &str, ns: &str, src: &str, counts: &mut HashMap<String, u32>, tops: &mut Vec<String>) {
+        let simple = name.text(src).to_string();
+        let full = join_ns(prefix, &simple);
+        if self.types.contains_key(&full) {
+            return;
+        }
+        *counts.entry(simple.clone()).or_insert(0) += 1;
+        if prefix == ns {
+            tops.push(full.clone());
+        }
+        self.types.insert(
+            full.clone(),
+            TypeInfo { reg: simple, bases: Vec::new(), private: false, file: name.file.0, ns: ns.to_string() },
+        );
+        self.decls.insert((name.file.0, name.lo), full);
     }
 
     fn collect_type(&mut self, td: &TypeDecl, prefix: &str, ns: &str, src: &str, counts: &mut HashMap<String, u32>, tops: &mut Vec<String>) {
@@ -146,6 +186,19 @@ impl Scopes {
         for m in &td.members {
             match m {
                 Member::Nested(n) => self.collect_type(n, &full, ns, src, counts, tops),
+                Member::Method {
+                    return_ty: AstType::Function { params, span, .. },
+                    name,
+                    generic_params,
+                    body: newbf_parser::MethodBody::None,
+                    ..
+                } if generic_params.is_empty()
+                    && td.generic_params.is_empty()
+                    && params.is_empty()
+                    && !span.text(src).contains('(') =>
+                {
+                    self.collect_fn_type(*name, &full, ns, src, counts, tops);
+                }
                 Member::Method { generic_params, .. } => {
                     self.params.extend(generic_params.iter().map(|g| g.name.text(src).to_string()));
                 }
@@ -315,6 +368,7 @@ impl Scopes {
 /// `StructTable::build`).
 pub(crate) fn build<'a>(files: impl Iterator<Item = (&'a [Item], &'a str)> + Clone) {
     MEMBERS.with(|m| m.borrow_mut().clear());
+    BODIES.with(|m| m.borrow_mut().clear());
     let mut s = Scopes::default();
     let mut counts = HashMap::default();
     let mut tops = Vec::new();
@@ -415,14 +469,34 @@ pub(crate) fn declared_in_corlib(full: &str) -> bool {
 
 /// The name `td` is registered under (its simple name unless that clashes).
 pub(crate) fn reg_name(td: &TypeDecl, src: &str) -> String {
+    reg_at(td.name, src)
+}
+
+/// The name the type or delegate whose name is at `name` is registered under.
+pub(crate) fn reg_at(name: newbf_lexer::Span, src: &str) -> String {
     SCOPES.with(|c| {
         let s = c.borrow();
         s.decls
-            .get(&(td.name.file.0, td.name.lo))
+            .get(&(name.file.0, name.lo))
             .and_then(|f| s.types.get(f))
             .map(|i| i.reg.clone())
-            .unwrap_or_else(|| td.name.text(src).to_string())
+            .unwrap_or_else(|| name.text(src).to_string())
     })
+}
+
+/// Enter the scope that the type or delegate whose name is at `name` is in.
+pub(crate) fn enter_around(name: newbf_lexer::Span) -> ScopeGuard {
+    let full = SCOPES.with(|c| c.borrow().decls.get(&(name.file.0, name.lo)).cloned());
+    full.and_then(|f| parent(&f).map(str::to_string)).map_or(ScopeGuard(false), enter)
+}
+
+/// The registered name that a type written `A.B` denotes here.
+pub(crate) fn rn_ty(ty: &AstType, src: &str) -> Option<String> {
+    let names = path_names(ty, src)?;
+    if let [one] = &names[..] {
+        return Some(rn(one).into_owned());
+    }
+    rn_path(&names).or_else(|| names.last().cloned())
 }
 
 /// The registered name a type name written in the current scope denotes.
@@ -499,6 +573,12 @@ pub(crate) fn current() -> Option<String> {
 pub(crate) fn enter(full: String) -> ScopeGuard {
     STACK.with(|c| c.borrow_mut().push(full));
     ScopeGuard(true)
+}
+
+/// Enter the scope of the type registered as `reg`.
+pub(crate) fn enter_reg(reg: &str) -> ScopeGuard {
+    let full = SCOPES.with(|c| c.borrow().types.iter().find(|(_, i)| i.reg == reg).map(|(f, _)| f.clone()));
+    full.map_or(ScopeGuard(false), enter)
 }
 
 /// A name map whose `get`/`contains_key` resolve a type name through [`rn`]

@@ -69,6 +69,12 @@ struct StringView {
 		return StringView(s);
 	}
 
+	// N40: that of a String of the same text.
+	public int GetHashCode() {
+		int h = 5381;
+		for (int i = 0; i < this.mLength; i++) { h = h * 33 + (int)this.mPtr[i]; }
+		return h;
+	}
 	public bool Equals(StringView other) {
 		if (this.mLength != other.mLength) { return false; }
 		for (int i = 0; i < this.mLength; i++) {

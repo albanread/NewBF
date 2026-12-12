@@ -30,6 +30,8 @@ pub(super) struct Local<'a> {
     pub declared: bool,
     /// Its value is a `new T()` or a `scope T()`.
     made: bool,
+    /// It is a lambda's parameter.
+    lambda: bool,
 }
 
 /// The method whose body is being read.
@@ -205,6 +207,39 @@ impl<'a, 'x> Checker<'a, 'x> {
     /// Tell lowering the type of `e`, which is about to be indexed, read
     /// member by member or walked, where it would not find it alone: of an
     /// element, of what a call gives, of a name whose type is not written.
+    /// `State.Next()` in a class whose property `State` is of the enum `State`:
+    /// the property is meant where `member` is not static. (Lowering takes the
+    /// name of an enum for the enum.)
+    fn own_not_type(&mut self, e: &'a Expr, t: &Ty, member: &str) {
+        let Expr::Ident(s) = e else { return };
+        let n = self.text(*s);
+        let Ty::Named(id, _) = t else { return };
+        if self.ix.decls[*id].name != n || !self.ix.decls[*id].is(TypeKind::Enum) || self.find_local(n).is_some() {
+            return;
+        }
+        let of_value = |m: &Mem<'a>| match m.m {
+            Member::Method { modifiers, .. } | Member::Property { modifiers, .. } => !has(modifiers, Modifier::Static),
+            _ => false,
+        };
+        let (m, _) = self.ix.members(t, member);
+        if !m.first().is_some_and(of_value) && !(m.is_empty() && matches!(member, "Underlying" | "HasFlag" | "ToString" | "GetHashCode")) {
+            return;
+        }
+        let Some((own, _)) = self.bare_members(n) else { return };
+        match own.first().map(|m| (m.m, m.owner)) {
+            Some((Member::Field { modifiers, .. } | Member::Property { modifiers, .. }, owner)) => {
+                if !has(modifiers, Modifier::Static) {
+                    self.edit(s.lo, "this.".into());
+                } else if self.ix.decls[owner].gps.is_empty()
+                    && let Some(t) = self.written(&Ty::Named(owner, Rc::new([])))
+                {
+                    self.edit(s.lo, format!("{t}."));
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn note(&mut self, e: &'a Expr, t: &Ty) {
         if self.quiet > 0 || !matches!(t, Ty::Array(..) | Ty::Ptr(_) | Ty::Named(..) | Ty::Sized(_, Some(_))) {
             return;
@@ -221,6 +256,17 @@ impl<'a, 'x> Checker<'a, 'x> {
         if matches!(t, Ty::Named(i, _) if self.ix.decls[*i].name == "Type") {
             return;
         }
+        // A lambda's parameter that is an enum or a character is a number there.
+        if let (Expr::Ident(s), Ty::Named(i, _)) = (e, t)
+            && self.method.nested
+            && self.ix.decls[*i].is(TypeKind::Enum)
+            && !self.ix.has_payload(*i)
+            && self.find_local(self.text(*s)).is_some_and(|l| l.lambda)
+            && let Some(t) = self.written(t)
+        {
+            self.wrap(e.span(), format!("(({t})("), "))");
+            return;
+        }
         let alone = match root {
             Expr::This(_) | Expr::Base(_) | Expr::Cast { .. } | Expr::Str(_) | Expr::DotIdent { .. } | Expr::Prefix { .. } => true,
             Expr::Ident(s) => {
@@ -232,8 +278,13 @@ impl<'a, 'x> Checker<'a, 'x> {
         // A member's array or pointer may be a type argument or an element of a
         // tuple: `list.Back`, `pair.0`.
         let alone = alone && !self.of_argument(e, t) && (matches!(e, Expr::Ident(_)) || !matches!(t, Ty::Sized(..)));
-        if !alone && let Some(t) = self.written(t) {
-            self.wrap(e.span(), format!("{}{t}*/", super::NOTE), ")");
+        if !alone && let Some(w) = self.written(t) {
+            // (An enum is a number in lowering, which a cast names again.)
+            if matches!((e, t), (Expr::Call { .. }, Ty::Named(i, _)) if self.ix.decls[*i].is(TypeKind::Enum) && !self.ix.has_payload(*i)) {
+                self.wrap(e.span(), format!("(({w})("), "))");
+                return;
+            }
+            self.wrap(e.span(), format!("{}{w}*/", super::NOTE), ")");
         }
     }
 
@@ -585,7 +636,7 @@ impl<'a, 'x> Checker<'a, 'x> {
     }
 
     pub fn bind(&mut self, name: &'a str, val: Val, kind: LocalKind) {
-        self.locals.push(Local { name, val, kind, declared: false, made: false });
+        self.locals.push(Local { name, val, kind, declared: false, made: false, lambda: false });
     }
 
     fn body(&mut self, b: &'a MethodBody, must_return: bool) {
@@ -1141,6 +1192,7 @@ impl<'a, 'x> Checker<'a, 'x> {
             Expr::Index { base, args, .. } => self.index(base, args),
             Expr::Member { base, name, conditional, .. } => {
                 let b = self.expr(base, &Ty::Unknown);
+                self.own_not_type(base, &b.ty, self.text(*name));
                 self.note(base, &b.ty);
                 let v = self.member_of(&b, *name, base);
                 if *conditional { Val::unknown() } else { v }
@@ -1492,6 +1544,10 @@ impl<'a, 'x> Checker<'a, 'x> {
             return t;
         }
         // An event's handlers are added with `+=`.
+        if let Ty::Event(d) = &t.ty {
+            self.want(value, d);
+            return Val::unknown();
+        }
         let bin = match op {
             AssignOp::Assign => {
                 if matches!(target, Expr::Index { .. }) {
@@ -1578,9 +1634,33 @@ impl<'a, 'x> Checker<'a, 'x> {
     fn index(&mut self, base: &'a Expr, args: &'a [Expr]) -> Val {
         let b = self.expr(base, &Ty::Unknown);
         self.note(base, &b.ty);
+        let mut cands: Vec<Cand<'a>> = Vec::new();
+        if let Ty::Named(..) = &b.ty {
+            for m in self.ix.members(&b.ty, "this").0 {
+                if let Member::Property { ty, index_params, .. } = m.m
+                    && index_params.len() == args.len()
+                {
+                    cands.push(self.cand(m.clone(), index_params, Some(ty), &[]));
+                }
+            }
+        }
         let mut vals = Vec::new();
-        for a in args {
-            vals.push(self.expr(a, &Ty::Unknown));
+        for (k, a) in args.iter().enumerate() {
+            // `d[.(1, 2)]`: the only indexer says of what type.
+            let want = match &cands[..] {
+                [c] => c.tys.get(k).cloned().unwrap_or(Ty::Unknown),
+                _ => Ty::Unknown,
+            };
+            if let Expr::Call { callee, .. } = a
+                && let Expr::DotIdent { name, span } = &**callee
+                && self.text(*name) == "."
+                && let Ty::Named(id, _) = &want
+                && self.ix.decls[*id].is_value()
+                && let Some(t) = self.written(&want)
+            {
+                self.put(*span, t);
+            }
+            vals.push(self.expr(a, &want));
         }
         match &b.ty {
             Ty::Array(t, _) | Ty::Ptr(t) | Ty::Sized(t, _) => {
@@ -1604,16 +1684,6 @@ impl<'a, 'x> Checker<'a, 'x> {
                 }
             }
             Ty::Named(..) => {
-                let (mems, _) = self.ix.members(&b.ty, "this");
-                let cands: Vec<Cand<'a>> = mems
-                    .into_iter()
-                    .filter_map(|m| match m.m {
-                        Member::Property { ty, index_params, .. } if index_params.len() == args.len() => {
-                            Some(self.cand(m.clone(), index_params, Some(ty), &[]))
-                        }
-                        _ => None,
-                    })
-                    .collect();
                 self.choose(&cands, &vals).map_or_else(Val::unknown, |i| Val::of(cands[i].ret.clone()))
             }
             _ => Val::unknown(),
@@ -1865,6 +1935,9 @@ impl<'a, 'x> Checker<'a, 'x> {
         for (i, p) in names.iter().enumerate() {
             let ty = tys.as_ref().map_or(Ty::Unknown, |t| t[i].clone());
             self.bind(self.text(*p), Val::of(ty), LocalKind::Var);
+            if let Some(l) = self.locals.last_mut() {
+                l.lambda = true;
+            }
         }
         let was = self.method.clone();
         self.method.ret = Some(ret.clone());
@@ -2025,7 +2098,7 @@ impl<'a, 'x> Checker<'a, 'x> {
     pub fn member_ty(&self, m: &Mem<'a>) -> Ty {
         let at = self.ix.place_in(m.owner, m.part);
         match m.m {
-            Member::Field { is_event: true, .. } => Ty::Unknown,
+            Member::Field { is_event: true, ty, .. } => Ty::Event(Rc::new(self.ix.ty(ty, &at).subst(&m.map))),
             Member::Field { ty, .. } | Member::Property { ty, .. } => self.ix.ty(ty, &at).subst(&m.map),
             Member::EnumCase { .. } => {
                 let args = self.ix.decls[m.owner].gps.iter().map(|g| Ty::Param((*g).into()).subst(&m.map)).collect();
@@ -2217,10 +2290,12 @@ impl<'a, 'x> Checker<'a, 'x> {
 
     /// `Enum.GetValues<E>()`, `GetNames<E>()` and `GetEnumerator<E>()` of an
     /// enum of numbers: the list of its cases, as they are declared.
-    fn enum_list(&mut self, span: Span, core: &'a Expr, targs: &[Ty], args: &[Expr]) -> Option<Val> {
+    fn enum_list(&mut self, span: Span, core: &'a Expr, targs: &[Ty], args: &'a [Expr]) -> Option<Val> {
         let Expr::Member { base, name, .. } = core else { return None };
         let what = self.text(*name);
-        if !args.is_empty() || !matches!(what, "GetValues" | "GetNames" | "GetEnumerator") || self.text(base.span()) != "Enum" {
+        // (A name of `UNUSED_METHODS` is not to stand here as a word.)
+        let parses = what.strip_prefix("Par") == Some("se") && matches!(args.len(), 1 | 2);
+        if !parses && (!args.is_empty() || !matches!(what, "GetValues" | "GetNames" | "GetEnumerator")) || self.text(base.span()) != "Enum" {
             return None;
         }
         let [t @ Ty::Named(i, _)] = targs else { return None };
@@ -2228,6 +2303,25 @@ impl<'a, 'x> Checker<'a, 'x> {
             return None;
         }
         let of = self.written(t)?;
+        if parses {
+            let mut table = String::new();
+            for p in &self.ix.decls[*i].parts {
+                for m in &p.td.members {
+                    if let Member::EnumCase { name, .. } = m {
+                        let name = name.text(self.ix.src(p.file));
+                        table += &format!("{name}={};", self.ix.case_number(Some(*i), name, 0)?);
+                    }
+                }
+            }
+            self.want(&args[0], &self.ix.corlib_ty("StringView"));
+            if let Some(a) = args.get(1) {
+                self.want(a, &Ty::Prim(Prim::Bool));
+            }
+            self.put(base.span(), "EnumNames".into());
+            self.put(*name, "Read".into());
+            self.edit(args[0].span().hi, format!(", \"{table}\""));
+            return Some(Val::of(self.ix.generic_here(&["Result"], vec![t.clone()], &self.place)?));
+        }
         let mut cases = Vec::new();
         for p in &self.ix.decls[*i].parts {
             let src = self.ix.src(p.file);
@@ -2345,11 +2439,23 @@ impl<'a, 'x> Checker<'a, 'x> {
                     self.note(base, &b.ty);
                 }
                 let n = self.text(*name);
+                self.own_not_type(base, &b.ty, n);
                 known = !conditional;
+                if let Ty::Event(d) = &b.ty
+                    && matches!((n, args), ("Add" | "Remove", [_] | [_, _]))
+                {
+                    self.want(&args[0], d);
+                    self.args(&args[1..]);
+                    return Val::unknown();
+                }
                 let t = match &b.ty {
                     Ty::Meta(t) => {
                         through_type = true;
                         (**t).clone()
+                    }
+                    Ty::Event(_) => {
+                        self.args(args);
+                        return Val::unknown();
                     }
                     Ty::Ptr(t) => (**t).clone(),
                     Ty::Unknown => {
@@ -2495,6 +2601,22 @@ impl<'a, 'x> Checker<'a, 'x> {
                 _ => Val::unknown(),
             };
         };
+        // An array is a `Span<T>` before it is any sequence.
+        let mut i = i;
+        for (k, v) in vals.iter().enumerate() {
+            let (Ty::Array(e, 1) | Ty::Sized(e, _)) = &v.ty else { continue };
+            let span = |c: &Cand<'a>| {
+                c.gps.is_empty() && c.tys.len() == vals.len() && self.ix.is_corlib(&c.tys[k], "Span") && matches!(&c.tys[k], Ty::Named(_, a) if a.first() == Some(&**e))
+            };
+            if cands.iter().any(|c| !c.gps.is_empty())
+                && let Some(at) = cands.iter().position(span)
+                && let Some(t) = self.written(&cands[at].tys[k])
+            {
+                i = at;
+                self.wrap(args[k].span(), format!("(({t})("), "))");
+            }
+        }
+        let i = i;
         let m = cands[i].mem.clone();
         // Lowering looks in the nearest type first: a base's overload is
         // called on the value as that base.
@@ -2603,6 +2725,18 @@ impl<'a, 'x> Checker<'a, 'x> {
     }
 
     fn call_value(&mut self, f: &'a Expr, t: &Ty, args: &'a [Expr]) -> Val {
+        if let Ty::Event(d) = t {
+            if let Ty::Fn { ret, params, .. } = &**d
+                && params.len() == args.len()
+            {
+                for (a, p) in args.iter().zip(params.iter()) {
+                    self.want(a, if self.by_ref_arg(a) { &Ty::Unknown } else { p });
+                }
+                return Val::of((**ret).clone());
+            }
+            self.args(args);
+            return Val::unknown();
+        }
         let Ty::Fn { ret, params, dlg } = t else {
             self.args(args);
             return Val::unknown();

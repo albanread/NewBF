@@ -156,12 +156,14 @@ pub(super) enum Ty {
     Param(Rc<str>),
     /// A type itself, where an expression names one (`Foo.Bar`).
     Meta(Rc<Ty>),
+    /// `Event<D>` or `event D`: only what its handlers are is known.
+    Event(Rc<Ty>),
 }
 
 impl Ty {
     pub fn is_unknown(&self) -> bool {
         match self {
-            Ty::Unknown | Ty::Param(_) | Ty::Meta(_) => true,
+            Ty::Unknown | Ty::Param(_) | Ty::Meta(_) | Ty::Event(_) => true,
             Ty::Named(_, a) => a.iter().any(Ty::is_unknown),
             Ty::Ptr(t) | Ty::Array(t, _) | Ty::Sized(t, _) | Ty::Nullable(t) => t.is_unknown(),
             Ty::Tuple(e) => e.iter().any(|(_, t)| t.is_unknown()),
@@ -175,7 +177,7 @@ impl Ty {
         match self {
             Ty::Param(n) => **n == *p,
             Ty::Named(_, a) => a.iter().any(|t| t.names(p)),
-            Ty::Ptr(t) | Ty::Array(t, _) | Ty::Sized(t, _) | Ty::Nullable(t) | Ty::Meta(t) => t.names(p),
+            Ty::Ptr(t) | Ty::Array(t, _) | Ty::Sized(t, _) | Ty::Nullable(t) | Ty::Meta(t) | Ty::Event(t) => t.names(p),
             Ty::Tuple(e) => e.iter().any(|(_, t)| t.names(p)),
             Ty::Fn { ret, params, .. } => ret.names(p) || params.iter().any(|t| t.names(p)),
             _ => false,
@@ -191,6 +193,7 @@ impl Ty {
             Ty::Param(n) => map.iter().find(|(m, _)| *m == &**n).map_or_else(|| self.clone(), |(_, t)| t.clone()),
             Ty::Named(id, a) => Ty::Named(*id, a.iter().map(|t| t.subst(map)).collect()),
             Ty::Ptr(t) => Ty::Ptr(sub(t)),
+            Ty::Event(t) => Ty::Event(sub(t)),
             Ty::Array(t, r) => Ty::Array(sub(t), *r),
             Ty::Sized(t, n) => Ty::Sized(sub(t), *n),
             Ty::Nullable(t) => Ty::Nullable(sub(t)),
@@ -369,9 +372,13 @@ impl<'a> Index<'a> {
                     }
                 }
                 Item::Type(td) => self.type_decl(td, &ns, None, file),
-                Item::Delegate { return_ty, name, generic_params, params, .. } => {
+                Item::Delegate { return_ty, name, generic_params, params, owner, .. } => {
                     let kind = DeclKind::Delegate { dlg: true, ret: return_ty, params };
-                    self.push(name.text(src), &ns, None, file, kind, generic_params);
+                    let outer = owner.iter().try_fold(None, |of, o| {
+                        let ids = self.by_name.get(o.text(src))?;
+                        ids.iter().rev().copied().find(|&i| self.decls[i].outer == of && *self.decls[i].ns == *ns).map(Some)
+                    });
+                    self.push(name.text(src), &ns, outer.flatten(), file, kind, generic_params);
                 }
                 Item::TypeAlias { name, generic_params, target, .. } => {
                     self.push(name.text(src), &ns, None, file, DeclKind::Alias(target), generic_params);
@@ -527,7 +534,7 @@ impl<'a> Index<'a> {
                 return Ok(outer);
             }
             for b in self.bases_deep(outer) {
-                if let Some(&i) = ids.iter().find(|&&i| self.decls[i].outer == Some(b) && fits(i)) {
+                if let Some(&i) = ids.iter().find(|&&i| self.decls[i].outer == Some(b) && (fits(i) || n == 0 && self.is_delegate(i))) {
                     return Ok(i);
                 }
             }
@@ -559,6 +566,12 @@ impl<'a> Index<'a> {
         let used: Vec<usize> =
             tops.into_iter().filter(|&i| usings.iter().any(|(ns, u)| **u == *self.decls[i].ns && here(ns))).collect();
         if let [i] = used[..] { Ok(i) } else { Err(Found::Maybe) }
+    }
+
+    /// A delegate has the type parameters of the types it is declared in, and
+    /// is named without them there.
+    fn is_delegate(&self, id: usize) -> bool {
+        matches!(self.decls[id].kind, DeclKind::Delegate { .. })
     }
 
     /// `id` and the classes it derives from.
@@ -626,7 +639,15 @@ impl<'a> Index<'a> {
             _ => Rc::new(Ty::Unknown),
         };
         Found::Ty(match t {
-            Type::Path { segments, .. } => return self.path(segments, at),
+            Type::Path { segments, .. } => {
+                return match self.path(segments, at) {
+                    Found::Ty(t) => Found::Ty(t),
+                    _ if matches!(&segments[..], [s] if s.args.len() == 1 && s.name.text(src) == "Event") => {
+                        Found::Ty(Ty::Event(sub(&segments[0].args[0])))
+                    }
+                    f => f,
+                };
+            }
             Type::Pointer { inner, .. } => Ty::Ptr(sub(inner)),
             Type::Nullable { inner, .. } => {
                 let t = sub(inner);
@@ -715,9 +736,9 @@ impl<'a> Index<'a> {
         }
         // `A.B.C`: from the first that is a type, the rest are nested in it;
         // what is before it is a namespace.
-        let first = (0..segments.len()).find_map(|k| {
-            let s = &segments[k];
-            self.lookup(s.name.text(src), s.args.len(), at).ok().map(|i| (k, i))
+        let names: Vec<&str> = segments.iter().map(|s| s.name.text(src)).collect();
+        let first = self.in_namespace(&names, &|k| segments[k].args.len(), at).or_else(|| {
+            (0..segments.len()).find_map(|k| self.lookup(names[k], segments[k].args.len(), at).ok().map(|i| (k, i)))
         });
         if let Some((k, mut id)) = first {
             let mut ok = true;
@@ -726,7 +747,8 @@ impl<'a> Index<'a> {
                 let inner = self.by_name.get(n).and_then(|ids| {
                     let of = self.bases_deep(id);
                     ids.iter().copied().find(|&i| {
-                        self.decls[i].outer.is_some_and(|o| of.contains(&o)) && self.decls[i].gps.len() == s.args.len()
+                        self.decls[i].outer.is_some_and(|o| of.contains(&o))
+                            && (self.decls[i].gps.len() == s.args.len() || self.is_delegate(i))
                     })
                 });
                 match inner {
@@ -735,10 +757,39 @@ impl<'a> Index<'a> {
                 }
             }
             if ok {
+                // (`Box<int>.Seen`)
+                if self.is_delegate(id) {
+                    return self.decl_ty(id, segments.iter().flat_map(args).collect());
+                }
                 return self.decl_ty(id, args(last));
             }
         }
         if self.by_name.contains_key(name) { Found::Maybe } else { Found::Nothing }
+    }
+
+    /// The type that `Ns.Sub.Type` begins with, and at which name: one whose
+    /// namespace is all that stands before it, from the namespaces around or
+    /// from the top.
+    fn in_namespace(&self, names: &[&str], arity: &dyn Fn(usize) -> usize, at: &Place<'a>) -> Option<(usize, usize)> {
+        (1..names.len()).rev().find_map(|k| {
+            let ids = self.by_name.get(names[k])?;
+            let ns = names[..k].join(".");
+            let of = |full: &str| {
+                let mut it = ids.iter().copied().filter(|&i| {
+                    let d = &self.decls[i];
+                    d.outer.is_none() && d.gps.len() == arity(k) && *d.ns == *full
+                });
+                it.next().filter(|_| it.next().is_none())
+            };
+            let mut around: &str = &at.ns;
+            while !around.is_empty() {
+                if let Some(i) = of(&format!("{around}.{ns}")) {
+                    return Some((k, i));
+                }
+                around = around.rfind('.').map_or("", |i| &around[..i]);
+            }
+            of(&ns).map(|i| (k, i))
+        })
     }
 
     /// The type an expression's names `A.B` mean, with the arguments of the
@@ -753,10 +804,10 @@ impl<'a> Index<'a> {
             return found(self.lookup(name, args.len(), at).ok()?, args);
         }
         // From the first that is a type, the rest are nested in it.
-        let (k, mut id) = (0..path.len()).find_map(|k| {
-            let n = if k + 1 == path.len() { args.len() } else { 0 };
-            self.lookup(path[k], n, at).ok().map(|i| (k, i))
-        })?;
+        let arity = |k: usize| if k + 1 == path.len() { args.len() } else { 0 };
+        let (k, mut id) = self
+            .in_namespace(path, &arity, at)
+            .or_else(|| (0..path.len()).find_map(|k| self.lookup(path[k], arity(k), at).ok().map(|i| (k, i))))?;
         for (j, n) in path.iter().enumerate().skip(k + 1) {
             let arity = if j + 1 == path.len() { args.len() } else { 0 };
             let of = self.bases_deep(id);
@@ -1068,6 +1119,7 @@ impl<'a> Index<'a> {
             }
             Ty::Param(n) => n.to_string(),
             Ty::Meta(t) => self.show(t),
+            Ty::Event(t) => format!("Event<{}>", self.show(t)),
         }
     }
 

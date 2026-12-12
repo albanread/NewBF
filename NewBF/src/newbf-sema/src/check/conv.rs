@@ -86,7 +86,8 @@ impl<'a> Index<'a> {
             return Yes;
         }
         match (from, to) {
-            (Ty::Unknown | Ty::Param(_) | Ty::Meta(_), _) | (_, Ty::Unknown | Ty::Param(_) | Ty::Meta(_)) => return Maybe,
+            (Ty::Unknown | Ty::Param(_) | Ty::Meta(_) | Ty::Event(_), _)
+            | (_, Ty::Unknown | Ty::Param(_) | Ty::Meta(_) | Ty::Event(_)) => return Maybe,
             _ => {}
         }
         let name = |t: &Ty| match t {
