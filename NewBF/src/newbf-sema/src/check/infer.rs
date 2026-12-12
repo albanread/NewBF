@@ -1662,6 +1662,12 @@ impl<'a, 'x> Checker<'a, 'x> {
             }
             vals.push(self.expr(a, &want));
         }
+        // `a[1...2]` is a view of those.
+        if let (Ty::Array(t, 1), [Expr::Binary { op: BinOp::Range | BinOp::ClosedRange, .. }]) = (&b.ty, args)
+            && let Some(s) = self.ix.generic_here(&["Span"], vec![(**t).clone()], &self.place)
+        {
+            return Val::of(s);
+        }
         match &b.ty {
             Ty::Array(t, _) | Ty::Ptr(t) | Ty::Sized(t, _) => {
                 for (a, v) in args.iter().zip(&vals) {
@@ -1745,7 +1751,7 @@ impl<'a, 'x> Checker<'a, 'x> {
         if let Expr::DotIdent { name, span } = base
             && self.text(*name) == "."
         {
-            let Ty::Array(e, 1) = want else { return Ty::Unknown };
+            let (Ty::Array(e, 1) | Ty::Ptr(e)) = want else { return Ty::Unknown };
             if let Some(t) = self.written(e) {
                 self.put(*span, t);
             }
@@ -1785,9 +1791,22 @@ impl<'a, 'x> Checker<'a, 'x> {
                         Ty::Ptr(t) if matches!(**t, Ty::Named(..)) => (**t).clone(),
                         t => t.clone(),
                     },
-                    c => self.type_expr(c).unwrap_or(Ty::Unknown),
+                    c => match self.type_expr(c) {
+                        Some(t) => t,
+                        None => {
+                            self.no_made_type(c);
+                            Ty::Unknown
+                        }
+                    },
                 };
                 let Ty::Named(id, _) = &t else {
+                    // `Sum(scope .(1, 2))` of an `int[]`.
+                    if let (Expr::DotIdent { span, .. }, Ty::Array(e, 1), false) = (&**callee, &t, args.is_empty())
+                        && !matches!(**e, Ty::Fn { .. })
+                        && let Some(w) = self.written(&t)
+                    {
+                        self.put(*span, w);
+                    }
                     for a in args {
                         match &t {
                             Ty::Array(e, 1) => self.want(a, e),
@@ -1800,7 +1819,13 @@ impl<'a, 'x> Checker<'a, 'x> {
                 self.construct(&t, args, *span);
                 self.made(t)
             }
-            Expr::Index { base, args, .. } => {
+            Expr::Index { base, args, span } => {
+                let after = self.src[span.hi as usize..].trim_start().strip_prefix('*').map(str::trim_start);
+                if let Some(r) = after.and_then(|r| r.strip_prefix('('))
+                    && !r.trim_start().starts_with(['?', ')'])
+                {
+                    self.refuse(*span, "`new T[n]*` cannot be given its elements here: set them afterwards".to_string());
+                }
                 let t = self.made_elem(base, want);
                 for d in args {
                     self.want(d, &Ty::Prim(Prim::Int));
@@ -2705,7 +2730,7 @@ impl<'a, 'x> Checker<'a, 'x> {
                 }
                 // (Of overloads that differ here, lowering is told the type.)
                 let others = cands.iter().filter(|o| o.tys.len() == c.tys.len()).any(|o| o.tys.get(k) != c.tys.get(k));
-                if (others || matches!(t, Ty::Array(..) | Ty::Ptr(_))) && let Some(w) = self.written(&t) {
+                if (others || !c.gps.is_empty() || matches!(t, Ty::Array(..) | Ty::Ptr(_))) && let Some(w) = self.written(&t) {
                     self.edit(s.lo, format!("/*:{w}*/"));
                 }
                 let Some(l) = self.locals.iter_mut().rev().find(|l| l.name == name) else { continue };
@@ -3580,11 +3605,17 @@ impl<'a, 'x> Checker<'a, 'x> {
         }
         let by_where = !c.gps.iter().all(told);
         // (Nor does it look into every argument: `F(Vec(1, 2))`.)
+        let by_value = |s: &Span| self.find_local(self.text(*s)).is_some_and(|l| !l.declared && !l.made && l.kind != LocalKind::Param);
         let made = args.iter().any(|a| match a {
+            // (`let x`, which is to have the type.)
+            Expr::Ident(s) if self.after_word(*s, "let") || self.after_word(*s, "var") => true,
             Expr::Call { .. } | Expr::Binary { .. } | Expr::Index { .. } | Expr::Initializer { .. } => true,
             // (A local that took its type from its value.)
-            Expr::Ident(s) => self.find_local(self.text(*s)).is_some_and(|l| !l.declared && !l.made && l.kind != LocalKind::Param),
-            Expr::Prefix { kw: PrefixKw::Ref | PrefixKw::Out | PrefixKw::Mut, operand, .. } => !matches!(**operand, Expr::Ident(_)),
+            Expr::Ident(s) => by_value(s),
+            Expr::Prefix { kw: PrefixKw::Ref | PrefixKw::Out | PrefixKw::Mut, operand, .. } => match &**operand {
+                Expr::Ident(s) => by_value(s),
+                _ => true,
+            },
             _ => false,
         });
         if !(twins || by_where || by_lambda || lambda || beside || made || bound.iter().any(|t| erased(t))) {

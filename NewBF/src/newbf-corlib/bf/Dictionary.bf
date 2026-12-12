@@ -108,9 +108,9 @@ class Dictionary<K, V> {
 		valuePtr = this.mValues + i;
 		return isNew;
 	}
-	// Upstream asserts on a duplicate key; v1 keeps the existing value.
+
 	public void Add(K key, V value) {
-		this.TryAdd(key, value);
+		if (!this.TryAdd(key, value)) { Runtime.FatalError("Adding duplicate entry"); }
 	}
 	public bool ContainsKey(K key) {
 		return this.Find(key) >= 0;

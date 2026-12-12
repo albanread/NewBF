@@ -4440,6 +4440,7 @@ impl<'a> Parser<'a> {
                     let elo = self.cur().span.lo;
                     let ename = self.bump().span;
                     let einit = if self.eat(TokenKind::Assign) { Some(self.expr()) } else { None };
+                    let edtor = self.field_dtor();
                     extras.push(Member::Field {
                         span: self.finish(elo),
                         attributes: attributes.clone(),
@@ -4449,7 +4450,7 @@ impl<'a> Parser<'a> {
                         init: einit,
                         is_using,
                         is_event: false,
-                    dtor: None,
+                        dtor: edtor,
                     });
                 }
                 self.extra_members.extend(extras);

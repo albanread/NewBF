@@ -77,6 +77,7 @@ pub fn prelude() -> &'static [(&'static str, &'static str)] {
         // N6: Dictionary<K, V> (upstream's API, open addressing).
         ("Dictionary.bf", include_str!("../bf/Dictionary.bf")),
         ("DictionaryMore.bf", include_str!("../bf/DictionaryMore.bf")),
+        ("DictionaryAlt.bf", include_str!("../bf/DictionaryAlt.bf")),
         ("HashSet.bf", include_str!("../bf/HashSet.bf")),
         // N40: Queue<T> (upstream's API).
         ("Queue.bf", include_str!("../bf/Queue.bf")),
@@ -156,6 +157,7 @@ pub fn left_out_unless(file: &str) -> Option<&'static [&'static str]> {
             "SetAll", "BinarySearch", "ClearAndDeleteItems",
         ],
         "DictionaryMore.bf" => &["GetValue", "ContainsValue", "GetAndRemove", "TryGet("],
+        "DictionaryAlt.bf" => &["KeyAlt", "ValueAlt", "GetAlt", "RefAlt", "RemoveAlt", "TryAddAlt"],
         "EnumNames.bf" => &["Enum.Parse"],
         "MathMore.bf" => &[
             "PI_", "E_d", "E_f", "Acos", "Asin", "Atan", "Cosh", "Sinh", "Tanh", "Cbrt", "Log10", "Truncate", "ToDegrees",

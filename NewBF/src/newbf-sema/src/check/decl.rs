@@ -2,7 +2,7 @@
 //! its abstract bases ask for.
 
 use newbf_lexer::Span;
-use newbf_parser::{Member, MethodBody, Modifier, Param, Type, TypeKind};
+use newbf_parser::{Expr, Member, MethodBody, Modifier, Param, Type, TypeKind};
 
 use super::infer::Checker;
 use super::ty::{Found, Mem, Part, Ty, has, modifiers};
@@ -12,20 +12,44 @@ use super::ty::{Found, Mem, Part, Ty, has, modifiers};
 const UPSTREAM: &str = include_str!("upstream_types.txt");
 
 impl<'a> Checker<'a, '_> {
+    /// `new Nam()`: no type is called that.
+    pub fn no_made_type(&mut self, made: &'a Expr) {
+        let core = match made {
+            Expr::Generic { base, .. } => &**base,
+            e => e,
+        };
+        let (Expr::Ident(name) | Expr::Member { name, .. }) = core else { return };
+        let mut e = core;
+        while let Expr::Member { base, .. } = e {
+            e = &**base;
+        }
+        let Expr::Ident(first) = e else { return };
+        let (n, first) = (self.text(*name), self.text(*first));
+        if !self.ix.is_named(n) && self.find_local(first).is_none() && self.bare_member(first).is_none() {
+            self.no_type(core.span(), *name);
+        }
+    }
+
+    fn no_type(&mut self, at: Span, name: Span) {
+        if !self.names_type(Some(name)) || self.corlib_base() {
+            return;
+        }
+        let n = self.text(name);
+        match UPSTREAM.lines().find(|l| l.strip_prefix('-').unwrap_or(l) == n) {
+            None => self.refuse(at, format!("the type `{n}` does not exist")),
+            Some(l) if l.starts_with('-') => self.refuse(at, format!("NewBF's corlib has no `{n}` yet")),
+            Some(_) => {}
+        }
+    }
+
     /// Every name in `t` is the name of some type.
     pub fn known_type(&mut self, t: &'a Type) {
         match t {
             Type::Path { segments, span } => {
                 if matches!(self.ix.resolve(t, &self.place), Found::Nothing)
-                    && self.names_type(segments.last().map(|s| s.name))
-                    && !self.corlib_base()
+                    && let Some(s) = segments.last()
                 {
-                    let n = self.text(segments.last().map_or(*span, |s| s.name));
-                    match UPSTREAM.lines().find(|l| l.strip_prefix('-').unwrap_or(l) == n) {
-                        None => self.refuse(*span, format!("the type `{n}` does not exist")),
-                        Some(l) if l.starts_with('-') => self.refuse(*span, format!("NewBF's corlib has no `{n}` yet")),
-                        Some(_) => {}
-                    }
+                    self.no_type(*span, s.name);
                 }
                 for s in segments {
                     for a in &s.args {

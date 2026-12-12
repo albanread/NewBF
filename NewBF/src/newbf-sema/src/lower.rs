@@ -1073,16 +1073,16 @@ impl StructTable {
         //     generic owner (`List<int32>.Map<R>`) resolves its decl (collection
         //     below) and emission can re-find it. Must follow step 4 (monos
         //     filled) and precede the second collection pass that records them.
-        index_gmethods_on_monos(&t.monos, &generics, &mut gmethods);
+        let mut gexts: GenericExts = HashMap::default();
+        for f in files {
+            index_generic_exts(&f.unit.items, f.src, &mut gexts);
+        }
+        index_gmethods_on_monos(&t.monos, &generics, &gexts, &mut gmethods);
         // N23: a first look at each type's interfaces, so this pass can infer
         // `M<T>(IEnumerator<T> e)` from a struct or class implementing
         // `IEnumerator<int>`. Step 4e recomputes them over every mono.
         collect_iface_bases(files, &monos, &mut t);
         // N29: generic extensions join their template's monomorphs.
-        let mut gexts: GenericExts = HashMap::default();
-        for f in files {
-            index_generic_exts(&f.unit.items, f.src, &mut gexts);
-        }
         apply_generic_exts(&monos, &gexts, &mut t);
         // 4d. Second generic-instantiation pass, now that fields are filled
         //     (GM-A3a). A *field-receiver* instance generic call `this.f.M<T>(…)`
@@ -1316,14 +1316,20 @@ impl StructTable {
     /// param type. (Ctors are not variadic, so arity is an exact match.)
     // Used under the `has_pending` fork wired in TA-5 (`lower_new`) and TA-6
     // (`construct_value_struct`).
+    ///
+    /// N40: one that has defaults for the rest when none takes just these.
     fn ctor_for_partial(&self, id: StructId, arg_shapes: &[ArgShape]) -> Option<MethodSig> {
+        self.ctor_for_shapes(id, arg_shapes, false).or_else(|| self.ctor_for_shapes(id, arg_shapes, true))
+    }
+
+    fn ctor_for_shapes(&self, id: StructId, arg_shapes: &[ArgShape], defaults: bool) -> Option<MethodSig> {
         let mut best: Option<(&MethodSig, i32)> = None;
         'ctor: for c in &self.ctors[id.0 as usize] {
             // Explicit params past the leading `this`; arity must match exactly.
             let Some(formal) = c.params.get(1..) else {
                 continue;
             };
-            if formal.len() != arg_shapes.len() {
+            if if defaults { !takes_with_defaults(c, arg_shapes.len()) } else { formal.len() != arg_shapes.len() } {
                 continue;
             }
             let mut raw: u32 = 0;
@@ -1974,9 +1980,13 @@ fn index_type_generic_methods<'a>(
 /// Run once after step 4 (build) and once before the gen-method emission loop
 /// (lower_program). Idempotent re-runs only re-append identical `(member, src)`
 /// pairs; overload arity selection at the use site stays correct.
+///
+/// N40: and those of its extensions (`extension List<T> { R Fold<R>(…) }`),
+/// which name the type's parameters as it does.
 fn index_gmethods_on_monos<'a>(
     monos: &[MonoRecord],
     generics: &GenericDecls<'a>,
+    exts: &GenericExts<'a>,
     out: &mut GenMethodDecls<'a>,
 ) {
     for (mono_id, gen_name, env) in monos {
@@ -1999,6 +2009,20 @@ fn index_gmethods_on_monos<'a>(
                 out.entry((Some(*mono_id), name.text(td_src).to_string()))
                     .or_default()
                     .push((m, td_src));
+            }
+        }
+        for &(ext, esrc) in exts.get(&(gen_name.clone(), env.len())).into_iter().flatten() {
+            if !ext.generic_params.iter().zip(env).all(|(g, (n, _))| g.name.text(esrc) == n) {
+                continue;
+            }
+            let _sg = crate::scope::enter_decl(ext);
+            for m in &ext.members {
+                if let Member::Method { name, generic_params, .. } = m
+                    && !generic_params.is_empty()
+                {
+                    crate::scope::note_member(*name);
+                    out.entry((Some(*mono_id), name.text(esrc).to_string())).or_default().push((m, esrc));
+                }
             }
         }
     }
@@ -5368,6 +5392,10 @@ fn bare_gen_owner(
 /// the `None` bucket here. Kept in lockstep with the call site.
 fn qualified_gen_owner(base: &Expr, src: &str, env: TyEnv, t: &StructTable) -> Option<StructId> {
     match base {
+        // N40: `T.Corners`.
+        Expr::Ident(s) if let Some((_, IrType::Ref(id) | IrType::Struct(id))) = env.iter().find(|(n, _)| n == s.text(src)) => {
+            Some(*id)
+        }
         Expr::Ident(s) => t.by_name.get(s.text(src)).copied(),
         // N35: `Pool<Thing>.Make(3)`: the monomorph's.
         Expr::Generic { base, args, .. } if matches!(**base, Expr::Ident(_)) => {
@@ -5416,12 +5444,19 @@ fn instance_recv_owner(
     };
     match recv {
         Expr::Paren { inner, .. } => {
-            instance_recv_owner(inner, src, lookup_local, this_owner, env, t).or_else(|| noted_id(recv, src, t, env))
+            noted_id(recv, src, t, env).or_else(|| instance_recv_owner(inner, src, lookup_local, this_owner, env, t))
         }
         // `this` → the enclosing type.
         Expr::This(_) => this_owner,
         // A declared-typed local/param naming a class/struct.
-        Expr::Ident(s) => id_of(lookup_local(s.text(src))?),
+        // (N40: or a field, a static or a property by its name alone.)
+        Expr::Ident(s) => match lookup_local(s.text(src)) {
+            Some(ty) => id_of(ty),
+            None => {
+                let field = this_owner.and_then(|o| Some(t.defs[o.0 as usize].fields[field_pos(t, o, s.text(src))?].ty));
+                id_of(field.or_else(|| infer_arg_ty(recv, src, t, env, lookup_local))?)
+            }
+        },
         // A simple field of a resolvable receiver (`this.f`, `local.f`, …).
         Expr::Member { base, name, .. } => {
             let field = instance_recv_owner(base, src, lookup_local, this_owner, env, t)
@@ -11694,7 +11729,7 @@ fn lower_all(all: &[SourceFile<'_>]) -> Module {
     // `(Some(mono_id), name)` (from the template decl) so a generic-method
     // monomorph on a generic owner (`List<int32>.Map<R>`) re-finds its decl
     // below. Mirrors the same augmentation in `StructTable::build` (step 4c-bis).
-    index_gmethods_on_monos(&structs.monos, &generics, &mut gmethods);
+    index_gmethods_on_monos(&structs.monos, &generics, &gexts, &mut gmethods);
     let empty: HashMap<String, Vec<MethodSig>> = HashMap::default();
     for mono in &structs.gen_method_monos {
         // The number of the method's OWN type-parameters: the monomorph's `env`
@@ -15756,6 +15791,8 @@ impl<'a> Lowerer<'a> {
     fn enum_of_expr(&self, e: &Expr, src: &str) -> Option<String> {
         match strip_parens(e) {
             Expr::Cast { ty, .. } => self.enum_name_of_ty(ty, src),
+            // N40: in a method of the enum.
+            Expr::This(_) => Some(self.fb.name().strip_prefix("$enum.")?.rsplit_once('.')?.0.to_string()),
             Expr::Ident(s) => {
                 let n = s.text(src);
                 if self.lookup(n).is_some() {
@@ -16864,7 +16901,9 @@ impl<'a> Lowerer<'a> {
                 // N25: `var p = obj.Ptr;` points where the getter says.
                 let init_elem = match (&init_val, init) {
                     (Some(v), Some(e)) if slot_ty == IrType::Ptr => {
-                        self.value_ptr_elem(v).or_else(|| self.ptr_elem_of(e, src))
+                        // (`(int*)Take(8)` is what the cast says.)
+                        let cast = matches!(strip_parens(e), Expr::Cast { .. }).then(|| self.ptr_elem_of(e, src)).flatten();
+                        cast.or_else(|| self.value_ptr_elem(v)).or_else(|| self.ptr_elem_of(e, src))
                     }
                     _ => None,
                 };
@@ -16990,7 +17029,8 @@ impl<'a> Lowerer<'a> {
                 // N37: or a `var b = a;` of one.
                 let copied = matches!(ty, None | Some(AstType::Var(_)))
                     && init.as_ref().is_some_and(|e| self.is_array_expr(strip_parens(e), src));
-                if matches!(ty, Some(AstType::Array { .. })) || new_elem.is_some() || copied {
+                let raw = init.as_ref().is_some_and(|e| is_raw_alloc(e, src));
+                if matches!(ty, Some(AstType::Array { .. })) || (new_elem.is_some() && !raw) || copied {
                     self.array_locals.insert(name.text(src).to_string());
                 } else {
                     self.array_locals.remove(name.text(src));
@@ -26892,7 +26932,14 @@ impl<'a> Lowerer<'a> {
             return Some((this_v, parent));
         }
         // N29: `(a?.b?.mInt)` is a `T?` value, not the field's place.
-        let qdot = matches!(strip_parens(base), Expr::Member { conditional: true, .. });
+        // (N40: nor is `a[1...2]` an element.)
+        let qdot = match strip_parens(base) {
+            Expr::Member { conditional, .. } => *conditional,
+            Expr::Index { args, .. } => {
+                matches!(&args[..], [a] if matches!(strip_parens(a), Expr::Binary { op: AstBin::Range | AstBin::ClosedRange, .. }))
+            }
+            _ => false,
+        };
         match if qdot { None } else { self.lvalue(base, src) } {
             Some((place, IrType::Struct(id))) => Some((place, id)),
             // IT-T4: the `Ref` arm returns `(body, id)` for BOTH class and
@@ -28411,10 +28458,11 @@ impl<'a> Lowerer<'a> {
                 if let Some(ctor) = self.structs.ctor_for_partial(id, &shapes) {
                     // Formal params exclude the leading `this` (the ctor's own
                     // receiver, prepended below). Ctors are not variadic.
-                    let formal: Vec<IrType> = ctor.params[1..].to_vec();
+                    let formal: Vec<IrType> = ctor.params[1..].iter().copied().take(args.len()).collect();
                     let mut call_args = vec![p.clone()];
                     self.arg_enum_hints = self.enum_hints_of(&ctor.full_name);
                     call_args.extend(self.finish_args(&formal, None, partial, args, src, &ctor.defaults.clone()));
+                    self.append_defaults(&ctor, args.len(), &mut call_args);
                     self.fb.call(ctor.full_name, call_args, IrType::Void);
                 } else if let (Some(f), Some(l)) = (args.first(), args.last()) {
                     // N37: it used to run none, leaving the fields zero.
@@ -29144,10 +29192,11 @@ impl<'a> Lowerer<'a> {
             if let Some(ctor) = self.structs.ctor_for_partial(id, &shapes) {
                 // Formal params exclude the leading `this` (the slot, prepended
                 // below). Ctors are not variadic.
-                let formal: Vec<IrType> = ctor.params[1..].to_vec();
+                let formal: Vec<IrType> = ctor.params[1..].iter().copied().take(args.len()).collect();
                 let mut call_args = vec![slot.clone()];
                 self.arg_enum_hints = self.enum_hints_of(&ctor.full_name);
                 call_args.extend(self.finish_args(&formal, None, partial, args, src, &ctor.defaults.clone()));
+                self.append_defaults(&ctor, args.len(), &mut call_args);
                 self.fb.call(ctor.full_name, call_args, IrType::Void);
             } else if let (Some(f), Some(l)) = (args.first(), args.last()) {
                 let sp = Span { hi: l.span().hi, ..f.span() };
@@ -36867,6 +36916,12 @@ fn noted_id(paren: &Expr, src: &str, t: &StructTable, env: TyEnv) -> Option<Stru
 /// N40: whether `t` names the type parameter `g`.
 fn type_names(t: &AstType, g: &str, src: &str) -> bool {
     t.span().text(src).split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| w == g)
+}
+
+/// `new T[n]*`: the elements alone, with no length before them.
+fn is_raw_alloc(e: &Expr, src: &str) -> bool {
+    matches!(strip_parens(e), Expr::Prefix { operand, span, .. }
+        if src.get(operand.span().hi as usize..span.hi as usize).is_some_and(|t| t.trim_start().starts_with('*')))
 }
 
 fn strip_parens(e: &Expr) -> &Expr {

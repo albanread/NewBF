@@ -75,6 +75,30 @@ class HashSet<T> {
 
 	public int Count { get { return this.mCount; } }
 
+	// N40: by a value of another type that has the same hash and compares
+	// with `T` (a `StringView` for a `String`).
+	int FindAlt<A>(A item) {
+		int i = item.GetHashCode();
+		i = (i ^ (i >> 16)) % this.mCap;
+		if (i < 0) { i = i + this.mCap; }
+		for (int n = 0; n < this.mCap; n++) {
+			int32 st = this.mState[i];
+			if (st == 0) { return -1; }
+			if (st == 1 && this.mItems[i] == item) { return i; }
+			i = i + 1;
+			if (i == this.mCap) { i = 0; }
+		}
+		return -1;
+	}
+	public bool ContainsAlt<A>(A item) { return this.FindAlt<A>(item) >= 0; }
+	public Result<T> GetAndRemoveAlt<A>(A item) {
+		int i = this.FindAlt<A>(item);
+		if (i < 0) { return .Err; }
+		this.mState[i] = 2;
+		this.mCount = this.mCount - 1;
+		return .Ok(this.mItems[i]);
+	}
+
 	public bool Add(T item) {
 		if (this.Find(item) >= 0) { return false; }
 		this.Insert(item);

@@ -61,6 +61,8 @@ struct UsingDecl {
 #[derive(Default, Debug)]
 pub(crate) struct TInfo {
     kind: Option<TypeKind>,
+    /// N40: an enum whose cases are numbers.
+    plain: bool,
     generic: bool,
     own: Vec<Offer>,
     /// Every member name declared in the type (any access).
@@ -170,6 +172,7 @@ impl UsingIndex {
         let mut info = TInfo { generic: !td.generic_params.is_empty(), ..TInfo::default() };
         if td.kind != TypeKind::Extension {
             info.kind = Some(td.kind);
+            info.plain = is_plain_enum(td);
         }
         for b in &td.bases {
             if td.kind == TypeKind::Enum {
@@ -181,7 +184,7 @@ impl UsingIndex {
         for m in &td.members {
             self.add_member(m, src, fi, &path, &mut info);
         }
-        if !enum_getters(td, src).is_empty() {
+        if !enum_getters(td, src, td.kind == TypeKind::Extension).is_empty() {
             self.any = true;
         }
         for a in &td.attributes {
@@ -201,6 +204,7 @@ impl UsingIndex {
         let e = self.types.entry(path).or_default();
         if info.kind.is_some() {
             e.kind = info.kind;
+            e.plain = info.plain;
             e.generic = info.generic;
             e.bases = info.bases;
             e.underlying = info.underlying;
@@ -571,7 +575,8 @@ fn type_edits(td: &TypeDecl, src: &str, fi: usize, prefix: &str, fwd: &mut Fwd, 
     if close == 0 || src.as_bytes().get(close - 1) != Some(&b'}') {
         return;
     }
-    let mut tail = enum_getters(td, src);
+    let of_enum = td.kind == TypeKind::Extension && fwd.ix.types.get(&path).is_some_and(|i| i.plain);
+    let mut tail = enum_getters(td, src, of_enum);
     for m in &td.members {
         let (ty, attrs) = match m {
             Member::Field { ty, attributes, span, name, .. } => {
@@ -623,15 +628,18 @@ fn type_edits(td: &TypeDecl, src: &str, fi: usize, prefix: &str, fwd: &mut Fwd, 
     }
 }
 
+fn is_plain_enum(td: &TypeDecl) -> bool {
+    td.kind == TypeKind::Enum
+        && td.generic_params.is_empty()
+        && !td.members.iter().any(|m| matches!(m, Member::EnumCase { payload, .. } if !payload.is_empty()))
+}
+
 /// N31: a plain enum's properties as methods `get_X` (NewBF lowers a plain
 /// enum's methods with `this` its value; a property read on an enum value
-/// calls `get_X`).
-fn enum_getters(td: &TypeDecl, src: &str) -> String {
+/// calls `get_X`). `extends`: `td` is an extension of such an enum.
+fn enum_getters(td: &TypeDecl, src: &str, extends: bool) -> String {
     let mut out = String::new();
-    if td.kind != TypeKind::Enum
-        || !td.generic_params.is_empty()
-        || td.members.iter().any(|m| matches!(m, Member::EnumCase { payload, .. } if !payload.is_empty()))
-    {
+    if !extends && !is_plain_enum(td) {
         return out;
     }
     for m in &td.members {

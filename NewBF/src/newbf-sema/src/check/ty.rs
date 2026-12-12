@@ -506,6 +506,11 @@ impl<'a> Index<'a> {
         self.by_name.get(name)?.iter().copied().find(|&i| !self.files[self.decls[i].file].user && self.decls[i].outer.is_none())
     }
 
+    /// Whether anything, a type parameter or a primitive type is called `n`.
+    pub fn is_named(&self, n: &str) -> bool {
+        self.by_name.contains_key(n) || Prim::of(n).is_some() || self.decls.iter().any(|d| d.gps.contains(&n))
+    }
+
     /// Whether `t` is the corlib's `name`.
     pub fn is_corlib(&self, t: &Ty, name: &str) -> bool {
         matches!(t, Ty::Named(id, _) if self.decls[*id].name == name && !self.files[self.decls[*id].file].user)
