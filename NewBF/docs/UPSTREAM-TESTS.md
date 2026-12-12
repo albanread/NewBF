@@ -1,4 +1,4 @@
-**Totals: 25/78 files compiled; 25/25 `[Test]` methods passed** (the total counts only files that compiled).
+**Totals: 26/78 files compiled; 26/26 `[Test]` methods passed** (the total counts only files that compiled).
 
 | file | compiled? | passed / total | first diagnostic |
 |---|---|---|---|
@@ -22,7 +22,7 @@
 | EmittedInterfaces.bf | no | 0 / 0 | EmittedInterfaces.bf:17: error: no method 'EmitAddInterface' matching these arguments on 'Compiler' (in 'EmittedInterfaces.WidgetAttribute.ApplyToType') |
 | Enums.bf | no | 0 / 0 | Enums.bf:327: error: undefined value reaches code: inttoptr is undef:i64 (in 'Enums.TestCrepr') |
 | Expressions.bf | no | 0 / 0 | Expressions.bf:15: error: the name '{ |
-| ExtensionMethods.bf | no | 0 / 0 | ExtensionMethods.bf:32: error: no method 'Remove' matching these arguments on '"Abc"' (in 'ExtensionMethods.ClassA.Test') |
+| ExtensionMethods.bf | yes | 1 / 1 |  |
 | Extensions.bf | no | 0 / 0 | Extensions.bf:347: error: cannot assign to 'ta.mTVal': not a storable place (in 'Extensions.TestTClass') |
 | FileHandles.bf | yes | 0 / 0 |  |
 | Floats.bf | no | 0 / 0 | Floats.bf:117: error: no method 'ToString' matching these arguments on 'value' (in 'Floats.RoundTripTest') |

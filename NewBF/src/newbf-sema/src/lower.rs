@@ -20817,6 +20817,14 @@ impl<'a> Lowerer<'a> {
                         self.fb.load(p, recv_ty)
                     }
                     Some(_) => continue,
+                    // N25: `"Abc".Remove(…)` on a `this String` extension:
+                    // the literal becomes a String, as when passed to one.
+                    None if matches!(strip_parens(base), Expr::Str(_))
+                        && matches!(recv_ty, IrType::Ref(id) if self.structs.by_name.get("String") == Some(&id)) =>
+                    {
+                        let (v, t) = self.expr(base, src);
+                        self.coerce(v, t, recv_ty)
+                    }
                     None => {
                         let (v, t) = self.expr(base, src);
                         if t != recv_ty {
