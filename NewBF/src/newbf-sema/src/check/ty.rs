@@ -147,7 +147,8 @@ pub(super) enum Ty {
     Named(usize, Rc<[Ty]>),
     Ptr(Rc<Ty>),
     Array(Rc<Ty>, u32),
-    Sized(Rc<Ty>),
+    /// `T[n]`, and `n` where it is known.
+    Sized(Rc<Ty>, Option<u32>),
     Nullable(Rc<Ty>),
     Tuple(Rc<[(Option<Rc<str>>, Ty)]>),
     Fn { dlg: bool, ret: Rc<Ty>, params: Rc<[Ty]> },
@@ -162,7 +163,7 @@ impl Ty {
         match self {
             Ty::Unknown | Ty::Param(_) | Ty::Meta(_) => true,
             Ty::Named(_, a) => a.iter().any(Ty::is_unknown),
-            Ty::Ptr(t) | Ty::Array(t, _) | Ty::Sized(t) | Ty::Nullable(t) => t.is_unknown(),
+            Ty::Ptr(t) | Ty::Array(t, _) | Ty::Sized(t, _) | Ty::Nullable(t) => t.is_unknown(),
             Ty::Tuple(e) => e.iter().any(|(_, t)| t.is_unknown()),
             Ty::Fn { ret, params, .. } => ret.is_unknown() || params.iter().any(Ty::is_unknown),
             _ => false,
@@ -174,7 +175,7 @@ impl Ty {
         match self {
             Ty::Param(n) => **n == *p,
             Ty::Named(_, a) => a.iter().any(|t| t.names(p)),
-            Ty::Ptr(t) | Ty::Array(t, _) | Ty::Sized(t) | Ty::Nullable(t) | Ty::Meta(t) => t.names(p),
+            Ty::Ptr(t) | Ty::Array(t, _) | Ty::Sized(t, _) | Ty::Nullable(t) | Ty::Meta(t) => t.names(p),
             Ty::Tuple(e) => e.iter().any(|(_, t)| t.names(p)),
             Ty::Fn { ret, params, .. } => ret.names(p) || params.iter().any(|t| t.names(p)),
             _ => false,
@@ -191,7 +192,7 @@ impl Ty {
             Ty::Named(id, a) => Ty::Named(*id, a.iter().map(|t| t.subst(map)).collect()),
             Ty::Ptr(t) => Ty::Ptr(sub(t)),
             Ty::Array(t, r) => Ty::Array(sub(t), *r),
-            Ty::Sized(t) => Ty::Sized(sub(t)),
+            Ty::Sized(t, n) => Ty::Sized(sub(t), *n),
             Ty::Nullable(t) => Ty::Nullable(sub(t)),
             Ty::Tuple(e) => Ty::Tuple(e.iter().map(|(n, t)| (n.clone(), t.subst(map))).collect()),
             Ty::Fn { dlg, ret, params } => {
@@ -620,7 +621,16 @@ impl<'a> Index<'a> {
                 }
             }
             Type::Array { inner, rank, .. } => Ty::Array(sub(inner), *rank),
-            Type::Sized { inner, .. } => Ty::Sized(sub(inner)),
+            Type::Sized { .. } => {
+                // `int[2][3]` is two `int[3]`, and the parser has the last
+                // length outermost.
+                let (mut of, mut dims) = (t, Vec::new());
+                while let Type::Sized { inner, size, .. } = of {
+                    dims.push(self.const_int(size, at, &|_| None, 0).and_then(|n| n.try_into().ok()));
+                    of = inner;
+                }
+                return Found::Ty(dims.into_iter().fold((*sub(of)).clone(), |t, n| Ty::Sized(Rc::new(t), n)));
+            }
             Type::Tuple { elems, names, .. } => {
                 let name = |i: usize| names.get(i).copied().flatten().map(|s| Rc::from(s.text(src)));
                 Ty::Tuple(elems.iter().enumerate().map(|(i, e)| (name(i), (*sub(e)).clone())).collect())
@@ -873,6 +883,98 @@ impl<'a> Index<'a> {
         self.files[file].statics.iter().map(|t| self.ty(t, &at)).collect()
     }
 
+    /// What the bare name `n` is at `at`, and whose.
+    pub fn members_at(&self, n: &str, at: &Place<'a>) -> Option<(Vec<Mem<'a>>, Ty)> {
+        for id in self.chain(at.decl) {
+            let args: Vec<Ty> = self.decls[id].gps.iter().map(|g| Ty::Param((*g).into())).collect();
+            let t = self.named(id, args);
+            let (m, _) = self.members(&t, n);
+            if !m.is_empty() {
+                return Some((m, t));
+            }
+        }
+        for id in self.globals() {
+            let t = self.named(id, Vec::new());
+            let m = self.own(id, &[], n);
+            if !m.is_empty() {
+                return Some((m, t));
+            }
+        }
+        for t in self.statics(at.file) {
+            let (m, _) = self.members(&t, n);
+            if !m.is_empty() {
+                return Some((m, t));
+            }
+        }
+        None
+    }
+
+    /// The whole number a constant expression is, written at `place`;
+    /// `local`: whether a name is a local there, and its number.
+    pub fn const_int(&self, e: &'a Expr, place: &Place<'a>, local: &dyn Fn(&str) -> Option<Option<i128>>, depth: u32) -> Option<i128> {
+        let text = |s: Span| s.text(self.src(place.file));
+        if depth > 30 {
+            return None;
+        }
+        let of = |e: &'a Expr| self.const_int(e, place, local, depth + 1);
+        let field = |m: &Mem<'a>| match m.m {
+            Member::Field { modifiers, init: Some(i), .. } if has(modifiers, Modifier::Const) => {
+                self.const_int(i, &self.place_in(m.owner, m.part), &|_| None, depth + 1)
+            }
+            _ => None,
+        };
+        match e {
+            Expr::Int(s) => Some(crate::lower::parse_int(text(*s))),
+            Expr::Paren { inner, .. } => of(inner),
+            Expr::Cast { ty, operand, .. } => match self.ty(ty, place) {
+                Ty::Prim(p) if p.is_int() => of(operand).filter(|n| p.holds(*n)),
+                _ => None,
+            },
+            Expr::SizeOf { ty, .. } => match self.ty(ty, place) {
+                Ty::Prim(p) => Some(p.size() as i128),
+                _ => None,
+            },
+            Expr::Unary { op: newbf_parser::UnOp::Neg, operand, .. } => of(operand)?.checked_neg(),
+            Expr::Binary { op, lhs, rhs, .. } => {
+                let (a, b) = (of(lhs)?, of(rhs)?);
+                use newbf_parser::BinOp;
+                match op {
+                    BinOp::Add => a.checked_add(b),
+                    BinOp::Sub => a.checked_sub(b),
+                    BinOp::Mul => a.checked_mul(b),
+                    BinOp::Div => a.checked_div(b),
+                    BinOp::Mod => a.checked_rem(b),
+                    BinOp::Shl if (0..64).contains(&b) => a.checked_mul(1 << b),
+                    BinOp::Shr if (0..64).contains(&b) => Some(a >> b),
+                    BinOp::BitAnd => Some(a & b),
+                    BinOp::BitOr => Some(a | b),
+                    BinOp::BitXor => Some(a ^ b),
+                    _ => None,
+                }
+            }
+            Expr::Ident(s) => {
+                if let Some(k) = local(text(*s)) {
+                    return k;
+                }
+                field(self.members_at(text(*s), place)?.0.first()?)
+            }
+            Expr::Member { base, name, .. } => {
+                let mut path = vec![];
+                let mut b = &**base;
+                while let Expr::Member { base, name, .. } = b {
+                    path.push(text(*name));
+                    b = base;
+                }
+                let Expr::Ident(s) = b else { return None };
+                path.push(text(*s));
+                path.reverse();
+                let t = self.generic_here(&path, Vec::new(), place)?;
+                field(self.members(&t, text(*name)).0.first()?)
+            }
+            _ => None,
+        }
+    }
+
     /// The `static { … }` blocks of a namespace hold its globals.
     pub fn globals(&self) -> impl Iterator<Item = usize> + '_ {
         (0..self.decls.len()).filter(|&i| self.decls[i].name.starts_with('{'))
@@ -895,7 +997,15 @@ impl<'a> Index<'a> {
             }
             Ty::Ptr(t) => format!("{}*", self.show(t)),
             Ty::Array(t, r) => format!("{}[{}]", self.show(t), ",".repeat(*r as usize - 1)),
-            Ty::Sized(t) => format!("{}[…]", self.show(t)),
+            Ty::Sized(..) => {
+                // (`int[2][3]` is two `int[3]`.)
+                let (mut t, mut dims) = (t, String::new());
+                while let Ty::Sized(of, n) = t {
+                    dims += &n.map_or("[…]".into(), |n| format!("[{n}]"));
+                    t = of;
+                }
+                format!("{}{dims}", self.show(t))
+            }
             Ty::Nullable(t) => format!("{}?", self.show(t)),
             Ty::Tuple(e) => format!("({})", e.iter().map(|(_, t)| self.show(t)).collect::<Vec<_>>().join(", ")),
             Ty::Fn { dlg, ret, params } => {

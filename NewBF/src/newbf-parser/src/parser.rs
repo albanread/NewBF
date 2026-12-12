@@ -3719,7 +3719,7 @@ impl<'a> Parser<'a> {
                 self.bump(); // operator
                 while !matches!(
                     self.kind(),
-                    TokenKind::Comma | TokenKind::LBrace | TokenKind::Semicolon | TokenKind::Eof
+                    TokenKind::Comma | TokenKind::LBrace | TokenKind::Semicolon | TokenKind::FatArrow | TokenKind::Eof
                 ) && !self.at_kw(Keyword::Where)
                 {
                     self.bump();

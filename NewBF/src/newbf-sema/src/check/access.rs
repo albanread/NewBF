@@ -107,7 +107,7 @@ impl<'a> Checker<'a, '_> {
             }
             Expr::Index { base, .. } => {
                 let b = self.quietly(|c| c.expr(base, &Ty::Unknown));
-                if matches!(b.ty, Ty::Sized(_)) {
+                if matches!(b.ty, Ty::Sized(..)) {
                     self.modify_value(base);
                 }
             }
@@ -129,7 +129,7 @@ impl<'a> Checker<'a, '_> {
                 // What an object or a pointer leads to is another matter.
                 let value = match &t {
                     Ty::Named(i, _) => self.ix.decls[*i].is_value(),
-                    Ty::Tuple(_) | Ty::Sized(_) => true,
+                    Ty::Tuple(_) | Ty::Sized(..) => true,
                     _ => false,
                 };
                 // (A `let` of a struct that is a pointer or a view inside:

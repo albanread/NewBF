@@ -41,6 +41,8 @@ struct Scopes {
     /// A declaration's name span `(file, lo)` → its full name (for an
     /// extension, the full name of the type it extends).
     decls: HashMap<(u32, u32), String>,
+    /// N40: the names of type parameters.
+    params: HashSet<String>,
     /// Simple names declared more than once.
     clash: HashSet<String>,
     /// N21: simple name → full name of the top-level type registered under it.
@@ -52,6 +54,8 @@ struct Scopes {
 thread_local! {
     static SCOPES: RefCell<Scopes> = RefCell::new(Scopes::default());
     static STACK: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    /// N40: the type parameters of the code being lowered, innermost last.
+    static PARAMS: RefCell<Vec<Vec<String>>> = const { RefCell::new(Vec::new()) };
 }
 
 fn join_ns(a: &str, b: &str) -> String {
@@ -102,6 +106,7 @@ impl Scopes {
     fn collect_type(&mut self, td: &TypeDecl, prefix: &str, ns: &str, src: &str, counts: &mut HashMap<String, u32>, tops: &mut Vec<String>) {
         let simple = td.name.text(src).to_string();
         let full = join_ns(prefix, &simple);
+        self.params.extend(td.generic_params.iter().map(|g| g.name.text(src).to_string()));
         if td.kind != TypeKind::Extension && !self.types.contains_key(&full) {
             if td.generic_params.is_empty() {
                 *counts.entry(simple.clone()).or_insert(0) += 1;
@@ -121,8 +126,12 @@ impl Scopes {
             self.decls.insert((td.name.file.0, td.name.lo), full.clone());
         }
         for m in &td.members {
-            if let Member::Nested(n) = m {
-                self.collect_type(n, &full, ns, src, counts, tops);
+            match m {
+                Member::Nested(n) => self.collect_type(n, &full, ns, src, counts, tops),
+                Member::Method { generic_params, .. } => {
+                    self.params.extend(generic_params.iter().map(|g| g.name.text(src).to_string()));
+                }
+                _ => {}
             }
         }
     }
@@ -232,37 +241,31 @@ impl Scopes {
             Some(s) => self.lookup(s, first, depth),
             None => self.global(first),
         };
-        let (mut f, rest) = match start {
-            Some(f) => (f, rest),
-            None => {
-                // `Ns.Sub.Type…`: the longest namespace-qualified prefix that is
-                // a type, tried from each enclosing namespace outward.
-                let mut bases: Vec<String> = Vec::new();
-                let mut cur = scope.filter(|s| !s.is_empty());
-                while let Some(c) = cur {
-                    if !self.types.contains_key(c) {
-                        bases.push(c.to_string());
-                    }
-                    cur = parent(c);
-                }
-                bases.push(String::new());
-                let mut hit = None;
-                'outer: for b in &bases {
-                    for i in (2..=path.len()).rev() {
-                        let cand = join_ns(b, &path[..i].join("."));
-                        if self.types.contains_key(&cand) {
-                            hit = Some((cand, &path[i..]));
-                            break 'outer;
-                        }
-                    }
-                }
-                hit?
-            }
-        };
-        for seg in rest {
-            f = self.member(&f, seg, false, depth)?;
+        // N40: a type of some other namespace that only its simple name finds
+        // gives way to a namespace of that name.
+        if let Some(f) = start
+            && let Some(f) = rest.iter().try_fold(f, |f, seg| self.member(&f, seg, false, depth))
+        {
+            return Some(f);
         }
-        Some(f)
+        // `Ns.Sub.Type…`: the longest namespace-qualified prefix that is a
+        // type, tried from each enclosing namespace outward.
+        let mut bases: Vec<String> = Vec::new();
+        let mut cur = scope.filter(|s| !s.is_empty());
+        while let Some(c) = cur {
+            if !self.types.contains_key(c) {
+                bases.push(c.to_string());
+            }
+            cur = parent(c);
+        }
+        bases.push(String::new());
+        let (f, rest) = bases.iter().find_map(|b| {
+            (2..=path.len()).rev().find_map(|i| {
+                let cand = join_ns(b, &path[..i].join("."));
+                self.types.contains_key(&cand).then(|| (cand, &path[i..]))
+            })
+        })?;
+        rest.iter().try_fold(f, |f, seg| self.member(&f, seg, false, depth))
     }
 
     /// A type nested in `owner` or (non-private) in one of its bases.
@@ -299,6 +302,8 @@ pub(crate) fn build<'a>(files: impl Iterator<Item = (&'a [Item], &'a str)> + Clo
     for (items, src) in files.clone() {
         s.collect(items, "", src, &mut counts, &mut tops);
     }
+    let is_param = |g: &String| counts.contains_key(g);
+    let shadowed: Vec<String> = s.params.iter().filter(|g| is_param(g)).cloned().collect();
     s.clash = counts.into_iter().filter(|(_, n)| *n > 1).map(|(k, _)| k).collect();
     // The primary top-level type of each simple name: one in no namespace,
     // else the first declared.
@@ -313,6 +318,7 @@ pub(crate) fn build<'a>(files: impl Iterator<Item = (&'a [Item], &'a str)> + Clo
             s.primary.insert(simple, top.clone());
         }
     }
+    let hidden: HashSet<String> = shadowed.iter().filter(|g| !s.clash.contains(*g)).cloned().collect();
     let primaries: HashSet<String> = s.primary.values().cloned().collect();
     // A clashing top-level type that is not primary registers under its full
     // (namespace-qualified) name; a clashing nested type under its top-level
@@ -340,8 +346,12 @@ pub(crate) fn build<'a>(files: impl Iterator<Item = (&'a [Item], &'a str)> + Clo
     for (items, src) in files {
         s.collect_ext(items, "", src);
     }
+    // (A name a type parameter hides is looked up, not taken as it is; it
+    // still registers under its simple name.)
+    s.clash.extend(hidden);
     SCOPES.with(|c| *c.borrow_mut() = s);
     STACK.with(|c| c.borrow_mut().clear());
+    PARAMS.with(|c| c.borrow_mut().clear());
 }
 
 /// The full name of a declaration (an extension's target's), if indexed.
@@ -410,6 +420,10 @@ pub(crate) fn rn(name: &str) -> Cow<'_, str> {
         if !s.clash.contains(name) {
             return Cow::Borrowed(name);
         }
+        // N40: inside `M<V>` a `V` is the parameter, whatever `V` is outside.
+        if PARAMS.with(|p| p.borrow().last().is_some_and(|p| p.iter().any(|g| g == name))) {
+            return Cow::Borrowed("\0");
+        }
         let scope = STACK.with(|st| st.borrow().last().cloned());
         let full = match scope {
             Some(sc) => s.lookup(&sc, name, 0),
@@ -441,6 +455,20 @@ pub(crate) fn enter_decl(td: &TypeDecl) -> ScopeGuard {
         Some(f) => enter(f),
         None => ScopeGuard(false),
     }
+}
+
+/// N40: `names` are type parameters until this is dropped.
+pub(crate) struct ParamsGuard;
+
+impl Drop for ParamsGuard {
+    fn drop(&mut self) {
+        PARAMS.with(|p| p.borrow_mut().pop());
+    }
+}
+
+pub(crate) fn enter_params(names: Vec<String>) -> ParamsGuard {
+    PARAMS.with(|p| p.borrow_mut().push(names));
+    ParamsGuard
 }
 
 /// The full name of the type whose scope is the current one.

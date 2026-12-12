@@ -118,7 +118,7 @@ impl<'a> Index<'a> {
                     No
                 }
                 Ty::Null => No,
-                Ty::Ptr(_) | Ty::Array(..) | Ty::Fn { .. } | Ty::Tuple(_) | Ty::Sized(_) => No,
+                Ty::Ptr(_) | Ty::Array(..) | Ty::Fn { .. } | Ty::Tuple(_) | Ty::Sized(..) => No,
                 // `explicit operator T(Nullable<T>)`
                 Ty::Nullable(_) => No,
                 Ty::Named(i, _) => {
@@ -146,7 +146,7 @@ impl<'a> Index<'a> {
                 },
                 Ty::Fn { .. } if **inner == Ty::Void => Yes,
                 Ty::Prim(_) => No,
-                Ty::Sized(_) => Maybe,
+                Ty::Sized(..) => Maybe,
                 Ty::Named(..) if name(from) == "String" && **inner == Ty::Prim(Prim::C8) => Yes,
                 Ty::Named(..) if ops => self.by_operator(v, to),
                 _ => No,
@@ -156,11 +156,12 @@ impl<'a> Index<'a> {
                 Ty::Array(b, _) if a.is_unknown() || b.is_unknown() => Maybe,
                 Ty::Array(..) | Ty::Prim(_) | Ty::Ptr(_) => No,
                 Ty::Named(..) if ops => self.by_operator(v, to),
-                Ty::Sized(_) | Ty::Tuple(_) | Ty::Nullable(_) | Ty::Named(..) => No,
+                Ty::Sized(..) | Ty::Tuple(_) | Ty::Nullable(_) | Ty::Named(..) => No,
                 _ => Maybe,
             },
-            Ty::Sized(_) => match from {
+            Ty::Sized(..) => match from {
                 Ty::Prim(_) | Ty::Ptr(_) => No,
+                Ty::Sized(_, Some(n)) if matches!(to, Ty::Sized(_, Some(m)) if n != m) => No,
                 _ => Maybe,
             },
             Ty::Tuple(a) => match from {
@@ -193,7 +194,12 @@ impl<'a> Index<'a> {
             (Ty::Prim(a), Ty::Prim(b)) if a.is_int() && b.is_int() && a.size() == b.size() && a.is_signed() == b.is_signed() => {
                 Yes
             }
-            (Ty::Sized(a), _) => self.ptr_conv(a, to),
+            (Ty::Sized(a, n), Ty::Sized(b, m)) => match (n, m) {
+                (Some(n), Some(m)) if n != m => No,
+                _ if a == b => Maybe,
+                _ => self.ptr_conv(a, b),
+            },
+            (Ty::Sized(a, _), _) => self.ptr_conv(a, to),
             (Ty::Named(a, _), Ty::Named(b, _)) if self.derives(*a, *b) == Yes => Yes,
             (Ty::Tuple(_), _) | (_, Ty::Tuple(_)) => Maybe,
             // (How a function's `ref` parameters are written is not kept.)
@@ -266,7 +272,7 @@ impl<'a> Index<'a> {
                 let chars = d.name == "StringView" || args.first().is_none_or(|a| a.is_unknown() || *a == Ty::Prim(Prim::C8));
                 return if chars { Yes } else { No };
             }
-            if matches!(from, Ty::Array(..) | Ty::Sized(_)) {
+            if matches!(from, Ty::Array(..) | Ty::Sized(..)) {
                 return Maybe;
             }
         }
@@ -315,7 +321,7 @@ impl<'a> Index<'a> {
                 if ops { self.by_operator(v, to) } else { No }
             }
             Ty::Array(..) | Ty::Ptr(_) if d.is(TypeKind::Interface) => Maybe,
-            Ty::Array(..) | Ty::Ptr(_) | Ty::Tuple(_) | Ty::Nullable(_) | Ty::Sized(_) => {
+            Ty::Array(..) | Ty::Ptr(_) | Ty::Tuple(_) | Ty::Nullable(_) | Ty::Sized(..) => {
                 if ops { self.by_operator(v, to) } else { No }
             }
             _ => Maybe,

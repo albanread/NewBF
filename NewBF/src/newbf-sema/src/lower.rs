@@ -639,6 +639,8 @@ struct AttrDataRaw {
 #[allow(dead_code)]
 #[derive(Clone)]
 struct MixinDef {
+    /// N40: the generic type it is a member of.
+    template: Option<String>,
     /// The mixin's simple name (the registry is keyed by this; stored here too so
     /// a `Vec<MixinDef>` value is self-describing).
     name: String,
@@ -2356,7 +2358,25 @@ fn sized_len(size: &Expr, src: &str) -> Option<u64> {
     if size.span().text(src).trim() == "?" {
         return INFERRED_LENS.with(|m| m.borrow().get(&(src.as_ptr() as usize, size.span().lo)).copied());
     }
-    let Expr::Int(sp) = size else { return None };
+    // N40: `T[3 * 3]` in the copy of a const generic type.
+    let sp = match size {
+        Expr::Int(sp) => sp,
+        Expr::Paren { inner, .. } => return sized_len(inner, src),
+        Expr::Binary { op, lhs, rhs, .. } => {
+            let (a, b) = (sized_len(lhs, src)?, sized_len(rhs, src)?);
+            let n = match op {
+                newbf_parser::BinOp::Add => a.checked_add(b),
+                newbf_parser::BinOp::Sub => a.checked_sub(b),
+                newbf_parser::BinOp::Mul => a.checked_mul(b),
+                newbf_parser::BinOp::Div => a.checked_div(b),
+                newbf_parser::BinOp::Mod => a.checked_rem(b),
+                newbf_parser::BinOp::Shl => a.checked_shl(b as u32),
+                _ => None,
+            };
+            return n.filter(|n| *n <= 1 << 20);
+        }
+        _ => return None,
+    };
     let txt: String = sp.text(src).chars().filter(|c| *c != '_').collect();
     let txt = txt.trim_end_matches(|c: char| matches!(c, 'u' | 'U' | 'l' | 'L'));
     let n = if let Some(h) = txt.strip_prefix("0x").or_else(|| txt.strip_prefix("0X")) {
@@ -8391,6 +8411,11 @@ fn collect_mixins_type(td: &TypeDecl, prefix: &str, src_file: usize, src: &str, 
                     src,
                     t,
                 );
+                if !td.generic_params.is_empty()
+                    && let Some(d) = t.mixins.get_mut(name.text(src)).and_then(|d| d.last_mut())
+                {
+                    d.template = Some(td.name.text(src).to_string());
+                }
             }
             // Descend into a member method/ctor/dtor BLOCK body for any local
             // mixins (`Stmt::MixinDecl`) declared inside it.
@@ -8523,6 +8548,7 @@ fn record_mixin(
     let yields_place = body_yields_place(&body);
     t.mixins.entry(name.clone()).or_default().push(MixinDef {
         name,
+        template: None,
         owner,
         generic_params: gparams,
         params: mparams,
@@ -9157,7 +9183,12 @@ fn pattern_names(p: &Expr, src: &str, out: &mut HashSet<String>) {
     for b in enum_pattern(p, src).into_iter().flat_map(|(_, binds)| binds) {
         out.insert(b.text(src).to_string());
     }
-    let mut words = p.span().text(src).split(|c: char| !(c.is_alphanumeric() || c == '_')).filter(|w| !w.is_empty());
+    declared_names(p, src, out);
+}
+
+/// The names behind a `let` or a `var` in `e`.
+fn declared_names(e: &Expr, src: &str, out: &mut HashSet<String>) {
+    let mut words = e.span().text(src).split(|c: char| !(c.is_alphanumeric() || c == '_')).filter(|w| !w.is_empty());
     while let Some(w) = words.next() {
         if matches!(w, "let" | "var")
             && let Some(n) = words.next()
@@ -9187,6 +9218,8 @@ fn collect_case_bind_names(e: &Expr, src: &str, out: &mut HashSet<String>) {
         Expr::Unary { operand, .. } | Expr::Paren { inner: operand, .. } => {
             collect_case_bind_names(operand, src, out)
         }
+        // N40: `d.TryGetValue(k, var v)`
+        Expr::Call { .. } | Expr::CondDecl { .. } => declared_names(e, src, out),
         _ => {}
     }
 }
@@ -14876,6 +14909,7 @@ struct Lowerer<'a> {
     /// Generic type-parameter env when lowering a monomorph's body (so a `T`
     /// local declaration resolves to its concrete type). Empty otherwise.
     env: TyEnv<'a>,
+    _params: crate::scope::ParamsGuard,
     /// Function-value locals/params: name → (return type, parameter types). A
     /// `function R(P)` local/param holds a `$Func` value-struct (`code` +
     /// `target`); a call `f(args)` through it loads both and emits the uniform
@@ -15140,6 +15174,7 @@ impl<'a> Lowerer<'a> {
             fallthrough: Vec::new(),
             labels: Vec::new(),
             alloc_sites,
+            _params: crate::scope::enter_params(env.iter().map(|(g, _)| g.clone()).collect()),
         }
     }
 
@@ -16506,6 +16541,8 @@ impl<'a> Lowerer<'a> {
                 self.stmt(&Stmt::Local { span: *span, ty: ty.clone(), name: *name, init, is_let: false }, src);
             }
             Stmt::Local { ty, name, init, is_let, .. } => {
+                // (Not that of a `&x` before it.)
+                self.last_addr_elem = None;
                 if let (Some(ty), Some(e)) = (ty, init) {
                     self.cast_name = Some((strip_parens(e).span(), names::name_of_ty(ty, src, self.structs)));
                 }
@@ -16675,7 +16712,7 @@ impl<'a> Lowerer<'a> {
                     }
                     _ => None,
                 };
-                let elem = elem.or(new_elem);
+                let elem = new_elem.or(elem);
                 let text = match (ty, init) {
                     (Some(t), Some(e))
                         if src.get(..t.span().lo as usize).is_some_and(|b| b.trim_end().ends_with("const")) =>
@@ -19183,7 +19220,7 @@ impl<'a> Lowerer<'a> {
             && LOWER_DIAGS.with(|d| d.borrow().len()) == before
         {
             let text = src.get(e.span().lo as usize..e.span().hi as usize).unwrap_or("");
-            let text: String = text.chars().take(60).collect();
+            let text: String = crate::check::without_notes(text).chars().take(60).collect();
             self.diag_at(
                 e.span(),
                 src,
@@ -19268,13 +19305,18 @@ impl<'a> Lowerer<'a> {
         let recv_owner = match strip_parens(callee) {
             Expr::Member { base, .. } => match strip_parens(base) {
                 Expr::Ident(b) => match self.lookup(b.text(src)) {
-                    Some((_, IrType::Ref(id) | IrType::Struct(id))) => Some(id.0 as usize),
-                    _ => None,
+                    Some((_, IrType::Ref(id) | IrType::Struct(id))) => Some(id),
+                    _ => self.owner_of(base, src),
                 },
-                _ => None,
+                // N40: so does a field (`mMap.TryGetValue(k, let v)`).
+                _ => self.owner_of(base, src),
             },
             _ => None,
         };
+        // (It may be a base's method.)
+        let recv_owner = std::iter::successors(recv_owner, |id| self.structs.bases[id.0 as usize])
+            .map(|id| id.0 as usize)
+            .find(|&i| self.structs.methods[i].contains_key(&mname));
         let mut tys: Vec<IrType> = Vec::new();
         for (oi, table) in self.structs.methods.iter().enumerate() {
             if recv_owner.is_some_and(|r| r != oi) {
@@ -19409,7 +19451,7 @@ impl<'a> Lowerer<'a> {
                 && LOWER_DIAGS.with(|d| d.borrow().len()) == before
             {
                 let text = src.get(e.span().lo as usize..e.span().hi as usize).unwrap_or("");
-                let text: String = text.chars().take(60).collect();
+                let text: String = crate::check::without_notes(text).chars().take(60).collect();
                 let msg = format!("cannot resolve `{}`: NewBF found no member, method or value for it", text.trim());
                 self.diag_at(e.span(), src, &msg);
             }
@@ -20289,7 +20331,9 @@ impl<'a> Lowerer<'a> {
                     && let Some(t) = self.structs.ty_of(n)
                     // N25: a generic method of the same name as a class
                     // (`Test("s", 1)` beside the `Test` class) is a call.
-                    && !(matches!(t, IrType::Ref(_)) && self.structs.gen_shapes.contains_key(n))
+                    // (N40: or of the same name as a `function` type.)
+                    && !((matches!(t, IrType::Ref(_) | IrType::Ptr) || t == IrType::Struct(self.structs.func_struct))
+                        && self.structs.gen_shapes.contains_key(n))
                 {
                     match t {
                         IrType::Struct(id) => return self.construct_value_struct(id, args, src),
@@ -21071,6 +21115,17 @@ impl<'a> Lowerer<'a> {
     /// Lowers like an `if`/`else` joined by a phi of the two results, each
     /// coerced (in its own predecessor block) to the common result type.
     fn ternary(&mut self, cond: &Expr, then: &Expr, els: &Expr, src: &str) -> (Value, IrType) {
+        self.ternary_to(None, cond, then, els, src)
+    }
+
+    fn ternary_to(&mut self, to: Option<IrType>, cond: &Expr, then: &Expr, els: &Expr, src: &str) -> (Value, IrType) {
+        let arm = |lw: &mut Self, e: &Expr| match to {
+            Some(t) => {
+                let (v, vt) = lw.lower_arg_targeted(t, e, src).unwrap_or_else(|| lw.expr(e, src));
+                (lw.coerce(v, vt, t), t)
+            }
+            None => lw.expr(e, src),
+        };
         self.expect(cond, IrType::Bool);
         let (cv, cvt) = self.expr(cond, src);
         let cond_v = self.coerce_bool(cv, cvt);
@@ -21082,10 +21137,10 @@ impl<'a> Lowerer<'a> {
         // Evaluate each arm in its block (an arm may itself branch, so the phi
         // predecessor is the block the arm *ends* in).
         self.switch(then_b);
-        let (av, at) = self.expr(then, src);
+        let (av, at) = arm(self, then);
         let then_end = self.fb.current_block();
         self.switch(else_b);
-        let (bv, bt) = self.expr(els, src);
+        let (bv, bt) = arm(self, els);
         let else_end = self.fb.current_block();
 
         // Coerce each result to the common type in its own block, then branch.
@@ -23121,6 +23176,16 @@ impl<'a> Lowerer<'a> {
         src: &str,
     ) -> Option<(Value, IrType)> {
         self.expect(e, target);
+        // N40: `b ? .(1, 2) : null` takes the wanted type in each arm.
+        if let Expr::Ternary { cond, then, els, .. } = strip_parens(e)
+            && target != IrType::Void
+            && [then, els].iter().any(|a| {
+                let a = strip_parens(a);
+                arg_is_pending(a, src) || matches!(a, Expr::Null(_)) && nullable_inner(self.structs, target).is_some()
+            })
+        {
+            return Some(self.ternary_to(Some(target), cond, then, els, src));
+        }
         // N33: a fixed-size array where a `Span<T>` of its element is wanted
         // (`Span<int> span = val1;`): a span over the array's own storage.
         if let IrType::Struct(sid) = target
@@ -23346,9 +23411,15 @@ impl<'a> Lowerer<'a> {
 
         // 3. Build the call-site facts and run the strict gate. `has_this` is
         //    whether the live caller has a `this` slot (an instance context).
+        // N40: a generic mixin's parameters are types of its body alone, found
+        // below; to the gate they are names that are bound.
+        let mut gate = def.clone();
+        for g in gate.generic_params.drain(..) {
+            gate.params.push(MixinParam { name: g, kind: MixinParamKind::VarInfer, ty: None });
+        }
         let site = MixinCallSite {
-            has_type_args: !type_args.is_empty(),
-            arg_count: args.len(),
+            has_type_args: !type_args.is_empty() && def.generic_params.len() != type_args.len(),
+            arg_count: args.len() + def.generic_params.len(),
             has_this: self.this_slot.is_some(),
             caller_src_file,
             // The const/comptime context is NOT reachable through `expr` lowering
@@ -23373,7 +23444,7 @@ impl<'a> Lowerer<'a> {
         // — it must stay valid across the `&mut self` body-lowering calls below.
         let structs: &'a StructTable = self.structs;
         let body_src: &'a str = structs.srcs[def.src_file].as_ref();
-        match mixin_expandable(&def, &site, body_src) {
+        match mixin_expandable(&gate, &site, body_src) {
             Ok(()) => {}
             // WIDEN the gate (mixins.md §3.4, MX-T2.5's deferred relaxation): a
             // body free name that RESOLVES to a caller local/param in the live
@@ -23385,7 +23456,7 @@ impl<'a> Lowerer<'a> {
             // resolves only locals/params, never an implicit `this.field`), so
             // those stay declined and `Mixins.bf` stays verify-clean (R7).
             Err(MixinDecline::FreeNameInBody) => {
-                if !self.all_free_names_resolve(&def, body_src, matches!(callee, Expr::Ident(_))) {
+                if !self.all_free_names_resolve(&gate, body_src, matches!(callee, Expr::Ident(_))) {
                     return None;
                 }
             }
@@ -23467,7 +23538,53 @@ impl<'a> Lowerer<'a> {
         //    (proven by `mixin_arg_once`). `VarInfer` infers the slot type from
         //    the arg's lowered type (no declared-type coercion).
         let mut arrays = Vec::new();
+        let caller_env = self.env;
+        let mut env: Vec<(String, IrType)> =
+            def.generic_params.iter().zip(type_args).map(|(g, t)| (g.clone(), lower_value_ty(t, src, self.structs, self.env))).collect();
+        env.extend(caller_env.iter().cloned());
         for (p, a) in def.params.iter().zip(args.iter()) {
+            // N40: a type parameter that this argument is the first to tell.
+            let open = |g: &&String| !env.iter().any(|(n, _)| n == *g);
+            let untold: Vec<&String> = match &p.ty {
+                Some(t) if !def.generic_params.is_empty() => {
+                    def.generic_params.iter().filter(open).filter(|g| type_names(t, g, body_src)).collect()
+                }
+                _ => Vec::new(),
+            };
+            if !untold.is_empty() {
+                self.last_addr_elem = None;
+                let (v, t) = self.expr(a, src);
+                let elem = match t {
+                    IrType::Ptr => self.ptr_elem_of(a, src).or_else(|| self.last_addr_elem.take()).or_else(|| self.value_ptr_elem(&v)),
+                    _ => None,
+                };
+                let of = p.ty.as_ref().expect("it names the parameter");
+                let told: Vec<_> = untold.iter().map(|g| ((*g).clone(), self.mixin_targ(of, g, t, elem, body_src))).collect();
+                for (g, t) in told {
+                    match t {
+                        Some(t) => env.push((g, t)),
+                        None => self.diag_at(a.span(), src, &format!("cannot tell what `{g}` of the mixin `{name}` is from this argument")),
+                    }
+                }
+                let slot = self.fb.alloca(t);
+                let place = match a {
+                    Expr::Ident(_) | Expr::Member { .. } | Expr::Index { .. } if body_assigns_param(&def.body, &p.name, body_src) => {
+                        self.lvalue(a, src)
+                    }
+                    _ => None,
+                };
+                arrays.push((p.name.clone(), self.array_locals.contains(&p.name)));
+                if self.is_array_expr(a, src) {
+                    self.array_locals.insert(p.name.clone());
+                } else {
+                    self.array_locals.remove(&p.name);
+                }
+                if place.is_none() {
+                    self.fb.store(slot.clone(), v);
+                }
+                self.bind(&p.name, place.map_or(slot, |p| p.0), t, elem);
+                continue;
+            }
             // A declared (non-`var`) param type target-types the arg (so a typed
             // slot picks the right monomorph / coercion); a `var` param infers.
             let declared = match p.kind {
@@ -23475,7 +23592,7 @@ impl<'a> Lowerer<'a> {
                 _ => p
                     .ty
                     .as_ref()
-                    .map(|t| lower_value_ty(t, src, self.structs, self.env)),
+                    .map(|t| lower_value_ty(t, body_src, self.structs, &env)),
             };
             // N15: a param the body assigns, bound to a caller local, is that
             // local (the body writes through, as upstream's mixins do).
@@ -23518,7 +23635,7 @@ impl<'a> Lowerer<'a> {
             // N35: a pointer parameter keeps its element type (`*p = v`).
             let elem = match (&p.ty, p.kind) {
                 _ if slot_ty != IrType::Ptr => None,
-                (Some(t), MixinParamKind::ByValue) => pointer_elem_env(t, body_src, self.structs, self.env),
+                (Some(t), MixinParamKind::ByValue) => pointer_elem_env(t, body_src, self.structs, &env),
                 _ => self.ptr_elem_of(a, src),
             };
             self.bind(&p.name, slot, slot_ty, elem);
@@ -23532,7 +23649,14 @@ impl<'a> Lowerer<'a> {
         //    `want_value` is whether the call is in expression position (a value
         //    is needed). In statement position the trailing value is discarded.
         let want_value = !matches!(target, Some(IrType::Void));
+        if !def.generic_params.is_empty() {
+            // (As long as the lowerer, which a program makes once.)
+            self.env = Box::leak(env.into_boxed_slice());
+        }
+        let params = crate::scope::enter_params(self.env.iter().map(|(g, _)| g.clone()).collect());
         let yielded = self.splice_body(&def.body, want_value, target, body_src);
+        drop(params);
+        self.env = caller_env;
 
         // 9. UNCONDITIONAL stack truncation back to the snapshot (§3.3 step 8 /
         //    R5) — even when the body escaped via `return`/`break`/`continue` and
@@ -23697,6 +23821,30 @@ impl<'a> Lowerer<'a> {
     /// splice can bind because it reuses the live scope. Returns `false` (decline
     /// stands) if any free name is unresolved (an owner field/static like `mA`/
     /// `sA`, or a genuinely-undefined name).
+    /// N40: what `g` is where the mixin's parameter is an `of` and the argument, or
+    /// a part of it, a `v` (with elements, or what it points to, an `elem`).
+    fn mixin_targ(&self, of: &AstType, g: &str, v: IrType, elem: Option<IrType>, body_src: &str) -> Option<IrType> {
+        match of {
+            AstType::Path { segments, .. } => {
+                let seg = segments.last()?;
+                let name = seg.name.text(body_src);
+                if name == g {
+                    return Some(v);
+                }
+                let (pos, of) = seg.args.iter().enumerate().find(|(_, t)| type_names(t, g, body_src))?;
+                self.mixin_targ(of, g, iface_targ(self.structs, v, name, pos)?, None, body_src)
+            }
+            AstType::Array { inner, .. } | AstType::Pointer { inner, .. } => {
+                self.mixin_targ(inner, g, elem?, None, body_src)
+            }
+            AstType::Nullable { inner, .. } => {
+                let v = nullable_inner(self.structs, v).unwrap_or(v);
+                self.mixin_targ(inner, g, v, None, body_src)
+            }
+            _ => None,
+        }
+    }
+
     fn all_free_names_resolve(&self, def: &MixinDef, body_src: &str, bare_callee: bool) -> bool {
         // The names bound INSIDE the body (its params + block-body locals) — the
         // same set `body_has_free_name` excludes.
@@ -23719,6 +23867,12 @@ impl<'a> Lowerer<'a> {
         let own_member = |n: &str| {
             if !bare_callee {
                 return false;
+            }
+            if let Some(of) = &def.template
+                && let Some(cur) = self.cur_type
+                && self.structs.defs[cur.0 as usize].name.split('$').next() == Some(of)
+            {
+                return self.bare_member(n).is_some() || self.structs.methods[cur.0 as usize].contains_key(n);
             }
             let Some(owner) = def.owner else { return false };
             let mut id = self.cur_type;
@@ -26159,6 +26313,16 @@ impl<'a> Lowerer<'a> {
             Expr::Paren { inner, .. } => {
                 return self.expr_struct_id(inner, src).or_else(|| noted_id(e, src, self.structs, self.env));
             }
+            // N40: `(*p)[0]` of an `int[3]*`.
+            Expr::Unary { op: UnOp::Deref, operand, .. } => self.ptr_elem_of(operand, src)?,
+            // N40: `(int[2])? n`: `n.Value[1]`.
+            Expr::Member { base, name, conditional: false, .. }
+                if name.text(src) == "Value"
+                    && let Some(id) = self.expr_struct_id(base, src)
+                    && let Some(t) = nullable_inner(self.structs, IrType::Struct(id)) =>
+            {
+                t
+            }
             Expr::This(_) => self.this_slot.as_ref().map(|(_, t)| *t)?,
             Expr::Ident(s) => match self.lookup(s.text(src)) {
                 // N11: a `T*` local reaches `T`'s members (`p.mData[0]`).
@@ -28328,11 +28492,16 @@ impl<'a> Lowerer<'a> {
         src: &str,
     ) -> Option<(Value, IrType)> {
         // N29: a named element (`(a: 102, b: 203)`) is its value.
+        // (N40: each as its field's type, where the tuple's is known.)
+        let wants = target.map(|id| &self.structs.defs[id.0 as usize].fields).filter(|f| f.len() == elems.len());
         let vals: Vec<(Value, IrType)> = elems
             .iter()
-            .map(|e| match e {
-                Expr::Named { value, .. } => self.expr(value, src),
-                _ => self.expr(e, src),
+            .enumerate()
+            .map(|(i, e)| {
+                let e = if let Expr::Named { value, .. } = e { value } else { e };
+                wants
+                    .and_then(|w| self.lower_arg_targeted(w[i].ty, e, src))
+                    .unwrap_or_else(|| self.expr(e, src))
             })
             .collect();
         let id = match target {
@@ -28390,6 +28559,13 @@ impl<'a> Lowerer<'a> {
         };
         if name.text(src) != "." {
             return None; // `.Case(args)` is an enum constructor, not this
+        }
+        // N40: `Rect? r = .(1, 2);` makes a `Rect`.
+        if let Some(inner @ IrType::Struct(_)) = nullable_inner(self.structs, target)
+            && let Some((v, t)) = self.lower_arg_targeted(inner, e, src)
+        {
+            let v = self.coerce(v, t, inner);
+            return Some((self.nullable_make(target, v, Value::Const(Const::Bool(true))), target));
         }
         Some(self.construct_value_struct(id, args, src))
     }
@@ -30977,6 +31153,10 @@ impl<'a> Lowerer<'a> {
             Expr::Call { callee: inner, .. } => self.call_ret_dlg_sig(inner, src),
             _ => None,
         };
+        let known = known.or_else(|| match callee {
+            Expr::Paren { .. } => local_fn_sig_ty(&noted_ty(callee, src)?, src, self.structs, self.env),
+            _ => None,
+        });
         let elem = match core {
             Expr::Index { base, .. } => {
                 self.ptr_elem_of(base, src).is_some_and(|t| self.structs.dlg_sig(t).is_some())
@@ -31002,13 +31182,19 @@ impl<'a> Lowerer<'a> {
         }
         let (v, t) = self.expr(core, src);
         let (ret, ptys) = self.structs.dlg_sig(t).or(known)?;
-        let IrType::Struct(fid) = t else { return None };
-        let slot = self.fb.alloca(t);
-        self.fb.store(slot.clone(), v);
-        let ca = self.fb.field_addr(slot.clone(), fid, 0);
-        let code = self.fb.load(ca, IrType::Ptr);
-        let ta = self.fb.field_addr(slot, fid, 1);
-        let target = self.fb.load(ta, IrType::Ptr);
+        let (code, target) = match t {
+            IrType::Struct(fid) => {
+                let slot = self.fb.alloca(t);
+                self.fb.store(slot.clone(), v);
+                let ca = self.fb.field_addr(slot.clone(), fid, 0);
+                let code = self.fb.load(ca, IrType::Ptr);
+                let ta = self.fb.field_addr(slot, fid, 1);
+                (code, self.fb.load(ta, IrType::Ptr))
+            }
+            // N40: an element of a `function …[]` is the code's address.
+            IrType::Ptr => (v, Value::Const(Const::Null)),
+            _ => return None,
+        };
         let Some(rest) = self.fn_targeted_args(&ptys, args, callee.span(), src) else {
             return Some((zero_of(ret), ret));
         };
@@ -31543,7 +31729,7 @@ impl<'a> Lowerer<'a> {
             return;
         }
         let sp = target.span();
-        let text = src.get(sp.lo as usize..sp.hi as usize).unwrap_or("?");
+        let text = crate::check::without_notes(src.get(sp.lo as usize..sp.hi as usize).unwrap_or("?"));
         self.diag_at(sp, src, &format!("cannot assign to `{text}`: not a storable place"));
     }
 
@@ -36078,6 +36264,11 @@ fn noted_id(paren: &Expr, src: &str, t: &StructTable, env: TyEnv) -> Option<Stru
         IrType::Struct(id) | IrType::Ref(id) => Some(id),
         _ => None,
     }
+}
+
+/// N40: whether `t` names the type parameter `g`.
+fn type_names(t: &AstType, g: &str, src: &str) -> bool {
+    t.span().text(src).split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| w == g)
 }
 
 fn strip_parens(e: &Expr) -> &Expr {

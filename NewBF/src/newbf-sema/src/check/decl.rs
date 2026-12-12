@@ -40,9 +40,16 @@ impl<'a> Checker<'a, '_> {
                     }
                 }
             }
-            Type::Pointer { inner, .. } | Type::Nullable { inner, .. } | Type::Array { inner, .. } | Type::Sized { inner, .. } => {
+            Type::Sized { inner, size, .. } => {
+                // Lowering reads a number alone.
+                if !matches!(**size, newbf_parser::Expr::Int(_))
+                    && let Some(n) = self.const_int(size)
+                {
+                    self.put(size.span(), n.to_string());
+                }
                 self.known_type(inner)
             }
+            Type::Pointer { inner, .. } | Type::Nullable { inner, .. } | Type::Array { inner, .. } => self.known_type(inner),
             Type::Tuple { elems, .. } => elems.iter().for_each(|e| self.known_type(e)),
             Type::Function { return_ty, params, .. } => {
                 self.known_type(return_ty);
