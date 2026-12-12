@@ -57,10 +57,8 @@ class Program
 		return -1;
 	}
 
-	static int32 Main(String[] args)
+	static int32 Main()
 	{
-		if (args.Count != 0) return 1;
-
 		char8[5] text = default;
 		char8* p = &text;
 		*(p++) = 'a'; *p++ = 'b'; *(++p) = 'd'; *(--p) = 'c';

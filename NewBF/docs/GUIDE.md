@@ -22,7 +22,9 @@ Or run it under the JIT, with no object and no link (N27):
 ./target/debug/newbf-driver run prog.bf; echo $?
 ```
 
-`Program.Main` returns an `int32`, and that value becomes the exit code. A
+`Program.Main` returns an `int32` or an `int`, and that value becomes the exit
+code (N38). `Main(String[] args)` gets what follows the program's name, or the
+file with `run prog.bf a b`. A
 corpus program states the value it should return in its first line, in the
 form `// expect: N`.
 
@@ -583,6 +585,18 @@ has `Parse(text, NumberStyles)`, and `'` separates digits.
 generators, `typeof`, field and method reflection (`comptime_*`,
 `reflect_*`).
 
+**Run-time reflection** (N38, `reflect_invoke.bf`): `type.GetFields()`,
+`GetField("mA")`, `GetMethods()`, `GetMethod("Run")`, `BaseType`,
+`GetGenericArg(i)`; `field.GetValue(obj)`, `GetValue(obj, out val)`,
+`SetValue(obj, val)`; `method.Invoke(obj, args…)`, which gives a
+`Result<Variant, MethodInfo.CallError>`. A program that calls one of these gets
+the tables of the types it names in a `typeof` or marks `[Reflect]`, and of no
+others. An argument must be of its parameter's type; for a `ref` give a box,
+whose value changes. The fields and methods of a base class are listed, static
+fields and constructors are not, and a method that takes or gives a pointer, an
+array, a delegate or an interface cannot be called this way
+(`.Err(.NotCallable)`).
+
 **Files** (`file_io_temp.bf`): `File.ReadAllText`/`WriteAllText`/`Exists`/
 `Delete`, `Directory.*`, `StreamReader`, `StreamWriter`, and `Path.GetTempPath`.
 These calls return `Result<bool, FileError>`.
@@ -733,7 +747,9 @@ block or a loop lives until the method returns, each round's object of it.
 **`in` parameters** (N36, `in_params_by_ref.bf`) are the caller's variable,
 not a copy: the method sees, through `&p`, the same address. A struct of more
 than three fields or with a fixed-size array goes the same way where the
-method takes its address, unless the method has a `[CallingConvention]`.
+method takes its address, unless the method has a `[CallingConvention]`. So do
+calls through a vtable, an interface, a `function` and a delegate (N38,
+`by_addr_indirect.bf`).
 
 **Events** (N23, `event_add_invoker.bf`): `e.Add(f)` and `e.Remove(f)` are
 `e += f` and `e -= f`. `=> obj`, with `obj` an object whose class has an
@@ -788,6 +804,35 @@ is a parameter or a local makes a copy that can be changed
 to skip the body. That includes a fixed-size array (`int[3]`), a `params
 Span<T>` and a value of a generic type constrained to `IEnumerator<T>`: index
 a fixed-size array with `for (int i < a.Count)`.
+
+**String literals** (N38, `string_literal_objects.bf`): every `"abc"` in a
+program is one constant object, so `"abc" === "abc"`. A program that deletes or
+changes one stops with a message: write `new String("abc")`.
+
+**Index checks** (N38): the debug driver's `run` checks `a[i]` in the program's
+own code on a `T[]`, a fixed-size array, a `List`, a `Span`, a `String` and a
+`StringView`, and stops with the index, the length, the file and the line. The
+release driver and `compile` do not; `NEWBF_CHECKS=1` and `NEWBF_CHECKS=0` turn
+the checks on and off anywhere. A pointer has no length and is not checked.
+
+**Conversions** (N38, `object_is_no_number.bf`): a fraction or a number its
+type has no room for goes into an integer only with a cast, and an object into
+none. An overload that cannot take an argument comes after those that can.
+
+**Overloads by what is pointed at** (N38, `overload_by_pointee.bf`): `Get(ref
+int32)`, `Get(ref float)` and the same for `out`, `T*` and `T[]` are different
+methods, chosen by the argument. The address of one type of number is never
+taken for that of another.
+
+**Loops** (N38, `foreach_enumerator_name.bf`): `@x` is the enumerator of `for
+(let x in list)` (`@x.Index`), and `for (var x in ref list)` gives places.
+
+**A `.Err` that is unwrapped** (N38): `r.Value` and `r.Get()` of an error stop
+the program.
+
+**`BumpAllocator`** (N38, `corlib_bump_random_path.bf`): `new:bump T()` in
+memory that goes back all at once. `delete:null obj` runs the destructor of the
+object's own class and frees nothing.
 
 ## Not yet (write it another way, or expect a diagnostic)
 
@@ -846,16 +891,16 @@ a fixed-size array with `for (int i < a.Count)`.
   for a method argument. `mut S this` in a `function` type is taken as a
   copy, like `S this`.
 - **`Object`** (N36): a pointer or an array does not go into one (an
-  error). `Variant` is not there.
-- **No bounds checks** (N37): `a[i]` past the end of a `T[]`, a `List` or a
-  `Span` reads or writes what is there; upstream's debug build stops.
-- **Loud, not supported** (N37): `for (var x in ref list)` over a `List`,
-  `for` over a `StringView`, `@x.Index`, `Try!`, `case let n when …`, jagged
-  `int[2][]`, `case (3, let z)` in a `switch` on a tuple.
-- **Numbers into narrower types** (N37): `int i = 2.5;` and `uint8 b = 300;`
-  are accepted and cut; upstream wants a cast.
-- **`in` parameters** (N36): a call through a vtable, an interface, a
-  `function` or a delegate passes a copy; a `function` or a delegate does so of a large struct too.
+  error). `Variant` (N38) has `Create`, `Get<T>`, `VariantType` and `Dispose`.
+- **Loud, not supported** (N37): `for` over a `StringView`, `case let n when
+  …`, jagged `int[2][]`, `case (3, let z)` in a `switch` on a tuple. N38:
+  the destructor of an allocation (`new () => … ~ …`), `typeof` of a pointer or
+  an array, a generic overload told apart only by its `where` clause.
+- **A pointer from C as a `function`** (N38): `(function int(int))ptr` of an
+  address that C gave (`dlsym`) compiles, and the call passes its arguments one
+  place off: NewBF's `function` values take a hidden first argument. Declare
+  the C function `extern` and write `=> Name`. A pointer that goes into an
+  integer without a cast is accepted too.
 - **`[Bitfield]`**: positions `Auto`, `Bits`, `BitsAt`, `ValueRange`
   and their `…Rev`/`…At` forms work; `BitRange` and `ValueRangeAt` do not
   (the property is left out, so a use is a "no member" error). The setter

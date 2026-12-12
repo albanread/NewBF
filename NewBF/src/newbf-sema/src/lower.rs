@@ -19132,6 +19132,12 @@ impl<'a> Lowerer<'a> {
     }
 
     fn expr(&mut self, e: &Expr, src: &str) -> (Value, IrType) {
+        // N38: `new () => … ~ …`: the parser drops what follows the `~`.
+        if let Expr::Prefix { kw: PrefixKw::New | PrefixKw::Scope, operand, span, .. } = e
+            && src.get(operand.span().hi as usize..span.hi as usize).is_some_and(|t| t.trim_start().starts_with('~'))
+        {
+            self.diag_at(*span, src, "the destructor of an allocation (`new () => … ~ …`) is not supported");
+        }
         // N37: a call nothing answers is an error where it is, whatever is done
         // with it (`if (Enum.Foo<T>(s) case .Ok)` was a silent `false`).
         if matches!(e, Expr::Call { .. }) && self.checked_call != e as *const Expr as usize {
@@ -22408,6 +22414,20 @@ impl<'a> Lowerer<'a> {
         let fn_sigs = self.structs.case_payload_fn_sigs.get(&(id, disc)).cloned();
         for (i, a) in args.iter().enumerate() {
             let want = ptys.get(i).copied();
+            // N38: `Try!` hands its error on to a `Result<T>`, which keeps
+            // none. Any other value too many is an error.
+            if want.is_none() {
+                match strip_parens(a) {
+                    // (Nor is there one to name in an error of a `Result<T>`.)
+                    Expr::Cast { ty: AstType::Var(_), operand, .. } => {
+                        if !matches!(&**operand, Expr::Ident(n) if self.lookup(n.text(src)).is_none()) {
+                            self.expr(operand, src);
+                        }
+                    }
+                    _ => self.diag_at(a.span(), src, "the enum case does not take this value"),
+                }
+                continue;
+            }
             // N28: a lambda for a `function`/`delegate` payload takes the
             // payload's signature (it was built returning `void`).
             if let Some(sig) = fn_sigs.as_ref().and_then(|v| v.get(i)).cloned().flatten() {
@@ -22444,8 +22464,7 @@ impl<'a> Lowerer<'a> {
                 },
                 _ => self.expr(a, src),
             };
-            let want = want.unwrap_or(t);
-            let cv = self.coerce(v, t, want);
+            let cv = self.coerce(v, t, ptys[i]);
             let fa = self.fb.field_addr(slot.clone(), id, (1 + i) as u32);
             self.fb.store(fa, cv);
         }

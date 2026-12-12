@@ -524,11 +524,9 @@ impl<'a> Parser<'a> {
                 }
                 // Allocation destructor: `scope T() ~ delete _;`,
                 // `scope [&]() => {…} ~ { b++ };` — runs on scope exit. Block
-                // or expression form; consumed for now.
-                if !self.in_field_init && self.at(TokenKind::Tilde) {
-                    // N38: it was dropped, so its work was never done.
-                    self.error("the destructor of an allocation (`new () => … ~ …`) is not supported");
-                    self.bump();
+                // or expression form.
+                // N38: the lowering finds it in the span, and refuses it.
+                if !self.in_field_init && self.eat(TokenKind::Tilde) {
                     if self.at(TokenKind::LBrace) {
                         self.skip_balanced(TokenKind::LBrace, TokenKind::RBrace);
                     } else {

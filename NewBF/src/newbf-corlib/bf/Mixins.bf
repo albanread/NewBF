@@ -71,6 +71,28 @@ namespace System
 		{
 		}
 
+		// The value of a result; an error leaves the method with it.
+		public static mixin Try(var result)
+		{
+			if (result case .Err(var err))
+				return .Err((.)err);
+			result.Get()
+		}
+
+		public static mixin TrySilent(var result)
+		{
+			if (result case .Err)
+				return default;
+			result.Get()
+		}
+
+		public static mixin Swap(var a, var b)
+		{
+			let temp = a;
+			a = b;
+			b = temp;
+		}
+
 		public static mixin DeleteAndNullify(var val)
 		{
 			delete val;
