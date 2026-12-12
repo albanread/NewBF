@@ -9,6 +9,7 @@
 //! The keyword set is lifted verbatim from upstream Beef's tokenizer
 //! (`E:\beef\IDEHelper\Compiler\BfParser.cpp`). See SPRINTS.md Sprint 02.
 
+pub mod text;
 mod lexer;
 mod token;
 

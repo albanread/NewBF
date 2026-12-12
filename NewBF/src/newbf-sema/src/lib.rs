@@ -33,6 +33,8 @@ mod using_fwd;
 mod attr_fold;
 mod method_fold;
 mod const_generic;
+mod mixin_fold;
+mod const_type;
 
 pub use api::{ApiImport, ResolvedApi, discover_extern_methods, resolve_apis};
 pub use build::SourceFile;

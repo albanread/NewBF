@@ -3320,6 +3320,12 @@ fn use_in_type<'a>(
     if let AstType::Pointer { inner, .. } | AstType::Nullable { inner, .. } = ty {
         use_in_type(inner, src, generics, gmethods, t, seen, monos, env);
     }
+    // N34: `T[3]` in a generic type's body: the shape of each instance (the
+    // non-generic walk registers only the shapes it can see without `T`).
+    if let AstType::Sized { inner, .. } = ty {
+        use_in_type(inner, src, generics, gmethods, t, seen, monos, env);
+        register_tuple_type_env(ty, src, t, env);
+    }
     // N13: `T?` of a value type demands `Nullable<T>`.
     if let AstType::Nullable { inner, .. } = ty
         && nullable_wraps(lower_ty_env(inner, src, t, env))
@@ -9452,6 +9458,48 @@ const GENERATOR_FILE_BASE: u32 = 50_000;
 const PRELUDE_FILE_BASE: u32 = 10_000;
 
 fn rewrite_generators(inputs: &[(&str, &CompUnit)]) -> Vec<(usize, String, CompUnit)> {
+    // N34: `Compiler.Mixin` of constant text (mixin_fold.rs) and const
+    // generic types (const_type.rs) come first: the other rewrites see the
+    // statements and the types they make. A program with neither only pays
+    // for the substring tests that say so.
+    let stages: [fn(&[(&str, &CompUnit)]) -> Vec<Vec<(usize, usize, String)>>; 2] =
+        [crate::const_type::var_field_edits, |inputs| {
+            let mut edits = crate::const_type::const_type_edits(inputs);
+            for (into, e) in edits.iter_mut().zip(crate::mixin_fold::mixin_edits(inputs)) {
+                into.extend(e);
+            }
+            edits
+        }];
+    let mut changed: Vec<Option<(String, CompUnit)>> = inputs.iter().map(|_| None).collect();
+    for stage in stages {
+        let edits = stage(&stage_inputs(inputs, &changed));
+        for (i, edits) in edits.into_iter().enumerate().filter(|(_, e)| !e.is_empty()) {
+            let src = changed[i].as_ref().map_or(inputs[i].0, |(s, _)| s.as_str());
+            let new_src = crate::const_type::apply(src, edits);
+            let unit = parse_file(&new_src, FileId(GENERATOR_FILE_BASE + i as u32)).0;
+            changed[i] = Some((new_src, unit));
+        }
+    }
+    let mut out = rewrite_generators_in(&stage_inputs(inputs, &changed));
+    for (i, c) in changed.into_iter().enumerate() {
+        if let Some((s, u)) = c
+            && !out.iter().any(|(k, _, _)| *k == i)
+        {
+            out.push((i, s, u));
+        }
+    }
+    out
+}
+
+/// `inputs` with the files an earlier rewrite `changed`.
+fn stage_inputs<'a>(
+    inputs: &[(&'a str, &'a CompUnit)],
+    changed: &'a [Option<(String, CompUnit)>],
+) -> Vec<(&'a str, &'a CompUnit)> {
+    inputs.iter().zip(changed).map(|(i, c)| c.as_ref().map_or(*i, |(s, u)| (s.as_str(), u))).collect()
+}
+
+fn rewrite_generators_in(inputs: &[(&str, &CompUnit)]) -> Vec<(usize, String, CompUnit)> {
     // Fresh FileIds for re-parsed generator files, well above the prelude band
     // (10_000+) and the user band so spans never collide with an existing file.
     let mut out = Vec::new();
@@ -11389,6 +11437,25 @@ fn lower_type_at(
             structs.field_init_dyn.get(&id).map(|n| ("$finit".to_string(), n))
         }
     });
+    // N34: a `var` field whose type the pre-pass could not give (it used to
+    // become a pointer, whatever its value).
+    for mem in &td.members {
+        if let Member::Field { ty, name, .. } = mem
+            && matches!(ty.span().text(src), "var" | "let")
+        {
+            let line = src[..name.lo as usize].matches('\n').count() + 1;
+            let msg = format!(
+                "{file_name}:{line}: error: cannot tell the type of the field `{}` from its initializer; write it",
+                name.text(src)
+            );
+            LOWER_DIAGS.with(|d| {
+                let mut d = d.borrow_mut();
+                if !d.contains(&msg) {
+                    d.push(msg);
+                }
+            });
+        }
+    }
     if let Some(id) = owner_id
         && let Some((finit_suffix, names)) = finit
     {
@@ -25855,58 +25922,58 @@ fn undef(ty: IrType) -> Value {
 fn decode_char_literal(raw: &str) -> i128 {
     let body = raw.strip_prefix('\'').unwrap_or(raw);
     let body = body.strip_suffix('\'').unwrap_or(body);
-    let mut chars = body.chars();
-    match chars.next() {
-        Some('\\') => match chars.next() {
-            Some('n') => 10,
-            Some('t') => 9,
-            Some('r') => 13,
-            Some('0') => 0,
-            Some('\\') => 92,
-            Some('\'') => 39,
-            Some('"') => 34,
-            Some(c) => c as i128,
-            None => 0,
-        },
-        Some(c) => c as i128,
-        None => 0,
+    if let Some(rest) = body.strip_prefix('\\')
+        && let Some((v, _)) = newbf_lexer::text::escape_value(rest)
+    {
+        return v as i128;
     }
+    body.trim_start_matches('\\').chars().next().map_or(0, |c| c as i128)
 }
 
 /// Decode a string-literal token (surrounding quotes + escapes) into its
 /// runtime bytes. Handles plain `"..."` with the common C escapes; the `@`
 /// (verbatim) / `$` (interpolated) prefixes are stripped best-effort —
 /// interpolation itself isn't lowered yet, so `$"…"` keeps its literal text.
-fn decode_string_literal(raw: &str) -> String {
-    let verbatim = raw.starts_with('@') || raw.starts_with("$@") || raw.starts_with("@$");
+pub(crate) fn decode_string_literal(raw: &str) -> String {
     let body = raw.trim_start_matches(['@', '$']);
+    let verbatim = raw[..raw.len() - body.len()].contains('@');
+    // N34: `"""` literals (the quotes and the indentation used to stay in
+    // the value).
+    if let Some(b) = body.strip_prefix("\"\"\"").and_then(|b| b.strip_suffix("\"\"\"")) {
+        let text = match newbf_lexer::text::multiline_layout(b) {
+            Some((r, header)) => b[r]
+                .split('\n')
+                .map(|l| l.strip_suffix('\r').unwrap_or(l))
+                .map(|l| &l[newbf_lexer::text::indent_len(l, header)..])
+                .collect::<Vec<_>>()
+                .join("\n"),
+            None => b.to_string(),
+        };
+        return if verbatim { text } else { decode_escapes(&text) };
+    }
     let body = body.strip_prefix('"').unwrap_or(body);
     let body = body.strip_suffix('"').unwrap_or(body);
     if verbatim {
         return body.replace("\"\"", "\"");
     }
+    decode_escapes(body)
+}
+
+fn decode_escapes(body: &str) -> String {
     let mut out = String::with_capacity(body.len());
-    let mut chars = body.chars();
-    while let Some(c) = chars.next() {
-        if c != '\\' {
-            out.push(c);
-            continue;
-        }
-        match chars.next() {
-            Some('n') => out.push('\n'),
-            Some('t') => out.push('\t'),
-            Some('r') => out.push('\r'),
-            Some('0') => out.push('\0'),
-            Some('\\') => out.push('\\'),
-            Some('"') => out.push('"'),
-            Some('\'') => out.push('\''),
-            Some(other) => {
-                out.push('\\');
-                out.push(other);
+    let mut rest = body;
+    while let Some(i) = rest.find('\\') {
+        out.push_str(&rest[..i]);
+        rest = &rest[i + 1..];
+        match newbf_lexer::text::escape_char(rest) {
+            Some((c, n)) => {
+                out.push(c);
+                rest = &rest[n..];
             }
             None => out.push('\\'),
         }
     }
+    out.push_str(rest);
     out
 }
 

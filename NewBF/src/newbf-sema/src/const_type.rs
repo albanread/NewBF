@@ -1,0 +1,512 @@
+//! N34: const generic *types* (`class A<T, C> where C : const int`), the
+//! first source pre-pass: a file it changes is parsed again, and every other
+//! pre-pass sees the result.
+//!
+//! As const generic methods (const_generic.rs), by copy: each `A<int, 3>`
+//! whose const argument is a constant becomes `A__newbf_c3<int>`, a copy of
+//! the type, declared after it, in which `C` is the literal. The argument may
+//! be an integer expression of literals (inside another copy a parameter is
+//! one: `A<T, const C + 100>`), `true`/`false`, a dotted path (an enum case
+//! or a constant, `const EnumA.A`) or a string literal. References are found
+//! on the tokens, so they are rewritten wherever a type can stand.
+//!
+//! `comptype(F(…))`, with `F` a static method of the same type whose body
+//! only returns `typeof(X)`, is `X`.
+//!
+//! Not done: values that are ranges or structs (`const var`), an argument
+//! that is a bare constant's name, `SpecializedGenericType` reflection (the
+//! copy is a type of its own, and its name shows in `GetFullName`).
+
+use std::collections::{HashMap, HashSet};
+
+use newbf_lexer::{FileId, Keyword, Token, TokenKind, lex};
+use newbf_parser::{CompUnit, Expr, Item, Member, MethodBody, PrefixKw, Stmt, TypeDecl, TypeKind};
+
+type Edits = Vec<(usize, usize, String)>;
+
+/// One generic type with const parameters.
+struct CgType {
+    file: usize,
+    lo: usize,
+    hi: usize,
+    name: (usize, usize),
+    /// The `<…>` list (`<` to `>` inclusive).
+    glist: (usize, usize),
+    gparams: Vec<String>,
+    is_const: Vec<bool>,
+    wheres: Vec<(usize, usize)>,
+}
+
+/// `var x = new T(…);` and `let y = 5;` as fields: the `var` becomes the type
+/// the initializer names (a literal's own, or that of its `new`).
+pub(crate) fn var_field_edits(inputs: &[(&str, &CompUnit)]) -> Vec<Edits> {
+    let mut out: Vec<Edits> = vec![Vec::new(); inputs.len()];
+    for (fi, (src, unit)) in inputs.iter().enumerate() {
+        each_type(&unit.items, &mut |td| {
+            for m in &td.members {
+                if let Member::Field { ty, init: Some(e), .. } = m
+                    && matches!(ty.span().text(src), "var" | "let")
+                    && let Some(t) = init_type(e, src)
+                {
+                    let sp = ty.span();
+                    out[fi].push((sp.lo as usize, sp.hi as usize, t));
+                }
+            }
+        });
+    }
+    out
+}
+
+fn init_type(e: &Expr, src: &str) -> Option<String> {
+    Some(match e {
+        Expr::Paren { inner, .. } => return init_type(inner, src),
+        Expr::Unary { operand, .. } if matches!(**operand, Expr::Int(_) | Expr::Float(_)) => {
+            return init_type(operand, src);
+        }
+        Expr::Int(s) => {
+            let t = s.text(src).to_ascii_uppercase();
+            let t = if t.ends_with("UL") || t.ends_with("LU") {
+                "uint64"
+            } else if t.ends_with('L') {
+                "int64"
+            } else if t.ends_with('U') {
+                "uint"
+            } else {
+                "int"
+            };
+            t.to_string()
+        }
+        Expr::Float(s) if s.text(src).ends_with(['f', 'F']) => "float".to_string(),
+        Expr::Float(_) => "double".to_string(),
+        Expr::Bool(_) => "bool".to_string(),
+        Expr::Char(_) => "char8".to_string(),
+        Expr::Str(_) => "String".to_string(),
+        Expr::Prefix { kw: PrefixKw::New, operand, .. } => {
+            let mut callee = &**operand;
+            while let Expr::Call { callee: c, .. } | Expr::Initializer { base: c, .. } = callee {
+                callee = c;
+            }
+            matches!(callee, Expr::Ident(_) | Expr::Generic { .. } | Expr::Member { .. })
+                .then(|| callee.span().text(src).to_string())?
+        }
+        _ => return None,
+    })
+}
+
+pub(crate) fn const_type_edits(inputs: &[(&str, &CompUnit)]) -> Vec<Edits> {
+    let mut out: Vec<Edits> = vec![Vec::new(); inputs.len()];
+    let has = |s: &str| s.contains(": const");
+    if !inputs.iter().any(|(s, _)| has(s) || s.contains("comptype")) {
+        return out;
+    }
+    let mut types: HashMap<String, Vec<CgType>> = HashMap::new();
+    for (fi, (src, unit)) in inputs.iter().enumerate() {
+        if src.contains("comptype") {
+            comptype_edits(src, unit, &mut out[fi]);
+        }
+        if has(src) {
+            each_type(&unit.items, &mut |td| index_type(td, src, fi, &mut types));
+        }
+    }
+    if types.is_empty() {
+        return out;
+    }
+    let mut want: Vec<Want> = Vec::new();
+    for (fi, (src, _)) in inputs.iter().enumerate() {
+        if types.keys().any(|n| src.contains(n.as_str())) {
+            refs(src, &types, &mut out[fi], &mut want);
+        }
+    }
+    let mut made: HashSet<(usize, usize, String)> = HashSet::new();
+    while let Some(w) = want.pop() {
+        let t = &types[&w.name][w.which];
+        if made.len() > 1000 || !made.insert((t.file, t.lo, w.new_name.clone())) {
+            continue;
+        }
+        let text = clone_text(t, inputs[t.file].0, &w, &out[t.file]);
+        let mut inner = Vec::new();
+        refs(&text, &types, &mut inner, &mut want);
+        out[t.file].push((t.hi, t.hi, format!(" {}", apply(&text, inner))));
+    }
+    out
+}
+
+pub(crate) fn each_type<'a>(items: &'a [Item], f: &mut dyn FnMut(&'a TypeDecl)) {
+    fn nested<'a>(td: &'a TypeDecl, f: &mut dyn FnMut(&'a TypeDecl)) {
+        f(td);
+        for m in &td.members {
+            if let Member::Nested(inner) = m {
+                nested(inner, f);
+            }
+        }
+    }
+    for it in items {
+        match it {
+            Item::Namespace { body: Some(body), .. } => each_type(body, f),
+            Item::Type(td) => nested(td, f),
+            _ => {}
+        }
+    }
+}
+
+fn index_type(td: &TypeDecl, src: &str, fi: usize, out: &mut HashMap<String, Vec<CgType>>) {
+    if td.generic_params.is_empty() || td.kind == TypeKind::Extension {
+        return;
+    }
+    let gparams: Vec<String> = td.generic_params.iter().map(|g| g.name.text(src).to_string()).collect();
+    let mut is_const = vec![false; gparams.len()];
+    let mut wheres = Vec::new();
+    for w in &td.constraints {
+        let Some(gi) = gparams.iter().position(|g| g == w.name.text(src)) else { continue };
+        let Some(first) = w.constraints.first() else { continue };
+        let between = src.get(w.name.hi as usize..first.span().lo as usize).unwrap_or("");
+        if !between.split(|c: char| !c.is_alphanumeric()).any(|t| t == "const") {
+            continue;
+        }
+        is_const[gi] = true;
+        let wlo = src[..w.span.lo as usize].rfind("where").filter(|&i| i >= td.span.lo as usize);
+        wheres.push((wlo.unwrap_or(w.span.lo as usize), w.span.hi as usize));
+    }
+    if !is_const.contains(&true) {
+        return;
+    }
+    let first = td.generic_params[0].span.lo as usize;
+    let last = td.generic_params[gparams.len() - 1].span.hi as usize;
+    let (Some(lt), Some(gt)) = (src[..first].rfind('<'), src[last..].find('>')) else { return };
+    out.entry(td.name.text(src).to_string()).or_default().push(CgType {
+        file: fi,
+        lo: td.span.lo as usize,
+        hi: td.span.hi as usize,
+        name: (td.name.lo as usize, td.name.hi as usize),
+        glist: (lt, last + gt + 1),
+        gparams,
+        is_const,
+        wheres,
+    });
+}
+
+/// A copy to make: of `types[name][which]`, with these const values.
+struct Want {
+    name: String,
+    which: usize,
+    values: Vec<String>,
+    new_name: String,
+}
+
+/// The rewrites of every reference in `src` to a type in `types` whose const
+/// arguments are constants.
+fn refs(src: &str, types: &HashMap<String, Vec<CgType>>, edits: &mut Edits, want: &mut Vec<Want>) {
+    let toks: Vec<Token> = lex(src, FileId(0)).into_iter().filter(|t| !t.kind.is_trivia()).collect();
+    let mut i = 0;
+    while i + 1 < toks.len() {
+        if toks[i].kind == TokenKind::Ident
+            && toks[i + 1].kind == TokenKind::Lt
+            && let Some(cands) = types.get(toks[i].span.text(src))
+            && let Some((args, hi)) = generic_args(&toks, i + 1)
+        {
+            let name = toks[i].span.text(src);
+            for (which, t) in cands.iter().enumerate() {
+                if t.gparams.len() != args.len() {
+                    continue;
+                }
+                let mut values = Vec::new();
+                let mut rest = Vec::new();
+                for (k, &(a, b)) in args.iter().enumerate() {
+                    let ts = &toks[a..b];
+                    if t.is_const[k] {
+                        match const_value(ts, src) {
+                            Some(v) => values.push(v),
+                            None => break,
+                        }
+                    } else if let (Some(f), Some(l)) = (ts.first(), ts.last()) {
+                        // An argument may hold such a reference itself.
+                        let text = &src[f.span.lo as usize..l.span.hi as usize];
+                        // `A<B<3>>`: the inner `>` of a `>>` token.
+                        let text = balance(text);
+                        let mut inner = Vec::new();
+                        refs(&text, types, &mut inner, want);
+                        rest.push(apply(&text, inner));
+                    }
+                }
+                if values.len() + rest.len() != args.len() {
+                    continue;
+                }
+                let suffix: Vec<String> = values.iter().map(|v| suffix_of(v)).collect();
+                let new_name = format!("{name}__newbf_c{}", suffix.join("_"));
+                let g = if rest.is_empty() { String::new() } else { format!("<{}>", rest.join(", ")) };
+                edits.push((toks[i].span.lo as usize, hi, format!("{new_name}{g}")));
+                want.push(Want { name: name.to_string(), which, values, new_name });
+                while i < toks.len() && (toks[i].span.lo as usize) < hi {
+                    i += 1;
+                }
+                i -= 1;
+                break;
+            }
+        }
+        i += 1;
+    }
+}
+
+/// Drop the surplus `>` a split `>>` leaves at the end of an argument.
+fn balance(text: &str) -> String {
+    let (mut open, mut t) = (text.matches('<').count(), text.to_string());
+    let mut close = text.matches('>').count() - text.matches("=>").count();
+    while close > open && t.ends_with('>') {
+        t.pop();
+        close -= 1;
+        open = t.matches('<').count();
+    }
+    t
+}
+
+/// The arguments of the `<…>` whose `<` is `toks[at]`, as token ranges, and
+/// the source offset after its `>` (half of a `>>` is one).
+fn generic_args(toks: &[Token], at: usize) -> Option<(Vec<(usize, usize)>, usize)> {
+    let mut args = Vec::new();
+    let (mut angle, mut paren) = (1i32, 0i32);
+    let mut start = at + 1;
+    for (i, t) in toks.iter().enumerate().skip(at + 1) {
+        match t.kind {
+            TokenKind::LParen | TokenKind::LBracket => paren += 1,
+            TokenKind::RParen | TokenKind::RBracket => {
+                paren -= 1;
+                if paren < 0 {
+                    return None;
+                }
+            }
+            TokenKind::Lt => angle += 1,
+            TokenKind::Gt if paren == 0 => {
+                angle -= 1;
+                if angle == 0 {
+                    args.push((start, i));
+                    return Some((args, t.span.hi as usize));
+                }
+            }
+            TokenKind::Shr if paren == 0 => {
+                if angle == 1 {
+                    args.push((start, i));
+                    return Some((args, t.span.lo as usize + 1));
+                }
+                angle -= 2;
+                if angle == 0 {
+                    args.push((start, i + 1));
+                    return Some((args, t.span.hi as usize));
+                }
+            }
+            TokenKind::Comma if angle == 1 && paren == 0 => {
+                args.push((start, i));
+                start = i + 1;
+            }
+            TokenKind::Semicolon | TokenKind::LBrace | TokenKind::RBrace | TokenKind::Eof => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The constant the tokens of a const argument write, as source text.
+fn const_value(toks: &[Token], src: &str) -> Option<String> {
+    let toks = match toks.first()?.kind {
+        TokenKind::Keyword(Keyword::Const) => &toks[1..],
+        _ => toks,
+    };
+    let text = |t: &Token| t.span.text(src);
+    match toks {
+        [t] if t.kind == TokenKind::Str => return Some(text(t).to_string()),
+        [t] if matches!(text(t), "true" | "false") => return Some(text(t).to_string()),
+        [a, rest @ ..]
+            if a.kind == TokenKind::Ident
+                && !rest.is_empty()
+                && rest.len() % 2 == 0
+                && rest.chunks(2).all(|c| c[0].kind == TokenKind::Dot && c[1].kind == TokenKind::Ident) =>
+        {
+            return Some(toks.iter().map(text).collect());
+        }
+        _ => {}
+    }
+    let words: Vec<&str> = toks.iter().map(text).collect();
+    let mut at = 0;
+    let v = sum(&words, &mut at)?;
+    (at == words.len()).then(|| v.to_string())
+}
+
+fn sum(w: &[&str], at: &mut usize) -> Option<i64> {
+    let mut v = product(w, at)?;
+    while let Some(op @ (&"+" | &"-")) = w.get(*at) {
+        *at += 1;
+        let r = product(w, at)?;
+        v = if *op == "+" { v.checked_add(r)? } else { v.checked_sub(r)? };
+    }
+    Some(v)
+}
+
+fn product(w: &[&str], at: &mut usize) -> Option<i64> {
+    let mut v = unary(w, at)?;
+    while let Some(op @ (&"*" | &"/" | &"%")) = w.get(*at) {
+        *at += 1;
+        let r = unary(w, at)?;
+        v = match *op {
+            "*" => v.checked_mul(r)?,
+            "/" => v.checked_div(r)?,
+            _ => v.checked_rem(r)?,
+        };
+    }
+    Some(v)
+}
+
+fn unary(w: &[&str], at: &mut usize) -> Option<i64> {
+    let t = *w.get(*at)?;
+    *at += 1;
+    match t {
+        "-" => unary(w, at)?.checked_neg(),
+        "+" => unary(w, at),
+        "(" => {
+            let v = sum(w, at)?;
+            (*w.get(*at)? == ")").then(|| *at += 1)?;
+            Some(v)
+        }
+        _ => {
+            let t = t.replace(['_', '\''], "");
+            match t.strip_prefix("0x") {
+                Some(h) => i64::from_str_radix(h, 16).ok(),
+                None => t.parse().ok(),
+            }
+        }
+    }
+}
+
+/// A value as part of a type name.
+fn suffix_of(v: &str) -> String {
+    if v.starts_with(['"', '@']) {
+        // FNV-1a: the same text names the same copy on every host.
+        let h = v.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
+        return format!("s{h:016x}");
+    }
+    v.replace('-', "m").replace('.', "_")
+}
+
+/// The type's text with its const parameters bound, renamed, on one line
+/// (but for the lines of a multi-line string literal).
+fn clone_text(t: &CgType, src: &str, w: &Want, done: &Edits) -> String {
+    let mut binds: HashMap<&str, String> = HashMap::new();
+    let mut kept = Vec::new();
+    let mut values = w.values.iter();
+    for (g, c) in t.gparams.iter().zip(&t.is_const) {
+        if *c {
+            let v = values.next().expect("a value per const parameter");
+            binds.insert(g, if v.starts_with('-') { format!("({v})") } else { v.clone() });
+        } else {
+            kept.push(g.as_str());
+        }
+    }
+    let mut edits: Edits = vec![(t.name.0, t.name.1, w.new_name.clone())];
+    edits.push((t.glist.0, t.glist.1, if kept.is_empty() { String::new() } else { format!("<{}>", kept.join(", ")) }));
+    edits.extend(t.wheres.iter().map(|&(lo, hi)| (lo, hi, String::new())));
+    // `comptype` folds inside the type.
+    edits.extend(done.iter().filter(|(lo, hi, _)| lo < hi && *lo >= t.lo && *hi <= t.hi && src[*lo..].starts_with("comptype")).cloned());
+    let body = &src[t.lo..t.hi];
+    let mut prev = TokenKind::Eof;
+    for tk in lex(body, FileId(0)) {
+        let (lo, hi) = (t.lo + tk.span.lo as usize, t.lo + tk.span.hi as usize);
+        let before = prev;
+        if !tk.kind.is_trivia() {
+            prev = tk.kind;
+        }
+        if edits.iter().any(|&(a, b, _)| lo >= a && hi <= b && a < b) {
+            continue;
+        }
+        if tk.kind == TokenKind::LineComment {
+            edits.push((lo, hi, String::new()));
+        } else if tk.kind.is_trivia() && src[lo..hi].contains('\n') {
+            edits.push((lo, hi, " ".to_string()));
+        } else if tk.kind == TokenKind::InterpStr {
+            // A hole that names a parameter: `{C}`.
+            let mut text = src[lo..hi].to_string();
+            for (g, v) in &binds {
+                text = text.replace(&format!("{{{g}}}"), &format!("{{{v}}}"));
+            }
+            edits.push((lo, hi, text));
+        } else if tk.kind == TokenKind::Ident
+            && !matches!(before, TokenKind::Dot | TokenKind::QuestionDot)
+            && let Some(v) = binds.get(&src[lo..hi])
+        {
+            edits.push((lo, hi, v.clone()));
+        }
+    }
+    let edits = edits.into_iter().map(|(a, b, x)| (a - t.lo, b - t.lo, x)).collect();
+    apply(body, edits)
+}
+
+pub(crate) fn apply(src: &str, mut edits: Edits) -> String {
+    edits.sort_by_key(|e| (e.0, e.1));
+    let mut text = String::with_capacity(src.len());
+    let mut cur = 0;
+    for (lo, hi, t) in edits {
+        if lo < cur {
+            continue;
+        }
+        text.push_str(&src[cur..lo]);
+        text.push_str(&t);
+        cur = hi;
+    }
+    text.push_str(&src[cur..]);
+    text
+}
+
+/// `comptype(F(…))` folds (see the module docs).
+fn comptype_edits(src: &str, unit: &CompUnit, out: &mut Edits) {
+    let toks: Vec<Token> = lex(src, FileId(0)).into_iter().filter(|t| !t.kind.is_trivia()).collect();
+    each_type(&unit.items, &mut |td| {
+        for w in 0..toks.len() {
+            let t = &toks[w];
+            if t.kind != TokenKind::Keyword(Keyword::Comptype) || t.span.lo < td.span.lo || t.span.hi > td.span.hi {
+                continue;
+            }
+            let [_, open, f, call, ..] = &toks[w..] else { continue };
+            if open.kind != TokenKind::LParen || f.kind != TokenKind::Ident || call.kind != TokenKind::LParen {
+                continue;
+            }
+            let mut depth = 0;
+            let Some(close) = toks[w + 1..].iter().find(|t| {
+                match t.kind {
+                    TokenKind::LParen => depth += 1,
+                    TokenKind::RParen => depth -= 1,
+                    _ => {}
+                }
+                depth == 0
+            }) else {
+                continue;
+            };
+            let Some(ty) = td.members.iter().find_map(|m| match m {
+                Member::Method { name, generic_params, body, .. }
+                    if name.text(src) == f.span.text(src) && generic_params.is_empty() =>
+                {
+                    returned_type(body, src)
+                }
+                _ => None,
+            }) else {
+                continue;
+            };
+            let (lo, hi) = (t.span.lo as usize, close.span.hi as usize);
+            if !out.iter().any(|e| e.0 == lo) {
+                let nl = "\n".repeat(src[lo..hi].matches('\n').count());
+                out.push((lo, hi, ty + &nl));
+            }
+        }
+    });
+}
+
+/// `X` of a body that is only `return typeof(X);` or `=> typeof(X)`.
+fn returned_type(body: &MethodBody, src: &str) -> Option<String> {
+    let e = match body {
+        MethodBody::Expr(e) => e,
+        MethodBody::Block(Stmt::Block { stmts, .. }) => match stmts.as_slice() {
+            [Stmt::Return { value: Some(e), .. }] => e,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let t = e.span().text(src);
+    let inner = t.strip_prefix("typeof")?.trim().strip_prefix('(')?.strip_suffix(')')?;
+    Some(inner.trim().to_string())
+}

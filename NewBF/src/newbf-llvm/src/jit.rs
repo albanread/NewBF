@@ -118,7 +118,7 @@ pub fn ir_reachable<'a>(ir: &'a IrModule, roots: &[&str]) -> std::collections::H
         ir.vtables.iter().map(|v| (v.name.as_str(), v)).collect();
     let mut seen: HashSet<&'a str> = HashSet::new();
     let mut work: Vec<&'a str> = Vec::new();
-    let mut visit = |name: &str, seen: &mut HashSet<&'a str>, work: &mut Vec<&'a str>| {
+    let visit = |name: &str, seen: &mut HashSet<&'a str>, work: &mut Vec<&'a str>| {
         if let Some((&k, _)) = funcs.get_key_value(name)
             && seen.insert(k)
         {

@@ -475,8 +475,7 @@ takes `C` from an explicit argument (`M<3>`, `M<const -2>`) or from the
 number of `params float[C]` arguments, and `C` is a value and an array
 length in its body; `params T[N]` packs into a fixed-size array; a
 fixed-size array passes as an `IEnumerable<T>` and to `List.AddRange`
-(`const_generic_method.bf`). Const generic *types* (`class A<T, C> where
-C : const int`) are not done. `[k] = v` entries in an initializer call
+(`const_generic_method.bf`). `[k] = v` entries in an initializer call
 the indexer setter (`init_index_entries.bf`), and a compound entry
 (`mB += 10`) combines with the field (`init_compound_entry.bf`; before
 N33 it stored the right-hand side alone). A fixed-size array
@@ -493,7 +492,20 @@ member declarations; a single-argument `Add` gives a `.(…)` or `(.)x` entry
 its type (`init_members_anon.bf`). Not in a generic type, nor with
 constructor arguments to a generic base. `new C()` runs a constructor whose
 parameters all have defaults (`this(int a = 3)`; it used to run none), and
-constructor arguments that fit no constructor are an error. A comptime
+constructor arguments that fit no constructor are an error. `Compiler.Mixin("text")` with constant text puts its statements where the
+call is, and `Compiler.MixinRoot("text")` in a `[Comptime]` method puts them
+before the statement that calls the method (`comptime_mixin_text.bf`); text
+computed at compile time is not supported. A `"""` literal loses the
+indentation of its closing line, and `\x41`, `\u{e9}`, `\a`, `\b`, `\f`,
+`\v` work (`string_multiline.bf`).
+Const generic types (`class A<T, C> where C : const int`, also an enum, bool
+or `const String`) are copies per value: `A<int, 3>`, `A<T, const C + 100>`,
+`A<const Mode.A>`, `A<"text">`; a value that is a range, a struct or a bare
+constant's name is not supported. `comptype(F(…))` works when `F` only
+returns one `typeof(X)`. `T[3]` works in a generic type
+(`const_generic_type.bf`). A `var` or `let` field takes the type of its `new`
+or literal; any other initializer is an error that asks for the type
+(`var_field.bf`). A comptime
 generator that uses a member another generator emits waits for the round
 that has it.
 

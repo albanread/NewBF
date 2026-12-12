@@ -4362,13 +4362,25 @@ impl<'a> Parser<'a> {
         i += qlen;
         let body_start = i;
         let body_end = bytes.len().saturating_sub(qlen).max(body_start);
+        // N34: a `"""` literal's lines lose the closing delimiter's
+        // indentation.
+        let layout = if triple { newbf_lexer::text::multiline_layout(&raw[body_start..body_end]) } else { None };
+        let (body_start, body_end, header) = match layout {
+            Some((r, h)) => (body_start + r.start, body_start + r.end, h),
+            None => (body_start, body_end, ""),
+        };
+        let line_start = |at: usize| at + newbf_lexer::text::indent_len(&raw[at..body_end], header);
 
         let mut parts: Vec<InterpPart> = Vec::new();
         let mut lit = String::new();
-        i = body_start;
+        i = line_start(body_start);
         while i < body_end {
             let c = bytes[i];
             match c {
+                b'\n' if !header.is_empty() => {
+                    lit.push('\n');
+                    i = line_start(i + 1);
+                }
                 b'{' if i + 1 < body_end && bytes[i + 1] == b'{' => {
                     lit.push('{');
                     i += 2;
@@ -4416,20 +4428,13 @@ impl<'a> Parser<'a> {
                     i = j + 1; // skip past the closing `}`
                 }
                 b'\\' if !verbatim && i + 1 < body_end => {
-                    let next = bytes[i + 1];
-                    let decoded = match next {
-                        b'n' => '\n',
-                        b't' => '\t',
-                        b'r' => '\r',
-                        b'0' => '\0',
-                        b'\\' => '\\',
-                        b'"' => '"',
-                        b'\'' => '\'',
-                        // Unknown escape: keep the char after the backslash.
-                        _ => next as char,
-                    };
+                    // Unknown escape: keep the char after the backslash.
+                    let (decoded, n) = newbf_lexer::text::escape_char(&raw[i + 1..]).unwrap_or_else(|| {
+                        let c = raw[i + 1..].chars().next().unwrap_or('\\');
+                        (c, c.len_utf8())
+                    });
                     lit.push(decoded);
-                    i += 2;
+                    i += 1 + n;
                 }
                 _ => {
                     // Advance by a whole UTF-8 char so multibyte text survives.

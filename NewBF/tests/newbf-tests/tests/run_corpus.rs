@@ -478,6 +478,27 @@ fn constructor_arguments_that_fit_nothing_are_a_diagnostic() {
     );
 }
 
+/// N34: a `var` field whose initializer does not say its type is a diagnostic;
+/// it used to become a pointer.
+#[test]
+fn var_field_of_unknown_type_is_a_diagnostic() {
+    let src = "class Box {\n\tpublic var mV = F();\n\tstatic float F() { return 1; }\n}\nclass Program {\n\
+               \tpublic static int32 Main() {\n\
+               \t\tBox b = scope Box();\n\
+               \t\treturn (int32)b.mV;\n\
+               \t}\n\
+               }\n";
+    let (unit, pdiags) = parse_file(src, FileId(0));
+    assert!(pdiags.is_empty(), "parse diagnostics: {pdiags:?}");
+    let files = [SourceFile { file: FileId(0), src, unit: &unit, name: "field.bf" }];
+    let (_module, emit) = newbf_comptime::run_emission(&files).expect("emission returns Ok");
+    assert!(
+        emit.diagnostics.iter().any(|d| d.contains("field.bf:2") && d.contains("cannot tell the type of the field")),
+        "{:?}",
+        emit.diagnostics
+    );
+}
+
 /// N27: the JIT, rooted at the entry, compiles only what Main reaches. A
 /// corlib function the program never calls (`Math.Clamp`) is in the lowered
 /// module but absent from the module the JIT compiles; the program still runs.
