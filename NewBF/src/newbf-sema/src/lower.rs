@@ -18037,7 +18037,54 @@ impl<'a> Lowerer<'a> {
         r
     }
 
+    /// N28: `t case (int64 p, int64? q)` on a tuple: each declared element
+    /// binds the field (converted to its type) and matches; each value
+    /// element must equal its field.
+    fn tuple_case_test(&mut self, sv: Value, st: IrType, elems: &[Expr], pat: &Expr, src: &str) -> (Value, IrType) {
+        let IrType::Struct(id) = st else {
+            self.diag_at(pat.span(), src, "a tuple pattern needs a tuple value");
+            return (Value::bool(false), IrType::Bool);
+        };
+        let ftys: Vec<IrType> = self.structs.defs[id.0 as usize].fields.iter().map(|f| f.ty).collect();
+        if ftys.len() != elems.len() {
+            self.diag_at(pat.span(), src, "the tuple pattern has a different number of elements than the tuple");
+            return (Value::bool(false), IrType::Bool);
+        }
+        let slot = self.fb.alloca(st);
+        self.fb.store(slot.clone(), sv);
+        let mut m = Value::bool(true);
+        for (i, (e, &fty)) in elems.iter().zip(&ftys).enumerate() {
+            let fa = self.fb.field_addr(slot.clone(), id, i as u32);
+            let fv = self.fb.load(fa, fty);
+            match e {
+                Expr::CondDecl { ty: Some(t), name, .. } => {
+                    let bt = lower_value_ty(t, src, self.structs, self.env);
+                    let v = self.coerce(fv, fty, bt);
+                    let local = self.fb.alloca(bt);
+                    self.fb.store(local.clone(), v);
+                    let pe = pointer_elem_env(t, src, self.structs, self.env);
+                    self.bind(name.text(src), local, bt, pe);
+                }
+                _ if matches!(fty, IrType::Int { .. } | IrType::Bool | IrType::Float { .. } | IrType::Ptr) => {
+                    let (pv, pt) = self.expr(e, src);
+                    let ct = common_type(fty, pt);
+                    let l = self.coerce(fv, fty, ct);
+                    let r = self.coerce(pv, pt, ct);
+                    let c = self.fb.cmp(cmp_pred(AstBin::Eq, ct), l, r);
+                    m = self.fb.bin(IrBin::And, m, c, IrType::Bool);
+                }
+                _ => self.diag_at(e.span(), src, "NewBF compares only number, bool and pointer tuple elements in a pattern"),
+            }
+        }
+        (m, IrType::Bool)
+    }
+
     fn case_test_inner(&mut self, lhs: &Expr, sv: Value, st: IrType, pat: &Expr, src: &str) -> (Value, IrType) {
+        if let Expr::Tuple { elems, .. } = strip_parens(pat)
+            && elems.iter().any(|e| matches!(e, Expr::CondDecl { .. }))
+        {
+            return self.tuple_case_test(sv, st, elems, pat, src);
+        }
         // N13: `n case .Ok(let v)` on a `Nullable<E>` matches only a present
         // value.
         if let Some(inner) = nullable_inner(self.structs, st) {

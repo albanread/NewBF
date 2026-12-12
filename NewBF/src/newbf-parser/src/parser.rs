@@ -319,7 +319,10 @@ impl<'a> Parser<'a> {
             }
             // `is`/`as`/`case` take a type or pattern on the right; we
             // parse it as a unary expression (a type/pattern stand-in).
-            let rhs = if matches!(op, BinOp::Is | BinOp::As | BinOp::Case) {
+            let tuple_pat = if op == BinOp::Case && self.at(TokenKind::LParen) { self.try_tuple_pattern() } else { None };
+            let rhs = if let Some(p) = tuple_pat {
+                p
+            } else if matches!(op, BinOp::Is | BinOp::As | BinOp::Case) {
                 let r = self.unary();
                 // Nullable type suffix on the `is`/`as` right-hand type:
                 // `x as ClosedRange?` — consume the `?` when it terminates a
@@ -365,6 +368,43 @@ impl<'a> Parser<'a> {
             }
         }
         lhs
+    }
+
+    /// N28: a tuple case pattern with a declaration, `x case (int64 p, int64?
+    /// q)`: an `Expr::Tuple` whose declared elements are `CondDecl`s (with an
+    /// empty `Error` init) and whose other elements are values. `None`
+    /// (nothing consumed) when no element declares a name.
+    fn try_tuple_pattern(&mut self) -> Option<Expr> {
+        let save = self.save();
+        let lo = self.start();
+        self.bump(); // (
+        let mut elems = Vec::new();
+        let mut any_decl = false;
+        loop {
+            let elo = self.start();
+            let esave = self.save();
+            let ty = self.ty();
+            if self.diagnostics.len() == esave.diag_len
+                && self.at(TokenKind::Ident)
+                && matches!(self.nth_kind(1), TokenKind::Comma | TokenKind::RParen)
+            {
+                let name = self.bump().span;
+                let at = Span::new(self.file, name.hi, name.hi);
+                elems.push(Expr::CondDecl { span: self.finish(elo), ty: Some(ty), name, init: Box::new(Expr::Error(at)) });
+                any_decl = true;
+            } else {
+                self.restore(esave);
+                elems.push(self.expr());
+            }
+            if !self.eat(TokenKind::Comma) {
+                break;
+            }
+        }
+        if !any_decl || !self.eat(TokenKind::RParen) || self.diagnostics.len() != save.diag_len {
+            self.restore(save);
+            return None;
+        }
+        Some(Expr::Tuple { span: self.finish(lo), elems })
     }
 
     fn unary(&mut self) -> Expr {

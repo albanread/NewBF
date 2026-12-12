@@ -71,7 +71,7 @@
 | Switches.bf | yes | 2 / 2 |  |
 | Threads.bf | no | 0 / 0 | Threads.bf:13: error: no method 'Start' matching these arguments on 'thread' (in 'Threads.TestJoinAfterJoined') |
 | TrackedAlloc.bf | yes | 0 / 0 |  |
-| Tuples.bf | no | 0 / 0 | Tuples.bf:103: parse error: expected ':' in conditional expression |
+| Tuples.bf | no | 0 / 0 | Tuples.bf:34: error: cannot resolve 'tVal1 = (int32 a, float b)(2, 3.0f)': NewBF found no member, method or value for it (in 'Tuples.TestBasic') |
 | TypeLookup.bf | yes | 0 / 0 |  |
 | TypeNames.bf | no | 0 / 0 | TypeNames.bf:32: error: undefined value reaches code: cmp eq is undef:i64 (in 'TypeNames.TestNames') |
 | TypedAllocatorMixins.bf | no | 0 / 0 | TypedAllocatorMixins.bf:45: error: 'new:ScopedAllocTyped!': mixin allocators are not supported yet (in 'TypedAllocatorMixins.AllocateList') |
