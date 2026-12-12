@@ -371,6 +371,32 @@ Upstream's `[OnCompile(.TypeInit), Comptime]` generator with
 type (`oncompile_emit.bf`). `NEWBF_UNDEF_DUMP=1` prints the NewBF IR of a
 function the undef lint rejects.
 
+**N29 additions**: generic `typealias`es, also inside generic types
+(`ClassA<float>.AliasA1`), including aliases of function and delegate
+types (`typealias_generic.bf`). Tuples: a tuple of any values, a tuple
+type as a constructor (`(int32 a, float b)(2, 3.0f)`), tuple assignment
+`(a, var b) = t;`, `==`/`!=` element by element (`tuple_values.bf`); a
+value read through `?.` is a `T?` (`qdot_nullable.bf`). A namespace's
+`static { }` block holds globals: its members are found by bare name from
+any file, as `Ns.Name` and as `global::Ns.Name`; an `[OnCompile]`
+generator there emits into the block (`namespace_globals.bf`). An
+attribute implementing `IComptimeTypeApply` runs `ApplyToType` at compile
+time on each non-generic type it is on, with `Compiler.EmitTypeBody(type,
+text)` and `Compiler.EmitAddInterface(type, typeof(IFace))`
+(`comptime_type_apply.bf`). `Compiler.EmitTypeBody` anywhere else (an
+`IOnFieldInit` or `IComptimeMethodApply` hook) is an error naming the
+hook. `Self.sX`; a `static append` object; corlib's
+`ClearAndDeleteItems!`, `DeleteContainerAndItems!` and the other global
+container mixins; `String.Set`; `GC.Collect` (does nothing)
+(`self_statics_global_mixins.bf`). A generic extension, `extension Box<T>
+where T : I { … }`, adds its fields and members to the monomorphs whose
+arguments meet its interface bounds (`generic_extensions.bf`).
+`System.Collections.List<int>`; `{ ("Abc", 123) }` on a dictionary. A
+`String` static initialized from a literal holds it (it was null).
+Still missing: named tuple elements (`t.x` of `(int x, int y)`), block
+expressions (`if ({ …; cond })`), anonymous subclasses (`scope Owner() {
+override … }`), `append` allocations in constructors.
+
 **Comptime and reflection**: `[Comptime]` evaluation, `EmitTypeBody`
 generators, `typeof`, field and method reflection (`comptime_*`,
 `reflect_*`).
