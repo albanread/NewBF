@@ -1,9 +1,9 @@
-**Totals: 40/78 files compiled; 62/62 `[Test]` methods passed** (the total counts only files that compiled).
+**Totals: 41/78 files compiled; 64/64 `[Test]` methods passed** (the total counts only files that compiled).
 
 | file | compiled? | passed / total | first diagnostic |
 |---|---|---|---|
 | Aliases.bf | yes | 2 / 2 |  |
-| Anonymous.bf | no | 0 / 0 | Anonymous.bf:19: error: no enum has a case named '.Right' (in 'Anonymous.StructA.GetDirection') |
+| Anonymous.bf | no | 0 / 0 | Anonymous.bf:73: error: member declarations, blocks and '[k] = v' entries inside an initializer are not supported yet (in 'Anonymous.TestBasics') |
 | Append.bf | yes | 0 / 0 |  |
 | AppendDebugInfo.bf | no | 0 / 0 | AppendDebugInfo.bf:77: error: 'new:alloc': 'alloc' is not an allocator (its type has no 'AllocObject', 'AllocTyped', 'Alloc' or 'Free' method) (in 'AppendDebugI |
 | Arrays.bf | yes | 1 / 1 |  |
@@ -76,7 +76,7 @@
 | TypeNames.bf | yes | 2 / 2 |  |
 | TypedAllocatorMixins.bf | no | 0 / 0 | TypedAllocatorMixins.bf:45: error: 'new:ScopedAllocTyped!': mixin allocators are not supported yet (in 'TypedAllocatorMixins.AllocateList') |
 | Unions.bf | yes | 1 / 1 |  |
-| UsingField.bf | no | 0 / 0 | UsingField.bf:58: error: the name 'mX' does not exist in the current context (in 'UsingField.Vector2.$ctor2') |
+| UsingField.bf | yes | 2 / 2 |  |
 | UsingStatic.bf | yes | 0 / 0 |  |
 | VarArgs.bf | no | 0 / 0 | VarArgs.bf:27: error: no method 'Start' matching these arguments on 'vaArgs' (in 'VarArgsTests.MethodA') |
 | Virtuals.bf | yes | 2 / 2 |  |

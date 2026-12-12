@@ -9305,8 +9305,12 @@ fn rewrite_generators(inputs: &[(&str, &CompUnit)]) -> Vec<(usize, String, CompU
     }
     let fappliers = std::rc::Rc::new(fappliers);
     let mappliers = std::rc::Rc::new(mappliers);
+    // N31: `using` members and anonymous member types (using_fwd.rs).
+    let using_ix = crate::using_fwd::UsingIndex::build(inputs);
+    let mut using_rw = crate::using_fwd::UsingRewrite::new(&using_ix);
     for (i, (src, unit)) in inputs.iter().enumerate() {
         let mut edits: Vec<SrcEdit> = Vec::new();
+        edits.extend(using_rw.edits(&unit.items, src, i).into_iter().map(|(lo, hi, text)| SrcEdit { lo, hi, text }));
         let mut bf: Vec<(usize, String)> = Vec::new();
         crate::bitfield::bitfield_edits(&unit.items, src, &enum_ranges, &mut bf);
         edits.extend(bf.into_iter().map(|(at, text)| SrcEdit { lo: at, hi: at, text }));
@@ -17420,8 +17424,22 @@ impl<'a> Lowerer<'a> {
             Expr::Cast { ty: AstType::Var(_), operand, .. } => Some(operand.clone()),
             _ => None,
         };
+        // N31: a `.(args)` operand is built as the other operand's type
+        // (`vec.mCoords == .(1.2f, 2.3f)`).
+        let is_dot_ctor = |e: &Expr| {
+            matches!(strip_parens(e), Expr::Call { callee, .. }
+                if matches!(&**callee, Expr::DotIdent { name, .. } if name.text(src) == "."))
+        };
         let (l, mut lt, r, mut rt);
         match (infer_cast(lhs), infer_cast(rhs)) {
+            (None, None) if is_dot_ctor(rhs) && !is_dot_ctor(lhs) => {
+                (l, lt) = self.expr_enum_hinted(lhs, lhint.as_deref(), src);
+                (r, rt) = self.lower_arg_targeted(lt, rhs, src).unwrap_or_else(|| self.expr(rhs, src));
+            }
+            (None, None) if is_dot_ctor(lhs) && !is_dot_ctor(rhs) => {
+                (r, rt) = self.expr_enum_hinted(rhs, rhint.as_deref(), src);
+                (l, lt) = self.lower_arg_targeted(rt, lhs, src).unwrap_or_else(|| self.expr(lhs, src));
+            }
             (Some(lop), None) => {
                 let (v, vt) = self.expr(&lop, src);
                 (r, rt) = self.expr_enum_hinted(rhs, rhint.as_deref(), src);
@@ -20210,7 +20228,11 @@ impl<'a> Lowerer<'a> {
         {
             return Some((self.fb.call(getter.full_name, Vec::new(), getter.ret), getter.ret));
         }
-        let (body_ptr, owner) = self.struct_base_deref(base, src)?;
+        let Some((body_ptr, owner)) = self.struct_base_deref(base, src) else {
+            // N31: a plain enum's property (its getter is the enum method
+            // `get_X` the pre-pass adds, using_fwd.rs).
+            return self.try_enum_method_call(base, &format!("get_{name}"), &[], src);
+        };
         let acc = self.mut_bucket(owner, &format!("get_{name}"), base, src);
         let getter = self.structs.methods[owner.0 as usize]
             .get(&acc)

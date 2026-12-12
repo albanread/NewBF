@@ -29,6 +29,7 @@ mod ownership;
 mod report;
 mod resolve;
 mod scope;
+mod using_fwd;
 
 pub use api::{ApiImport, ResolvedApi, discover_extern_methods, resolve_apis};
 pub use build::SourceFile;
