@@ -1,4 +1,4 @@
-**Totals: 26/78 files compiled; 26/26 `[Test]` methods passed** (the total counts only files that compiled).
+**Totals: 27/78 files compiled; 27/27 `[Test]` methods passed** (the total counts only files that compiled).
 
 | file | compiled? | passed / total | first diagnostic |
 |---|---|---|---|
@@ -9,7 +9,7 @@
 | Arrays.bf | yes | 1 / 1 |  |
 | Bitfields.bf | yes | 1 / 1 |  |
 | Boxing.bf | no | 0 / 0 | Boxing.bf:75: error: no method 'GetBoxed' matching these arguments on 'saVariant' (in 'Boxing.TestBasics') |
-| Cascades.bf | no | 0 / 0 | Cascades.bf:60: error: the name 'e' does not exist in the current context (in 'Cascades.TestBasics') |
+| Cascades.bf | yes | 1 / 1 |  |
 | Comptime.bf | no | 0 / 0 | Comptime.bf:48: error: no method 'EmitTypeBody' matching these arguments on 'Compiler' (in 'Comptime.IFaceAAttribute.ApplyToType') |
 | ConstEval.bf | no | 0 / 0 | ConstEval.bf:87: error: cannot iterate over 'numList.Split(',')': NewBF knows no enumerator for its type (in 'ConstEval.GetSorted') |
 | ConstExprs.bf | no | 0 / 0 | ConstExprs.bf:120: error: no enum has a case named '.CONST' (in 'ConstExprs.TestBasics') |

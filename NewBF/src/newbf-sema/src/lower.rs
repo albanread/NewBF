@@ -14086,6 +14086,70 @@ impl<'a> Lowerer<'a> {
         Some((cur, calls))
     }
 
+    /// N26: declare the `x` of an `out var x` argument (index `i` of a call
+    /// to `callee` with `nargs` arguments), typed by the parameter.
+    fn declare_out_var(&mut self, callee: &Expr, nargs: usize, i: usize, n: Span, src: &str) {
+        if self.lookup(n.text(src)).is_some() {
+            return;
+        }
+        let mname = match strip_parens(callee) {
+            Expr::Ident(n) | Expr::Member { name: n, .. } => n.text(src).to_string(),
+            _ => return,
+        };
+        // A local receiver (`d.TryGetValue(k, out var v)`) narrows
+        // the search to its type; a parameter's text resolves under
+        // its owner's monomorph env (`TValue`).
+        let recv_owner = match strip_parens(callee) {
+            Expr::Member { base, .. } => match strip_parens(base) {
+                Expr::Ident(b) => match self.lookup(b.text(src)) {
+                    Some((_, IrType::Ref(id) | IrType::Struct(id))) => Some(id.0 as usize),
+                    _ => None,
+                },
+                _ => None,
+            },
+            _ => None,
+        };
+        let mut tys: Vec<IrType> = Vec::new();
+        for (oi, table) in self.structs.methods.iter().enumerate() {
+            if recv_owner.is_some_and(|r| r != oi) {
+                continue;
+            }
+            for sig in table.get(&mname).into_iter().flatten() {
+                let lead = usize::from(sig.is_instance);
+                if sig.params.len() != lead + nargs {
+                    continue;
+                }
+                let Some(text) = self.structs.param_enum_tys.get(&sig.full_name).and_then(|v| v.get(i)) else {
+                    continue;
+                };
+                let (aty, pd) = newbf_parser::parse_type(text, FileId(0));
+                if !pd.is_empty() {
+                    tys.push(IrType::Void);
+                    continue;
+                }
+                let env: Vec<(String, IrType)> = self
+                    .structs
+                    .monos
+                    .iter()
+                    .find(|(id, _, _)| id.0 as usize == oi)
+                    .map(|m| m.2.clone())
+                    .unwrap_or_else(|| self.env.to_vec());
+                tys.push(lower_ty_env(&aty, text, self.structs, &env));
+            }
+        }
+        tys.dedup();
+        if tys.len() != 1 || matches!(tys[0], IrType::Void) {
+            return;
+        }
+        let t = tys[0];
+        let slot = self.fb.alloca(t);
+        // The callee writes it (`out`); a scalar starts zeroed.
+        if !matches!(t, IrType::Struct(_)) {
+            self.fb.store(slot.clone(), zero_of(t));
+        }
+        self.bind(n.text(src), slot, t, None);
+    }
+
     /// N25: lower `root` once, run each cascaded call on it (results
     /// discarded) and yield `root`'s value. The receiver is bound to a hidden
     /// local named `..` (no Beef name can collide with it).
@@ -14218,70 +14282,11 @@ impl<'a> Lowerer<'a> {
         }
         // N26: `M(out var x)` declares `x`, typed by M's parameter (every
         // method named M with that many parameters must agree).
-        if let Expr::Call { callee, args, .. } = e
-            && args.iter().any(|a| out_var_name(a, src).is_some_and(|n| self.lookup(n.text(src)).is_none()))
-        {
-            let mname = match strip_parens(callee) {
-                Expr::Ident(n) | Expr::Member { name: n, .. } => n.text(src).to_string(),
-                _ => String::new(),
-            };
+        if let Expr::Call { callee, args, .. } = e {
             for (i, a) in args.iter().enumerate() {
-                let Some(n) = out_var_name(a, src) else { continue };
-                if self.lookup(n.text(src)).is_some() {
-                    continue;
+                if let Some(n) = out_var_name(a, src) {
+                    self.declare_out_var(callee, args.len(), i, n, src);
                 }
-                // A local receiver (`d.TryGetValue(k, out var v)`) narrows
-                // the search to its type; a parameter's text resolves under
-                // its owner's monomorph env (`TValue`).
-                let recv_owner = match strip_parens(callee) {
-                    Expr::Member { base, .. } => match strip_parens(base) {
-                        Expr::Ident(b) => match self.lookup(b.text(src)) {
-                            Some((_, IrType::Ref(id) | IrType::Struct(id))) => Some(id.0 as usize),
-                            _ => None,
-                        },
-                        _ => None,
-                    },
-                    _ => None,
-                };
-                let mut tys: Vec<IrType> = Vec::new();
-                for (oi, table) in self.structs.methods.iter().enumerate() {
-                    if recv_owner.is_some_and(|r| r != oi) {
-                        continue;
-                    }
-                    for sig in table.get(&mname).into_iter().flatten() {
-                        let lead = usize::from(sig.is_instance);
-                        if sig.params.len() != lead + args.len() {
-                            continue;
-                        }
-                        let Some(text) = self.structs.param_enum_tys.get(&sig.full_name).and_then(|v| v.get(i)) else {
-                            continue;
-                        };
-                        let (aty, pd) = newbf_parser::parse_type(text, FileId(0));
-                        if !pd.is_empty() {
-                            tys.push(IrType::Void);
-                            continue;
-                        }
-                        let env: Vec<(String, IrType)> = self
-                            .structs
-                            .monos
-                            .iter()
-                            .find(|(id, _, _)| id.0 as usize == oi)
-                            .map(|m| m.2.clone())
-                            .unwrap_or_else(|| self.env.to_vec());
-                        tys.push(lower_ty_env(&aty, text, self.structs, &env));
-                    }
-                }
-                tys.dedup();
-                if tys.len() != 1 || matches!(tys[0], IrType::Void) {
-                    continue;
-                }
-                let t = tys[0];
-                let slot = self.fb.alloca(t);
-                // The callee writes it (`out`); a scalar starts zeroed.
-                if !matches!(t, IrType::Struct(_)) {
-                    self.fb.store(slot.clone(), zero_of(t));
-                }
-                self.bind(n.text(src), slot, t, None);
             }
         }
         // N26: `M(.. a, b)` calls M, drops its result and yields `a`; with
@@ -14295,6 +14300,21 @@ impl<'a> Lowerer<'a> {
             for a in args {
                 if !cascade_arg(a, src) {
                     new_args.push(a.clone());
+                    continue;
+                }
+                // `.. var e`: an `out` argument declared here; the call
+                // yields `e` (`var f = ref M(.. var e)` aliases it).
+                if let Expr::Ident(n) = a
+                    && var_decl_before(*n, src)
+                {
+                    self.declare_out_var(callee, args.len(), new_args.len(), *n, src);
+                    picked.push(a.clone());
+                    new_args.push(Expr::Prefix {
+                        span: Span { file: n.file, lo: n.hi, hi: n.hi },
+                        kw: PrefixKw::Out,
+                        qualifier: None,
+                        operand: Box::new(a.clone()),
+                    });
                     continue;
                 }
                 let (v, t) = self.expr(a, src);
@@ -15923,6 +15943,16 @@ impl<'a> Lowerer<'a> {
     /// stack slot, or a struct field address via `fieldaddr`. `None` for
     /// anything not (yet) a storable place — callers degrade.
     fn lvalue(&mut self, e: &Expr, src: &str) -> Option<(Value, IrType)> {
+        // N26: `ref M(.. var e)` is the place `e`.
+        if let Expr::Call { args, .. } = e {
+            let marked: Vec<&Expr> = args.iter().filter(|a| cascade_arg(a, src)).collect();
+            if let [Expr::Ident(n)] = marked.as_slice()
+                && var_decl_before(*n, src)
+            {
+                self.expr(e, src);
+                return self.lvalue(&Expr::Ident(*n), src);
+            }
+        }
         if let Expr::Member { .. } = e
             && let Some(s) = self.strip_namespace(e, src)
         {
@@ -22643,8 +22673,14 @@ fn params_elem_env(ty: &AstType, src: &str, structs: &StructTable, env: TyEnv) -
 fn out_var_name(a: &Expr, src: &str) -> Option<Span> {
     let Expr::Prefix { kw: PrefixKw::Out, operand, .. } = a else { return None };
     let Expr::Ident(n) = &**operand else { return None };
-    let before = src.get(..n.lo as usize)?.trim_end();
-    (before.ends_with("var") || before.ends_with("let")).then_some(*n)
+    var_decl_before(*n, src).then_some(*n)
+}
+
+fn var_decl_before(n: Span, src: &str) -> bool {
+    let Some(before) = src.get(..n.lo as usize) else { return false };
+    let b = before.trim_end();
+    (b.ends_with("var") || b.ends_with("let"))
+        && !b[..b.len() - 3].ends_with(|c: char| c.is_alphanumeric() || c == '_')
 }
 
 /// N26: an argument written `.. a` (the parser drops the `..`).
@@ -22654,7 +22690,13 @@ fn cascade_arg(a: &Expr, src: &str) -> bool {
     }
     let lo = a.span().lo as usize;
     let Some(before) = src.get(..lo) else { return false };
-    let b = before.trim_end();
+    let mut b = before.trim_end();
+    // `.. var e`: the `..` comes before the declaration keyword.
+    if let Expr::Ident(n) = a
+        && var_decl_before(*n, src)
+    {
+        b = b[..b.len() - 3].trim_end();
+    }
     b.ends_with("..") && !b.ends_with("...") && {
         let rest = b[..b.len() - 2].trim_end();
         rest.ends_with('(') || rest.ends_with(',')
