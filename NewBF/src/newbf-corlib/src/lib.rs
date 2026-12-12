@@ -82,6 +82,9 @@ pub fn prelude() -> &'static [(&'static str, &'static str)] {
         // `Try!` builds on this type.
         ("Result.bf", include_str!("../bf/Result.bf")),
         ("Math.bf", include_str!("../bf/Math.bf")),
+        // N24: System.Span<T> (upstream port). Before it, `Span<T>` named
+        // nothing and lowered to a bare pointer.
+        ("Span.bf", include_str!("../bf/Span.bf")),
     ]
 }
 
