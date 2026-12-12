@@ -460,9 +460,28 @@ n)` reads `n` before each pass (`loop_dispose_count.bf`). In an
 and `Runtime.FatalError` exist. `[IgnoreErrors(true)] { …; v }` is
 `false` when its block does not compile and `v` otherwise
 (`ignore_errors_block.bf`). Still missing: run-time attribute data for
-value types, `Type.GetMethods`/`Invoke`, `GetGenericArgType`, const
-generic parameters (`params float[C]`), `EmitTypeBody` into a plain enum
-(the emission is dropped without a word).
+value types, `Type.GetMethods`/`Invoke` at run time, `GetGenericArgType`.
+
+N33: in a `[Comptime]` method, `typeof(T).GetMethod(i)` (also through
+`(TypeInstance)` and a local holding the `typeof`) gives
+`.Ok(method)` or `.Err(.NoResults)`, `GetMethod("Name")` finds one and
+`GetMethods()` lists them, with `Name`, `ParamCount` and `IsStatic`,
+folded from T's declaration; a `[Reflect]` type keeps the run-time table
+(`comptime_get_methods.bf`). `EmitTypeBody` into a plain enum works, from
+a generator in the enum or an `IComptimeTypeApply` on it
+(`comptime_emit_enum.bf`). A generic method with `where C : const int`
+takes `C` from an explicit argument (`M<3>`, `M<const -2>`) or from the
+number of `params float[C]` arguments, and `C` is a value and an array
+length in its body; `params T[N]` packs into a fixed-size array; a
+fixed-size array passes as an `IEnumerable<T>` and to `List.AddRange`
+(`const_generic_method.bf`). Const generic *types* (`class A<T, C> where
+C : const int`) are not done. `[k] = v` entries in an initializer call
+the indexer setter (`init_index_entries.bf`), and a compound entry
+(`mB += 10`) combines with the field (`init_compound_entry.bf`; before
+N33 it stored the right-hand side alone). A fixed-size array
+converts to a `Span<T>` over its own storage, `int[?](a, b)` builds one,
+`sizeof(decltype(e))` works, `==` on arrays of a class uses its `<=>`, and
+a generic call in a member mixin is inferred (`sized_array_n33.bf`).
 
 **Comptime and reflection**: `[Comptime]` evaluation, `EmitTypeBody`
 generators, `typeof`, field and method reflection (`comptime_*`,
