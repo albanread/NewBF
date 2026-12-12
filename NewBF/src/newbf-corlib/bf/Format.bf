@@ -169,6 +169,14 @@ class NumberFormat {
 		NumberFormat.AppendFloat(outStr, v, prec);
 	}
 
+	/// N25: one `$"…{x}…"` hole of a type `String.Append` has no overload for
+	/// (a float, a struct, an object): formatted as `{}` would.
+	public static void AppendArg(String outStr, FormatArg a) {
+		String spec = scope String();
+		NumberFormat.FormatArgTo(outStr, a, spec);
+		if (a.mOwned) { delete a.mStr; }
+	}
+
 	public static void FormatArgTo(String outStr, FormatArg a, String spec) {
 		if (a.mKind == 0) {
 			NumberFormat.FormatInt(outStr, a.mInt, false, a.mBits, spec);
@@ -197,6 +205,9 @@ class NumberFormat {
 		int n = fmt.Length();
 		String spec = scope String();
 		String item = scope String();
+		// N25: `{}` (no index) takes the next argument, as upstream's
+		// `autoArgIdx`; an explicit `{n}` does not move it.
+		int autoIdx = 0;
 		while (i < n) {
 			char8 c = fmt[i];
 			if (c == '{' && i + 1 < n && fmt[i + 1] == '{') {
@@ -208,9 +219,14 @@ class NumberFormat {
 			} else if (c == '{') {
 				i = i + 1;
 				int idx = 0;
-				while (i < n && fmt[i] >= '0' && fmt[i] <= '9') {
-					idx = idx * 10 + (int)fmt[i] - 48;
-					i = i + 1;
+				if (i < n && fmt[i] >= '0' && fmt[i] <= '9') {
+					while (i < n && fmt[i] >= '0' && fmt[i] <= '9') {
+						idx = idx * 10 + (int)fmt[i] - 48;
+						i = i + 1;
+					}
+				} else {
+					idx = autoIdx;
+					autoIdx = autoIdx + 1;
 				}
 				int align = 0;
 				bool left = false;

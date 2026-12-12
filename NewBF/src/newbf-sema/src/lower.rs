@@ -13784,7 +13784,96 @@ impl<'a> Lowerer<'a> {
         r
     }
 
+    /// N25: `recv..M(a)..N(b)` (a cascade): the root receiver and the
+    /// cascaded calls in source order. The parser keeps `..M` as a member
+    /// access; the `..` between the base and the name tells them apart.
+    fn cascade_parts<'e>(&self, e: &'e Expr, src: &str) -> Option<(&'e Expr, Vec<&'e Expr>)> {
+        let mut calls = Vec::new();
+        let mut cur = e;
+        while let Expr::Call { callee, .. } = cur
+            && let Expr::Member { base, name, .. } = &**callee
+            && cascade_dots(base, *name, src).is_some()
+        {
+            calls.push(cur);
+            cur = base;
+        }
+        if calls.is_empty() {
+            return None;
+        }
+        calls.reverse();
+        Some((cur, calls))
+    }
+
+    /// N25: lower `root` once, run each cascaded call on it (results
+    /// discarded) and yield `root`'s value. The receiver is bound to a hidden
+    /// local named `..` (no Beef name can collide with it).
+    fn lower_cascade(&mut self, root: &Expr, calls: &[&Expr], src: &str) -> (Value, IrType) {
+        let (v, t) = self.expr(root, src);
+        let slot = self.fb.alloca(t);
+        self.fb.store(slot.clone(), v.clone());
+        let elem = self.value_ptr_elem(&v).or_else(|| self.last_addr_elem);
+        for call in calls {
+            let Expr::Call { span, callee, args } = call else { continue };
+            let Expr::Member { span: mspan, base, name, conditional } = &**callee else { continue };
+            let Some(dots) = cascade_dots(base, *name, src) else { continue };
+            let saved = self.scopes.last().and_then(|m| m.get("..").cloned());
+            self.bind("..", slot.clone(), t, elem);
+            let synth = Expr::Call {
+                span: *span,
+                callee: Box::new(Expr::Member {
+                    span: *mspan,
+                    base: Box::new(Expr::Ident(dots)),
+                    name: *name,
+                    conditional: *conditional,
+                }),
+                args: args.clone(),
+            };
+            self.expr_discarded(&synth, src);
+            match saved {
+                Some(b) => {
+                    self.scopes.last_mut().unwrap().insert("..".to_string(), b);
+                }
+                None => {
+                    self.scopes.last_mut().unwrap().remove("..");
+                }
+            }
+        }
+        (self.fb.load(slot, t), t)
+    }
+
     fn expr(&mut self, e: &Expr, src: &str) -> (Value, IrType) {
+        // N25: `new $"…"` is the interpolated String itself (the caller owns
+        // it); `scope $"…"` frees it with the enclosing scope.
+        if let Expr::Prefix { kw: kw @ (PrefixKw::New | PrefixKw::Scope), operand, .. } = e
+            && let Expr::Interp { parts, .. } = strip_parens(operand)
+        {
+            let (v, t) = self.lower_interp(parts, src);
+            if *kw == PrefixKw::Scope
+                && let IrType::Ref(id) = t
+                && !self.scope_allocs.is_empty()
+            {
+                let slot = self.fb.entry_null_slot();
+                self.fb.store(slot.clone(), v.clone());
+                if let Some((_, frame)) = self.scope_allocs.last_mut() {
+                    frame.push(ScopeAlloc::Slot { slot, id, bind_slot: None });
+                }
+            }
+            return (v, t);
+        }
+        // N25: `scope String()..Append(x)` cascades on the new object;
+        // `x..M()` yields `x` (both lowered as `x.M()` before).
+        if let Expr::Prefix { span, kw: kw @ (PrefixKw::New | PrefixKw::Scope), qualifier, operand } = e
+            && let Some((root, calls)) = self.cascade_parts(operand, src)
+        {
+            let alloc = Expr::Prefix { span: *span, kw: *kw, qualifier: *qualifier, operand: Box::new(root.clone()) };
+            return self.lower_cascade(&alloc, &calls, src);
+        }
+        if let Expr::Call { .. } = e
+            && let Some((root, calls)) = self.cascade_parts(e, src)
+        {
+            let root = root.clone();
+            return self.lower_cascade(&root, &calls, src);
+        }
         if matches!(e, Expr::Member { .. } | Expr::Call { .. })
             && let Some(s) = self.strip_namespace(e, src)
         {
@@ -19016,9 +19105,21 @@ impl<'a> Lowerer<'a> {
                         IrType::Bool => {
                             self.append_to_string(s.clone(), id, v, IrType::Bool);
                         }
-                        // No matching Append overload (float, refs…): the value
-                        // was evaluated above for its effects; skip it.
-                        _ => {}
+                        // N25: anything else (a float, a struct, an object) goes
+                        // through the composite formatter, as `{}` would (it
+                        // was evaluated and silently dropped).
+                        _ => {
+                            let fa = self.structs.by_name.get("FormatArg").copied();
+                            let nf = self.structs.by_name.get("NumberFormat").copied();
+                            let sig = nf.and_then(|nf| self.structs.methods[nf.0 as usize].get("AppendArg")?.first().cloned());
+                            match (fa, sig) {
+                                (Some(fa), Some(sig)) => {
+                                    let arg = self.make_format_arg(v, t, IrType::Struct(fa));
+                                    self.fb.call(sig.full_name, vec![s.clone(), arg], IrType::Void);
+                                }
+                                _ => self.diag_at(e.span(), src, "cannot format this interpolated-string hole"),
+                            }
+                        }
                     }
                 }
             }
@@ -22024,6 +22125,18 @@ fn params_elem_env(ty: &AstType, src: &str, structs: &StructTable, env: TyEnv) -
         return Some(lower_ty_env(arg, src, structs, env));
     }
     pointer_elem_env(ty, src, structs, env)
+}
+
+/// N25: the span of the `..` in a cascade `base..name`, or `None` for a
+/// plain member access.
+fn cascade_dots(base: &Expr, name: Span, src: &str) -> Option<Span> {
+    let b = base.span();
+    let gap = src.get(b.hi as usize..name.lo as usize)?;
+    let off = gap.find("..")?;
+    if gap.trim() != ".." {
+        return None;
+    }
+    Some(Span { file: name.file, lo: b.hi + off as u32, hi: b.hi + off as u32 + 2 })
 }
 
 fn pointer_elem_env(ty: &AstType, src: &str, structs: &StructTable, env: TyEnv) -> Option<IrType> {
