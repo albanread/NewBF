@@ -39,7 +39,7 @@ use std::collections::{HashMap, HashSet};
 use newbf_ir::{InstKind, Module as IrModule};
 use newbf_llvm::OrcJit;
 use newbf_parser::{parse_file, CompUnit};
-use newbf_sema::{analyze, lower_program, SourceFile};
+use newbf_sema::{analyze, clear_mixin_texts, lower_program, set_mixin_text, SourceFile, MIXIN_JOB};
 
 use newbf_lexer::FileId;
 
@@ -330,6 +330,7 @@ fn run_emission_inner(
     // running total (a runaway emitter that emits unique growing text each round
     // defeats `seen` dedup but is bounded here).
     let mut total_emitted_bytes: usize = 0;
+    clear_mixin_texts();
 
     loop {
         // (a) Build the round's source set = base + generated, then lower it.
@@ -424,7 +425,7 @@ fn run_emission_inner(
         // N28: a module with errors (beyond members not yet emitted) may not
         // build its generators; then its own diagnostics are the report, not
         // the sandbox's failure to find the wrapper.
-        let emissions = match run_gens(&module) {
+        let mut emissions = match run_gens(&module) {
             Ok(e) => e,
             Err(_) if !module.diagnostics.is_empty() => {
                 let final_module = strip_emitter_and_shim(module);
@@ -432,6 +433,36 @@ fn run_emission_inner(
             }
             Err(e) => return Err(e),
         };
+
+        // N35: the text of a `Compiler.Mixin` goes to the next lowering. Its
+        // generator is marked by its job's index, then emits under -1.
+        let mut new_texts = false;
+        let mut job: Option<&newbf_ir::EmitJob> = None;
+        let mut bad = None;
+        emissions.retain(|(id, text)| {
+            if let Some(k) = id.checked_sub(MIXIN_MARK).filter(|k| *k >= 0) {
+                job = module.emit_jobs.get(k as usize);
+                return false;
+            }
+            if *id != -1 {
+                return true;
+            }
+            if let Some(j) = job.take() {
+                total_emitted_bytes = total_emitted_bytes.saturating_add(text.len());
+                let wrapped = format!("class __M {{ static void F() {{ {text}\n }} }}");
+                if parse_file(&wrapped, FileId(GENERATED_FILE_BASE)).1.is_empty() {
+                    set_mixin_text(&j.symbol, text.clone());
+                    new_texts = true;
+                } else {
+                    bad = Some(format!("comptime: the text of a `Compiler.Mixin` does not parse as statements: {text}"));
+                }
+            }
+            false
+        });
+        if let Some(diag) = bad {
+            let final_module = strip_emitter_and_shim(module);
+            return Ok((final_module, EmitOutcome { rounds, diagnostics: vec![diag] }));
+        }
 
         // (e) Resolve + normalize + dedup; splice each NEW emission as an
         //     `extension`. Process in a deterministic order so the next round's
@@ -515,11 +546,16 @@ fn run_emission_inner(
         }
 
         // (f) Fixpoint reached if nothing new was emitted this round.
-        if new_units.is_empty() {
+        if new_units.is_empty() && !new_texts {
             // N34: a generator still waiting (see `run_generators`) never ran;
             // say so unless the module's own diagnostics already do.
             let mut diagnostics = Vec::new();
-            if module.diagnostics.is_empty() {
+            let is_mixin = |j: &&newbf_ir::EmitJob| j.owner_qual_name == MIXIN_JOB;
+            if module.emit_jobs.iter().any(|j| is_mixin(&j)) {
+                diagnostics.push(
+                    "comptime: the text of a `Compiler.Mixin` uses a value that is not known at compile time".to_string(),
+                );
+            } else if module.diagnostics.is_empty() {
                 diagnostics.extend(module.emit_jobs.iter().filter(|j| !generators_ready(&module, &[j])).map(|j| {
                     format!("comptime: generator `{}` was not run: it uses a value NewBF could not compute", j.symbol)
                 }));
@@ -551,6 +587,9 @@ fn run_emission_inner(
         }
     }
 }
+
+/// N35: added to a mixin job's index, the owner id that announces its text.
+const MIXIN_MARK: i32 = 0x3000_0000;
 
 /// Build the per-round `StructId.0 → owner qualified name` map used to resolve a
 /// drained owner id back to its routing key. CB-T3 records each generator's
@@ -618,6 +657,12 @@ fn run_generators(module: &IrModule) -> Result<Vec<(i32, String)>, String> {
     // generator with no user args (the §3.3 invocation recipe).
     let mut wb = FunctionBuilder::new("$ct_emit_run", vec![], IrType::Void);
     for job in &jobs {
+        if job.owner_qual_name == MIXIN_JOB
+            && let Some(k) = module.emit_jobs.iter().position(|j| j == *job)
+        {
+            let mark = Value::int((MIXIN_MARK as usize + k) as i128, IrType::I32);
+            wb.call("__newbf_ct_emit", vec![mark, Value::str(String::new()), Value::int(0, IrType::I32)], IrType::Void);
+        }
         wb.call(&job.symbol, vec![] as Vec<Value>, IrType::Void);
     }
     wb.ret(None);
@@ -696,7 +741,11 @@ const EMIT_SHIM_SYMBOLS: [&str; 2] = ["__newbf_ct_emit", "__newbf_ct_emit_error"
 /// members reaching a shim as droppable, so neither keeps a function the other
 /// needs.
 fn strip_emitter_and_shim(mut module: IrModule) -> IrModule {
-    let comptime: HashSet<&str> = module.comptime.iter().map(String::as_str).collect();
+    let mut comptime: HashSet<&str> = module.comptime.iter().map(String::as_str).collect();
+    // N35: a generic mixin generator's instances.
+    let mixins: Vec<String> =
+        module.funcs.iter().filter(|f| f.name.contains(newbf_sema::MIXIN_GENERATOR)).map(|f| f.name.clone()).collect();
+    comptime.extend(mixins.iter().map(String::as_str));
 
     // Functions that reference an emit shim directly.
     let mut references_shim: HashSet<String> = HashSet::new();

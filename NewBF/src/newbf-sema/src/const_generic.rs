@@ -39,6 +39,18 @@ struct CgMethod {
     /// `params T[C] x`: the parameter's index and `C`'s index in `gparams`.
     params_const: Option<(usize, usize)>,
     nparams: usize,
+    /// N35: value parameters whose type is a const parameter (`C expr` with
+    /// `where C : const String`): index, index in `gparams`, the type's and
+    /// the name's range, the type behind `const`.
+    vals: Vec<ValParam>,
+}
+
+struct ValParam {
+    index: usize,
+    gi: usize,
+    ty: (usize, usize),
+    name: (usize, usize),
+    real: String,
 }
 
 /// The edits per input file, by index.
@@ -66,7 +78,7 @@ pub(crate) fn const_generic_edits(inputs: &[(&str, &CompUnit)]) -> Vec<Vec<(usiz
         visit_items(&unit.items, &mut |e| find_calls(e, src, names, &mut calls));
         for c in calls {
             let m = &methods[&c.name][c.which];
-            let suffix: Vec<String> = c.values.iter().map(|v| v.replace('-', "m")).collect();
+            let suffix: Vec<String> = c.values.iter().map(|v| crate::const_type::suffix_of(v)).collect();
             let new_name = format!("{}__newbf_c{}", c.name, suffix.join("_"));
             out[fi].push((c.lo, c.hi, c.replace.replace('\u{1}', &new_name)));
             if made.insert((m.file, m.lo, new_name.clone())) {
@@ -96,6 +108,7 @@ fn index_type(td: &TypeDecl, src: &str, fi: usize, out: &mut HashMap<String, Vec
                 let gparams: Vec<String> = generic_params.iter().map(|g| g.name.text(src).to_string()).collect();
                 let mut is_const = vec![false; gparams.len()];
                 let mut wheres = Vec::new();
+                let mut real = vec![String::new(); gparams.len()];
                 for w in constraints {
                     let Some(gi) = gparams.iter().position(|g| g == w.name.text(src)) else { continue };
                     let Some(first) = w.constraints.first() else { continue };
@@ -104,6 +117,7 @@ fn index_type(td: &TypeDecl, src: &str, fi: usize, out: &mut HashMap<String, Vec
                         continue;
                     }
                     is_const[gi] = true;
+                    real[gi] = first.span().text(src).to_string();
                     let wlo = src[..w.span.lo as usize].rfind("where").filter(|&i| i >= span.lo as usize);
                     wheres.push((wlo.unwrap_or(w.span.lo as usize), w.span.hi as usize));
                 }
@@ -123,6 +137,21 @@ fn index_type(td: &TypeDecl, src: &str, fi: usize, out: &mut HashMap<String, Vec
                     let gi = gparams.iter().position(|g| g == n.text(src))?;
                     is_const[gi].then_some((i, gi))
                 });
+                let vals = params
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, p)| {
+                        let gi = gparams.iter().position(|g| g == p.ty.span().text(src)).filter(|&gi| is_const[gi])?;
+                        let (t, n) = (p.ty.span(), p.name?);
+                        Some(ValParam {
+                            index,
+                            gi,
+                            ty: (t.lo as usize, t.hi as usize),
+                            name: (n.lo as usize, n.hi as usize),
+                            real: real[gi].clone(),
+                        })
+                    })
+                    .collect();
                 out.entry(name.text(src).to_string()).or_default().push(CgMethod {
                     file: fi,
                     lo: span.lo as usize,
@@ -135,6 +164,7 @@ fn index_type(td: &TypeDecl, src: &str, fi: usize, out: &mut HashMap<String, Vec
                     wheres,
                     params_const,
                     nparams: params.len(),
+                    vals,
                 });
             }
             _ => {}
@@ -184,15 +214,24 @@ struct Call {
     replace: String,
 }
 
-/// An integer literal written as a const generic argument (`3`, `-45`,
-/// `const 3`).
+/// A constant written as a const generic argument (`3`, `const -45`, `"+"`).
 fn const_value(t: &AstType, src: &str) -> Option<String> {
     let text = match t {
         AstType::ConstArg { value, .. } => value.span().text(src),
         _ => t.span().text(src),
     };
-    let v: String = text.chars().filter(|c| !c.is_whitespace()).collect();
-    v.parse::<i64>().ok().map(|n| n.to_string())
+    crate::const_type::const_value_text(text)
+}
+
+/// N35: the value of a const parameter given by a literal value argument.
+fn literal_value(e: &Expr, src: &str) -> Option<String> {
+    let lit = match e {
+        Expr::Unary { operand, .. } => &**operand,
+        e => e,
+    };
+    matches!(lit, Expr::Int(_) | Expr::Str(_) | Expr::Bool(_))
+        .then(|| crate::const_type::const_value_text(e.span().text(src)))
+        .flatten()
 }
 
 fn find_calls(e: &Expr, src: &str, methods: &HashMap<String, Vec<CgMethod>>, out: &mut Vec<Call>) {
@@ -228,6 +267,10 @@ fn find_calls(e: &Expr, src: &str, methods: &HashMap<String, Vec<CgMethod>>, out
                 continue;
             }
             values[gi] = Some((args.len() - pi).to_string());
+        } else if !m.vals.is_empty() && args.len() == m.nparams {
+            for p in &m.vals {
+                values[p.gi] = literal_value(&args[p.index], src);
+            }
         } else {
             continue;
         }
@@ -271,14 +314,28 @@ fn clone_text(m: &CgMethod, src: &str, new_name: &str, values: &[String]) -> Str
     for &(lo, hi) in &m.wheres {
         edits.push((lo, hi, String::new()));
     }
+    // N35: a value parameter of a const parameter's type has that constant's
+    // type, and its name in the body is the constant.
+    for p in &m.vals {
+        edits.push((p.ty.0, p.ty.1, p.real.clone()));
+        edits.push((p.name.0, p.name.1, src[p.name.0..p.name.1].to_string()));
+        if let Some(v) = binds.get(m.gparams[p.gi].as_str()).cloned() {
+            binds.insert(&src[p.name.0..p.name.1], v);
+        }
+    }
     let body = &src[m.lo..m.hi];
+    let mut prev = TokenKind::Eof;
     for t in newbf_lexer::lex(body, FileId(0)) {
+        let before = prev;
+        if !t.kind.is_trivia() {
+            prev = t.kind;
+        }
         let (lo, hi) = (m.lo + t.span.lo as usize, m.lo + t.span.hi as usize);
         if t.kind == TokenKind::LineComment {
             edits.push((lo, hi, " ".to_string()));
             continue;
         }
-        if t.kind != TokenKind::Ident {
+        if t.kind != TokenKind::Ident || matches!(before, TokenKind::Dot | TokenKind::QuestionDot) {
             continue;
         }
         if edits.iter().any(|&(a, b, _)| lo >= a && hi <= b && a < b) {

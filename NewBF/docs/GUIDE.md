@@ -494,14 +494,12 @@ constructor arguments to a generic base. `new C()` runs a constructor whose
 parameters all have defaults (`this(int a = 3)`; it used to run none), and
 constructor arguments that fit no constructor are an error. `Compiler.Mixin("text")` with constant text puts its statements where the
 call is, and `Compiler.MixinRoot("text")` in a `[Comptime]` method puts them
-before the statement that calls the method (`comptime_mixin_text.bf`); text
-computed at compile time is not supported. A `"""` literal loses the
+before the statement that calls the method (`comptime_mixin_text.bf`). A `"""` literal loses the
 indentation of its closing line, and `\x41`, `\u{e9}`, `\a`, `\b`, `\f`,
 `\v` work (`string_multiline.bf`).
 Const generic types (`class A<T, C> where C : const int`, also an enum, bool
 or `const String`) are copies per value: `A<int, 3>`, `A<T, const C + 100>`,
-`A<const Mode.A>`, `A<"text">`; a value that is a range, a struct or a bare
-constant's name is not supported. `comptype(F(…))` works when `F` only
+`A<const Mode.A>`, `A<"text">`. `comptype(F(…))` works when `F` only
 returns one `typeof(X)`. `T[3]` works in a generic type
 (`const_generic_type.bf`). A `var` or `let` field takes the type of its `new`
 or literal; any other initializer is an error that asks for the type
@@ -546,6 +544,15 @@ evaluated as written and parameters with defaults may be left out anywhere
 a large struct are passed by value: upstream passes the caller's own storage,
 which shows only when a program writes through its address (the one test of
 MethodCalls.bf that fails).
+`Compiler.Mixin(F<T>(expr))` computes its text at compile time, per instance
+of a generic method, where `expr` may be a `C expr` parameter with `where C :
+const String` given a literal (`comptime_mixin_computed.bf`). The text cannot
+depend on the method's locals; in a generic method it cannot hold a lambda or
+name a generic type that nothing else uses. A const generic value may be a
+range (`A<int, -3...3>`, `2...`) or the name of a constant of any type in an
+enclosing type (`A<const cPair>`); `value as T?` and `value is T` of a struct
+or float value are decided by its type (`const_generic_values.bf`).
+`Console.WriteLine` takes a `float` and a `double`.
 
 **Comptime and reflection**: `[Comptime]` evaluation, `EmitTypeBody`
 generators, `typeof`, field and method reflection (`comptime_*`,

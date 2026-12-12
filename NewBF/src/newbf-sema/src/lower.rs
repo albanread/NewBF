@@ -6485,6 +6485,20 @@ fn apply_generic_exts(monos: &MonoList<'_>, exts: &GenericExts<'_>, t: &mut Stru
             }
             let kind = t.kinds[id.0 as usize];
             let _sg = crate::scope::enter_decl(ext);
+            // N35: the tuples and fixed-size arrays its members name
+            // (`public T[4] mData;`).
+            for m in &ext.members {
+                match m {
+                    Member::Field { ty, .. } | Member::Property { ty, .. } => register_tuple_type_env(ty, src, t, &eenv),
+                    Member::Method { return_ty, params, generic_params, .. } if generic_params.is_empty() => {
+                        register_tuple_type_env(return_ty, src, t, &eenv);
+                        for p in params {
+                            register_tuple_type_env(&p.ty, src, t, &eenv);
+                        }
+                    }
+                    _ => {}
+                }
+            }
             append_extension_fields(ext, *id, kind, src, t, &eenv);
             fill_members_at(ext, *id, kind, &eenv, src, t, false);
             t.applied_exts.insert((*id, ext.name.file.0, ext.name.lo));
@@ -9827,14 +9841,25 @@ fn rewrite_generators(inputs: &[(&str, &CompUnit)]) -> Vec<(usize, String, CompU
     // generic types (const_type.rs) come first: the other rewrites see the
     // statements and the types they make. A program with neither only pays
     // for the substring tests that say so.
-    let stages: [fn(&[(&str, &CompUnit)]) -> Vec<Vec<(usize, usize, String)>>; 2] =
-        [crate::const_type::var_field_edits, |inputs| {
+    // N33: const generic methods, copied per value (const_generic.rs), and
+    // N35 the mixins whose text must be computed, also in those copies.
+    let stages: [fn(&[(&str, &CompUnit)]) -> Vec<Vec<(usize, usize, String)>>; 4] = [
+        crate::const_type::var_field_edits,
+        |inputs| {
             let mut edits = crate::const_type::const_type_edits(inputs);
             for (into, e) in edits.iter_mut().zip(crate::mixin_fold::mixin_edits(inputs)) {
                 into.extend(e);
             }
             edits
-        }];
+        },
+        crate::const_generic::const_generic_edits,
+        |inputs| {
+            crate::mixin_fold::computed_edits(inputs, &|name| {
+                let dot = format!(".{name}");
+                MIXIN_TEXTS.with(|t| t.borrow().iter().find(|(k, _)| k.ends_with(&dot)).map(|(_, v)| v.clone()))
+            })
+        },
+    ];
     let mut changed: Vec<Option<(String, CompUnit)>> = inputs.iter().map(|_| None).collect();
     for stage in stages {
         let edits = stage(&stage_inputs(inputs, &changed));
@@ -9891,11 +9916,8 @@ fn rewrite_generators_in(inputs: &[(&str, &CompUnit)]) -> Vec<(usize, String, Co
     // N31: `using` members and anonymous member types (using_fwd.rs).
     let using_ix = std::rc::Rc::new(crate::using_fwd::UsingIndex::build(inputs));
     let mut using_rw = crate::using_fwd::UsingRewrite::new(&using_ix);
-    // N33: const generic methods, copied per value (const_generic.rs).
-    let mut cg_edits = crate::const_generic::const_generic_edits(inputs);
     for (i, (src, unit)) in inputs.iter().enumerate() {
         let mut edits: Vec<SrcEdit> = Vec::new();
-        edits.extend(std::mem::take(&mut cg_edits[i]).into_iter().map(|(lo, hi, text)| SrcEdit { lo, hi, text }));
         edits.extend(using_rw.edits(&unit.items, src, i).into_iter().map(|(lo, hi, text)| SrcEdit { lo, hi, text }));
         edits.extend(crate::attr_fold::attr_edits(&unit.items, src, i, &using_ix).into_iter().map(|(lo, hi, text)| SrcEdit { lo, hi, text }));
         edits.extend(crate::method_fold::method_edits(&unit.items, src, i, &using_ix).into_iter().map(|(lo, hi, text)| SrcEdit { lo, hi, text }));
@@ -10183,12 +10205,37 @@ thread_local! {
     static VALUE_TYPES: RefCell<Vec<ValueTypeMeta>> = const { RefCell::new(Vec::new()) };
 }
 
+/// N35: the owner name of the [`EmitJob`]s that compute a mixin's text.
+pub const MIXIN_JOB: &str = "\u{2}mixin";
+
+thread_local! {
+    /// N35: the texts of computed mixins, by their generator's symbol.
+    static MIXIN_TEXTS: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
+    /// The generators this lowering round met whose text is not known.
+    static MIXIN_JOBS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The file of a mixin text lowered in a generic instance.
+const MIXIN_TEXT_FILE: u32 = 800_000;
+
+/// N35: forget the computed mixin texts of an earlier program.
+pub fn clear_mixin_texts() {
+    MIXIN_TEXTS.with(|t| t.borrow_mut().clear());
+}
+
+/// N35: what the generator `symbol` (a [`MIXIN_JOB`]) computed; the next
+/// [`lower_program`] puts it in the call's place.
+pub fn set_mixin_text(symbol: &str, text: String) {
+    MIXIN_TEXTS.with(|t| t.borrow_mut().insert(symbol.to_string(), text));
+}
+
 /// The body of [`lower_program`], once per lowering round.
 const VALUE_TYPE_ID_BASE: u32 = 0x4000_0000;
 
 fn lower_all(all: &[SourceFile<'_>]) -> Module {
     let mut m = Module::new("program");
     VALUE_TYPES.with(|v| v.borrow_mut().clear());
+    MIXIN_JOBS.with(|v| v.borrow_mut().clear());
     let t_ph = std::time::Instant::now();
     let mut structs = StructTable::build(all);
     newbf_ir::phase_time("  lower: StructTable::build", t_ph);
@@ -10686,6 +10733,9 @@ fn lower_all(all: &[SourceFile<'_>]) -> Module {
     m.diagnostics = LOWER_DIAGS.with(|d| std::mem::take(&mut *d.borrow_mut()));
     m.diagnostics.dedup();
     inject_static_inits(&mut m);
+    for symbol in MIXIN_JOBS.with(|v| std::mem::take(&mut *v.borrow_mut())) {
+        m.emit_jobs.push(EmitJob { owner_qual_name: MIXIN_JOB.to_string(), symbol });
+    }
     m.value_types = VALUE_TYPES.with(|v| std::mem::take(&mut *v.borrow_mut()));
     // N10: an `undef` that reaches a value is a compile error, not a value
     // that happens to read right on one target. Only when lowering raised no
@@ -14212,6 +14262,36 @@ impl<'a> Lowerer<'a> {
         self.stmt_inner(s, src);
     }
 
+    /// N35: the call that stands for a mixin with computed text: the text's
+    /// statements once its generator has run, until then a job to run it.
+    fn computed_mixin(&mut self, call: &Expr, src: &str) {
+        self.expr(call, src);
+        let Some(symbol) = self.fb.last_callee().filter(|c| c.contains(crate::mixin_fold::COMPUTED)).map(str::to_string)
+        else {
+            return;
+        };
+        let Some(text) = MIXIN_TEXTS.with(|t| t.borrow().get(&symbol).cloned()) else {
+            MIXIN_JOBS.with(|j| {
+                let mut j = j.borrow_mut();
+                if !j.contains(&symbol) {
+                    j.push(symbol);
+                }
+            });
+            return;
+        };
+        self.fb.drop_last();
+
+        let text = format!("class __M {{ static void F() {{ {text}\n }} }}");
+        let (unit, _) = parse_file(&text, FileId(MIXIN_TEXT_FILE));
+        let Some(Item::Type(td)) = unit.items.first() else { return };
+        let Some(Member::Method { body: MethodBody::Block(Stmt::Block { stmts, .. }), .. }) = td.members.first() else {
+            return;
+        };
+        for s in stmts {
+            self.stmt(s, &text);
+        }
+    }
+
     /// N22: the `loops` entry `break LABEL` / `continue LABEL` targets
     /// (diagnosed when no enclosing statement carries that label).
     fn labeled_loop(&mut self, l: Span, src: &str) -> Option<(BlockId, BlockId, usize)> {
@@ -14231,6 +14311,13 @@ impl<'a> Lowerer<'a> {
         // undef lint (and any later diagnostic) can name the source line.
         if !matches!(s, Stmt::Block { .. }) {
             self.fb.set_cur_span(Some(s.span()));
+        }
+        // N35: a `Compiler.Mixin` whose text is computed (mixin_fold.rs).
+        if let Stmt::Expr { expr: e @ Expr::Call { callee, .. }, .. } = s
+            && callee.span().text(src).starts_with(crate::mixin_fold::COMPUTED)
+        {
+            self.computed_mixin(e, src);
+            return;
         }
         match s {
             Stmt::Block { stmts, .. } => {
@@ -18419,12 +18506,14 @@ impl<'a> Lowerer<'a> {
     }
 
     /// N32: `^n` (an `Index` from the end) or an open range bound.
-    fn range_bound_index(&mut self, e: &Expr, at_end: bool, src: &str) -> Option<(Value, IrType)> {
+    /// `at_end` is what an open end counts from the end.
+    fn range_bound_index(&mut self, e: &Expr, at_end: Option<i128>, src: &str) -> Option<(Value, IrType)> {
         if let Expr::Ident(sp) = e
             && sp.lo == sp.hi
         {
-            let mk = if at_end { "MakeFromEnd" } else { "MakeFromFront" };
-            return self.corlib_static_call("Index", mk, vec![(Value::int(0, IrType::I64), IrType::I64)]);
+            let mk = if at_end.is_some() { "MakeFromEnd" } else { "MakeFromFront" };
+            let n = at_end.unwrap_or(0);
+            return self.corlib_static_call("Index", mk, vec![(Value::int(n, IrType::I64), IrType::I64)]);
         }
         let (v, t) = self.expr(e, src);
         if t.is_int() {
@@ -18928,7 +19017,7 @@ impl<'a> Lowerer<'a> {
             return (self.fb.load(slot, IrType::Bool), IrType::Bool);
         }
         // N32: a range with an open end (`1...`, `...^2`, `...`) or an `^n`
-        // operand is an `IndexRange`. An open end is `^0` and half-open.
+        // operand is an `IndexRange`.
         let open = |e: &Expr| matches!(e, Expr::Ident(sp) if sp.lo == sp.hi);
         let from_end = |e: &Expr| matches!(strip_parens(e), Expr::Unary { op: UnOp::FromEnd, .. });
         if matches!(op, AstBin::Range | AstBin::ClosedRange)
@@ -22220,12 +22309,12 @@ impl<'a> Lowerer<'a> {
     }
 
     /// N32: a range expression as an `IndexRange` value, whatever its
-    /// operands (integers are `FromFront`; an open end is `^0`, half-open).
+    /// operands (integers are `FromFront`). An open end of `a..<` is `^0`,
+    /// of `a...` the last one, `^1` (N35, as upstream prints it).
     fn index_range_value(&mut self, op: AstBin, lhs: &Expr, rhs: &Expr, src: &str) -> Option<(Value, IrType)> {
-        let open = |e: &Expr| matches!(e, Expr::Ident(sp) if sp.lo == sp.hi);
-        let closed = op == AstBin::ClosedRange && !open(rhs);
-        let l = self.range_bound_index(lhs, false, src)?;
-        let r = self.range_bound_index(rhs, true, src)?;
+        let closed = op == AstBin::ClosedRange;
+        let l = self.range_bound_index(lhs, None, src)?;
+        let r = self.range_bound_index(rhs, Some(closed.into()), src)?;
         self.corlib_static_call("IndexRange", "Make", vec![l, r, (Value::bool(closed), IrType::Bool)])
     }
 
@@ -25186,7 +25275,26 @@ impl<'a> Lowerer<'a> {
         {
             return (test, IrType::Bool);
         }
-        (Value::bool(false), IrType::Bool)
+        (Value::bool(self.static_value_type(rhs, ot, src) == Some(ot)), IrType::Bool)
+    }
+
+    /// N35: the type a `value is T` / `value as T?` names, when both the
+    /// value and `T` are structs or floats: their types are known here. (An
+    /// integer's IR type does not tell `int` from `int64` or an enum.)
+    fn static_value_type(&self, rhs: &Expr, ot: IrType, src: &str) -> Option<IrType> {
+        let known = |t: IrType| matches!(t, IrType::Struct(_) | IrType::Float { .. });
+        if !known(ot) {
+            return None;
+        }
+        let t = match strip_parens(rhs) {
+            Expr::Ident(n) if n.text(src) != "var" => {
+                let ty = AstType::Path { span: *n, segments: vec![TypeSeg { name: *n, args: vec![] }] };
+                lower_ty_env(&ty, src, self.structs, self.env)
+            }
+            g @ Expr::Generic { .. } => IrType::Struct(self.type_id_of(g, src)?),
+            _ => return None,
+        };
+        known(t).then_some(t)
     }
 
     /// `obj as T` → `obj` typed as `T` when the runtime type matches, else `null`.
@@ -25201,6 +25309,15 @@ impl<'a> Lowerer<'a> {
             let null = Value::Const(Const::Null);
             let r = self.fb.select(test, ov, null, IrType::Ref(tid));
             return (r, IrType::Ref(tid));
+        }
+        // N35: `value as T?`: the value when `T` is its type, else no value.
+        if let Some(t) = self.static_value_type(rhs, ot, src) {
+            let nty = self.qdot_result_ty(t);
+            if nullable_inner(self.structs, nty).is_none() {
+                return (undef(nty), nty); // registered for the next round
+            }
+            let (has, val) = if t == ot { (true, ov) } else { (false, zero_of(t)) };
+            return (self.nullable_make(nty, val, Value::bool(has)), nty);
         }
         (Value::Const(Const::Null), IrType::Ptr)
     }

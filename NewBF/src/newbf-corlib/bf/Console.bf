@@ -33,6 +33,14 @@ class Console {
 		delete s;
 	}
 
+	// N35: a float or double as its shortest round-trip text.
+	public static void WriteLine(float f) {
+		WriteLine(scope $"{f}");
+	}
+	public static void WriteLine(double d) {
+		WriteLine(scope $"{d}");
+	}
+
 	// Print a bool as `true`/`false` with a trailing newline. Selected over the
 	// int/String overloads by the argument's type.
 	public static void WriteLine(bool b) {

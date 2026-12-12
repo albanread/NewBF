@@ -85,6 +85,22 @@ impl FunctionBuilder {
         }
     }
 
+    /// The callee of the last instruction of the current block when it is a
+    /// direct call.
+    pub fn last_callee(&self) -> Option<&str> {
+        let id = self.blocks[self.current.0 as usize].insts.last()?;
+        match &self.insts[id.0 as usize].kind {
+            InstKind::Call { callee, .. } => Some(callee.name.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Takes back the last instruction of the current block (its result must
+    /// not have been used).
+    pub fn drop_last(&mut self) {
+        self.blocks[self.current.0 as usize].insts.pop();
+    }
+
     pub fn new(name: impl Into<String>, params: Vec<Param>, ret: IrType) -> Self {
         let entry = Block {
             label: "entry".to_string(),

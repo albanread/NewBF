@@ -46,6 +46,14 @@ static class Compiler {
 	public static void EmitTypeBody(Type owner, String text) { }
 	[Comptime]
 	public static void EmitAddInterface(Type owner, Type iface) { }
+
+	// N35: the end of the generator NewBF makes of a `Compiler.Mixin(expr)`
+	// whose text is not a literal: hands the text to the compiler.
+	[Comptime]
+	public static void __MixinText(String text)
+	{
+		Comptime_Emit(-1, text.Ptr(), (int32)text.Length());
+	}
 }
 
 // N29: an attribute implementing this runs `ApplyToType` at compile time on
