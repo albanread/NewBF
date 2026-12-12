@@ -2,7 +2,7 @@
 //! is interned to a [`Symbol`] so the model stores `u32`s, not owned
 //! strings, and name comparisons are integer-equality.
 
-use std::collections::HashMap;
+use crate::fxmap::HashMap;
 
 /// An interned string. Cheap to copy and compare.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -19,7 +19,7 @@ impl Default for Interner {
     fn default() -> Self {
         let mut me = Self {
             strings: Vec::new(),
-            index: HashMap::new(),
+            index: HashMap::default(),
         };
         // Reserve Symbol(0) for the empty string.
         me.intern("");

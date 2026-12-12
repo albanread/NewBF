@@ -19,7 +19,7 @@
 
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use crate::fxmap::{HashMap, HashSet};
 
 use newbf_parser::{Item, Member, Modifier, Type as AstType, TypeDecl, TypeKind};
 
@@ -294,7 +294,7 @@ impl Scopes {
 /// `StructTable::build`).
 pub(crate) fn build<'a>(files: impl Iterator<Item = (&'a [Item], &'a str)> + Clone) {
     let mut s = Scopes::default();
-    let mut counts = HashMap::new();
+    let mut counts = HashMap::default();
     let mut tops = Vec::new();
     for (items, src) in files.clone() {
         s.collect(items, "", src, &mut counts, &mut tops);
@@ -318,7 +318,7 @@ pub(crate) fn build<'a>(files: impl Iterator<Item = (&'a [Item], &'a str)> + Clo
     // (namespace-qualified) name; a clashing nested type under its top-level
     // type's registered name plus its path (`Outer.Inner`, `NsB.Outer.Inner`),
     // which is also its symbol prefix.
-    let mut tops_reg: HashMap<String, String> = HashMap::new();
+    let mut tops_reg: HashMap<String, String> = HashMap::default();
     for (full, info) in s.types.iter_mut() {
         let path = if info.ns.is_empty() { full.as_str() } else { &full[info.ns.len() + 1..] };
         if !path.contains('.') {
@@ -461,7 +461,7 @@ pub(crate) struct NameMap<V>(pub HashMap<String, V>);
 
 impl<V> Default for NameMap<V> {
     fn default() -> Self {
-        NameMap(HashMap::new())
+        NameMap(HashMap::default())
     }
 }
 

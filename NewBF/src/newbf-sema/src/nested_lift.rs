@@ -13,7 +13,7 @@
 //! parameters, so a lifted type whose name and number another one has is
 //! called `Outer__Cursor`.
 
-use std::collections::{HashMap, HashSet};
+use crate::fxmap::{HashMap, HashSet};
 
 use newbf_lexer::{FileId, Token, TokenKind, lex};
 use newbf_parser::{CompUnit, Member, Type, TypeDecl, TypeKind};
@@ -40,7 +40,7 @@ pub(crate) fn lift_edits(inputs: &[(&str, &CompUnit)]) -> Vec<Edits> {
         return out;
     }
     // Names taken by another generic type with as many parameters.
-    let mut taken: HashMap<(String, usize), usize> = HashMap::new();
+    let mut taken: HashMap<(String, usize), usize> = HashMap::default();
     for (src, unit) in inputs {
         each_type(&unit.items, &mut |td| {
             if !td.generic_params.is_empty() && td.kind != TypeKind::Extension {
@@ -114,7 +114,7 @@ fn file_edits(src: &str, unit: &CompUnit, lifts: &[Lift], out: &mut Edits) {
     // Where a bare inner name is short for one of which arguments: (from, to,
     // outer, arity, arguments, at the declaration).
     let mut scopes: Vec<(usize, usize, String, usize, String)> = Vec::new();
-    let mut decls: HashSet<usize> = HashSet::new();
+    let mut decls: HashSet<usize> = HashSet::default();
     each_type(&unit.items, &mut |td| {
         let name = td.name.text(src);
         let name = name.split('.').next_back().unwrap_or(name);

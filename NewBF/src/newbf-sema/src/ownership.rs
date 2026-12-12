@@ -73,7 +73,7 @@
 //! provable across iterations is never claimed. The rule is **zero false
 //! positives**: when unsure, stop tracking — never diagnose.
 
-use std::collections::HashMap;
+use crate::fxmap::HashMap;
 
 use newbf_lexer::Span;
 use newbf_parser::{AssignOp, Expr, Item, Member, MethodBody, PrefixKw, Stmt, TypeDecl, UnOp};
@@ -129,8 +129,8 @@ pub(crate) fn check_delete_flow(
 ///
 /// Only `TypeKindD::Class` qualifies: structs are value types (no heap owner),
 /// interfaces/enums/delegates/aliases are not constructed-and-owned here.
-fn class_name_set(graph: &DefGraph, interner: &Interner) -> std::collections::HashSet<String> {
-    let mut set = std::collections::HashSet::new();
+fn class_name_set(graph: &DefGraph, interner: &Interner) -> crate::fxmap::HashSet<String> {
+    let mut set = crate::fxmap::HashSet::default();
     for t in &graph.types {
         if t.kind == TypeKindD::Class {
             set.insert(interner.resolve(t.name).to_string());
@@ -144,7 +144,7 @@ fn class_name_set(graph: &DefGraph, interner: &Interner) -> std::collections::Ha
 fn walk_items(
     items: &[Item],
     src: &str,
-    classes: &std::collections::HashSet<String>,
+    classes: &crate::fxmap::HashSet<String>,
     diags: &mut Vec<Diagnostic>,
 ) {
     for it in items {
@@ -159,7 +159,7 @@ fn walk_items(
 fn walk_type(
     td: &TypeDecl,
     src: &str,
-    classes: &std::collections::HashSet<String>,
+    classes: &crate::fxmap::HashSet<String>,
     diags: &mut Vec<Diagnostic>,
 ) {
     for m in &td.members {
@@ -181,18 +181,18 @@ fn walk_type(
 fn walk_body(
     body: &MethodBody,
     src: &str,
-    classes: &std::collections::HashSet<String>,
+    classes: &crate::fxmap::HashSet<String>,
     diags: &mut Vec<Diagnostic>,
 ) {
     // Only block bodies can contain `let p = …; delete p;` sequences. An
     // expression body (`=> e`) has no locals to track.
     if let MethodBody::Block(s) = body {
-        let mut env: Env = HashMap::new();
+        let mut env: Env = HashMap::default();
         let mut cx = Cx {
             src,
             classes,
             diags,
-            locals: std::collections::HashSet::new(),
+            locals: crate::fxmap::HashSet::default(),
         };
         // The fall-through end of the body is an exit edge: any binding still
         // `Owned` here was `new`'d and never freed/moved/dropped → leak (MS-T6).
@@ -221,14 +221,14 @@ struct Tracked {
 
 struct Cx<'a> {
     src: &'a str,
-    classes: &'a std::collections::HashSet<String>,
+    classes: &'a crate::fxmap::HashSet<String>,
     diags: &'a mut Vec<Diagnostic>,
     /// Names declared as **locals** in the current body (via `Stmt::Local`).
     /// Used to distinguish `local = new T()` (a trackable re-own) from
     /// `someField = new T()` (a field-store — the object's ownership escapes to
     /// the field, NOT a leak). A bare-ident assignment target that is **not** a
     /// declared local is conservatively treated as a field/aggregate store.
-    locals: std::collections::HashSet<String>,
+    locals: crate::fxmap::HashSet<String>,
 }
 
 impl Cx<'_> {
@@ -460,7 +460,7 @@ impl Cx<'_> {
                 // restore the declared-locals set so the inner fn's locals don't
                 // leak into the outer body's local/field disambiguation.
                 let saved = std::mem::take(&mut self.locals);
-                let mut inner: Env = HashMap::new();
+                let mut inner: Env = HashMap::default();
                 if self.walk_stmt(body, &mut inner) {
                     self.exit_scan(&inner);
                 }
@@ -948,7 +948,7 @@ enum AllocClass {
 /// that state on *every* incoming path — the zero-false-positive rule. (An
 /// untracked binding is never diagnosed, so "Dropped wins any merge.")
 fn merge(a: &Env, b: &Env) -> Env {
-    let mut out = HashMap::new();
+    let mut out = HashMap::default();
     for (k, ta) in a {
         if let Some(tb) = b.get(k)
             && ta.state == tb.state

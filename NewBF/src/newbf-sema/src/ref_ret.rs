@@ -9,7 +9,7 @@
 //! and reports what it did before; so is an indexer. The setter of such a
 //! property is dropped: an assignment goes through the reference.
 
-use std::collections::HashSet;
+use crate::fxmap::HashSet;
 
 use newbf_parser::{Accessor, AccessorKind, CompUnit, Expr, Member, MethodBody, Modifier, PrefixKw, Stmt, TypeDecl};
 

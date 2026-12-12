@@ -20,7 +20,7 @@
 //! cannot lay out is left out, so a use of it is an ordinary "no member"
 //! diagnostic, never wrong bits.
 
-use std::collections::HashMap;
+use crate::fxmap::HashMap;
 
 use newbf_parser::{Attribute, Expr, Item, Member, Modifier, TypeDecl, TypeKind};
 

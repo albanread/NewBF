@@ -53,7 +53,7 @@
 //! actually validates instantiations. This module hands CT-T3 a complete,
 //! per-atom classification so it never has to re-derive the clause shapes.
 
-use std::collections::{HashMap, HashSet};
+use crate::fxmap::{HashMap, HashSet};
 
 use newbf_lexer::Span;
 use newbf_parser::{
@@ -249,10 +249,10 @@ struct TypeIndex {
 
 impl TypeIndex {
     fn build(graph: &DefGraph, interner: &Interner) -> Self {
-        let mut by_name_arity = HashMap::new();
-        let mut kind_by_name_arity = HashMap::new();
-        let mut kind_by_id = HashMap::new();
-        let mut ambiguous = HashSet::new();
+        let mut by_name_arity = HashMap::default();
+        let mut kind_by_name_arity = HashMap::default();
+        let mut kind_by_id = HashMap::default();
+        let mut ambiguous = HashSet::default();
         for (i, t) in graph.types.iter().enumerate() {
             let id = TypeId(i as u32);
             kind_by_id.insert(id, t.kind);
@@ -392,7 +392,7 @@ impl Cx<'_> {
         // earliest contradicting clause). Insertion order preserved so the
         // diagnostic order is stable across runs.
         let mut order: Vec<&str> = Vec::new();
-        let mut seen: HashMap<&str, ContradictionState> = HashMap::new();
+        let mut seen: HashMap<&str, ContradictionState> = HashMap::default();
         for clause in clauses {
             let pname = clause.name.text(src);
             for atom in &clause.constraints {
@@ -471,8 +471,8 @@ struct GenericDeclIndex {
 impl GenericDeclIndex {
     fn build(files: &[SourceFile<'_>], index: &TypeIndex) -> Self {
         let mut me = GenericDeclIndex {
-            by_name_arity: HashMap::new(),
-            overloaded: HashSet::new(),
+            by_name_arity: HashMap::default(),
+            overloaded: HashSet::default(),
         };
         for f in files {
             me.collect_items(&f.unit.items, f.src, index);
@@ -540,7 +540,7 @@ impl GenericDeclIndex {
             .collect();
         // Classify every clause atom (body-first), grouped by the constrained
         // parameter NAME. `generic_params` is the scope for `T : T2` recognition.
-        let mut cmap: HashMap<String, Vec<ConstraintKind>> = HashMap::new();
+        let mut cmap: HashMap<String, Vec<ConstraintKind>> = HashMap::default();
         for clause in constraints {
             let pname = clause.name.text(src).to_string();
             for atom in &clause.constraints {
@@ -997,7 +997,7 @@ impl InstCx<'_> {
     /// reached, `Violated` only when the whole chain resolved and `target` was
     /// never found.
     fn transitive_reaches(&self, start: TypeId, target: TypeId) -> Decision {
-        let mut visited: HashSet<TypeId> = HashSet::new();
+        let mut visited: HashSet<TypeId> = HashSet::default();
         let mut stack = vec![start];
         while let Some(cur) = stack.pop() {
             if cur == target {
@@ -1062,7 +1062,7 @@ impl InstCx<'_> {
     /// `Skip` (same rule as `transitive_reaches`).
     fn reaches_instantiation(&self, start: TypeId, target: TypeId, want: &[Option<ArgKey>]) -> Decision {
         type Env = Vec<(Symbol, Option<ArgKey>)>;
-        let mut visited: HashSet<(TypeId, Vec<Option<ArgKey>>)> = HashSet::new();
+        let mut visited: HashSet<(TypeId, Vec<Option<ArgKey>>)> = HashSet::default();
         let mut stack: Vec<(TypeId, Env)> = vec![(start, Vec::new())];
         let mut maybe = false;
         while let Some((cur, env)) = stack.pop() {

@@ -15,7 +15,7 @@
 //! full lowering: `E:\beef\IDEHelper\Compiler\BfIRCodeGen.cpp`.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use crate::fxmap::{HashMap, HashSet};
 
 use newbf_ir::{
     AllocSite, AttrMeta, BinOp as IrBin, BlockId, CastKind, CmpPred, Const, EmitJob, FieldDef,
@@ -897,11 +897,11 @@ impl StructTable {
         }
         // 2. Index generic declarations by name (with their owning file's src),
         //    so an instantiation can find the template and its parameter names.
-        let mut generics: GenericDecls = HashMap::new();
+        let mut generics: GenericDecls = HashMap::default();
         for f in files {
             index_generic_decls(&f.unit.items, f.src, &mut generics);
         }
-        let mut gmethods: GenMethodDecls = HashMap::new();
+        let mut gmethods: GenMethodDecls = HashMap::default();
         for f in files {
             index_generic_methods(&f.unit.items, f.src, &t, &mut gmethods);
         }
@@ -1028,7 +1028,7 @@ impl StructTable {
         // `IEnumerator<int>`. Step 4e recomputes them over every mono.
         collect_iface_bases(files, &monos, &mut t);
         // N29: generic extensions join their template's monomorphs.
-        let mut gexts: GenericExts = HashMap::new();
+        let mut gexts: GenericExts = HashMap::default();
         for f in files {
             index_generic_exts(&f.unit.items, f.src, &mut gexts);
         }
@@ -1432,7 +1432,7 @@ fn gen_ext_call(
 }
 
 fn gen_shapes_of(gmethods: &GenMethodDecls) -> HashMap<String, Vec<GenShape>> {
-    let mut out: HashMap<String, Vec<GenShape>> = HashMap::new();
+    let mut out: HashMap<String, Vec<GenShape>> = HashMap::default();
     for ((owner, name), decls) in gmethods {
         if owner.is_some() {
             continue; // every decl is also in its `(None, name)` bucket
@@ -1916,11 +1916,11 @@ fn register_func_struct(t: &mut StructTable) -> StructId {
     t.prefixes.push("$Func.".into());
     t.ctors.push(Vec::new());
     t.dtors.push(None);
-    t.methods.push(HashMap::new());
+    t.methods.push(HashMap::default());
     t.field_elems.push(vec![None; nfields]);
     t.bases.push(None);
     t.virtuals.push(Vec::new());
-    t.vslots.push(HashMap::new());
+    t.vslots.push(HashMap::default());
     t.vimpls.push(Vec::new());
     // itables (IT-T1): keep the per-id Vec fields in lockstep.
     t.iface_bases.push(Vec::new());
@@ -1949,11 +1949,11 @@ fn register_mono(t: &mut StructTable, mangled: &str, kind: StructKind) -> Struct
     t.prefixes.push(format!("{mangled}."));
     t.ctors.push(Vec::new());
     t.dtors.push(None);
-    t.methods.push(HashMap::new());
+    t.methods.push(HashMap::default());
     t.field_elems.push(Vec::new());
     t.bases.push(None);
     t.virtuals.push(Vec::new());
-    t.vslots.push(HashMap::new());
+    t.vslots.push(HashMap::default());
     t.vimpls.push(Vec::new());
     // itables (IT-T1): keep the per-id Vec fields in lockstep.
     t.iface_bases.push(Vec::new());
@@ -2251,7 +2251,7 @@ fn sized_shape<'a>(ty: &'a AstType, src: &str) -> Option<(&'a AstType, Vec<u64>)
 thread_local! {
     /// N22: the lengths of `T[?]` arrays, taken from their initializers, keyed
     /// by (file text address, the `?`'s offset).
-    static INFERRED_LENS: RefCell<HashMap<(usize, u32), u64>> = RefCell::new(HashMap::new());
+    static INFERRED_LENS: RefCell<HashMap<(usize, u32), u64>> = RefCell::new(HashMap::default());
 }
 
 /// N22: `int[?] a = .(1, 2, 3)` — record the length the initializer gives
@@ -3103,8 +3103,8 @@ fn is_interface(t: &StructTable, id: StructId) -> bool {
 fn fill_iface_members(files: &[SourceFile<'_>], monos: &MonoList<'_>, t: &mut StructTable) {
     // Collect each interface's own (non-flattened) method slots + its base
     // interface ids first, reading the AST. Keyed by interface id.
-    let mut own: IfaceOwn = HashMap::new();
-    let mut bases: IfaceLinks = HashMap::new();
+    let mut own: IfaceOwn = HashMap::default();
+    let mut bases: IfaceLinks = HashMap::default();
     for f in files {
         collect_iface_own(&f.unit.items, f.src, t, &mut own, &mut bases);
     }
@@ -3121,7 +3121,7 @@ fn fill_iface_members(files: &[SourceFile<'_>], monos: &MonoList<'_>, t: &mut St
     }
     // Flatten transitively (base-interface methods first), memoized by id.
     let ids: Vec<StructId> = own.keys().copied().collect();
-    let mut composed: IfaceComposed = HashMap::new();
+    let mut composed: IfaceComposed = HashMap::default();
     for id in &ids {
         compose_iface_members(*id, &own, &bases, &mut composed);
     }
@@ -3371,7 +3371,7 @@ fn compose_iface_members(id: StructId, own: &IfaceOwn, bases: &IfaceLinks, out: 
 fn collect_iface_bases(files: &[SourceFile<'_>], monos: &MonoList<'_>, t: &mut StructTable) {
     // Per interface id: its direct interface-kind bases (from the AST), so a
     // class implementing `IB` drags in `IA` (`IB : IA`) transitively.
-    let mut iface_links: IfaceLinks = HashMap::new();
+    let mut iface_links: IfaceLinks = HashMap::default();
     for f in files {
         collect_iface_links(&f.unit.items, f.src, t, &mut iface_links);
     }
@@ -3424,7 +3424,7 @@ fn collect_iface_bases(files: &[SourceFile<'_>], monos: &MonoList<'_>, t: &mut S
 fn mint_struct_boxes(t: &mut StructTable) {
     t.object = t.by_name.raw("Object").copied();
     let mut sids: Vec<StructId> = t.struct_ifaces.keys().copied().collect();
-    let mut asked: HashSet<StructId> = HashSet::new();
+    let mut asked: HashSet<StructId> = HashSet::default();
     for (key, elem) in EXTRA_BOXES.with(|e| e.borrow().clone()) {
         let ty = match &elem {
             TupElem::Plain(ty) => *ty,
@@ -3484,7 +3484,7 @@ fn mint_struct_boxes(t: &mut StructTable) {
         ];
         t.field_elems[bid.0 as usize] = vec![None, None];
         t.iface_bases[bid.0 as usize] = ifaces;
-        let mut ms: HashMap<String, Vec<MethodSig>> = HashMap::new();
+        let mut ms: HashMap<String, Vec<MethodSig>> = HashMap::default();
         for (n, cands) in &t.methods[sid.0 as usize] {
             if !wanted.contains(n) {
                 continue;
@@ -3585,7 +3585,7 @@ fn note_box_types(structs: &StructTable, m: &mut Module) {
 /// N37: for each box of an enum or a tuple, a function that appends its text
 /// to a String, by box class.
 fn emit_box_texts(structs: &StructTable, m: &mut Module, string: StructId) -> HashMap<StructId, String> {
-    let mut out = HashMap::new();
+    let mut out = HashMap::default();
     let Some(&fa) = structs.by_name.raw("FormatArg") else { return out };
     let mut boxes: Vec<(&StructId, &(String, IrType))> = structs.box_vals.iter().collect();
     boxes.sort_by_key(|(b, _)| b.0);
@@ -3602,7 +3602,7 @@ fn emit_box_texts(structs: &StructTable, m: &mut Module, string: StructId) -> Ha
         let at = if en { *ty } else { IrType::Ptr };
         let ps = vec![IrParam { name: None, ty: at }, IrParam { name: None, ty: IrType::Ref(string) }];
         let fb = FunctionBuilder::new(sym.clone(), ps, IrType::Void);
-        let none = HashMap::new();
+        let none = HashMap::default();
         let mut lw = Lowerer::new(fb, IrType::Void, &none, structs, &[], None, "", &mut m.alloc_sites);
         let v = if en { Value::Param(0) } else { lw.fb.load(Value::Param(0), *ty) };
         lw.append_value_text(v, *ty, en.then(|| key.clone()), &Value::Param(1), IrType::Struct(fa));
@@ -5509,11 +5509,11 @@ fn register_type_struct(td: &TypeDecl, prefix: &str, src: &str, t: &mut StructTa
             t.prefixes.push(new_prefix.clone());
             t.ctors.push(Vec::new());
             t.dtors.push(None);
-            t.methods.push(HashMap::new());
+            t.methods.push(HashMap::default());
             t.field_elems.push(Vec::new());
             t.bases.push(None);
             t.virtuals.push(Vec::new());
-            t.vslots.push(HashMap::new());
+            t.vslots.push(HashMap::default());
             t.vimpls.push(Vec::new());
             // itables (IT-T1): keep the per-id Vec fields in lockstep.
             t.iface_bases.push(Vec::new());
@@ -5951,7 +5951,7 @@ fn register_enum_type(td: &TypeDecl, src: &str, t: &mut StructTable) {
                 }
             }
         }
-        let empty = HashMap::new();
+        let empty = HashMap::default();
         let cases = t.enums.raw(&enum_name).unwrap_or(&empty);
         let repr = enum_repr_of(td, src, cases);
         t.enum_reprs.insert(enum_name, repr);
@@ -6162,11 +6162,11 @@ fn register_payload_enum_type(td: &TypeDecl, src: &str, t: &mut StructTable) {
             t.prefixes.push(format!("{enum_name}."));
             t.ctors.push(Vec::new());
             t.dtors.push(None);
-            t.methods.push(HashMap::new());
+            t.methods.push(HashMap::default());
             t.field_elems.push(vec![None; nfields]);
             t.bases.push(None);
             t.virtuals.push(Vec::new());
-            t.vslots.push(HashMap::new());
+            t.vslots.push(HashMap::default());
             t.vimpls.push(Vec::new());
             // itables (IT-T1): keep the per-id Vec fields in lockstep.
             t.iface_bases.push(Vec::new());
@@ -6853,7 +6853,7 @@ fn fill_members_at(
                     && modifiers.iter().any(|(mo, _)| matches!(mo, Modifier::Virtual | Modifier::Override | Modifier::Abstract))
                 {
                     let pfx = &t.prefixes[id.0 as usize];
-                    let mut seen = HashSet::new();
+                    let mut seen = HashSet::default();
                     for acc in accessors {
                         let k = match acc.kind {
                             AccessorKind::Get => "get",
@@ -9204,7 +9204,7 @@ fn assign_type_ids_and_meta(structs: &StructTable, m: &mut Module) {
     });
 
     // 2. The dense id map: reflectable struct id -> its name-sorted dense type-id.
-    let mut type_id_of: HashMap<StructId, u32> = HashMap::with_capacity(reflectable.len());
+    let mut type_id_of: HashMap<StructId, u32> = HashMap::default();
     for (dense, id) in reflectable.iter().enumerate() {
         type_id_of.insert(*id, dense as u32);
     }
@@ -10613,20 +10613,20 @@ fn rewrite_generators_in(inputs: &[(&str, &CompUnit)]) -> Vec<(usize, String, Co
     // (10_000+) and the user band so spans never collide with an existing file.
     let mut out = Vec::new();
     // N19: `[Bitfield]` properties are spliced in by the same rewrite.
-    let mut enum_ranges = HashMap::new();
+    let mut enum_ranges = HashMap::default();
     for (src, unit) in inputs {
         crate::bitfield::collect_enum_ranges(&unit.items, src, &mut enum_ranges);
     }
-    let mut appliers = HashMap::new();
+    let mut appliers = HashMap::default();
     for (src, unit) in inputs {
         collect_appliers(&unit.items, src, &mut appliers);
     }
     let appliers = std::rc::Rc::new(appliers);
-    let mut mappliers = HashMap::new();
+    let mut mappliers = HashMap::default();
     for (src, unit) in inputs {
         collect_appliers_of(&unit.items, src, ("IComptimeMethodApply", "ApplyToMethod", 1), &mut mappliers);
     }
-    let mut fappliers = HashMap::new();
+    let mut fappliers = HashMap::default();
     for (src, unit) in inputs {
         collect_appliers_of(&unit.items, src, ("IOnFieldInit", "OnFieldInit", 2), &mut fappliers);
     }
@@ -10923,7 +10923,7 @@ pub const MIXIN_JOB: &str = "\u{2}mixin";
 
 thread_local! {
     /// N35: the texts of computed mixins, by their generator's symbol.
-    static MIXIN_TEXTS: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
+    static MIXIN_TEXTS: RefCell<HashMap<String, String>> = RefCell::new(HashMap::default());
     /// The generators this lowering round met whose text is not known.
     static MIXIN_JOBS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
 }
@@ -11021,8 +11021,8 @@ fn lower_all(all: &[SourceFile<'_>]) -> Module {
     }
     // Lower each monomorphized instantiation's methods/ctors at its mono id and
     // mangled prefix, with its type-parameter env (so a `T` resolves concretely).
-    let mut generics: GenericDecls = HashMap::new();
-    let mut gexts: GenericExts = HashMap::new();
+    let mut generics: GenericDecls = HashMap::default();
+    let mut gexts: GenericExts = HashMap::default();
     for f in all {
         index_generic_decls(&f.unit.items, f.src, &mut generics);
         index_generic_exts(&f.unit.items, f.src, &mut gexts);
@@ -11066,7 +11066,7 @@ fn lower_all(all: &[SourceFile<'_>]) -> Module {
     names::targs_of_mono(None);
     newbf_ir::phase_time("  lower: type monos", t_ph);
     let t_ph = std::time::Instant::now();
-    let mut gmethods: GenMethodDecls = HashMap::new();
+    let mut gmethods: GenMethodDecls = HashMap::default();
     for f in all {
         index_generic_methods(&f.unit.items, f.src, &structs, &mut gmethods);
     }
@@ -11075,7 +11075,7 @@ fn lower_all(all: &[SourceFile<'_>]) -> Module {
     // monomorph on a generic owner (`List<int32>.Map<R>`) re-finds its decl
     // below. Mirrors the same augmentation in `StructTable::build` (step 4c-bis).
     index_gmethods_on_monos(&structs.monos, &generics, &mut gmethods);
-    let empty: HashMap<String, Vec<MethodSig>> = HashMap::new();
+    let empty: HashMap<String, Vec<MethodSig>> = HashMap::default();
     for mono in &structs.gen_method_monos {
         // The number of the method's OWN type-parameters: the monomorph's `env`
         // is `owner-mono bindings ++ method bindings` (GM-B1), so for an owner
@@ -11166,7 +11166,7 @@ fn lower_all(all: &[SourceFile<'_>]) -> Module {
     // lowered is emitted on a final pass with no captures, as before.
     newbf_ir::phase_time("  lower: method monos", t_ph);
     let t_ph = std::time::Instant::now();
-    let mut lam_done: HashSet<String> = HashSet::new();
+    let mut lam_done: HashSet<String> = HashSet::default();
     let mut final_pass = false;
     // Emit each local (nested) function as a plain free function under its
     // `$localfn{N}` symbol. Non-capturing: the body lowers like a static method
@@ -11177,7 +11177,7 @@ fn lower_all(all: &[SourceFile<'_>]) -> Module {
     // only when an instance's body lowers, so the passes repeat until neither
     // finds anything new. One never declared (in an unlowered body) is never
     // called, and is not emitted.
-    let mut lf_done: HashSet<String> = HashSet::new();
+    let mut lf_done: HashSet<String> = HashSet::default();
     let mut inst_done = 0usize;
     loop {
     let mut progress = false;
@@ -11294,7 +11294,7 @@ fn lower_all(all: &[SourceFile<'_>]) -> Module {
         lf_done.insert(sym.clone());
         progress = true;
         let mb = local_fn_body(body);
-        let empty: HashMap<String, Vec<MethodSig>> = HashMap::new();
+        let empty: HashMap<String, Vec<MethodSig>> = HashMap::default();
         let caps = structs.local_fn_caps.borrow().get(sym).cloned().unwrap_or_default();
         let lname = structs
             .local_fn_syms
@@ -11361,7 +11361,7 @@ fn lower_all(all: &[SourceFile<'_>]) -> Module {
             None => structs.lambda_owner.get(&base).and_then(|o| structs.by_name.get(o)).copied(),
         };
         let mb = local_fn_body(body);
-        let empty: HashMap<String, Vec<MethodSig>> = HashMap::new();
+        let empty: HashMap<String, Vec<MethodSig>> = HashMap::default();
         if let Some(func) = lower_method(
             isym.clone(),
             ret,
@@ -11411,7 +11411,7 @@ fn lower_all(all: &[SourceFile<'_>]) -> Module {
             .unwrap_or_default();
         LOCALFN_SETUP.with(|c| *c.borrow_mut() = Some((lname, vsym.clone(), ret, ptys, caps)));
         let mb = local_fn_body(body);
-        let empty: HashMap<String, Vec<MethodSig>> = HashMap::new();
+        let empty: HashMap<String, Vec<MethodSig>> = HashMap::default();
         if let Some(func) = lower_method(
             vsym.clone(),
             ret,
@@ -11513,7 +11513,7 @@ fn lint_undefs(all: &[SourceFile], m: &mut Module) {
                 format!("{}:{line}", if sf.name.is_empty() { "<input>" } else { sf.name })
             })
     };
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::default();
     for f in &m.funcs {
         let uses = newbf_ir::undef_uses(f);
         if uses.is_empty() {
@@ -13004,7 +13004,7 @@ fn lower_type_at(
     let new_prefix = prefix;
     // The type's own method table (this-aware, built in the pre-pass) resolves
     // same-type bare calls; an empty map covers unregistered types (interfaces).
-    let empty: HashMap<String, Vec<MethodSig>> = HashMap::new();
+    let empty: HashMap<String, Vec<MethodSig>> = HashMap::default();
     let sigs: &HashMap<String, Vec<MethodSig>> = match owner_id {
         Some(id) => &structs.methods[id.0 as usize],
         None => &empty,
@@ -13818,7 +13818,7 @@ fn lower_method(
         lw.dtor_exit = calls;
         lw.dtor_exit_depth = lw.defers.len() + 1;
         if let (Some(fi), Some(id)) = (field, cur_type) {
-            lw.scopes.push(HashMap::new());
+            lw.scopes.push(HashMap::default());
             let fty = structs.defs[id.0 as usize].fields[fi as usize].ty;
             let fa = lw.fb.field_addr(Value::Param(0), id, fi);
             lw.bind("_", fa, fty, None);
@@ -13995,7 +13995,7 @@ fn emit_closure(
         ty: *t,
     }));
     let fb = FunctionBuilder::new(name.to_string(), ir_params, ret);
-    let empty: HashMap<String, Vec<MethodSig>> = HashMap::new();
+    let empty: HashMap<String, Vec<MethodSig>> = HashMap::default();
     // MS-T7: closure bodies have no user source file name; their `new`s (if any)
     // are named `<$lambdaN> @ :line` — best-effort, and the line is `0` because we
     // pass no per-alloc span from inside a closure body's `new` lowering yet.
@@ -14199,10 +14199,10 @@ struct Lowerer<'a> {
     /// Names of heap-array locals (`T[] a = new T[n]`). The value is a pointer to
     /// the elements; the length is stored in the 8 bytes just *before* it, so
     /// `a[i]` reuses the typed-pointer index path and `a.Count` loads `ptr[-1]`.
-    array_locals: std::collections::HashSet<String>,
+    array_locals: crate::fxmap::HashSet<String>,
     /// N21: names of `let`-bound locals (immutable receivers: a `get mut` /
     /// `M() mut` overload is not chosen on them).
-    let_locals: std::collections::HashSet<String>,
+    let_locals: crate::fxmap::HashSet<String>,
     /// Per-block stacks of `defer`red statement bodies (cloned). A block runs its
     /// own in reverse on normal exit; a `return` runs every pending scope's, all
     /// in reverse (LIFO), before the `ret`. Parallel to `scopes`.
@@ -14372,7 +14372,7 @@ impl<'a> Lowerer<'a> {
         Self {
             fb,
             ret_ty,
-            scopes: vec![HashMap::new()],
+            scopes: vec![HashMap::default()],
             terminated: false,
             methods,
             structs,
@@ -14383,7 +14383,7 @@ impl<'a> Lowerer<'a> {
             arr_target: None,
             ret_arr_elem: None,
             last_addr_elem: None,
-            inst_elems: HashMap::new(),
+            inst_elems: HashMap::default(),
             last_base: None,
             unbox_key: None,
             arg_boxes: Vec::new(),
@@ -14394,15 +14394,15 @@ impl<'a> Lowerer<'a> {
             last_place: None,
             held_bases: Vec::new(),
             explicit_conv: false,
-            const_texts: HashMap::new(),
+            const_texts: HashMap::default(),
             strict_eq: false,
             last_closure_env: None,
             new_target: None,
             cur_type,
             env,
-            fn_sigs: HashMap::new(),
-            array_locals: std::collections::HashSet::new(),
-            let_locals: std::collections::HashSet::new(),
+            fn_sigs: HashMap::default(),
+            array_locals: crate::fxmap::HashSet::default(),
+            let_locals: crate::fxmap::HashSet::default(),
             defers: vec![Vec::new()],
             defer_lists: Vec::new(),
             next_defer: 0,
@@ -14415,30 +14415,30 @@ impl<'a> Lowerer<'a> {
             cast_name: None,
             box_line: 0,
             left_early: false,
-            local_fns: HashMap::new(),
-            gen_local_fns: HashMap::new(),
-            lf_declared: HashSet::new(),
-            lf_by_name: HashMap::new(),
+            local_fns: HashMap::default(),
+            gen_local_fns: HashMap::default(),
+            lf_declared: HashSet::default(),
+            lf_by_name: HashMap::default(),
             want_fn: None,
-            fn_targets: HashMap::new(),
-            lit_targets: HashMap::new(),
+            fn_targets: HashMap::default(),
+            lit_targets: HashMap::default(),
             params_fwd: None,
             want_fn_any: false,
             gen_owner_override: None,
             if_scope_frame: false,
             case_out_defer: false,
             pending_case_outs: Vec::new(),
-            lf_early: HashSet::new(),
-            local_fn_ret_sigs: HashMap::new(),
+            lf_early: HashSet::default(),
+            local_fn_ret_sigs: HashMap::default(),
             scope_allocs: vec![(BlockId(0), Vec::new())],
-            enum_locals: HashMap::new(),
-            local_names: HashMap::new(),
-            local_targs: HashMap::new(),
+            enum_locals: HashMap::default(),
+            local_names: HashMap::default(),
+            local_targs: HashMap::default(),
             loop_names: Vec::new(),
-            event_locals: HashMap::new(),
+            event_locals: HashMap::default(),
             arg_enum_hints: Vec::new(),
-            enum_arg_locals: HashMap::new(),
-            payload_cands: HashMap::new(),
+            enum_arg_locals: HashMap::default(),
+            payload_cands: HashMap::default(),
             scrut_cands: Vec::new(),
             ret_enum: None,
             ret_arg_enums: Vec::new(),
@@ -15510,7 +15510,7 @@ impl<'a> Lowerer<'a> {
         }
         match s {
             Stmt::Block { stmts, .. } => {
-                self.scopes.push(HashMap::new());
+                self.scopes.push(HashMap::default());
                 self.defers.push(Vec::new());
                 self.scope_allocs.push((self.fb.current_block(), Vec::new()));
                 // N16: a block's local functions are in scope from its start,
@@ -15534,8 +15534,8 @@ impl<'a> Lowerer<'a> {
                 // is each local function whose body names no other local of
                 // the block: its env (the addresses of what it captures) can
                 // be built at once, so a call before its declaration works.
-                let mut hoisted: HashSet<Span> = HashSet::new();
-                let mut block_locals: HashSet<&str> = HashSet::new();
+                let mut hoisted: HashSet<Span> = HashSet::default();
+                let mut block_locals: HashSet<&str> = HashSet::default();
                 {
                     for st in stmts {
                         if let Stmt::Locals { decls, .. } = st {
@@ -16270,7 +16270,7 @@ impl<'a> Lowerer<'a> {
             } => {
                 // C-style `for (init; cond; update) body`. The loop variable
                 // lives in its own scope; `continue` runs `update` then re-tests.
-                self.scopes.push(HashMap::new());
+                self.scopes.push(HashMap::default());
                 if let Some(init) = init {
                     self.stmt(init, src);
                 }
@@ -16372,7 +16372,7 @@ impl<'a> Lowerer<'a> {
                 // the bound is read again before each pass (upstream's
                 // Loops.bf counts the calls).
                 if count_loop && !rev && let Some((_, None, rhs)) = range {
-                    self.scopes.push(HashMap::new());
+                    self.scopes.push(HashMap::default());
                     let init_b = self.fb.create_block("foreach.init");
                     let head = self.fb.create_block("foreach.head");
                     let body_b = self.fb.create_block("foreach.body");
@@ -16453,7 +16453,7 @@ impl<'a> Lowerer<'a> {
                     } else {
                         (lo, hi)
                     };
-                    self.scopes.push(HashMap::new());
+                    self.scopes.push(HashMap::default());
                     let hi_slot = self.fb.alloca(ity);
                     self.fb.store(hi_slot.clone(), hi);
                     let var_slot = self.fb.alloca(ity);
@@ -16505,7 +16505,7 @@ impl<'a> Lowerer<'a> {
                     && let Some(elem_ty) = self.ptr_elem_of(iter, src)
                 {
                     let (arr, _) = self.expr(iter, src);
-                    self.scopes.push(HashMap::new());
+                    self.scopes.push(HashMap::default());
                     let hdr =
                         self.fb
                             .elem_addr(arr.clone(), IrType::U8, Value::int(-8, IrType::I64));
@@ -16578,7 +16578,7 @@ impl<'a> Lowerer<'a> {
                 if let Some((count_sig, get_sig)) = sigs {
                     let idx_ty = get_sig.params[1];
                     let elem_ty = get_sig.ret;
-                    self.scopes.push(HashMap::new());
+                    self.scopes.push(HashMap::default());
                     // Evaluate the collection once; index + loop-var slots.
                     let coll_slot = self.fb.alloca(coll_ty);
                     self.fb.store(coll_slot.clone(), coll);
@@ -16686,7 +16686,7 @@ impl<'a> Lowerer<'a> {
                             let enum_is_ref = matches!(enum_ty, IrType::Ref(_));
                             let elem_ty = cur.ret;
 
-                            self.scopes.push(HashMap::new());
+                            self.scopes.push(HashMap::default());
 
                             // (a) Form `GetEnumerator`'s receiver `this`:
                             //   - `Ref(id)` collection → `coll` IS the heap body.
@@ -16847,7 +16847,7 @@ impl<'a> Lowerer<'a> {
                     && let [elem_ty] = ptys.as_slice()
                 {
                     let elem_ty = *elem_ty;
-                    self.scopes.push(HashMap::new());
+                    self.scopes.push(HashMap::default());
                     let this_v = if let IrType::Struct(_) = coll_ty {
                         let e_slot = self.fb.alloca(coll_ty);
                         self.fb.store(e_slot.clone(), coll);
@@ -16925,7 +16925,7 @@ impl<'a> Lowerer<'a> {
                     _ => None,
                 };
                 if let Some((iid, (owned, eiid, rid, ok_disc, elem_ty))) = iface_plan {
-                    self.scopes.push(HashMap::new());
+                    self.scopes.push(HashMap::default());
                     // The enumerator pointer lives in a slot (loaded per use).
                     // An owned one is registered as a null-guarded `Slot` cleanup
                     // in its own frame BELOW the loop depth, exactly like the
@@ -17527,7 +17527,7 @@ impl<'a> Lowerer<'a> {
     /// an error at the declaration if it captures anything.
     fn note_local_fn_call(&mut self, sym: &str) {
         let mut stack = vec![sym.to_string()];
-        let mut seen: HashSet<String> = HashSet::new();
+        let mut seen: HashSet<String> = HashSet::default();
         while let Some(s) = stack.pop() {
             if !seen.insert(s.clone()) {
                 continue;
@@ -17966,7 +17966,7 @@ impl<'a> Lowerer<'a> {
         src: &str,
     ) -> Vec<(String, Value, IrType)> {
         let mut bound: HashSet<String> = params.iter().map(|p| p.text(src).to_string()).collect();
-        let mut seen: HashSet<String> = HashSet::new();
+        let mut seen: HashSet<String> = HashSet::default();
         let mut caps: Vec<(String, Value, IrType)> = Vec::new();
         self.caps_stmt(body, src, &mut bound, &mut seen, &mut caps);
         caps
@@ -22424,7 +22424,7 @@ impl<'a> Lowerer<'a> {
 
         // 6. Push the lockstep frame (mirrors `Stmt::Block`, 6200-6202) so params
         //    + body-locals live in a fresh scope and don't leak into the caller.
-        self.scopes.push(HashMap::new());
+        self.scopes.push(HashMap::default());
         self.defers.push(Vec::new());
         self.scope_allocs
             .push((self.fb.current_block(), Vec::new()));
@@ -22796,7 +22796,7 @@ impl<'a> Lowerer<'a> {
         let slot = self.fb.alloca(t);
         self.fb.store(slot.clone(), v);
         let at = Span { file: name.file, lo: base.span().lo, hi: name.lo };
-        self.scopes.push(HashMap::new());
+        self.scopes.push(HashMap::default());
         self.bind(at.text(src), slot, t, elem);
         let m = Expr::Member { span: e.span(), base: Box::new(Expr::Ident(at)), name, conditional: false };
         Some(match e {
@@ -22914,7 +22914,7 @@ impl<'a> Lowerer<'a> {
                 *a = Some(Expr::Ident(at));
             }
         }
-        self.scopes.push(HashMap::new());
+        self.scopes.push(HashMap::default());
         for (at, slot, t) in binds {
             self.bind(at.text(src), slot, t, None);
         }
@@ -23161,7 +23161,7 @@ impl<'a> Lowerer<'a> {
                     let guard_b = self.fb.create_block("match.guard");
                     self.fb.cond_br(eq, guard_b, next);
                     self.switch(guard_b);
-                    self.scopes.push(HashMap::new());
+                    self.scopes.push(HashMap::default());
                     self.bind_enum_payload(&slot, id, pat, src);
                     let g = arms[arm_i].guard.as_ref().unwrap();
                     let (gv, gt) = self.expr(g, src);
@@ -23184,7 +23184,7 @@ impl<'a> Lowerer<'a> {
         for i in 0..arms.len() {
             self.switch(body_blocks[i]);
             // A fresh scope so a payload binding doesn't leak across arms.
-            self.scopes.push(HashMap::new());
+            self.scopes.push(HashMap::default());
             if let Some(pat) = arms[i].pattern.as_ref() {
                 self.bind_enum_payload(&slot, id, pat, src);
                 // N28: `case .B(out a):` stores the payload into `a`.
@@ -23496,7 +23496,7 @@ impl<'a> Lowerer<'a> {
             let n = self.fb.load(la, IrType::I64);
             (p, n, elem)
         };
-        self.scopes.push(HashMap::new());
+        self.scopes.push(HashMap::default());
         let base_slot = self.fb.alloca(IrType::Ptr);
         self.fb.store(base_slot.clone(), base);
         let cnt_slot = self.fb.alloca(IrType::I64);
@@ -23566,7 +23566,7 @@ impl<'a> Lowerer<'a> {
             let v = self.coerce(v, from, to);
             let var = self.fb.alloca(to);
             self.fb.store(var.clone(), v);
-            self.scopes.push(HashMap::new());
+            self.scopes.push(HashMap::default());
             self.bind(text, var, to, None);
             self.stmt(body, src);
             self.scopes.pop();
@@ -26934,7 +26934,7 @@ impl<'a> Lowerer<'a> {
     }
 
     fn lower_block_expr(&mut self, stmts: &[Stmt], value: Option<&Expr>, span: Span, src: &str) -> (Value, IrType) {
-        self.scopes.push(HashMap::new());
+        self.scopes.push(HashMap::default());
         self.defers.push(Vec::new());
         self.scope_allocs.push((self.fb.current_block(), Vec::new()));
         for st in stmts {
@@ -27321,7 +27321,7 @@ impl<'a> Lowerer<'a> {
                     self.fb.store(slot.clone(), obj.clone());
                     (slot, IrType::Ref(id))
                 };
-                self.scopes.push(HashMap::new());
+                self.scopes.push(HashMap::default());
                 self.bind("_", slot, ty, None);
                 self.lower_block_expr(stmts, None, *span, src);
                 self.scopes.pop();

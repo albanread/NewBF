@@ -20,7 +20,7 @@
 //! Types that are not generic and are nested or in a namespace need none of
 //! this: scope.rs tells those apart.
 
-use std::collections::{HashMap, HashSet};
+use crate::fxmap::{HashMap, HashSet};
 
 use newbf_ir::USER_MARK;
 use newbf_lexer::{FileId, Keyword, Token, TokenKind, lex};
@@ -167,7 +167,7 @@ fn collect(items: &[Item], ns: &str, src: &str, fi: usize, out: &mut Vec<Decl>) 
         file: fi,
         within: (0, usize::MAX),
         new_name: None,
-        statics: HashSet::new(),
+        statics: HashSet::default(),
     };
     for it in items {
         match it {
@@ -185,7 +185,7 @@ fn collect(items: &[Item], ns: &str, src: &str, fi: usize, out: &mut Vec<Decl>) 
 fn collect_type(td: &TypeDecl, outer: Option<&TypeDecl>, ns: &str, src: &str, fi: usize, out: &mut Vec<Decl>) {
     if td.kind != TypeKind::Extension {
         let is_static = |m: &[(Modifier, newbf_lexer::Span)]| m.iter().any(|(m, _)| *m == Modifier::Static);
-        let mut statics = HashSet::new();
+        let mut statics = HashSet::default();
         for m in &td.members {
             match m {
                 Member::Field { modifiers, name, .. } if is_static(modifiers) || modifiers.iter().any(|(m, _)| *m == Modifier::Const) => {
@@ -317,7 +317,7 @@ fn file_edits(fi: usize, src: &str, unit: &CompUnit, decls: &[Decl]) -> Vec<(usi
     if !decls.iter().any(|d| d.new_name.is_some() && src.contains(&d.name)) {
         return out;
     }
-    let mut bases: HashMap<String, Vec<String>> = HashMap::new();
+    let mut bases: HashMap<String, Vec<String>> = HashMap::default();
     let mut types = Vec::new();
     let mut enums: Vec<(usize, usize)> = Vec::new();
     each_type(&unit.items, &mut |td| {
@@ -336,7 +336,7 @@ fn file_edits(fi: usize, src: &str, unit: &CompUnit, decls: &[Decl]) -> Vec<(usi
     let is_name = |t: &Token| t.kind == K::Ident && decls.iter().any(|d| d.name == t.span.text(src));
     let kind = |i: usize| toks.get(i).map_or(K::Eof, |t| t.kind);
     // `Pool mPool`, `Pool Pool;`, `void Pool()`: the name of something.
-    let mut declared: HashSet<usize> = HashSet::new();
+    let mut declared: HashSet<usize> = HashSet::default();
     each_type(&unit.items, &mut |td| {
         declared.insert(td.name.lo as usize);
     });
@@ -466,7 +466,7 @@ fn before_args(toks: &[Token], end: usize) -> Option<usize> {
 
 /// The tokens directly in the braces of an `enum`.
 fn enum_body_tokens(toks: &[Token], enums: &[(usize, usize)]) -> HashSet<usize> {
-    let mut out = HashSet::new();
+    let mut out = HashSet::default();
     for &(lo, hi) in enums {
         let mut depth = 0;
         for (i, t) in toks.iter().enumerate().filter(|(_, t)| lo <= t.span.lo as usize && (t.span.hi as usize) <= hi) {

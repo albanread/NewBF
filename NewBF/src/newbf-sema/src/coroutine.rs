@@ -24,7 +24,7 @@
 //! note. The enumerator is a non-generic struct, so generic generators and
 //! generic owner types fall back as well (v1).
 
-use std::collections::{HashMap, HashSet};
+use crate::fxmap::{HashMap, HashSet};
 
 use newbf_parser::{BinOp, Expr, InterpPart, Member, MethodBody, Modifier, Param, ParamModifier, Stmt, Type};
 
@@ -673,8 +673,8 @@ pub(crate) fn lower_coroutine(
         };
         ps.push((n.text(src).to_string(), p.ty.span().text(src).to_string()));
     }
-    let mut owner_statics = HashSet::new();
-    let mut owner_instance = HashSet::new();
+    let mut owner_statics = HashSet::default();
+    let mut owner_instance = HashSet::default();
     for m in owner_members {
         let (name, mods) = match m {
             Member::Method { name, modifiers, .. } => (name, modifiers),
@@ -689,7 +689,7 @@ pub(crate) fn lower_coroutine(
         }
     }
     // Every local the body declares (names must be unique, v1) + range vars.
-    let mut local_tys: HashMap<String, Option<String>> = HashMap::new();
+    let mut local_tys: HashMap<String, Option<String>> = HashMap::default();
     let mut induction = Vec::new();
     let mut dup = None;
     walk_stmts(block, &mut |s| match s {
@@ -727,8 +727,8 @@ pub(crate) fn lower_coroutine(
         local_tys,
         induction: induction.clone(),
         spilled: induction.iter().cloned().collect(),
-        decl_state: HashMap::new(),
-        ref_states: HashMap::new(),
+        decl_state: HashMap::default(),
+        ref_states: HashMap::default(),
         used_params: Vec::new(),
         states: Vec::new(),
         cur: 0,
@@ -754,7 +754,7 @@ pub(crate) fn lower_coroutine(
     // be typed by an earlier one).
     let mut order: Vec<(usize, String)> = sy.decl_state.iter().map(|(n, s)| (*s, n.clone())).collect();
     order.sort();
-    let mut init_of: HashMap<String, Expr> = HashMap::new();
+    let mut init_of: HashMap<String, Expr> = HashMap::default();
     walk_stmts(block, &mut |s| {
         if let Stmt::Local { name, init: Some(e), .. } = s {
             init_of.insert(name.text(src).to_string(), e.clone());

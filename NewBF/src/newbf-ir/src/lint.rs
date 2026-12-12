@@ -62,6 +62,26 @@ pub fn reachable_blocks(f: &Function) -> Vec<bool> {
     seen
 }
 
+/// Whether an operand of `k` is `undef`.
+fn has_undef(k: &InstKind) -> bool {
+    let u = |v: &Value| is_undef(v).is_some();
+    match k {
+        InstKind::Bin { lhs, rhs, .. } | InstKind::Cmp { lhs, rhs, .. } => u(lhs) || u(rhs),
+        InstKind::Cast { val, .. } => u(val),
+        InstKind::Load { ptr } => u(ptr),
+        InstKind::Store { ptr, val } => u(ptr) || u(val),
+        InstKind::FieldAddr { base, .. } => u(base),
+        InstKind::ElemAddr { base, index, .. } => u(base) || u(index),
+        InstKind::Call { args, .. } => args.iter().any(u),
+        InstKind::CallIndirect { callee, args } => u(callee) || args.iter().any(u),
+        InstKind::Phi { incomings } => incomings.iter().any(|(_, v)| u(v)),
+        InstKind::Select { cond, a, b } => u(cond) || u(a) || u(b),
+        InstKind::LoadTypeId { obj } | InstKind::LoadDestroy { obj } => u(obj),
+        InstKind::VtableBase { hdr } => u(hdr),
+        InstKind::Alloca { .. } | InstKind::SizeOf { .. } | InstKind::GlobalAddr { .. } | InstKind::Trap { .. } => false,
+    }
+}
+
 /// Every `undef` that reaches a value in `f` (empty for an extern).
 pub fn undef_uses(f: &Function) -> Vec<UndefUse> {
     let mut out = Vec::new();
@@ -82,6 +102,10 @@ pub fn undef_uses(f: &Function) -> Vec<UndefUse> {
         }
         for id in &b.insts {
             let d = f.inst(*id);
+            // N37: most have none; the texts below are made for those that do.
+            if !has_undef(&d.kind) {
+                continue;
+            }
             let ops: Vec<(String, &Value)> = match &d.kind {
                 InstKind::Bin { op, lhs, rhs } => vec![
                     (op.mnemonic().to_string(), lhs),

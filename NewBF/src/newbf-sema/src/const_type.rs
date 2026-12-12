@@ -18,7 +18,7 @@
 //! Not done: a struct value written out (`const .(1, 2)`), `SpecializedGenericType` reflection (the
 //! copy is a type of its own, and its name shows in `GetFullName`).
 
-use std::collections::{HashMap, HashSet};
+use crate::fxmap::{HashMap, HashSet};
 
 use newbf_lexer::{FileId, Keyword, Token, TokenKind, lex};
 use newbf_parser::{CompUnit, Expr, Item, Member, MethodBody, Modifier, PrefixKw, Stmt, TypeDecl, TypeKind};
@@ -58,7 +58,7 @@ pub(crate) fn var_field_edits(inputs: &[(&str, &CompUnit)]) -> Vec<Edits> {
             sized_text_edits(src, &mut out[fi]);
         }
     }
-    let mut statics = HashSet::new();
+    let mut statics = HashSet::default();
     for (src, unit) in inputs {
         generic_statics(&unit.items, src, &mut statics);
     }
@@ -208,7 +208,7 @@ pub(crate) fn const_type_edits(inputs: &[(&str, &CompUnit)]) -> Vec<Edits> {
     if !inputs.iter().any(|(s, _)| has(s) || s.contains("comptype")) {
         return out;
     }
-    let mut types: HashMap<String, Vec<CgType>> = HashMap::new();
+    let mut types: HashMap<String, Vec<CgType>> = HashMap::default();
     for (fi, (src, unit)) in inputs.iter().enumerate() {
         if src.contains("comptype") {
             comptype_edits(src, unit, &mut out[fi]);
@@ -228,7 +228,7 @@ pub(crate) fn const_type_edits(inputs: &[(&str, &CompUnit)]) -> Vec<Edits> {
             refs(src, &types, &consts, &mut out[fi], &mut want);
         }
     }
-    let mut made: HashSet<(usize, usize, String)> = HashSet::new();
+    let mut made: HashSet<(usize, usize, String)> = HashSet::default();
     while let Some(w) = want.pop() {
         let t = &types[&w.name][w.which];
         if made.len() > 1000 || !made.insert((t.file, t.lo, w.new_name.clone())) {
@@ -578,7 +578,7 @@ fn bound_text(v: &str) -> String {
 /// The type's text with its const parameters bound, renamed, on one line
 /// (but for the lines of a multi-line string literal).
 fn clone_text(t: &CgType, src: &str, w: &Want, done: &Edits) -> String {
-    let mut binds: HashMap<&str, String> = HashMap::new();
+    let mut binds: HashMap<&str, String> = HashMap::default();
     let mut kept = Vec::new();
     let mut values = w.values.iter();
     for (g, c) in t.gparams.iter().zip(&t.is_const) {

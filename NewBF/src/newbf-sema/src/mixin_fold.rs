@@ -24,7 +24,7 @@
 //! cannot use the method's locals or parameters, which have no value at
 //! compile time.
 
-use std::collections::HashMap;
+use crate::fxmap::HashMap;
 
 use newbf_lexer::FileId;
 use newbf_parser::{Attribute, CompUnit, Expr, Member, MethodBody, Modifier, Stmt, Type as AstType, TypeDecl};
@@ -40,7 +40,7 @@ pub(crate) fn mixin_edits(inputs: &[(&str, &CompUnit)]) -> Vec<Edits> {
         return out;
     }
     // `(type, method)` to its root texts and the edits that take them out.
-    let mut roots: HashMap<(String, String), (usize, Vec<String>, Edits)> = HashMap::new();
+    let mut roots: HashMap<(String, String), (usize, Vec<String>, Edits)> = HashMap::default();
     for (fi, (src, unit)) in inputs.iter().enumerate() {
         if src.contains("Compiler.Mixin") {
             each_type(&unit.items, &mut |td| type_edits(td, src, fi, &mut out[fi], &mut roots));
@@ -50,8 +50,8 @@ pub(crate) fn mixin_edits(inputs: &[(&str, &CompUnit)]) -> Vec<Edits> {
         return out;
     }
     // Every call of a root method, and those a statement can go before.
-    let mut calls: HashMap<(String, String), usize> = HashMap::new();
-    let mut placed: HashMap<(String, String), Vec<(usize, usize)>> = HashMap::new();
+    let mut calls: HashMap<(String, String), usize> = HashMap::default();
+    let mut placed: HashMap<(String, String), Vec<(usize, usize)>> = HashMap::default();
     for (fi, (src, unit)) in inputs.iter().enumerate() {
         if !roots.keys().any(|(_, m)| src.contains(m.as_str())) {
             continue;
@@ -255,7 +255,7 @@ pub(crate) fn computed_edits(inputs: &[(&str, &CompUnit)], text_of: &dyn Fn(&str
     let mut callees: Vec<String> = Vec::new();
     for (fi, (src, unit)) in inputs.iter().enumerate() {
         if src.contains("Compiler.Mixin") {
-            let mut seen = HashMap::new();
+            let mut seen = HashMap::default();
             computed_items(&unit.items, src, fi, text_of, &mut seen, &mut out[fi], &mut callees);
         }
     }

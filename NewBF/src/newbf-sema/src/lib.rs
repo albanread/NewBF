@@ -17,6 +17,7 @@
 //! checks). Reference: `E:\beef\IDEHelper\Compiler\BfDefBuilder.cpp`,
 //! `BfSystem.cpp`, `BfModule.cpp`.
 
+mod fxmap;
 mod api;
 mod bitfield;
 mod build;

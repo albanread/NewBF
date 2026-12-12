@@ -25,7 +25,7 @@
 //! is private). Generic members, indexers, operators and members of generic
 //! types are not forwarded.
 
-use std::collections::{HashMap, HashSet};
+use crate::fxmap::{HashMap, HashSet};
 
 use newbf_parser::{AccessorKind, Item, Member, MethodBody, Modifier, ParamModifier, Type as AstType, TypeDecl, TypeKind};
 
@@ -357,7 +357,7 @@ impl UsingIndex {
 
     /// Every member name of `path` and its bases.
     fn all_names(&self, path: &str, seen: &mut HashSet<String>) -> HashSet<String> {
-        let mut out = HashSet::new();
+        let mut out = HashSet::default();
         if !seen.insert(path.to_string()) {
             return out;
         }
@@ -428,7 +428,7 @@ impl<'a> Fwd<'a> {
         if info.usings.is_empty() {
             return (Vec::new(), String::new());
         }
-        let mut taken = ix.all_names(path, &mut HashSet::new());
+        let mut taken = ix.all_names(path, &mut HashSet::default());
         let mut out = Vec::new();
         let mut text = String::new();
         for u in info.usings.clone() {
@@ -522,7 +522,7 @@ pub(crate) struct UsingRewrite<'a>(Fwd<'a>);
 
 impl<'a> UsingRewrite<'a> {
     pub(crate) fn new(ix: &'a UsingIndex) -> Self {
-        UsingRewrite(Fwd { ix, offers: HashMap::new(), texts: HashMap::new(), busy: HashSet::new(), emitted: HashSet::new() })
+        UsingRewrite(Fwd { ix, offers: HashMap::default(), texts: HashMap::default(), busy: HashSet::default(), emitted: HashSet::default() })
     }
 
     /// The edits for one file: `(lo, hi, text)`.

@@ -9,7 +9,7 @@
 //! address: a vtable, an interface, a `function`, a delegate.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use crate::fxmap::HashMap;
 
 use newbf_ir::{Function, FunctionBuilder, InstData, InstId, InstKind, IrType, Module, Param, Value};
 
@@ -20,7 +20,7 @@ struct ByAddr {
 }
 
 thread_local! {
-    static NOTED: RefCell<HashMap<String, ByAddr>> = RefCell::new(HashMap::new());
+    static NOTED: RefCell<HashMap<String, ByAddr>> = RefCell::new(HashMap::default());
 }
 
 pub(crate) fn clear() {

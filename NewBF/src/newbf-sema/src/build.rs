@@ -2,7 +2,7 @@
 //! [`DefGraph`]. Nothing is dropped — every namespace, type, member,
 //! parameter, attribute, constraint, and using directive is recorded.
 
-use std::collections::HashMap;
+use crate::fxmap::HashMap;
 
 use newbf_lexer::FileId;
 use newbf_parser::{
@@ -48,7 +48,7 @@ impl Builder {
             children: Vec::new(),
             types: Vec::new(),
         };
-        let mut ns_index = HashMap::new();
+        let mut ns_index = HashMap::default();
         ns_index.insert(String::new(), NsId(0));
         Self {
             interner,

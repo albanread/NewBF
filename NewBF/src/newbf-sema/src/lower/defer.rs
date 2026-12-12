@@ -382,7 +382,7 @@ impl Lowerer<'_> {
             self.fb.call("newbf_free", vec![node.clone()], IrType::Void);
             let scopes = std::mem::replace(&mut self.scopes, s.scopes);
             let loops = std::mem::take(&mut self.loops);
-            self.scopes.push(HashMap::new());
+            self.scopes.push(HashMap::default());
             let lists = std::mem::take(&mut self.defer_lists);
             let defers = std::mem::replace(&mut self.defers, vec![Vec::new(), Vec::new(), Vec::new()]);
             let b = self.fb.current_block();

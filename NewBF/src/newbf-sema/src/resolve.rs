@@ -5,7 +5,7 @@
 //! [`UsingRes::External`], *not* flagged — corlib lands in a later sprint,
 //! so flagging them now would be noise, not signal.
 
-use std::collections::HashMap;
+use crate::fxmap::HashMap;
 
 use newbf_parser::Modifier;
 
@@ -83,7 +83,7 @@ impl Builder {
 
     fn check_duplicate_using_aliases(&self, diags: &mut Vec<Diagnostic>) {
         // Keyed per-file: the same alias name in two files is fine.
-        let mut seen: HashMap<(u32, Symbol), ()> = HashMap::new();
+        let mut seen: HashMap<(u32, Symbol), ()> = HashMap::default();
         for u in &self.usings {
             if let Some(alias) = u.alias {
                 let key = (u.file.0, alias);
@@ -105,7 +105,7 @@ impl Builder {
     /// expected to repeat the name, so they're exempt.
     fn check_duplicate_types(&self, diags: &mut Vec<Diagnostic>) {
         // container key: (0, ns_id) for namespace-level, (1, type_id) for nested.
-        let mut seen: HashMap<(u8, u32, Symbol, u32), ()> = HashMap::new();
+        let mut seen: HashMap<(u8, u32, Symbol, u32), ()> = HashMap::default();
         let empty = self.interner.empty();
         for t in &self.types {
             // Extensions reopen an existing type; anonymous types (empty
@@ -138,7 +138,7 @@ impl Builder {
     /// Within a type, field / property / enum-case names must be unique.
     /// Methods (and constructors) overload, so they're excluded.
     fn check_duplicate_members(&self, diags: &mut Vec<Diagnostic>) {
-        let mut seen: HashMap<(u32, Symbol), ()> = HashMap::new();
+        let mut seen: HashMap<(u32, Symbol), ()> = HashMap::default();
         for m in &self.members {
             let dup_checked = match m {
                 MemberDef::Field(_) | MemberDef::EnumCase(_) => true,

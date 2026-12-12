@@ -17,7 +17,7 @@
 //! left alone and reports what it did before. Const generic types
 //! (`class A<T, C> where C : const int`) are not done yet.
 
-use std::collections::{HashMap, HashSet};
+use crate::fxmap::{HashMap, HashSet};
 
 use newbf_lexer::{FileId, TokenKind};
 use newbf_parser::{CompUnit, Expr, Item, Member, MethodBody, ParamModifier, TypeDecl, Type as AstType};
@@ -59,7 +59,7 @@ pub(crate) fn const_generic_edits(inputs: &[(&str, &CompUnit)]) -> Vec<Vec<(usiz
     if !inputs.iter().any(|(s, _)| s.contains(": const")) {
         return out;
     }
-    let mut methods: HashMap<String, Vec<CgMethod>> = HashMap::new();
+    let mut methods: HashMap<String, Vec<CgMethod>> = HashMap::default();
     for (fi, (src, unit)) in inputs.iter().enumerate() {
         if src.contains(": const") {
             index_items(&unit.items, src, fi, &mut methods);
@@ -68,7 +68,7 @@ pub(crate) fn const_generic_edits(inputs: &[(&str, &CompUnit)]) -> Vec<Vec<(usiz
     if methods.is_empty() {
         return out;
     }
-    let mut made: HashSet<(usize, usize, String)> = HashSet::new();
+    let mut made: HashSet<(usize, usize, String)> = HashSet::default();
     for (fi, (src, unit)) in inputs.iter().enumerate() {
         let names = &methods;
         if !names.keys().any(|n| src.contains(n.as_str())) {
@@ -297,7 +297,7 @@ fn find_calls(e: &Expr, src: &str, methods: &HashMap<String, Vec<CgMethod>>, out
 /// The method's text with `C` bound: renamed, the const parameters out of
 /// its `<…>` list and `where` clauses, each use of `C` the literal.
 fn clone_text(m: &CgMethod, src: &str, new_name: &str, values: &[String]) -> String {
-    let mut binds: HashMap<&str, String> = HashMap::new();
+    let mut binds: HashMap<&str, String> = HashMap::default();
     let mut k = 0;
     let mut kept = Vec::new();
     for (i, g) in m.gparams.iter().enumerate() {
