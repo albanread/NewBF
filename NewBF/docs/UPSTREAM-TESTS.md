@@ -1,4 +1,4 @@
-**Totals: 54/78 files compiled; 134/135 `[Test]` methods passed** (the total counts only files that compiled).
+**Totals: 55/78 files compiled; 139/140 `[Test]` methods passed** (the total counts only files that compiled).
 
 | file | compiled? | passed / total | first diagnostic |
 |---|---|---|---|
@@ -18,7 +18,7 @@
 | CrashCatcher.bf | yes | 0 / 0 |  |
 | CustomObjectAlloc.bf | yes | 1 / 1 |  |
 | Defaults.bf | yes | 1 / 1 |  |
-| Delegates.bf | no | 0 / 0 | Delegates.bf:278: error: undefined value reaches code: stored value is undef:ptr (in 'Delegates.TestCasting') |
+| Delegates.bf | yes | 5 / 5 |  |
 | EmittedInterfaces.bf | yes | 1 / 1 |  |
 | Enums.bf | yes | 4 / 4 |  |
 | Expressions.bf | yes | 2 / 2 |  |
@@ -57,7 +57,7 @@
 | Precedence.bf | yes | 1 / 1 |  |
 | Program.bf | yes | 0 / 0 |  |
 | Properties.bf | yes | 1 / 1 |  |
-| Reflection.bf | no | 0 / 0 | Reflection.bf:290: error: no method 'GetType' matching these arguments on 'mDefaultValue' (in 'Reflection.ClassF.__newbf_fapply_37_0') |
+| Reflection.bf | no | 0 / 0 | Reflection.bf:292: error: cannot resolve 'defaultType = defaultType.UnderlyingType': NewBF found no member, method or value for it (in 'Reflection.ClassF.__newb |
 | Reflection2.bf | no | 0 / 0 | Reflection2.bf:14: error: undefined value reaches code: cmp ne is undef:i64 (in 'Reflection2.RemovePtr') |
 | ReflectionInvoke.bf | no | 0 / 0 | ReflectionInvoke.bf:81: error: no method 'GetMethods' matching these arguments on 'type' (in 'ReflectionInvoke.Method') |
 | ScopeStackMark.bf | yes | 1 / 1 |  |

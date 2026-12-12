@@ -6,8 +6,8 @@
 // formats: `X`/`x` hex, `D` decimal, both with an optional minimum digit
 // count (`X8`, `D3`); `F`/`f` fixed-point with a decimal count (default 2).
 //
-// Upstream takes `params Object[]` and boxes each argument; NewBF has no
-// Object boxing, so the compiler wraps each `params FormatArg[]` argument in
+// Upstream takes `params Object[]` and boxes each argument; here the
+// compiler wraps each `params FormatArg[]` argument in
 // this variant instead (lower.rs `make_format_arg`): numbers, bools and chars
 // by value, a String by reference, any other object rendered through its own
 // `ToString(String)` into an owned String.

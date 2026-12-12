@@ -747,6 +747,12 @@ impl<'ctx> Codegen<'ctx, '_> {
             g.set_constant(true);
         }
 
+        // N36: a box's type is the type of its value.
+        for (id, global) in &ir.box_types {
+            if let (Some(e), Some(g)) = (table_entries.get_mut(*id as usize), self.module.get_global(global)) {
+                *e = g.as_pointer_value();
+            }
+        }
         let count = table_entries.len() as u32;
         let table_arr = ptr_ty.const_array(&table_entries);
         let table = self

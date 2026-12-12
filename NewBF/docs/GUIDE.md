@@ -525,8 +525,7 @@ also kept in a generic struct's `T` (`generic_delegate_holder.bf`). Static
 parameter (`static_events.bf`). `=> obj` of an object with an `Invoke`, and
 `=> ev` of an event, are delegates (`arrow_objects.bf`). `params xs` passes an
 array, a span or a list as the whole `params Span<T>` argument, also through a
-delegate type with a `params Span<T>` tail (`params_forward.bf`); an `Object`
-does not know its type here, so `AppendF(fmt, params objects)` of a
+delegate type with a `params Span<T>` tail (`params_forward.bf`); `AppendF(fmt, params objects)` of a
 `Span<Object>` that is not empty stops the program with an error. Generic
 methods may differ only in their number of arguments (`generic_by_arity.bf`). A
 static property is read and assigned by its bare name inside its type
@@ -709,6 +708,21 @@ Rect r = .(3, 4);
 if (Total(r) != 132) { bad |= 1; }
 ```
 
+**Values in an `Object`** (N36, `boxing_object.bf`): a number, a `bool`, an
+enum, a struct, a tuple or a delegate given to an `Object` is boxed with its
+type, by value. `o is T`, `o as T?`, `(T)o` (which stops the program when `o`
+holds something else), `(.)o` and `o.GetType()` tell it; `o is delegate
+int(int)` compares signatures; a `T?` is boxed as its value or as null. A
+struct's box answers its interfaces: `(IFace)o`. The box is on the stack of
+the method, so returning one is an error: `new box v` makes one the program
+deletes, `scope box v` one that goes with the scope. `o.ToString(s)` and
+`o.GetHashCode()` call the method of the object's class or of the value's
+type; an enum gives its case's name.
+
+**Delegates** (N36, `delegate_equal_method_scope.bf`): two closures of one
+lambda are equal when they captured equal values. `scope::` in an inner
+block or a loop lives until the method returns, each round's object of it.
+
 **Events** (N23, `event_add_invoker.bf`): `e.Add(f)` and `e.Remove(f)` are
 `e += f` and `e -= f`. `=> obj`, with `obj` an object whose class has an
 `Invoke()` method, binds a delegate to `obj.Invoke`. Not yet: an event passed
@@ -776,8 +790,11 @@ a fixed-size array with `for (int i < a.Count)`.
   overloaded.
 - **`=> M` of an instance method** is decided for a local's initializer and
   for a method argument. `mut S this` in a `function` type is taken as a
-  copy, like `S this`. A delegate is a value, not an object: `Object o =
-  dlg;` and `o is delegate int(int)` are errors.
+  copy, like `S this`.
+- **`Object`** (N36): a pointer or an array does not go into one (an
+  error). A `char8` is boxed as a `uint8`. In a generic, a `T` bound to an
+  enum is its number: it is boxed as one, and `o is T` there is an error when
+  the program boxes such an enum. `Variant` is not there.
 - **`[Bitfield]`**: positions `Auto`, `Bits`, `BitsAt`, `ValueRange`
   and their `…Rev`/`…At` forms work; `BitRange` and `ValueRangeAt` do not
   (the property is left out, so a use is a "no member" error). The setter

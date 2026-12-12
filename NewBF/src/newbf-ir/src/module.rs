@@ -275,6 +275,9 @@ pub struct Module {
     /// each, so `typeof(int) != typeof(float)`. **Default empty**: a program
     /// that reflects on no such type pays nothing.
     pub value_types: Vec<ValueTypeMeta>,
+    /// N36: box classes: the dense type id of each, and the global of the
+    /// `Type` of the value in it, which a lookup by the id gives.
+    pub box_types: Vec<(u32, String)>,
 }
 
 /// N32: a non-class type's `Type` global (see [`Module::value_types`]).
@@ -318,6 +321,7 @@ impl Module {
             alloc_sites: Vec::new(),
             diagnostics: Vec::new(),
             value_types: Vec::new(),
+            box_types: Vec::new(),
         }
     }
 

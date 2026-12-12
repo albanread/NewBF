@@ -29,7 +29,7 @@ use newbf_parser::{CompUnit, Item, Member, Modifier, Type, TypeDecl, TypeKind, p
 use crate::const_type::{each_type, generic_args};
 
 /// Names the compiler itself gives a meaning, beside the corlib's types.
-const BUILT_IN: [&str; 2] = ["Object", "ValueType"];
+const BUILT_IN: [&str; 1] = ["ValueType"];
 
 struct Decl {
     name: String,
@@ -542,5 +542,23 @@ mod tests {
         assert_eq!(m.diagnostics.len(), 1, "{:?}", m.diagnostics);
         assert!(!m.diagnostics[0].contains(newbf_ir::USER_MARK), "{:?}", m.diagnostics);
         assert!(m.structs.iter().any(|s| s.name == "Pool"), "the corlib's own Pool is still there");
+    }
+
+    /// N36: what cannot be boxed, or tested in an `Object`, is an error.
+    #[test]
+    fn what_an_object_cannot_hold_is_an_error() {
+        for (body, want) in [
+            ("static Object F(int i) => i; public static int32 Main() { return F(1) == null ? 1 : 0; }", "boxed on the stack"),
+            ("static Object F(int i) { return i; } public static int32 Main() { return F(1) == null ? 1 : 0; }", "boxed on the stack"),
+            ("public static int32 Main() { int i = 1; int* p = &i; Object o = p; return o == null ? 1 : 0; }", "cannot box a pointer"),
+            ("public static int32 Main() { Object o = 1; return o is int[] ? 1 : 0; }", "cannot test an `Object`"),
+            ("enum E { A } static bool Is<T>(Object o) => o is T; public static int32 Main() { return Is<E>(E.A) ? 1 : 0; }", "cannot tell a boxed `E`"),
+        ] {
+            let src = format!("using System; class Program {{ {body} }}");
+            let (unit, _) = parse_file(&src, FileId(0));
+            let files = [SourceFile { file: FileId(0), src: &src, unit: &unit, name: "a.bf" }];
+            let m = lower_program(&files, &analyze(&files));
+            assert!(m.diagnostics.iter().any(|d| d.contains(want)), "{body}: {:?}", m.diagnostics);
+        }
     }
 }

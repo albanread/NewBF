@@ -16,6 +16,20 @@ class Internal {
 	public static void MemSet(void* addr, uint8 val, int length) { if (length > 0) { c_memset(addr, (int32)val, length); } }
 	public static int MemCmp(void* a, void* b, int length) { if (length <= 0) { return 0; } return (int)c_memcmp(a, b, length); }
 
+	/// N36: whether two delegates do the same: the same code, and the same
+	/// object or the same captured values. A closure's captures are told by
+	/// the low bit of the target; their byte size comes before them.
+	public static bool DelegateEquals(void* codeA, void* targetA, void* codeB, void* targetB) {
+		if (codeA != codeB) { return false; }
+		if (targetA == targetB) { return true; }
+		int a = (int)targetA;
+		int b = (int)targetB;
+		if ((a & 1) == 0 || (b & 1) == 0) { return false; }
+		int size = *(int*)(void*)(a - 1);
+		if (size != *(int*)(void*)(b - 1)) { return false; }
+		return MemCmp((void*)(a + 7), (void*)(b + 7), size) == 0;
+	}
+
 	// N29: an object's address, and back (upstream's unchecked casts).
 	public static void* UnsafeCastToPtr(Object obj) { return (void*)obj; }
 	public static Object UnsafeCastToObject(void* ptr) { return (Object)ptr; }
@@ -41,10 +55,14 @@ static class GC {
 	public static void Collect(bool async = true) { }
 }
 
-// N30: what `new Object()` / `scope Object()` makes. NewBF has no `Object`
-// class (a value of type `Object` is any object reference), so a plain
-// object of no fields stands in for upstream's root object.
-class __NewBFObject {
+// System.Object (N36). Any class is an `Object` to the compiler without
+// deriving from it, and a value is boxed into one with its type kept. The
+// bodies here are replaced by the compiler: each calls the method of the
+// object's own class (or boxed value's type), and else does the default, the
+// type's name and the reference.
+class Object {
+	public void ToString(String strBuffer) { }
+	public int GetHashCode() { return 0; }
 }
 
 // N30: `append T[n]*` in a constructor. Upstream puts the block inside the

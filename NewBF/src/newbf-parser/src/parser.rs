@@ -323,7 +323,16 @@ impl<'a> Parser<'a> {
             let rhs = if let Some(p) = tuple_pat {
                 p
             } else if matches!(op, BinOp::Is | BinOp::As | BinOp::Case) {
-                let r = self.unary();
+                // N36: `obj is delegate int(int)`.
+                let r = if op != BinOp::Case
+                    && matches!(self.kind(), TokenKind::Keyword(Keyword::Delegate | Keyword::Function))
+                {
+                    let from = self.start();
+                    let ty = self.ty();
+                    Expr::TypeOf { span: self.finish(from), ty }
+                } else {
+                    self.unary()
+                };
                 // Nullable type suffix on the `is`/`as` right-hand type:
                 // `x as ClosedRange?` — consume the `?` when it terminates a
                 // type (followed by `)`/`,`/`;`/`]`/`}`), not a ternary.

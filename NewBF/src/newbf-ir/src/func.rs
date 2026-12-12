@@ -74,6 +74,17 @@ impl FunctionBuilder {
         }
     }
 
+    /// The type of the stack slot `v` is the address of, when `v` is one.
+    pub fn alloca_elem(&self, v: &Value) -> Option<IrType> {
+        match v {
+            Value::Inst(id) => match &self.insts.get(id.0 as usize)?.kind {
+                InstKind::Alloca { elem } => Some(*elem),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     /// The callee's name when `v` is the result of a direct call.
     pub fn call_callee_of(&self, v: &Value) -> Option<&str> {
         match v {
