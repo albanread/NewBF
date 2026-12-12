@@ -265,6 +265,28 @@ pub struct Module {
     /// non-empty list means the program is in error; `run_emission` surfaces
     /// these with its own diagnostics. **Default empty.**
     pub diagnostics: Vec<String>,
+    /// N32: the `Type`s of non-class types a program names in `typeof`
+    /// (primitives, value structs, enums), one constant `%struct.Type` global
+    /// each, so `typeof(int) != typeof(float)`. **Default empty**: a program
+    /// that reflects on no such type pays nothing.
+    pub value_types: Vec<ValueTypeMeta>,
+}
+
+/// N32: a non-class type's `Type` global (see [`Module::value_types`]).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ValueTypeMeta {
+    /// The global's symbol, e.g. `"int$vtype"`.
+    pub global: String,
+    /// The display name (`"int"`, `"Point"`).
+    pub name: String,
+    /// The value struct, for its size from the DataLayout; `None` for a
+    /// primitive (whose size is `size`).
+    pub struct_id: Option<StructId>,
+    pub size: u32,
+    /// `Type.mFlags` (bit 1 primitive, bit 2 union, bit 3 enum).
+    pub flags: u32,
+    /// `Type.mTypeId`: distinct per value type, outside the class registry.
+    pub type_id: u32,
 }
 
 /// N20: a struct layout computed by sema (see [`Module::explicit_layouts`]).
@@ -290,6 +312,7 @@ impl Module {
             emit_jobs: Vec::new(),
             alloc_sites: Vec::new(),
             diagnostics: Vec::new(),
+            value_types: Vec::new(),
         }
     }
 

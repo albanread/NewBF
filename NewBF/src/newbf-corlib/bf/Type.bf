@@ -50,6 +50,16 @@ struct Type {
 	public void ToString(String str) { str.Append(this.mName); }
 	// The object instance size in bytes (the backend's `get_size`).
 	public int32 GetSize() { return this.mSize; }
+	// N32: mFlags bit 0 class, bit 1 primitive, bit 2 union, bit 3 enum
+	// (the non-class Types come from `typeof` of a primitive, a value struct
+	// or an enum, one global each).
+	public int32 Size { get { return this.mSize; } }
+	public bool IsPrimitive { get { return (this.mFlags & 2) != 0; } }
+	public bool IsUnion { get { return (this.mFlags & 4) != 0; } }
+	public bool IsEnum { get { return (this.mFlags & 8) != 0; } }
+	public bool IsValueType { get { return (this.mFlags & 1) == 0; } }
+	public bool IsObject { get { return (this.mFlags & 1) != 0; } }
+	public bool IsStruct { get { return (this.mFlags & 15) == 0; } }
 	// N22: the byte size of an instance (a class: its whole object, header
 	// included), what a custom allocator is asked for.
 	public int InstanceSize { get { return this.mSize; } }

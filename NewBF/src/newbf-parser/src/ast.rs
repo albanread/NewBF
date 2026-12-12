@@ -104,6 +104,8 @@ pub enum UnOp {
     PreDec, // --
     Deref,  // *
     AddrOf, // &
+    /// N32: `^n`, an index counted from the end (`Index.FromEnd(n)`).
+    FromEnd, // ^
 }
 
 impl UnOp {
@@ -113,6 +115,7 @@ impl UnOp {
             UnOp::Pos => "+",
             UnOp::Not => "!",
             UnOp::BitNot => "~",
+            UnOp::FromEnd => "^",
             UnOp::PreInc => "++",
             UnOp::PreDec => "--",
             UnOp::Deref => "*",

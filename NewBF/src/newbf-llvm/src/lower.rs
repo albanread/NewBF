@@ -705,6 +705,36 @@ impl<'ctx> Codegen<'ctx, '_> {
         unknown.set_initializer(&unknown_init);
         unknown.set_constant(true);
 
+        // N32: one Type per non-class type a program names in `typeof`
+        // (`Module::value_types`): distinct globals, so `typeof(int) !=
+        // typeof(float)`; ids past the registry table, no fields.
+        for vt in &ir.value_types {
+            let size = match vt.struct_id {
+                Some(id) => self
+                    .struct_types
+                    .get(id.0 as usize)
+                    .map(|st| self.target_data.get_abi_size(st) as u32)
+                    .unwrap_or(vt.size),
+                None => vt.size,
+            };
+            let name_ptr = self.emit_cstr(&vt.name);
+            let init = type_ty.const_named_struct(&[
+                i32_ty.const_int(u64::from(size), false).into(),
+                i32_ty.const_int(u64::from(vt.type_id), false).into(),
+                i32_ty.const_int(u64::from(vt.flags), false).into(),
+                i32_ty.const_zero().into(),
+                i32_ty.const_zero().into(),
+                name_ptr.into(),
+                ptr_ty.const_null().into(),
+                ptr_ty.const_null().into(),
+                i32_ty.const_zero().into(),
+                ptr_ty.const_null().into(),
+            ]);
+            let g = self.module.add_global(type_ty, None, &vt.global);
+            g.set_initializer(&init);
+            g.set_constant(true);
+        }
+
         let count = table_entries.len() as u32;
         let table_arr = ptr_ty.const_array(&table_entries);
         let table = self

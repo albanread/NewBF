@@ -95,6 +95,10 @@ pub fn prelude() -> &'static [(&'static str, &'static str)] {
         // N31: System.Range / ClosedRange (upstream port): `a..<b` and
         // `a...b` as values (fields, parameters, `.Contains`).
         ("Range.bf", include_str!("../bf/Range.bf")),
+        // N32: System.Index / IndexRange: `^n` and slices.
+        ("Index.bf", include_str!("../bf/Index.bf")),
+        // N32: System.Runtime (Assert, FatalError) and comptime field records.
+        ("Runtime.bf", include_str!("../bf/Runtime.bf")),
     ]
 }
 

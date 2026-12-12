@@ -20,7 +20,7 @@ use std::collections::{HashMap, HashSet};
 use newbf_ir::{
     AllocSite, AttrMeta, BinOp as IrBin, BlockId, CastKind, CmpPred, Const, EmitJob, FieldDef,
     FieldMeta, Function, FunctionBuilder, GlobalDef, IrType, MethodMeta, Module, Param as IrParam,
-    ReflectPolicy, StructDef, StructId, TypeMeta, Value, VtableDef,
+    ReflectPolicy, StructDef, StructId, TypeMeta, Value, ValueTypeMeta, VtableDef,
 };
 use newbf_lexer::{FileId, Span};
 use newbf_parser::{
@@ -795,6 +795,22 @@ impl StructTable {
                 };
                 if let Some(ty) = ty {
                     record_inst_tys("Nullable", decl, decl_src, &[ty], &generics, &gmethods, &mut t, &mut seen, &mut monos);
+                }
+            }
+        }
+        // N32: `Span<T>`s an earlier lowering round needed (an array sliced
+        // by a range).
+        let extra_s = EXTRA_SPANS.with(|e| e.borrow().clone());
+        if let Some(&(decl, decl_src)) = generics.get(&("Span".to_string(), 1)) {
+            for e in &extra_s {
+                let ty = match e {
+                    TupElem::Plain(t) => Some(*t),
+                    TupElem::Struct(n) => t.defs.iter().position(|d| &d.name == n).map(|i| IrType::Struct(StructId(i as u32))),
+                    TupElem::Ref(n) => t.defs.iter().position(|d| &d.name == n).map(|i| IrType::Ref(StructId(i as u32))),
+                    TupElem::Names(_) => None,
+                };
+                if let Some(ty) = ty {
+                    record_inst_tys("Span", decl, decl_src, &[ty], &generics, &gmethods, &mut t, &mut seen, &mut monos);
                 }
             }
         }
@@ -6249,8 +6265,12 @@ fn append_extension_fields(
 
 fn fill_type_struct(td: &TypeDecl, src: &str, t: &mut StructTable) {
     let _sg = crate::scope::enter_decl(td);
-    // N12: a plain int-backed enum's methods.
-    if td.kind == TypeKind::Enum
+    // N12: a plain int-backed enum's methods. N32: and those of an
+    // `extension` of one (comptime `EmitTypeBody` into an enum).
+    let enum_ext = td.kind == TypeKind::Extension
+        && t.by_name.raw(&crate::scope::reg_name(td, src)).is_none()
+        && t.enums.contains_key(&crate::scope::reg_name(td, src));
+    if (td.kind == TypeKind::Enum || enum_ext)
         && td.generic_params.is_empty()
         && !t.payload_enums.raw(&crate::scope::reg_name(td, src)).is_some()
     {
@@ -6273,7 +6293,7 @@ fn fill_type_struct(td: &TypeDecl, src: &str, t: &mut StructTable) {
             }
         }
         if !ms.is_empty() {
-            t.enum_methods.insert(en, ms);
+            t.enum_methods.entry(en).or_default().extend(ms);
         }
     }
     // Interfaces are registered (empty `StructDef`) in IT-T1 but their members
@@ -8568,6 +8588,21 @@ fn collect_appliers_of(items: &[Item], src: &str, kind: (&str, &str, usize), out
 /// `ApplyToType`'s body there, so `Compiler.EmitTypeBody(type, …)` and
 /// `EmitAddInterface(type, …)` emit into the type.
 fn collect_apply_edits(td: &TypeDecl, src: &str, cx: &mut GenCx, edits: &mut Vec<SrcEdit>) {
+    // N32: an `ApplyToType` that reads `type.GetFields()` runs only as the
+    // generators made from it (where the call is folded); its own body is
+    // emptied, as it has no type to read.
+    if cx.appliers.contains_key(td.name.text(src)) {
+        for m in &td.members {
+            if let Member::Method { name, body: MethodBody::Block(b), .. } = m
+                && name.text(src) == "ApplyToType"
+            {
+                let sp = b.span();
+                if src.get(sp.lo as usize..sp.hi as usize).is_some_and(|t| t.contains(".GetFields()")) {
+                    edits.push(SrcEdit { lo: sp.lo as usize, hi: sp.hi as usize, text: "{ }".to_string() });
+                }
+            }
+        }
+    }
     // N30: a generic type too: its generator runs per monomorph.
     if !matches!(td.kind, TypeKind::Class | TypeKind::Struct | TypeKind::Enum) {
         return;
@@ -8577,6 +8612,7 @@ fn collect_apply_edits(td: &TypeDecl, src: &str, cx: &mut GenCx, edits: &mut Vec
         return;
     }
     let mut text = String::new();
+    let mut need_fields = false;
     for a in &td.attributes {
         let Some(n) = attr_simple_name(a, src) else { continue };
         let long = format!("{n}Attribute");
@@ -8609,16 +8645,72 @@ fn collect_apply_edits(td: &TypeDecl, src: &str, cx: &mut GenCx, edits: &mut Vec
         }
         let name = format!("__newbf_apply_{:05}_{:05}_{}", cx.file, cx.applies, ap.param);
         cx.applies += 1;
+        // N32: `type.GetFields()` reads the type's declared fields, folded
+        // into a list built by a helper in the type (comptime_fields).
+        let pat = format!("{}.GetFields()", ap.param);
+        let body = if td.generic_params.is_empty() && ap.body.contains(&pat) {
+            need_fields = true;
+            ap.body.replace(&pat, &format!("{}.__newbf_fieldlist()", td.name.text(src)))
+        } else {
+            ap.body.clone()
+        };
         text.push_str(&format!(
             " [OnCompile(.TypeInit), Comptime] public static void {name}() {{ var __a = {make}{path}({}); {named}Type {} = typeof(Self); {locals}{} }} ",
             pos.join(", "),
             ap.param,
-            ap.body
+            body
         ));
+    }
+    if need_fields {
+        text.push_str(&comptime_fields_helper(td, src));
     }
     if !text.is_empty() {
         edits.push(SrcEdit { lo: close - 1, hi: close - 1, text });
     }
+}
+
+/// N32: a block expression written `[IgnoreErrors…] { … }` (the parser
+/// drops the bracket; the block's span starts at it).
+fn ignore_errors_block(span: Span, src: &str) -> bool {
+    let t = src.get(span.lo as usize..span.hi as usize).unwrap_or("");
+    t.starts_with('[') && t[1..].trim_start().starts_with("IgnoreErrors")
+}
+
+/// N32: the helper `type.GetFields()` folds to in an `ApplyToType` run on
+/// `td`: a `List<ComptimeFieldInfo>` of its declared fields in order (name,
+/// type, `offsetof`, instance or static, declaring type); for a plain enum,
+/// its cases (static, of the enum's type). The list is not freed (comptime
+/// code; a leak there is tolerated).
+fn comptime_fields_helper(td: &TypeDecl, src: &str) -> String {
+    let me = td.name.text(src);
+    let mut adds = String::new();
+    for m in &td.members {
+        match m {
+            Member::Field { modifiers, ty, name, .. } => {
+                let n = name.text(src);
+                if n.is_empty() {
+                    continue;
+                }
+                let is_static = modifiers.iter().any(|(m, _)| matches!(m, Modifier::Static | Modifier::Const));
+                let off = if is_static { "0".to_string() } else { format!("offsetof({me}, {n})") };
+                adds.push_str(&format!(
+                    "__l.Add(ComptimeFieldInfo(\"{n}\", typeof({}), {off}, {}, typeof(Self))); ",
+                    ty.span().text(src),
+                    !is_static
+                ));
+            }
+            Member::EnumCase { name, payload, .. } if payload.is_empty() => {
+                adds.push_str(&format!(
+                    "__l.Add(ComptimeFieldInfo(\"{}\", typeof(Self), 0, false, typeof(Self))); ",
+                    name.text(src)
+                ));
+            }
+            _ => {}
+        }
+    }
+    format!(
+        " public static List<ComptimeFieldInfo> __newbf_fieldlist() {{ let __l = new List<ComptimeFieldInfo>(); {adds}return __l; }} "
+    )
 }
 
 /// N30: visit `e` and its subexpressions (into lambda and block-expression
@@ -9417,12 +9509,34 @@ pub fn lower_program(files: &[SourceFile<'_>], _program: &Program) -> Module {
         })
     }
     let user_range = files.iter().any(|f| declares(&f.unit.items, f.src, &["Range", "ClosedRange"]));
+    // N32: likewise `Index`/`IndexRange`, which also takes the `IndexRange`
+    // indexers out of Span.bf and List.bf (cut between markers, blanked so
+    // spans keep their offsets).
+    let user_index = files.iter().any(|f| declares(&f.unit.items, f.src, &["Index", "IndexRange"]));
+    let cut_index = |t: &str| -> String {
+        let mut out = String::with_capacity(t.len());
+        let mut rest = t;
+        while let Some(a) = rest.find("// NEWBF-INDEXRANGE-BEGIN") {
+            let Some(b) = rest[a..].find("// NEWBF-INDEXRANGE-END") else { break };
+            out.push_str(&rest[..a]);
+            out.extend(rest[a..a + b].chars().map(|c| if c == '\n' { '\n' } else { ' ' }));
+            rest = &rest[a + b..];
+        }
+        out.push_str(rest);
+        out
+    };
     let prelude_units: Vec<CompUnit> = prelude
         .iter()
         .enumerate()
         .map(|(i, ns)| {
-            let text = if user_range && ns.0 == "Range.bf" { "" } else { ns.1 };
-            parse_file(text, FileId(10_000u32 + i as u32)).0
+            let text = if (user_range && ns.0 == "Range.bf") || (user_index && ns.0 == "Index.bf") {
+                String::new()
+            } else if user_index && matches!(ns.0, "Span.bf" | "List.bf") {
+                cut_index(ns.1)
+            } else {
+                ns.1.to_string()
+            };
+            parse_file(&text, FileId(10_000u32 + i as u32)).0
         })
         .collect();
 
@@ -9504,21 +9618,28 @@ pub fn lower_program(files: &[SourceFile<'_>], _program: &Program) -> Module {
     // those shapes registered (a program without such tuples lowers once).
     let mut extra: Vec<Vec<TupElem>> = Vec::new();
     let mut extra_n: Vec<TupElem> = Vec::new();
+    let mut extra_s: Vec<TupElem> = Vec::new();
     for round in 0.. {
         EXTRA_TUPLES.with(|e| *e.borrow_mut() = extra.clone());
         EXTRA_NULLABLES.with(|e| *e.borrow_mut() = extra_n.clone());
+        EXTRA_SPANS.with(|e| *e.borrow_mut() = extra_s.clone());
         MISSING_TUPLES.with(|e| e.borrow_mut().clear());
         MISSING_NULLABLES.with(|e| e.borrow_mut().clear());
+        MISSING_SPANS.with(|e| e.borrow_mut().clear());
         let m = lower_all(&all);
         let missing = MISSING_TUPLES.with(|e| std::mem::take(&mut *e.borrow_mut()));
         let missing_n = MISSING_NULLABLES.with(|e| std::mem::take(&mut *e.borrow_mut()));
+        let missing_s = MISSING_SPANS.with(|e| std::mem::take(&mut *e.borrow_mut()));
         let fresh: Vec<Vec<TupElem>> = missing.into_iter().filter(|s| !extra.contains(s)).collect();
         let fresh_n: Vec<TupElem> = missing_n.into_iter().filter(|s| !extra_n.contains(s)).collect();
-        if (fresh.is_empty() && fresh_n.is_empty()) || round == 3 {
+        let fresh_s: Vec<TupElem> = missing_s.into_iter().filter(|s| !extra_s.contains(s)).collect();
+        if (fresh.is_empty() && fresh_n.is_empty() && fresh_s.is_empty()) || round == 3 {
             EXTRA_TUPLES.with(|e| e.borrow_mut().clear());
             EXTRA_NULLABLES.with(|e| e.borrow_mut().clear());
+            EXTRA_SPANS.with(|e| e.borrow_mut().clear());
             return m;
         }
+        extra_s.extend(fresh_s);
         for f in fresh {
             if !extra.contains(&f) {
                 extra.push(f);
@@ -9554,11 +9675,21 @@ thread_local! {
     /// `?.` read of a value), by `T`; and those to instantiate.
     static MISSING_NULLABLES: RefCell<Vec<TupElem>> = const { RefCell::new(Vec::new()) };
     static EXTRA_NULLABLES: RefCell<Vec<TupElem>> = const { RefCell::new(Vec::new()) };
+    /// N32: `Span<T>`s lowering needed (an array sliced by a range), by `T`;
+    /// and those to instantiate.
+    static MISSING_SPANS: RefCell<Vec<TupElem>> = const { RefCell::new(Vec::new()) };
+    static EXTRA_SPANS: RefCell<Vec<TupElem>> = const { RefCell::new(Vec::new()) };
+    /// N32: the value types' `Type` globals this lowering round named (ids
+    /// from `VALUE_TYPE_ID_BASE`, never a class registry index).
+    static VALUE_TYPES: RefCell<Vec<ValueTypeMeta>> = const { RefCell::new(Vec::new()) };
 }
 
 /// The body of [`lower_program`], once per lowering round.
+const VALUE_TYPE_ID_BASE: u32 = 0x4000_0000;
+
 fn lower_all(all: &[SourceFile<'_>]) -> Module {
     let mut m = Module::new("program");
+    VALUE_TYPES.with(|v| v.borrow_mut().clear());
     let t_ph = std::time::Instant::now();
     let mut structs = StructTable::build(all);
     newbf_ir::phase_time("  lower: StructTable::build", t_ph);
@@ -10043,6 +10174,7 @@ fn lower_all(all: &[SourceFile<'_>]) -> Module {
     m.diagnostics = LOWER_DIAGS.with(|d| std::mem::take(&mut *d.borrow_mut()));
     m.diagnostics.dedup();
     inject_static_inits(&mut m);
+    m.value_types = VALUE_TYPES.with(|v| std::mem::take(&mut *v.borrow_mut()));
     // N10: an `undef` that reaches a value is a compile error, not a value
     // that happens to read right on one target. Only when lowering raised no
     // diagnostic of its own: error recovery after a diagnostic yields undef.
@@ -11379,7 +11511,7 @@ fn lower_type_at(
                 // pointer to it in a `mut` method.
                 let mut full_name = full_name;
                 if owner_id.is_none()
-                    && td.kind == TypeKind::Enum
+                    && matches!(td.kind, TypeKind::Enum | TypeKind::Extension)
                     && let Some(em) = structs
                         .enum_methods.raw(&crate::scope::reg_name(td, src))
                         .and_then(|v| v.iter().find(|e| e.name == name.text(src) && e.params == explicit))
@@ -14080,6 +14212,53 @@ impl<'a> Lowerer<'a> {
                     _ if count_loop => Some((AstBin::Range, None, iter)),
                     _ => None,
                 };
+                // N32: `for (int i < n)` is `for (int i = 0; i < n; i++)`:
+                // the bound is read again before each pass (upstream's
+                // Loops.bf counts the calls).
+                if count_loop && !rev && let Some((_, None, rhs)) = range {
+                    self.scopes.push(HashMap::new());
+                    let init_b = self.fb.create_block("foreach.init");
+                    let head = self.fb.create_block("foreach.head");
+                    let body_b = self.fb.create_block("foreach.body");
+                    let cont = self.fb.create_block("foreach.cont");
+                    let exit = self.fb.create_block("foreach.exit");
+                    self.fb.br(init_b);
+                    self.switch(head);
+                    let (hv, hit) = self.expr(rhs, src);
+                    let ity = if hit.is_int() && hit != IrType::Bool { hit } else { IrType::I64 };
+                    let hv = self.coerce(hv, hit, ity);
+                    let var_slot = self.fb.alloca(ity);
+                    self.bind_foreach(*name, var_slot.clone(), ity, src);
+                    let iv = self.fb.load(var_slot.clone(), ity);
+                    let test = self.fb.cmp(CmpPred::Slt, iv, hv);
+                    self.fb.cond_br(test, body_b, exit);
+                    self.terminated = true;
+                    self.switch(init_b);
+                    self.fb.store(var_slot.clone(), Value::int(0, ity));
+                    self.fb.br(head);
+                    self.terminated = true;
+                    self.switch(body_b);
+                    self.loops.push((cont, exit, self.scope_allocs.len()));
+                    self.stmt(body, src);
+                    self.loops.pop();
+                    if !self.terminated {
+                        self.fb.br(cont);
+                    }
+                    self.switch(cont);
+                    let iv = self.fb.load(var_slot.clone(), ity);
+                    let inc = self.fb.bin(IrBin::Add, iv, Value::int(1, ity), ity);
+                    self.fb.store(var_slot, inc);
+                    self.fb.br(head);
+                    self.switch(exit);
+                    self.scopes.pop();
+                    return;
+                }
+                let open = |e: &Expr| matches!(e, Expr::Ident(sp) if sp.lo == sp.hi);
+                let range = match range {
+                    // N32: `for (i in ..<n)`: an open start is 0.
+                    Some((rop, Some(l), rhs)) if open(l) => Some((rop, None, rhs)),
+                    other => other,
+                };
                 if let Some((rop, lhs, rhs)) = range {
                     // `for (var i in lo..<hi)` → `for (i = lo; i </<= hi; i += 1)`.
                     let ((lo, lot), (hi, hit)) = match lhs {
@@ -14477,6 +14656,23 @@ impl<'a> Lowerer<'a> {
                     let is_ref = matches!(coll_ty, IrType::Ref(_));
                     let var_slot = self.fb.alloca(elem_ty);
                     self.bind_foreach(*name, var_slot.clone(), elem_ty, src);
+                    // N32: an enumerator with a `Dispose()` has it called on
+                    // every exit from the loop (fall-off, `break`, `return`),
+                    // as upstream does (Loops.bf counts the calls).
+                    let disp = self.structs.methods[cid.0 as usize]
+                        .get("Dispose")
+                        .and_then(|c| pick_overload(c, &[], true))
+                        .filter(|m| m.is_instance && m.ret == IrType::Void)
+                        .cloned();
+                    self.scope_allocs.push((self.fb.current_block(), Vec::new()));
+                    if let Some(disp) = &disp {
+                        let frame = &mut self.scope_allocs.last_mut().unwrap().1;
+                        frame.push(ScopeAlloc::DisposeHook {
+                            this_ptr: this_v.clone(),
+                            full_name: disp.full_name.clone(),
+                            via_load: is_ref,
+                        });
+                    }
                     let rty = IrType::Struct(rid);
                     let r_slot = self.fb.alloca(rty);
                     let head = self.fb.create_block("foreach.head");
@@ -14507,6 +14703,8 @@ impl<'a> Lowerer<'a> {
                     self.switch(cont);
                     self.fb.br(head);
                     self.switch(exit);
+                    self.free_scope_top();
+                    self.scope_allocs.pop();
                     self.scopes.pop();
                     return;
                 }
@@ -16177,6 +16375,9 @@ impl<'a> Lowerer<'a> {
             }
             Expr::Paren { inner, .. } => self.expr(inner, src),
             // N30: a block expression `{ stmts; value }`.
+            Expr::Block { stmts, value, span } if ignore_errors_block(*span, src) => {
+                self.lower_ignore_errors_block(stmts, value.as_deref(), *span, src)
+            }
             Expr::Block { stmts, value, span } => self.lower_block_expr(stmts, value.as_deref(), *span, src),
             // A tuple literal `(a, b, …)` builds its synthetic value struct. With
             // no target the shape is inferred from the element types; a tuple-typed
@@ -16991,6 +17192,13 @@ impl<'a> Lowerer<'a> {
             }
             // Index read (`p[i]`): load the element at the computed address for a
             // pointer/array; otherwise a user indexer (`obj[i]` → `get_this`).
+            // N32: `a[1...]`, `list[...^2]`: a slice through an `IndexRange`.
+            Expr::Index { base, args, .. }
+                if let [arg] = args.as_slice()
+                    && let Some(r) = self.try_index_by_range(base, arg, src) =>
+            {
+                r
+            }
             Expr::Index { base, args, .. } => match self.lvalue(e, src) {
                 Some((ptr, ty)) => (self.fb.load(ptr, ty), ty),
                 None => self
@@ -17052,10 +17260,50 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// N32: a call of a corlib static `Type.method(args)` by simple names
+    /// (the `Index`/`IndexRange` builders). `None` if either is missing.
+    fn corlib_static_call(&mut self, ty: &str, method: &str, args: Vec<(Value, IrType)>) -> Option<(Value, IrType)> {
+        let id = self.structs.by_name.get(ty).copied()?;
+        let sig = self.structs.methods[id.0 as usize].get(method)?.iter().find(|m| !m.is_instance)?.clone();
+        let mut vals = Vec::new();
+        for (i, (v, t)) in args.into_iter().enumerate() {
+            let pt = sig.params.get(i).copied().unwrap_or(t);
+            vals.push(self.coerce(v, t, pt));
+        }
+        Some((self.fb.call(sig.full_name.clone(), vals, sig.ret), sig.ret))
+    }
+
+    /// N32: `^n` (an `Index` from the end) or an open range bound.
+    fn range_bound_index(&mut self, e: &Expr, at_end: bool, src: &str) -> Option<(Value, IrType)> {
+        if let Expr::Ident(sp) = e
+            && sp.lo == sp.hi
+        {
+            let mk = if at_end { "MakeFromEnd" } else { "MakeFromFront" };
+            return self.corlib_static_call("Index", mk, vec![(Value::int(0, IrType::I64), IrType::I64)]);
+        }
+        let (v, t) = self.expr(e, src);
+        if t.is_int() {
+            let v = self.coerce(v, t, IrType::I64);
+            return self.corlib_static_call("Index", "MakeFromFront", vec![(v, IrType::I64)]);
+        }
+        Some((v, t))
+    }
+
     fn unary(&mut self, op: UnOp, operand: &Expr, src: &str) -> (Value, IrType) {
         // Prefix `++`/`--` mutate an lvalue, so resolve the slot directly
         // rather than evaluating the operand to a loaded rvalue first.
         match op {
+            UnOp::FromEnd => {
+                let (v, t) = self.expr(operand, src);
+                if t.is_int() {
+                    let v = self.coerce(v, t, IrType::I64);
+                    if let Some(r) = self.corlib_static_call("Index", "MakeFromEnd", vec![(v, IrType::I64)]) {
+                        return r;
+                    }
+                }
+                self.diag_at(operand.span(), src, "`^` needs an integer operand (an index from the end)");
+                return (undef(IrType::I64), IrType::I64);
+            }
             UnOp::PreInc => return self.incdec(operand, 1, true, src),
             UnOp::PreDec => return self.incdec(operand, -1, true, src),
             // N10: `&place` is the place's address (it lowered to `undef`).
@@ -17478,6 +17726,13 @@ impl<'a> Lowerer<'a> {
             // Other computed types (`comptype`, …) keep the run-time path.
             return (*kind == ComputedKind::Decltype).then(|| self.expr(expr, src).1);
         }
+        // N32: an int-backed enum has its own Type (compared at run time).
+        if let AstType::Path { segments, .. } = ty
+            && let Some(last) = segments.last()
+            && self.structs.enums.contains_key(last.name.text(src))
+        {
+            return None;
+        }
         Some(lower_ty_env(ty, src, self.structs, self.env))
     }
 
@@ -17511,6 +17766,20 @@ impl<'a> Lowerer<'a> {
             self.fb.br(join_b);
             self.fb.switch_to(join_b);
             return (self.fb.load(slot, IrType::Bool), IrType::Bool);
+        }
+        // N32: a range with an open end (`1...`, `...^2`, `...`) or an `^n`
+        // operand is an `IndexRange`. An open end is `^0` and half-open.
+        let open = |e: &Expr| matches!(e, Expr::Ident(sp) if sp.lo == sp.hi);
+        let from_end = |e: &Expr| matches!(strip_parens(e), Expr::Unary { op: UnOp::FromEnd, .. });
+        if matches!(op, AstBin::Range | AstBin::ClosedRange)
+            && (open(lhs) || open(rhs) || from_end(lhs) || from_end(rhs))
+            && self.structs.by_name.contains_key("IndexRange")
+        {
+            if let Some(res) = self.index_range_value(op, lhs, rhs, src) {
+                return res;
+            }
+            self.diag_at(lhs.span(), src, &format!("operator `{}` needs integer or index operands", op.as_str()));
+            return (undef(IrType::I64), IrType::I64);
         }
         // N31: `a..<b` / `a...b` outside a `for` is a corlib `Range` /
         // `ClosedRange` value.
@@ -17654,27 +17923,10 @@ impl<'a> Lowerer<'a> {
         // the same type: that is an error rather than a wrong answer.
         if matches!(op, AstBin::Eq | AstBin::Ne) {
             let (tl, tr) = (self.typeof_operand(lhs, src), self.typeof_operand(rhs, src));
-            let tyof = |e: &Expr| if std::ptr::eq(e, lhs) { tl } else { tr };
-            let is_class = |t: IrType| matches!(t, IrType::Ref(id) if matches!(self.structs.kinds[id.0 as usize], StructKind::Ref));
             match (tl, tr) {
                 (Some(a), Some(b)) => {
                     let eq = (a == b) == matches!(op, AstBin::Eq);
                     return (Value::Const(Const::Bool(eq)), IrType::Bool);
-                }
-                (Some(t), None) | (None, Some(t))
-                    if !is_class(t)
-                        && let Some(tid) = self.structs.by_name.get("Type").copied()
-                        && [lt, rt].iter().all(|x| matches!(x, IrType::Ref(y) | IrType::Struct(y) if *y == tid)) =>
-                {
-                    let e = if tyof(lhs).is_some() { lhs } else { rhs };
-                    self.diag_at(
-                        e.span(),
-                        src,
-                        &format!("`{}` names a type with no run-time metadata yet (only classes have it), so comparing it with another `Type` is not supported", {
-                            let t = src.get(e.span().lo as usize..).unwrap_or("");
-                            t.get(..t.find(')').map_or(t.len().min(6), |i| i + 1)).unwrap_or("typeof")
-                        }),
-                    );
                 }
                 _ => {}
             }
@@ -20397,6 +20649,88 @@ impl<'a> Lowerer<'a> {
         Some((self.accessor_call(base, owner, &acc, getter, call_args), ret))
     }
 
+    /// N32: `a[range]` where the indexer takes an `IndexRange`: an array
+    /// becomes a `Span<T>` over its elements first; a range of two integers
+    /// becomes an `IndexRange` when the receiver has no `this[Range]`.
+    /// `None` (nothing emitted) for any other index.
+    fn try_index_by_range(&mut self, base: &Expr, arg: &Expr, src: &str) -> Option<(Value, IrType)> {
+        let Expr::Binary { op, lhs, rhs, .. } = strip_parens(arg) else { return None };
+        let op = *op;
+        if !matches!(op, AstBin::Range | AstBin::ClosedRange) {
+            return None;
+        }
+        let ir_id = self.structs.by_name.get("IndexRange").copied()?;
+        let takes = |s: &Self, owner: StructId, want: IrType| {
+            s.structs.methods[owner.0 as usize]
+                .get("get_this")
+                .is_some_and(|c| c.iter().any(|m| m.params.len() == 2 && m.params[1] == want))
+        };
+        if self.is_array_expr(base, src)
+            && let Some(elem) = self.ptr_elem_of(base, src)
+        {
+            let span_id = self
+                .structs
+                .monos
+                .iter()
+                .find(|(_, b, env)| b == "Span" && env.first().map(|(_, t)| *t) == Some(elem))
+                .map(|(m, _, _)| *m);
+            let Some(sid) = span_id else {
+                let e = match elem {
+                    IrType::Struct(id) => TupElem::Struct(self.structs.defs[id.0 as usize].name.clone()),
+                    IrType::Ref(id) => TupElem::Ref(self.structs.defs[id.0 as usize].name.clone()),
+                    other => TupElem::Plain(other),
+                };
+                MISSING_SPANS.with(|m| {
+                    let mut m = m.borrow_mut();
+                    if !m.contains(&e) {
+                        m.push(e);
+                    }
+                });
+                self.diag_at(arg.span(), src, "slicing this array needs `Span<T>` of its element type; write `Span<T>(array)[range]`");
+                return Some((undef(IrType::I64), IrType::I64));
+            };
+            let fields = &self.structs.defs[sid.0 as usize].fields;
+            let pi = fields.iter().position(|f| f.name == "mPtr")?;
+            let li = fields.iter().position(|f| f.name == "mLength")?;
+            let (ptr, _) = self.expr(base, src);
+            let hdr = self.fb.elem_addr(ptr.clone(), IrType::U8, Value::int(-8, IrType::I64));
+            let n = self.fb.load(hdr, IrType::I64);
+            let sp = self.fb.alloca(IrType::Struct(sid));
+            let pa = self.fb.field_addr(sp.clone(), sid, pi as u32);
+            self.fb.store(pa, ptr);
+            let la = self.fb.field_addr(sp.clone(), sid, li as u32);
+            self.fb.store(la, n);
+            let r = self.index_range_value(op, lhs, rhs, src)?;
+            let getter = self.structs.methods[sid.0 as usize]
+                .get("get_this")?
+                .iter()
+                .find(|m| m.params.len() == 2 && m.params[1] == IrType::Struct(ir_id))?
+                .clone();
+            return Some((self.fb.call(getter.full_name.clone(), vec![sp, r.0], getter.ret), getter.ret));
+        }
+        let owner = self.expr_struct_id(base, src)?;
+        if !takes(self, owner, IrType::Struct(ir_id)) {
+            return None;
+        }
+        if let Some(rid) = self.structs.by_name.get(if op == AstBin::Range { "Range" } else { "ClosedRange" }).copied()
+            && takes(self, owner, IrType::Struct(rid))
+        {
+            return None;
+        }
+        let r = self.index_range_value(op, lhs, rhs, src)?;
+        self.try_indexer_get_vals(base, vec![r], src)
+    }
+
+    /// N32: a range expression as an `IndexRange` value, whatever its
+    /// operands (integers are `FromFront`; an open end is `^0`, half-open).
+    fn index_range_value(&mut self, op: AstBin, lhs: &Expr, rhs: &Expr, src: &str) -> Option<(Value, IrType)> {
+        let open = |e: &Expr| matches!(e, Expr::Ident(sp) if sp.lo == sp.hi);
+        let closed = op == AstBin::ClosedRange && !open(rhs);
+        let l = self.range_bound_index(lhs, false, src)?;
+        let r = self.range_bound_index(rhs, true, src)?;
+        self.corlib_static_call("IndexRange", "Make", vec![l, r, (Value::bool(closed), IrType::Bool)])
+    }
+
     /// `obj[i]` for a user type with an indexer → call its `get_this(this,
     /// idx…)`. The receiver's body pointer is the leading `this`; the bracket
     /// args follow, coerced to the getter's parameter types. `None` if the
@@ -20407,8 +20741,17 @@ impl<'a> Lowerer<'a> {
         args: &[Expr],
         src: &str,
     ) -> Option<(Value, IrType)> {
-        let (body_ptr, owner) = self.struct_base(base, src)?;
         let arg_vals: Vec<(Value, IrType)> = args.iter().map(|a| self.expr(a, src)).collect();
+        self.try_indexer_get_vals(base, arg_vals, src)
+    }
+
+    fn try_indexer_get_vals(
+        &mut self,
+        base: &Expr,
+        arg_vals: Vec<(Value, IrType)>,
+        src: &str,
+    ) -> Option<(Value, IrType)> {
+        let (body_ptr, owner) = self.struct_base(base, src)?;
         let arg_tys: Vec<IrType> = arg_vals.iter().map(|(_, t)| *t).collect();
         let acc = self.mut_bucket(owner, "get_this", base, src);
         let getter = match self.structs.methods[owner.0 as usize]
@@ -20858,8 +21201,76 @@ impl<'a> Lowerer<'a> {
             let g = type_global_name(&self.structs.prefixes[id.0 as usize]);
             return (self.fb.global_addr(g), result_ty);
         }
+        // N32: an int-backed enum names its own Type (it lowers to an int).
+        if let AstType::Path { segments, .. } = ty
+            && let Some(last) = segments.last()
+            && last.args.is_empty()
+            && self.structs.enums.contains_key(last.name.text(src))
+            && self.lookup_generic_param(last.name.text(src)).is_none()
+        {
+            let n = last.name.text(src).to_string();
+            let size = match self.structs.enum_ty(&n) {
+                IrType::Int { bits, .. } => bits / 8,
+                _ => 4,
+            };
+            return self.value_type_global(format!("{n}.$type"), n, None, size as u32, 8, result_ty);
+        }
+        if let Some(r) = self.value_type_of(resolved, result_ty) {
+            return r;
+        }
         // Non-class / unresolved → the registry sentinel (never null).
         (self.fb.global_addr(TYPE_UNKNOWN_GLOBAL.to_string()), result_ty)
+    }
+
+    fn lookup_generic_param(&self, name: &str) -> Option<IrType> {
+        self.env.iter().find(|(n, _)| n.as_str() == name).map(|(_, t)| *t)
+    }
+
+    /// N32: the `Type` of a primitive or a value struct (`None` for a class,
+    /// a pointer or `void`). Primitives are keyed by their IR type, so `int`
+    /// and `int64` share one Type (named `int`).
+    fn value_type_of(&mut self, t: IrType, result_ty: IrType) -> Option<(Value, IrType)> {
+        let prim = |n: &str, sz: u32| Some((n.to_string(), sz));
+        let p = match t {
+            IrType::Bool => prim("bool", 1),
+            IrType::Int { bits: 8, signed: true } => prim("int8", 1),
+            IrType::Int { bits: 16, signed: true } => prim("int16", 2),
+            IrType::Int { bits: 32, signed: true } => prim("int32", 4),
+            IrType::Int { bits: 64, signed: true } => prim("int", 8),
+            IrType::Int { bits: 8, signed: false } => prim("uint8", 1),
+            IrType::Int { bits: 16, signed: false } => prim("uint16", 2),
+            IrType::Int { bits: 32, signed: false } => prim("uint32", 4),
+            IrType::Int { bits: 64, signed: false } => prim("uint", 8),
+            IrType::Float { bits: 32 } => prim("float", 4),
+            IrType::Float { bits: 64 } => prim("double", 8),
+            _ => None,
+        };
+        if let Some((n, sz)) = p {
+            return Some(self.value_type_global(format!("{n}$vtype"), n, None, sz, 2, result_ty));
+        }
+        if let IrType::Struct(id) = t
+            && id != self.structs.func_struct
+        {
+            let i = id.0 as usize;
+            let flags = if self.structs.unions.contains(&id) { 4 } else { 0 };
+            let name = type_meta_simple_name(&self.structs.defs[i].name);
+            let g = type_global_name(&self.structs.prefixes[i]);
+            return Some(self.value_type_global(g, name, Some(id), 0, flags, result_ty));
+        }
+        None
+    }
+
+    fn value_type_global(&mut self, global: String, name: String, struct_id: Option<StructId>, size: u32, flags: u32, result_ty: IrType) -> (Value, IrType) {
+        VALUE_TYPES.with(|v| {
+            let mut v = v.borrow_mut();
+            if !v.iter().any(|m| m.global == global) {
+                // A distinct id each (past the class registry), as `Type ==`
+                // compares ids.
+                let type_id = VALUE_TYPE_ID_BASE + v.len() as u32;
+                v.push(ValueTypeMeta { global: global.clone(), name, struct_id, size, flags, type_id });
+            }
+        });
+        (self.fb.global_addr(global), result_ty)
     }
 
     /// The byte size of an IR type as an `i64` — a value struct defers to the IR
@@ -22351,6 +22762,44 @@ impl<'a> Lowerer<'a> {
     /// own (its `scope` allocations and `defer`s end with it), then its value
     /// is computed before that scope's cleanup. A block that ends in a
     /// statement has no value (`void`).
+    /// N32: `[IgnoreErrors(true)] { …; v }`: when the block has compile
+    /// errors they are dropped, its code is discarded and the expression is
+    /// `false`; otherwise it runs and gives `v`. The block is lowered into
+    /// blocks of its own, reached from the current one only when it compiled.
+    fn lower_ignore_errors_block(&mut self, stmts: &[Stmt], value: Option<&Expr>, span: Span, src: &str) -> (Value, IrType) {
+        let before = LOWER_DIAGS.with(|d| d.borrow().len());
+        let pre = self.fb.current_block();
+        let first = self.fb.block_count();
+        let body_b = self.fb.create_block("ignore_errors.body");
+        self.switch(body_b);
+        let (v, t) = self.lower_block_expr(stmts, value, span, src);
+        let failed = LOWER_DIAGS.with(|d| d.borrow().len()) > before;
+        let cont = self.fb.create_block("ignore_errors.cont");
+        if failed {
+            LOWER_DIAGS.with(|d| d.borrow_mut().truncate(before));
+            self.fb.discard_blocks_from(first, cont);
+            self.terminated = false;
+            self.fb.switch_to(pre);
+            self.fb.br(cont);
+            self.switch(cont);
+            return (Value::bool(false), IrType::Bool);
+        }
+        let slot = if matches!(t, IrType::Void) { None } else { Some(self.fb.alloca(t)) };
+        if !self.terminated {
+            if let Some(sl) = &slot {
+                self.fb.store(sl.clone(), v);
+            }
+            self.fb.br(cont);
+        }
+        self.fb.switch_to(pre);
+        self.fb.br(body_b);
+        self.switch(cont);
+        match slot {
+            Some(sl) => (self.fb.load(sl, t), t),
+            None => (Value::Const(Const::Zero(IrType::I64)), IrType::Void),
+        }
+    }
+
     fn lower_block_expr(&mut self, stmts: &[Stmt], value: Option<&Expr>, span: Span, src: &str) -> (Value, IrType) {
         self.scopes.push(HashMap::new());
         self.defers.push(Vec::new());

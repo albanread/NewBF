@@ -30,7 +30,7 @@ pub use inst::{
 };
 pub use module::{
     AllocSite, AttrMeta, EmitJob, ExplicitLayout, FieldDef, FieldMeta, GlobalDef, MethodMeta, Module, ReflectPolicy,
-    StructDef, TypeMeta, VtableDef,
+    StructDef, TypeMeta, ValueTypeMeta, VtableDef,
 };
 pub use lint::{UndefUse, undef_uses};
 pub use print::{format_function, format_ir, format_reflection};

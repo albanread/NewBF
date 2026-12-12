@@ -343,6 +343,7 @@ impl<'a> Parser<'a> {
                 r
             } else if matches!(op, BinOp::Range | BinOp::ClosedRange)
                 && !Self::can_start_unary(self.kind())
+                && !self.at(TokenKind::Caret)
             {
                 // Open-ended range: `1...`, `a..<` with no upper bound (e.g.
                 // the index `iList[1...]`). Placeholder empty-span operand.
@@ -417,7 +418,21 @@ impl<'a> Parser<'a> {
             self.kind(),
             TokenKind::DotDot | TokenKind::DotDotLess | TokenKind::DotDotDot
         ) {
-            self.bump();
+            let kind = self.kind();
+            let op_span = self.bump().span;
+            // N32: `..<n` / `...n` / a bare `...` is a range with an open
+            // start: a `Binary` whose missing operand is an empty-span
+            // placeholder (as `1...`'s is), so sema builds an `IndexRange`.
+            if kind != TokenKind::DotDot {
+                let op = if kind == TokenKind::DotDotLess { BinOp::Range } else { BinOp::ClosedRange };
+                let lhs = Expr::Ident(Span::new(self.file, op_span.lo, op_span.lo));
+                let rhs = if Self::can_start_unary(self.kind()) || self.at(TokenKind::Caret) {
+                    self.binary(op.precedence() + 1)
+                } else {
+                    Expr::Ident(Span::new(self.file, op_span.hi, op_span.hi))
+                };
+                return Expr::Binary { span: self.finish(lo), op, lhs: Box::new(lhs), rhs: Box::new(rhs) };
+            }
             if Self::can_start_unary(self.kind()) {
                 return self.unary();
             }
@@ -1445,6 +1460,7 @@ impl<'a> Parser<'a> {
             TokenKind::MinusMinus => UnOp::PreDec,
             TokenKind::Star => UnOp::Deref,
             TokenKind::Amp => UnOp::AddrOf,
+            TokenKind::Caret => UnOp::FromEnd,
             _ => return None,
         })
     }

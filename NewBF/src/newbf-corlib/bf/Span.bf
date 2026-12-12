@@ -99,6 +99,28 @@ struct Span<T>
 		set { mPtr[index] = value; }
 	}
 
+	// NEWBF-INDEXRANGE-BEGIN
+	// N32: `span[1...]`, `span[...^2]`: a sub-span (upstream's checks left
+	// out).
+	public Span<T> this[IndexRange range]
+	{
+		get
+		{
+			int start = range.mStart.Get(mLength);
+			int end = range.mEnd.Get(mLength);
+			if (range.mIsClosed)
+				end++;
+			return .(mPtr + start, end - start);
+		}
+	}
+	// NEWBF-INDEXRANGE-END
+
+	// N32: the elements last to first (upstream's nested ReverseEnumerator).
+	public SpanReverseEnumerator<T> Reversed
+	{
+		get { return .(this); }
+	}
+
 	public Span<T> Slice(int index)
 	{
 		return .(mPtr + index, mLength - index);
@@ -215,6 +237,55 @@ struct SpanEnumerator<T>
 	public int Index
 	{
 		get { return mIndex - 1; }
+	}
+
+	public Result<T> GetNext() mut
+	{
+		if (!MoveNext())
+			return .Err;
+		return .Ok(*mCurrent);
+	}
+}
+
+// N32: upstream's nested `Span<T>.ReverseEnumerator`, at top level.
+struct SpanReverseEnumerator<T>
+{
+	private Span<T> mList;
+	private int mIndex;
+	private T* mCurrent;
+
+	public this(Span<T> list)
+	{
+		mList = list;
+		mIndex = list.Length;
+		mCurrent = null;
+	}
+
+	public void Dispose()
+	{
+	}
+
+	public bool MoveNext() mut
+	{
+		if (mIndex > 0)
+		{
+			mIndex--;
+			T* p = mList.Ptr;
+			mCurrent = p + mIndex;
+			return true;
+		}
+		mCurrent = null;
+		return false;
+	}
+
+	public T Current
+	{
+		get { return *mCurrent; }
+	}
+
+	public int Index
+	{
+		get { return mIndex; }
 	}
 
 	public Result<T> GetNext() mut

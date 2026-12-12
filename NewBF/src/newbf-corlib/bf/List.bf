@@ -75,6 +75,12 @@ class List<T> : IEnumerable<T> {
 		get { return this.mItems[i]; }
 		set { this.mItems[i] = value; }
 	}
+	// NEWBF-INDEXRANGE-BEGIN
+	// N32: `list[1...]`, `list[...^2]`: a span over part of the items.
+	public Span<T> this[IndexRange range] {
+		get { return Span<T>(this.mItems, this.mCount)[range]; }
+	}
+	// NEWBF-INDEXRANGE-END
 
 	public void Add(T v) {
 		if (this.mCount >= this.mCap) { this.Grow(); }

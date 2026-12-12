@@ -402,11 +402,12 @@ fn unusable_allocator_is_a_diagnostic() {
     assert!(has("alloc.bf:11", "`oa` has no `Free(void*)` method"), "{d:?}");
 }
 
-/// N23: a run-time `Type` compared with `typeof` of a non-class type is a
-/// diagnostic: every non-class type shares one sentinel `Type`, so the
-/// comparison would call `int32` and `float` the same type.
+/// N23 made a run-time `Type` compared with `typeof` of a non-class type a
+/// diagnostic (every non-class type shared one sentinel `Type`). N32: each
+/// primitive has its own `Type`, so the comparison compiles cleanly (its
+/// value is checked by `reflect_value_types.bf`).
 #[test]
-fn typeof_non_class_runtime_compare_is_a_diagnostic() {
+fn typeof_non_class_runtime_compare_compiles() {
     let src = "class Program {\n\
                \tpublic static int32 Main() {\n\
                \t\tType t = typeof(int32);\n\
@@ -421,12 +422,9 @@ fn typeof_non_class_runtime_compare_is_a_diagnostic() {
         unit: &unit,
         name: "tyof.bf",
     }];
-    let (_module, emit) = newbf_comptime::run_emission(&files).expect("emission returns Ok");
-    assert!(
-        emit.diagnostics.iter().any(|d| d.contains("tyof.bf:4") && d.contains("`typeof(float)` names a type with no run-time metadata")),
-        "{:?}",
-        emit.diagnostics
-    );
+    let (module, emit) = newbf_comptime::run_emission(&files).expect("emission returns Ok");
+    assert!(emit.diagnostics.is_empty() && module.diagnostics.is_empty(), "{:?} {:?}", emit.diagnostics, module.diagnostics);
+    assert!(module.value_types.iter().any(|v| v.name == "int32") && module.value_types.iter().any(|v| v.name == "float"));
 }
 
 /// N23: `foreach` over a collection NewBF cannot iterate is a diagnostic. It

@@ -134,6 +134,22 @@ impl FunctionBuilder {
         self.current = block;
     }
 
+    /// N32: the number of blocks created so far.
+    pub fn block_count(&self) -> usize {
+        self.blocks.len()
+    }
+
+    /// N32: empty every block from index `start` on (instructions dropped,
+    /// terminator `br target`): code lowered for an `[IgnoreErrors]` block
+    /// that had errors, which never runs.
+    pub fn discard_blocks_from(&mut self, start: usize, target: BlockId) {
+        for b in self.blocks.iter_mut().skip(start) {
+            b.insts.clear();
+            b.term = Terminator::Br(target);
+            b.term_span = None;
+        }
+    }
+
     pub fn current_block(&self) -> BlockId {
         self.current
     }

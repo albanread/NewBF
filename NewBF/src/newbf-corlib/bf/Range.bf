@@ -3,10 +3,12 @@
 //
 // Copyright (c) 2019 BeefyTech LLC (MIT License; see beef-tests/UPSTREAM-LICENSE.txt).
 //
-// Differences from upstream: no `RangeExpression`/`IndexRange`/`Index`
-// (no `^n` indices yet), no generic `Range<T>`, no `ref int Index` on the
-// enumerators, no `Debug.Assert` in the constructors. The enumerators also
-// have `MoveNext`/`Current`, which NewBF's `for` drives.
+// Differences from upstream: no `RangeExpression`, no generic `Range<T>`,
+// no `ref int Index` on the enumerators, no `Debug.Assert` in the
+// constructors. The enumerators also have `MoveNext`/`Current`, which
+// NewBF's `for` drives.
+//
+// N32: `Index` and `IndexRange` are in Index.bf.
 namespace System
 {
 	struct Range
