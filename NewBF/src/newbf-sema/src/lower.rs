@@ -1904,6 +1904,7 @@ fn index_type_generic_methods<'a>(
             && !generic_params.is_empty()
         {
             let nm = name.text(src).to_string();
+            crate::scope::note_member(*name);
             // Owner-keyed entry: same-class and qualified calls find
             // the decl under the precise owner, fixing §107 collisions.
             if let Some(owner) = owner {
@@ -1959,6 +1960,7 @@ fn index_gmethods_on_monos<'a>(
             } = m
                 && !generic_params.is_empty()
             {
+                crate::scope::note_member(*name);
                 out.entry((Some(*mono_id), name.text(td_src).to_string()))
                     .or_default()
                     .push((m, td_src));
@@ -4341,11 +4343,13 @@ fn record_method_inst_tys<'a>(
         modifiers,
         body,
         constraints,
+        name: method_name,
         ..
     } = member
     else {
         return;
     };
+    let _sg = crate::scope::enter_member(*method_name);
     // N22: a bare `F` param constrained `where F : delegate void()` is
     // signed as that delegate type (same `$Func` IR type, callable sig).
     let params_fc = fn_constrained_params(params, constraints, mdecl_src);
@@ -7313,19 +7317,27 @@ fn generic_ext_applies(ext: &TypeDecl, src: &str, env: TyEnv, t: &StructTable) -
     let _sg = crate::scope::enter_decl(ext);
     ext.constraints.iter().all(|w| {
         let Some((_, arg)) = env.iter().find(|(n, _)| n == w.name.text(src)) else { return true };
-        w.constraints.iter().all(|b| iface_bound_is_met(b, src, env, *arg, t))
+        w.constraints.iter().all(|b| match b.span().text(src).trim() {
+            "class" => matches!(arg, IrType::Ref(_)),
+            "struct" => !matches!(arg, IrType::Ref(_)),
+            _ => iface_bound_is_met(b, src, env, *arg, t),
+        })
     })
 }
 
-/// Whether the type `arg` lists the interface `b` names (true when `b` is
-/// not an interface).
+/// Whether the type `arg` lists the interface `b` names, or is or derives
+/// from the class it names (true when `b` is neither).
 fn iface_bound_is_met(b: &AstType, src: &str, env: TyEnv, arg: IrType, t: &StructTable) -> bool {
     if !matches!(b, AstType::Path { .. }) {
         return true;
     }
     let IrType::Ref(iid) = lower_ty_env(b, src, t, env) else { return true };
     if !matches!(t.kinds[iid.0 as usize], StructKind::Interface) {
-        return true;
+        return match arg {
+            IrType::Ref(cid) => std::iter::successors(Some(cid), |c| t.bases[c.0 as usize]).any(|c| c == iid),
+            IrType::Ptr => true,
+            _ => false,
+        };
     }
     match arg {
         IrType::Ref(cid) => cid == iid || t.iface_bases.get(cid.0 as usize).is_some_and(|v| v.contains(&iid)),
@@ -10904,7 +10916,14 @@ fn rewrite_generators(inputs: &[(&str, &CompUnit)]) -> Vec<(usize, String, CompU
     // N35 the mixins whose text must be computed, also in those copies.
     // N36: before them all, the types nested in generic ones become generic
     // themselves (nested_lift.rs); twice, for a type nested in such a type.
-    let stages: [fn(&[(&str, &CompUnit)]) -> Vec<Vec<(usize, usize, String)>>; 7] = [
+    let stages: [fn(&[(&str, &CompUnit)]) -> Vec<Vec<(usize, usize, String)>>; 8] = [
+        |inputs| {
+            let mut edits = crate::iface_ext::iface_ext_edits(inputs);
+            for (into, e) in edits.iter_mut().zip(crate::iface_ext::prim_ext_edits(inputs)) {
+                into.extend(e);
+            }
+            edits
+        },
         crate::using_stmt::using_edits,
         crate::nested_lift::lift_edits,
         crate::nested_lift::lift_edits,
@@ -11558,8 +11577,10 @@ fn lower_all(all: &[SourceFile<'_>]) -> Module {
             modifiers,
             constraints,
             attributes,
+            name: method_name,
             ..
         } = member
+            && let _sg = crate::scope::enter_member(*method_name)
             // N39: noted for a call that takes an ordinary overload.
             && constraints.iter().all(|w| {
                 mono.env.iter().find(|(n, _)| n == w.name.text(mdecl_src)).is_none_or(|&(_, arg)| {
@@ -12429,7 +12450,7 @@ fn body_assigns(body: &Stmt, name: &str, src: &str) -> bool {
 }
 
 /// N13: the lambda under parentheses and a `new`/`scope` allocation.
-fn lambda_core(mut e: &Expr) -> &Expr {
+pub(crate) fn lambda_core(mut e: &Expr) -> &Expr {
     loop {
         match e {
             Expr::Paren { inner, .. } => e = inner,
@@ -15597,6 +15618,7 @@ impl<'a> Lowerer<'a> {
                 {
                     Some(b.text(src).to_string())
                 }
+                _ if let Some(en) = self.enum_by_path(base, src) => Some(en),
                 _ => self.structs.member_enums.get(name.text(src)).cloned().flatten(),
             },
             _ => None,
@@ -17094,6 +17116,10 @@ impl<'a> Lowerer<'a> {
             } => {
                 // N39: `for (let x in int[](4, 5))`: the array is a local, by the
                 // name of its own text.
+                let iter = match strip_parens(iter) {
+                    e @ Expr::Prefix { kw: PrefixKw::Scope | PrefixKw::New, .. } => e,
+                    _ => iter,
+                };
                 let made = match iter {
                     Expr::Prefix { kw: PrefixKw::Scope | PrefixKw::New, operand, .. } => operand,
                     e => e,
@@ -17101,9 +17127,11 @@ impl<'a> Lowerer<'a> {
                 if let Expr::Call { callee, .. } = made
                     && let Expr::Index { base, args: size, .. } = &**callee
                     && (size.is_empty() || matches!(size[0], Expr::Int(_)))
-                    && let Expr::Ident(el) = &**base
-                    && self.lookup(el.text(src)).is_none()
-                    && self.bare_member(el.text(src)).is_none()
+                    && match &**base {
+                        Expr::Ident(el) => self.lookup(el.text(src)).is_none() && self.bare_member(el.text(src)).is_none(),
+                        Expr::Tuple { .. } | Expr::TypeOf { .. } => true,
+                        _ => false,
+                    }
                 {
                     let at = iter.span();
                     let mut each = s.clone();
@@ -20054,11 +20082,17 @@ impl<'a> Lowerer<'a> {
                 // parameter is `f(args)`.
                 if let Expr::Member { base, name, conditional: false, .. } = &**callee
                     && name.text(src) == "Invoke"
-                    && let Expr::Ident(n) = strip_parens(base)
-                    && self.fn_sigs.contains_key(n.text(src))
-                    && self.lookup(n.text(src)).is_some()
+                    // (N40: and on a field or an element.)
+                    && match strip_parens(base) {
+                        Expr::Ident(n) if self.lookup(n.text(src)).is_some() => self.fn_sigs.contains_key(n.text(src)),
+                        Expr::Ident(_) | Expr::Member { .. } | Expr::Index { .. } => {
+                            !self.is_type_name_expr(base, src)
+                                && self.expr_struct_id(base, src).is_none_or(|id| self.method_in_chain(id, "Invoke").is_none())
+                        }
+                        _ => false,
+                    }
                 {
-                    let call = Expr::Call { span: *span, callee: Box::new(Expr::Ident(*n)), args: args.clone() };
+                    let call = Expr::Call { span: *span, callee: base.clone(), args: args.clone() };
                     return self.expr(&call, src);
                 }
                 // N30: `nameof(x)` is the last name of its argument, which is
@@ -20923,6 +20957,13 @@ impl<'a> Lowerer<'a> {
                     return (self.coerce(v, vt, to), to);
                 }
                 let to = lower_ty_env(ty, src, self.structs, self.env);
+                // N40: `(Vec)(2, 3)` through a conversion from a tuple.
+                if matches!(to, IrType::Struct(id) if !self.is_tuple_struct(id))
+                    && matches!(strip_parens(operand), Expr::Tuple { .. })
+                    && let Some(r) = self.lower_arg_targeted(to, operand, src)
+                {
+                    return r;
+                }
                 // N29: `(int32 a, float b)(2, 3.0f)`: a tuple type applied to
                 // values builds the tuple, each element converted.
                 if let IrType::Struct(id) = to
@@ -22593,7 +22634,7 @@ impl<'a> Lowerer<'a> {
             }
             Expr::Index { base, args, .. } => {
                 let Some(elem) = self.ptr_elem_of(base, src) else {
-                    return self.ref_index(base, args, src);
+                    return self.ref_index(base, "this", args, src);
                 };
                 let idx_expr = args.first()?;
                 if let Expr::Unary { op: UnOp::FromEnd, .. } = strip_parens(idx_expr)
@@ -22631,15 +22672,23 @@ impl<'a> Lowerer<'a> {
                 }
                 Some((self.fb.elem_addr(basev, elem, iv), elem))
             }
+            // N40: a method that gives a place (`ref w.At(2)`): the method
+            // `ref_At` beside it.
+            Expr::Call { callee, args, .. } => match &**callee {
+                Expr::Member { base, name, conditional: false, .. } => self.ref_index(base, name.text(src), args, src),
+                Expr::Ident(n) if self.lookup(n.text(src)).is_none() => self.ref_index(&Expr::This(*n), n.text(src), args, src),
+                _ => None,
+            },
             _ => None,
         }
     }
 
     /// N37: `l[i]` as a place, where the indexer gives one (`ref T this[…]`:
     /// the method `ref_this` beside it).
-    fn ref_index(&mut self, base: &Expr, args: &[Expr], src: &str) -> Option<(Value, IrType)> {
+    /// N40: `name` is that of a method, or `this`.
+    fn ref_index(&mut self, base: &Expr, name: &str, args: &[Expr], src: &str) -> Option<(Value, IrType)> {
         let owner = self.expr_struct_id(base, src)?;
-        let cands = self.structs.methods[owner.0 as usize].get("ref_this")?.clone();
+        let cands = self.structs.methods[owner.0 as usize].get(&format!("ref_{name}"))?.clone();
         let lookup = |n: &str| self.infer_name_ty(n);
         let mut tys = Vec::new();
         for a in args {
@@ -22671,9 +22720,6 @@ impl<'a> Lowerer<'a> {
     }
 
     fn ref_prop(&self, owner: StructId, name: &str) -> Option<MethodSig> {
-        if !matches!(name, "Back" | "Front") {
-            return None;
-        }
         self.structs.methods[owner.0 as usize].get(&format!("ref_{name}"))?.first().cloned()
     }
 
@@ -22741,14 +22787,26 @@ impl<'a> Lowerer<'a> {
     /// `Enum.Case` where `Enum` is a registered enum and `Case` is one of its
     /// members → the constant int32 value.
     fn try_enum_const(&self, base: &Expr, name: &str, src: &str) -> Option<(Value, IrType)> {
-        if let Expr::Ident(s) = base
-            && let Some(cases) = self.structs.enums.get(s.text(src))
-            && let Some(&v) = cases.get(name)
-        {
-            let t = self.structs.enum_ty(s.text(src));
-            return Some((Value::int(v as i128, t), t));
+        let en = match base {
+            Expr::Ident(s) => s.text(src).to_string(),
+            _ => self.enum_by_path(base, src)?,
+        };
+        let path = matches!(base, Expr::Member { .. });
+        let v = *if path { self.structs.enums.raw(&en) } else { self.structs.enums.get(&en) }?.get(name)?;
+        let t = self.structs.enum_ty(&en);
+        Some((Value::int(v as i128, t), t))
+    }
+
+    /// N40: the enum a path names: `World.State`, `Game.Core.World.State`.
+    fn enum_by_path(&self, base: &Expr, src: &str) -> Option<String> {
+        if !matches!(base, Expr::Member { .. }) {
+            return None;
         }
-        None
+        let p = crate::scope::expr_path(base, src)?;
+        if self.lookup(&p[0]).is_some() {
+            return None;
+        }
+        crate::scope::rn_path(&p).filter(|r| self.structs.enums.raw(r).is_some())
     }
 
     /// `Enum.Case(args)` (or payloadless `Enum.Case`) for a *payload* enum →
@@ -22880,9 +22938,18 @@ impl<'a> Lowerer<'a> {
                     .collect();
                 mangle_generic(s.text(src), &argtys)
             }
+            // N40: `World.Shape.Dot`, by its path.
+            Expr::Member { .. } => {
+                let p = crate::scope::expr_path(base, src)?;
+                if self.lookup(&p[0]).is_some() {
+                    return None;
+                }
+                crate::scope::rn_path(&p)?
+            }
             _ => return None,
         };
-        let id = *self.structs.payload_enums.get(&key)?;
+        let table = &self.structs.payload_enums;
+        let id = *if matches!(base, Expr::Member { .. }) { table.raw(&key) } else { table.get(&key) }?;
         let (disc, ptys) = {
             let cases = self.structs.enum_cases.get(&id)?;
             let (_, disc, ptys) = cases.iter().find(|(n, _, _)| n == case)?;
@@ -23209,6 +23276,25 @@ impl<'a> Lowerer<'a> {
             return Some(self.lower_named_call(strip_parens(e), &cands, src, |lw, c| {
                 lw.lower_arg_targeted(target, c, src).unwrap_or_else(|| (zero_of(target), target))
             }));
+        }
+        // N40: `Vec v = (3, 4);` through the type's conversion from a tuple.
+        if let IrType::Struct(id) = target
+            && let Expr::Tuple { elems, .. } = strip_parens(e)
+            && !self.is_tuple_struct(id)
+        {
+            let takes = |p: IrType| matches!(p, IrType::Struct(t) if self.is_tuple_struct(t) && self.structs.defs[t.0 as usize].fields.len() == elems.len());
+            let op = self.structs.methods[id.0 as usize]
+                .iter()
+                .filter(|(k, _)| k.starts_with("operator"))
+                .flat_map(|(_, sigs)| sigs)
+                .filter(|sig| !sig.is_instance && sig.params.len() == 1 && sig.ret == target && takes(sig.params[0]))
+                .min_by(|a, b| a.full_name.cmp(&b.full_name))
+                .cloned();
+            if let Some(op) = op {
+                let (v, t) = self.lower_arg_targeted(op.params[0], e, src)?;
+                let v = self.coerce(v, t, op.params[0]);
+                return Some((self.fb.call(op.full_name, vec![v], target), target));
+            }
         }
         // N35: a lambda or `=> M` where a delegate type argument is wanted.
         if let Some(sig) = self.structs.dlg_sig(target) {
@@ -24550,8 +24636,22 @@ impl<'a> Lowerer<'a> {
                 c = self.fb.select(c, sub, Value::bool(false), IrType::Bool);
                 continue;
             }
+            // N40: text or a struct, by its `==`, once the case is known to match.
             if !matches!(fty, IrType::Int { .. } | IrType::Bool | IrType::Float { .. } | IrType::Ptr) {
-                self.diag_at(e.span(), src, "NewBF compares only number, bool and pointer payloads against a value in a case pattern");
+                let res = self.fb.alloca(IrType::Bool);
+                self.fb.store(res.clone(), Value::bool(false));
+                let (then, join) = (self.fb.create_block("pat.value"), self.fb.create_block("pat.join"));
+                self.fb.cond_br(c, then, join);
+                self.fb.switch_to(then);
+                let v = self.fb.load(fa, fty);
+                let (r, rt) = self.lower_arg_targeted(fty, e, src).unwrap_or_else(|| self.expr(e, src));
+                let it = Expr::This(e.span());
+                let (eq, t) = self.binary_values(AstBin::Eq, "==", &it, e, (v, fty), (r, rt), None, src);
+                let eq = self.coerce(eq, t, IrType::Bool);
+                self.fb.store(res.clone(), eq);
+                self.fb.br(join);
+                self.fb.switch_to(join);
+                c = self.fb.load(res, IrType::Bool);
                 continue;
             }
             let declared = self
@@ -25093,6 +25193,10 @@ impl<'a> Lowerer<'a> {
         // value.
         if let Some(inner) = nullable_inner(self.structs, st) {
             let (has, val) = self.nullable_parts(sv, st);
+            // N40: `case null:`.
+            if matches!(strip_parens(pat), Expr::Null(_)) {
+                return (self.fb.cmp(CmpPred::Eq, has, Value::bool(false)), IrType::Bool);
+            }
             let (m, _) = self.case_test_val(lhs, val, inner, pat, src);
             return (self.fb.bin(IrBin::And, has, m, IrType::Bool), IrType::Bool);
         }
@@ -25578,6 +25682,13 @@ impl<'a> Lowerer<'a> {
     /// known by their own names). `None` when `e` does not start with a
     /// namespace name that nothing in scope shadows.
     fn strip_namespace(&self, e: &Expr, src: &str) -> Option<Expr> {
+        // N40: so for a longer path (`A.B.Foo.Inner`): its type is clear.
+        if let Some(p) = crate::scope::expr_path(e, src)
+            && p.len() > 2
+            && (2..=p.len()).any(|i| crate::scope::rn_path(&p[..i]).is_some_and(|reg| reg != *crate::scope::rn(&p[i - 1])))
+        {
+            return None;
+        }
         match e {
             Expr::Member { base, name, conditional: false, span } => {
                 if let Expr::Ident(n) = &**base {
@@ -29627,6 +29738,15 @@ impl<'a> Lowerer<'a> {
     /// member isn't a stored field.
     fn lower_conditional_member(&mut self, base: &Expr, name: &str, src: &str) -> (Value, IrType) {
         let (bv, bt) = self.expr(base, src);
+        let member = || Expr::Member {
+            span: base.span(),
+            base: Box::new(base.clone()),
+            name: field_name_span(base, name, src),
+            conditional: false,
+        };
+        if let Some(r) = self.on_nullable(base, &bv, bt, &mut |lw| lw.expr(&member(), src)) {
+            return r;
+        }
         let IrType::Ref(id) = bt else {
             // Non-reference base can't be null here — read the member plainly.
             return self.member_field_on(bv, bt, name);
@@ -29636,31 +29756,8 @@ impl<'a> Lowerer<'a> {
             .map(|i| (i as u32, self.structs.defs[id.0 as usize].fields[i].ty));
         let Some((idx, fty)) = field else {
             // N29: a property (`s?.Length`, `b?.Val`): null-guard the plain
-            // member read, as `?.M()` is (the base is read again, so only a
-            // side-effect-free one).
-            if is_idempotent(base) {
-                let is_null = self.fb.cmp(CmpPred::Eq, bv, Value::Const(Const::Null));
-                let entry = self.fb.current_block();
-                let nonnull_b = self.fb.create_block("qprop.nonnull");
-                let join_b = self.fb.create_block("qprop.join");
-                self.fb.cond_br(is_null, join_b, nonnull_b);
-                self.switch(nonnull_b);
-                let member = Expr::Member {
-                    span: base.span(),
-                    base: Box::new(base.clone()),
-                    name: field_name_span(base, name, src),
-                    conditional: false,
-                };
-                let (v, vt) = self.expr(&member, src);
-                let nty = self.qdot_result_ty(vt);
-                let v = self.coerce(v, vt, nty);
-                let nn_end = self.fb.current_block();
-                self.fb.br(join_b);
-                self.switch(join_b);
-                let r = self.fb.phi(vec![(entry, zero_of(nty)), (nn_end, v)], nty);
-                return (r, nty);
-            }
-            return self.member_field_on(bv, bt, name);
+            // member read, as `?.M()` is.
+            return self.on_non_null(base, bv, id, &mut |lw| lw.expr(&member(), src));
         };
         // N29: a value read through `?.` is a `T?` (no value when the base
         // is null), as upstream types it; a reference stays itself.
@@ -29718,18 +29815,69 @@ impl<'a> Lowerer<'a> {
         args: &[Expr],
         src: &str,
     ) -> (Value, IrType) {
-        let (bv, bt) = self.expr(base, src);
-        if !matches!(bt, IrType::Ref(_)) || !is_idempotent(base) {
-            // Can't null-guard (non-reference or effectful base) — call plainly.
-            return self.lower_method_call(base, mname, args, src);
+        // N40: `act?.Invoke(1)`.
+        if mname == "Invoke" && self.expr_struct_id(base, src).is_none_or(|id| self.method_in_chain(id, "Invoke").is_none()) {
+            let span = base.span();
+            let null = Expr::Binary {
+                span,
+                op: AstBin::Eq,
+                lhs: Box::new(base.clone()),
+                rhs: Box::new(Expr::Null(span)),
+            };
+            let (none, _) = self.expr(&null, src);
+            let call = Expr::Call { span, callee: Box::new(base.clone()), args: args.to_vec() };
+            return self.on_some(base, none, None, &mut |lw| lw.expr(&call, src));
         }
-        let is_null = self.fb.cmp(CmpPred::Eq, bv, Value::Const(Const::Null));
+        let (bv, bt) = self.expr(base, src);
+        let call = &mut |lw: &mut Self| lw.lower_method_call(base, mname, args, src);
+        if let Some(r) = self.on_nullable(base, &bv, bt, call) {
+            return r;
+        }
+        let IrType::Ref(id) = bt else {
+            // Can't be null: call plainly.
+            return self.lower_method_call(base, mname, args, src);
+        };
+        self.on_non_null(base, bv, id, call)
+    }
+
+    /// N40: `n?.X` of a nullable struct.
+    fn on_nullable(
+        &mut self,
+        base: &Expr,
+        bv: &Value,
+        bt: IrType,
+        f: &mut dyn FnMut(&mut Self) -> (Value, IrType),
+    ) -> Option<(Value, IrType)> {
+        let Some(IrType::Struct(id)) = nullable_inner(self.structs, bt) else { return None };
+        let (has, val) = self.nullable_parts(bv.clone(), bt);
+        let slot = self.fb.alloca(IrType::Struct(id));
+        self.fb.store(slot.clone(), val);
+        let none = self.fb.cmp(CmpPred::Eq, has, Value::bool(false));
+        Some(self.on_some(base, none, Some((slot, id)), f))
+    }
+
+    /// N40: `f` unless `bv` is null; `base`, whose value it is, is not read again.
+    fn on_non_null(&mut self, base: &Expr, bv: Value, id: StructId, f: &mut dyn FnMut(&mut Self) -> (Value, IrType)) -> (Value, IrType) {
+        let is_null = self.fb.cmp(CmpPred::Eq, bv.clone(), Value::Const(Const::Null));
+        self.on_some(base, is_null, Some((bv, id)), f)
+    }
+
+    fn on_some(
+        &mut self,
+        base: &Expr,
+        none: Value,
+        place: Option<(Value, StructId)>,
+        f: &mut dyn FnMut(&mut Self) -> (Value, IrType),
+    ) -> (Value, IrType) {
         let entry = self.fb.current_block();
         let nonnull_b = self.fb.create_block("qcall.nonnull");
         let join_b = self.fb.create_block("qcall.join");
-        self.fb.cond_br(is_null, join_b, nonnull_b);
+        self.fb.cond_br(none, join_b, nonnull_b);
         self.switch(nonnull_b);
-        let (rv, rty) = self.lower_method_call(base, mname, args, src);
+        let held = self.held_bases.len();
+        self.held_bases.extend(place.map(|p| (base.span(), p)));
+        let (rv, rty) = f(self);
+        self.held_bases.truncate(held);
         let nty = if rty == IrType::Void { rty } else { self.qdot_result_ty(rty) };
         let rv = if rty == IrType::Void { rv } else { self.coerce(rv, rty, nty) };
         let nn_end = self.fb.current_block();
@@ -30137,6 +30285,11 @@ impl<'a> Lowerer<'a> {
     /// The type `base` names in a static call `base.M(…)`.
     fn static_call_owner(&self, base: &Expr, src: &str) -> Option<StructId> {
         self.generic_type_base(base, src).or_else(|| match base {
+            // N40: `T.Make(1)`, a static method its interface asks for.
+            Expr::Ident(s) if let Some((_, t)) = self.env.iter().find(|(g, _)| g == s.text(src)) => match t {
+                IrType::Struct(id) | IrType::Ref(id) => Some(*id),
+                _ => None,
+            },
             Expr::Ident(s) if self.lookup(s.text(src)).is_none() => self
                 .structs
                 .by_name
@@ -30364,7 +30517,7 @@ impl<'a> Lowerer<'a> {
         }
         // Instance call `obj.Method(args)` / `this.Method(args)`. `members: true`
         // admits instance overloads (matched past `this`) and statics.
-        if let Some((body_ptr, owner_id)) = recv
+        if let Some((body_ptr, owner_id)) = recv.clone()
             && let Some(sig) = self.structs.methods[owner_id.0 as usize]
                 .get(&self.mut_bucket(owner_id, mname, base, src))
                 .and_then(|cands| pick_overload_dflt(cands, &arg_tys, true))
@@ -30425,6 +30578,21 @@ impl<'a> Lowerer<'a> {
         }
         if let Some(r) = self.try_extension_call(base, mname, &arg_vals, src) {
             return r;
+        }
+        // N40: a method an interface of the receiver's has a body for.
+        if let Some((body_ptr, owner_id)) = recv
+            && let Some(iface) = self.iface_with_default(owner_id, mname)
+        {
+            let obj = match self.structs.kinds[owner_id.0 as usize] {
+                StructKind::Value => {
+                    let v = self.fb.load(body_ptr, IrType::Struct(owner_id));
+                    self.coerce(v, IrType::Struct(owner_id), IrType::Ref(iface))
+                }
+                _ => body_ptr,
+            };
+            if let Some(r) = self.emit_iface_dispatch(obj, iface, mname, arg_vals.clone()) {
+                return r;
+            }
         }
         // N8: `o.mOp(a, b)` / `Type.sOp(a)` — no method of that name, but a
         // `function R(P)` field: load the code pointer and call through it.
@@ -30520,6 +30688,26 @@ impl<'a> Lowerer<'a> {
             self.append_defaults(&sig, arg_vals.len() + 1, &mut call_args);
             let r = self.fb.call(sig.full_name.clone(), call_args, sig.ret);
             return Some((r, sig.ret));
+        }
+        None
+    }
+
+    /// N40: the interface of `id` that gives `name` a body.
+    fn iface_with_default(&self, id: StructId, name: &str) -> Option<StructId> {
+        let mut cur = Some(id);
+        while let Some(c) = cur {
+            let ifaces = self.structs.struct_ifaces.get(&c).unwrap_or(&self.structs.iface_bases[c.0 as usize]);
+            let found = ifaces.iter().copied().find(|i| {
+                let i = i.0 as usize;
+                self.structs.imethods[i]
+                    .iter()
+                    .zip(&self.structs.idefaults[i])
+                    .any(|(m, d)| m.0 == name && d.is_some())
+            });
+            if found.is_some() {
+                return found;
+            }
+            cur = self.structs.bases[c.0 as usize];
         }
         None
     }
@@ -31222,6 +31410,13 @@ impl<'a> Lowerer<'a> {
         {
             return self.expr(value, src);
         }
+        // N40: `a = ?;` leaves what is there.
+        if op == AssignOp::Assign
+            && matches!(value, Expr::Ident(s) if s.text(src) == "?")
+            && let Some((_, t)) = self.lvalue(target, src)
+        {
+            return (zero_of(t), t);
+        }
         // N37: `this = v;` in a struct's method.
         if op == AssignOp::Assign
             && matches!(strip_parens(target), Expr::This(_))
@@ -31835,6 +32030,24 @@ impl<'a> Lowerer<'a> {
             let next = self.fb.bin(op, cur.clone(), one, ty);
             self.fb.store(slot, next.clone());
             return (if pre { next } else { cur }, ty);
+        }
+        // N40: `g[x, y]++` through the indexer.
+        if let Expr::Index { base, args, .. } = strip_parens(operand) {
+            let one = Value::int(delta.abs(), IrType::I64);
+            let op = if delta > 0 { AstBin::Add } else { AstBin::Sub };
+            if let Some((v, ty)) = self.try_indexer_compound(op, base, args, one, IrType::I64, src)
+                && (ty.is_int() || ty.is_float())
+            {
+                if pre {
+                    return (v, ty);
+                }
+                let (op, one) = if ty.is_float() {
+                    (IrBin::FSub, Value::float(delta as f64, ty))
+                } else {
+                    (IrBin::Sub, Value::int(delta, ty))
+                };
+                return (self.fb.bin(op, v, one, ty), ty);
+            }
         }
         self.unassignable(operand, src);
         self.expr(operand, src)
@@ -32529,19 +32742,6 @@ fn compound_op(op: AssignOp) -> Option<AstBin> {
         AssignOp::Shr => AstBin::Shr,
         AssignOp::NullCoalesce => return None,
     })
-}
-
-/// Whether evaluating `e` twice is safe (no side effects / no allocation): a bare
-/// identifier, `this`, or a member/index/paren chain over such. Used to decide
-/// whether a `?.M()` can re-evaluate its receiver in the non-null branch.
-fn is_idempotent(e: &Expr) -> bool {
-    match e {
-        Expr::Ident(_) | Expr::This(_) => true,
-        Expr::Paren { inner, .. } => is_idempotent(inner),
-        Expr::Member { base, .. } => is_idempotent(base),
-        Expr::Index { base, args, .. } => is_idempotent(base) && args.iter().all(is_idempotent),
-        _ => false,
-    }
 }
 
 fn zero_of(ty: IrType) -> Value {

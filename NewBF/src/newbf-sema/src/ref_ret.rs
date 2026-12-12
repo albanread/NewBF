@@ -5,8 +5,8 @@
 //! place alike: `obj.At(2) += 3`, `ref obj.At(2)`.
 //!
 //! **Decided:** a source rewrite, found by name. A name that is also an
-//! ordinary member of any type in the program (or of corlib) is left alone
-//! and reports what it did before; so is an indexer. The setter of such a
+//! ordinary member of any type in the program (or of corlib) is left as it
+//! is and gets a method beside it that gives the place (`places`); so does an indexer. The setter of such a
 //! property is dropped: an assignment goes through the reference.
 
 use crate::fxmap::HashSet;
@@ -35,15 +35,9 @@ pub(crate) fn ref_return_edits(inputs: &[(&str, &CompUnit)]) -> Vec<Edits> {
             });
         }
     }
-    for (fi, (src, unit)) in inputs.iter().enumerate() {
-        if src.contains("ref ") {
-            each_type(&unit.items, &mut |td| index_places(td, src, &props, &methods, &mut out[fi]));
-        }
-    }
-    if props.is_empty() && methods.is_empty() {
-        return out;
-    }
-    for (src, unit) in inputs {
+    let (all_props, all_methods) = (props.clone(), methods.clone());
+    let any = !props.is_empty() || !methods.is_empty();
+    for (src, unit) in inputs.iter().filter(|_| any) {
         each_type(&unit.items, &mut |td| {
             for m in &td.members {
                 let n = name_of(m, src);
@@ -54,6 +48,11 @@ pub(crate) fn ref_return_edits(inputs: &[(&str, &CompUnit)]) -> Vec<Edits> {
                 };
             }
         });
+    }
+    for (fi, (src, unit)) in inputs.iter().enumerate() {
+        if src.contains("ref ") {
+            each_type(&unit.items, &mut |td| places(td, src, (&all_props, &all_methods), (&props, &methods), &mut out[fi]));
+        }
     }
     for (fi, (src, unit)) in inputs.iter().enumerate() {
         if !props.iter().chain(&methods).any(|n| src.contains(n)) {
@@ -67,23 +66,40 @@ pub(crate) fn ref_return_edits(inputs: &[(&str, &CompUnit)]) -> Vec<Edits> {
 /// N37: an indexer that returns a reference (`ref T this[int i]`) gets a
 /// method beside it, `T* ref_this(int i)`, that gives the place: `l[0].x = 7`,
 /// `l[0].Inc()` and `ref l[0]` go through it (`Lowerer::ref_index`).
-fn index_places(td: &TypeDecl, src: &str, props: &HashSet<&str>, methods: &HashSet<&str>, out: &mut Edits) {
+/// N40: so does a property or a method whose name other types use too
+/// (`ref_First`).
+fn places(td: &TypeDecl, src: &str, all: (&HashSet<&str>, &HashSet<&str>), done: (&HashSet<&str>, &HashSet<&str>), out: &mut Edits) {
     if td.kind == newbf_parser::TypeKind::Interface {
         return;
     }
     for m in &td.members {
-        let Member::Property { span, modifiers, ty, accessors, index_params, .. } = m else { continue };
-        if index_params.is_empty() || !modifiers.iter().any(|(m, _)| *m == Modifier::Ref) {
+        let (span, modifiers, ty, params, name, body) = match m {
+            Member::Property { span, modifiers, ty, accessors, index_params, name, .. } => {
+                let Some(get) = accessors.iter().find(|a| a.kind == AccessorKind::Get) else { continue };
+                let name = if index_params.is_empty() { name.text(src) } else { "this" };
+                if index_params.is_empty() && (ref_member(m).is_none() || done.0.contains(name)) {
+                    continue;
+                }
+                (span, [&modifiers[..], &get.modifiers[..]].concat(), ty, index_params, name, &get.body)
+            }
+            Member::Method { span, modifiers, return_ty, name, params, body, generic_params, .. }
+                if generic_params.is_empty() && !done.1.contains(name.text(src)) =>
+            {
+                (span, modifiers.clone(), return_ty, params, name.text(src), body)
+            }
+            _ => continue,
+        };
+        let has = |m: Modifier| modifiers.iter().any(|(x, _)| *x == m);
+        if !has(Modifier::Ref) || has(Modifier::Static) {
             continue;
         }
-        let Some(get) = accessors.iter().find(|a| a.kind == AccessorKind::Get) else { continue };
         let mut refs: Vec<usize> = Vec::new();
         let mut address = |e: &Expr| {
             if let Expr::Prefix { kw: PrefixKw::Ref, span, .. } = e {
                 refs.push(span.lo as usize);
             }
         };
-        let (body, arrow) = match &get.body {
+        let (body, arrow) = match body {
             MethodBody::Expr(e) => {
                 address(e);
                 (e.span(), true)
@@ -95,7 +111,7 @@ fn index_places(td: &TypeDecl, src: &str, props: &HashSet<&str>, methods: &HashS
             MethodBody::None => continue,
         };
         let text = body.text(src);
-        if props.iter().chain(methods).any(|n| text.contains(n)) {
+        if all.0.iter().chain(all.1).any(|n| text.contains(n)) {
             continue;
         }
         let mut copy = String::new();
@@ -106,11 +122,11 @@ fn index_places(td: &TypeDecl, src: &str, props: &HashSet<&str>, methods: &HashS
             at = lo + "ref".len();
         }
         copy.push_str(&src[at..body.hi as usize]);
-        let params: Vec<&str> = index_params.iter().map(|p| p.span.text(src)).collect();
-        let mutates = get.modifiers.iter().any(|(m, _)| *m == Modifier::Mut);
+        let params: Vec<&str> = params.iter().map(|p| p.span.text(src)).collect();
+        let mutates = has(Modifier::Mut);
         let hi = span.hi as usize;
         let code = format!(
-            " public {}* ref_this({}) {}{}{}",
+            " public {}* ref_{name}({}) {}{}{}",
             ty.span().text(src),
             params.join(", "),
             if mutates { "mut " } else { "" },

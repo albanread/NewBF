@@ -158,9 +158,14 @@ namespace System
 		public Type FieldType { get { return ReflectCalls.AskType(mQuery, ReflectCalls.cType); } }
 		public Type DeclaringType { get { return ReflectCalls.AskType(mQuery, ReflectCalls.cOwner); } }
 
+		public bool IsStatic { get { return ReflectCalls.Ask(mQuery, ReflectCalls.cStatic) != null; } }
+		public bool IsInstanceField { get { return !IsStatic; } }
+
 		// Where the field of `target` is; null when it has no such field.
 		void* Place(Object target)
 		{
+			void* place = ReflectCalls.Ask(mQuery, ReflectCalls.cStatic);
+			if (place != null) return place;
 			if (target == null || !ReflectCalls.Takes(DeclaringType, target.GetType())) return null;
 			return (uint8*)ReflectCalls.Data(target) + mOffset;
 		}

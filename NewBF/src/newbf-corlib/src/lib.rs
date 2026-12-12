@@ -73,6 +73,8 @@ pub fn prelude() -> &'static [(&'static str, &'static str)] {
         // N6: Dictionary<K, V> (upstream's API, open addressing).
         ("Dictionary.bf", include_str!("../bf/Dictionary.bf")),
         ("HashSet.bf", include_str!("../bf/HashSet.bf")),
+        // N40: Queue<T> (upstream's API).
+        ("Queue.bf", include_str!("../bf/Queue.bf")),
         // N29: upstream's global container mixins (`ClearAndDeleteItems!`).
         ("Mixins.bf", include_str!("../bf/Mixins.bf")),
         ("MethodApply.bf", include_str!("../bf/MethodApply.bf")),
@@ -135,6 +137,7 @@ pub fn left_out_unless(file: &str) -> Option<&'static [&'static str]> {
         "Array.bf" => &["Array."],
         "Pool.bf" | "Handle.bf" => &["Pool", "Handle"],
         "HashSet.bf" => &["HashSet"],
+        "Queue.bf" => &["Queue"],
         "Probe.bf" => &["Probe"],
         "Option.bf" => &["Option"],
         _ => return None,

@@ -28,6 +28,8 @@ pub(super) struct Local<'a> {
     pub kind: LocalKind,
     /// Its type is written at its declaration.
     pub declared: bool,
+    /// Its value is a `new T()` or a `scope T()`.
+    made: bool,
 }
 
 /// The method whose body is being read.
@@ -185,7 +187,9 @@ impl<'a, 'x> Checker<'a, 'x> {
     pub fn put(&mut self, e: Span, text: String) {
         let file = self.place.file - self.first;
         if self.quiet == 0 && !self.edits.iter().any(|x| x.file == file && x.at == e.lo && x.over > 0) {
-            self.edits.push(super::Edit { file, at: e.lo, order: 0, over: e.hi - e.lo, text });
+            // (Inside what is put around it later, for what was put in it before.)
+            let order = (1 << 40) - self.edits.len() as i64;
+            self.edits.push(super::Edit { file, at: e.lo, order, over: e.hi - e.lo, text });
         }
     }
 
@@ -249,9 +253,30 @@ impl<'a, 'x> Checker<'a, 'x> {
         self.wrap(e.span(), "__NewBFPointer((void*)(".into(), &format!("), {of})"));
     }
 
+    /// Arithmetic on a small whole number and a constant is done in the small
+    /// type, where nothing else is wanted (`let b = a * 2` of an `int8`).
+    fn narrow(&mut self, e: &'a Expr, t: &Ty) {
+        fn core<'e>(e: &'e Expr) -> &'e Expr {
+            match e {
+                Expr::Paren { inner, .. } => core(inner),
+                e => e,
+            }
+        }
+        if let Ty::Prim(p) = t
+            && p.is_int()
+            && p.size() < 8
+            && !p.is_char()
+            && let Expr::Binary { op, .. } = core(e)
+            && matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod | BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor)
+        {
+            self.wrap(e.span(), format!("(({})(", p.name()), "))");
+        }
+    }
+
     /// Say which enum, or which kind of character, `e` is, where it is about
     /// to be printed or boxed: lowering knows the number only.
     fn name_it(&mut self, e: &'a Expr, t: &Ty) {
+        self.narrow(e, t);
         // An array is no object here: its type's name, or `null`.
         if matches!(t, Ty::Array(..)) {
             let close = format!(") == null ? \"null\" : \"{}\")", self.ix.show(t));
@@ -307,7 +332,8 @@ impl<'a, 'x> Checker<'a, 'x> {
                 format!("{}{dims}", self.written(of)?)
             }
             Ty::Fn { dlg, ret, params } => {
-                format!("{} {}({})", if *dlg { "delegate" } else { "function" }, self.written(ret)?, list(params)?)
+                let ret = if **ret == Ty::Void { "void".into() } else { self.written(ret)? };
+                format!("{} {ret}({})", if *dlg { "delegate" } else { "function" }, list(params)?)
             }
             Ty::Tuple(e) if e.len() > 1 => {
                 let parts = e.iter().map(|(n, t)| {
@@ -536,7 +562,7 @@ impl<'a, 'x> Checker<'a, 'x> {
     }
 
     pub fn bind(&mut self, name: &'a str, val: Val, kind: LocalKind) {
-        self.locals.push(Local { name, val, kind, declared: false });
+        self.locals.push(Local { name, val, kind, declared: false, made: false });
     }
 
     fn body(&mut self, b: &'a MethodBody, must_return: bool) {
@@ -750,6 +776,7 @@ impl<'a, 'x> Checker<'a, 'x> {
                     self.bind_tuple(name, &v.ty, kind);
                     return;
                 }
+                self.narrow(e, &v.ty);
                 let mut val = Val::of(match v.ty {
                     Ty::Null | Ty::Void | Ty::Meta(_) => Ty::Unknown,
                     t => t,
@@ -773,7 +800,9 @@ impl<'a, 'x> Checker<'a, 'x> {
             val.constant = val.k.is_none();
         }
         self.bind(text, val, kind);
-        self.locals.last_mut().expect("just bound").declared = ty.is_some();
+        let l = self.locals.last_mut().expect("just bound");
+        l.declared = ty.is_some();
+        l.made = matches!(init, Some(Expr::Prefix { kw: PrefixKw::New | PrefixKw::Scope, .. }));
     }
 
     /// `let (a, b) = …`: the names, each with its element's type.
@@ -1065,7 +1094,10 @@ impl<'a, 'x> Checker<'a, 'x> {
                 let v = self.member_of(&b, *name, base);
                 if *conditional { Val::unknown() } else { v }
             }
-            Expr::DotIdent { name, .. } => self.dot(*name, want),
+            Expr::DotIdent { name, span } => {
+                self.say_enum(*span, *name, want);
+                self.dot(*name, want)
+            }
             Expr::Prefix { kw, operand, qualifier, .. } => {
                 let _ = qualifier;
                 self.prefix(*kw, operand, want)
@@ -1759,6 +1791,34 @@ impl<'a, 'x> Checker<'a, 'x> {
         }
     }
 
+    /// `.Case`, where another enum has a case of that name too: lowering,
+    /// which knows enums by their values, is told which.
+    fn say_enum(&mut self, at: Span, name: Span, want: &Ty) {
+        let want = match want {
+            Ty::Nullable(t) => t,
+            t => t,
+        };
+        let n = self.text(name);
+        if self.quiet > 0 || !self.ix.twin_cases.contains(n) {
+            return;
+        }
+        let Ty::Named(i, targs) = want else { return };
+        let d = &self.ix.decls[*i];
+        let has = |m: &Member, src: &str| matches!(m, Member::EnumCase { name, .. } if name.text(src) == n);
+        if !targs.is_empty()
+            || !d.gps.is_empty()
+            || !d.is(TypeKind::Enum)
+            || !d.parts.iter().any(|p| p.td.members.iter().any(|m| has(m, self.ix.src(p.file))))
+        {
+            return;
+        }
+        if let Some(t) = self.written(want)
+            && !self.edits.iter().any(|e| e.at == at.lo && e.over == 0 && e.text == t)
+        {
+            self.edit(at.lo, t);
+        }
+    }
+
     /// `.Case`, `.sStatic` of the type wanted.
     fn dot(&mut self, name: Span, want: &Ty) -> Val {
         let want = match want {
@@ -2018,6 +2078,43 @@ impl<'a, 'x> Checker<'a, 'x> {
             .collect()
     }
 
+    /// `Enum.GetValues<E>()`, `GetNames<E>()` and `GetEnumerator<E>()` of an
+    /// enum of numbers: the list of its cases, as they are declared.
+    fn enum_list(&mut self, span: Span, core: &'a Expr, targs: &[Ty], args: &[Expr]) -> Option<Val> {
+        let Expr::Member { base, name, .. } = core else { return None };
+        let what = self.text(*name);
+        if !args.is_empty() || !matches!(what, "GetValues" | "GetNames" | "GetEnumerator") || self.text(base.span()) != "Enum" {
+            return None;
+        }
+        let [t @ Ty::Named(i, _)] = targs else { return None };
+        if !self.ix.decls[*i].is(TypeKind::Enum) || self.ix.has_payload(*i) {
+            return None;
+        }
+        let of = self.written(t)?;
+        let mut cases = Vec::new();
+        for p in &self.ix.decls[*i].parts {
+            let src = self.ix.src(p.file);
+            cases.extend(p.td.members.iter().filter_map(|m| match m {
+                Member::EnumCase { name, .. } => Some(name.text(src)),
+                _ => None,
+            }));
+        }
+        let text = self.ix.corlib_ty("StringView");
+        let (elem, item): (String, &dyn Fn(&str) -> String) = match what {
+            "GetValues" => (of.clone(), &|c| format!("{of}.{c}")),
+            "GetNames" => ("StringView".into(), &|c| format!("\"{c}\"")),
+            _ => (format!("(StringView name, {of} value)"), &|c| format!("(\"{c}\", {of}.{c})")),
+        };
+        let list: Vec<String> = cases.iter().map(|c| item(c)).collect();
+        self.put(span, format!("scope {elem}[{}]({})", list.len(), list.join(", ")));
+        let elem = match what {
+            "GetValues" => t.clone(),
+            "GetNames" => text,
+            _ => Ty::Tuple(vec![(Some("name".into()), text), (Some("value".into()), t.clone())].into()),
+        };
+        Some(Val::of(Ty::Array(Rc::new(elem), 1)))
+    }
+
     fn call(&mut self, span: Span, callee: &'a Expr, args: &'a [Expr], want: &Ty) -> Val {
         let (core, targs) = match callee {
             Expr::Generic { base, args, .. } => {
@@ -2025,6 +2122,9 @@ impl<'a, 'x> Checker<'a, 'x> {
             }
             c => (c, Vec::new()),
         };
+        if let Some(v) = self.enum_list(span, core, &targs, args) {
+            return v;
+        }
         // What the name may mean; `known` when nothing else can be meant.
         let mut known = true;
         let on;
@@ -2159,6 +2259,12 @@ impl<'a, 'x> Checker<'a, 'x> {
                         self.construct(&want, args, span);
                         return Val::of(want);
                     }
+                    if let Ty::Sized(elem, _) = &want {
+                        for a in args {
+                            self.want(a, elem);
+                        }
+                        return Val::of(want);
+                    }
                     self.args(args);
                     return Val::unknown();
                 }
@@ -2167,6 +2273,7 @@ impl<'a, 'x> Checker<'a, 'x> {
                     return Val::unknown();
                 }
                 if self.payload(&want, n).is_some() {
+                    self.say_enum(core.span(), *name, &want);
                     return self.case_of(&want, n, args);
                 }
                 self.args(args);
@@ -2361,7 +2468,19 @@ impl<'a, 'x> Checker<'a, 'x> {
                     Expr::Named { value, .. } => value,
                     a => a,
                 };
-                vals[k] = self.expr(v, &w.unwrap_or(Ty::Unknown));
+                let w = w.unwrap_or(Ty::Unknown);
+                vals[k] = self.expr(v, &w);
+                // `F(1, ?)`: nobody asks what comes out.
+                if matches!(a, Expr::Ident(s) if self.text(*s) == "?") {
+                    self.put(a.span(), format!("let __newbf_out{}", a.span().lo));
+                }
+                // `F((3, 4))` where a struct with a conversion from it is wanted.
+                if matches!(a, Expr::Tuple { .. })
+                    && matches!(&w, Ty::Named(i, _) if self.ix.decls[*i].is(TypeKind::Struct))
+                    && let Some(t) = self.written(&w)
+                {
+                    self.wrap(a.span(), format!("(({t})"), ")");
+                }
             }
         }
         vals
@@ -2793,6 +2912,18 @@ impl<'a, 'x> Checker<'a, 'x> {
                 }
             }
         }
+        // `F f` of `where F : delegate R(T)`, given a lambda: that delegate.
+        for (k, g) in c.gps.iter().enumerate() {
+            if !out.iter().any(|(n, _)| n == g)
+                && vals.iter().zip(&c.tys).any(|(v, t)| v.ty.is_unknown() && matches!(t, Ty::Param(n) if **n == **g))
+                && let Some(f) = self.delegate_of(c, g)
+            {
+                let f = f.subst(&out);
+                if !c.gps.iter().enumerate().any(|(j, h)| j != k && f.names(h)) {
+                    out.push((g, f));
+                }
+            }
+        }
         out
     }
 
@@ -3008,8 +3139,17 @@ impl<'a, 'x> Checker<'a, 'x> {
         let extends = matches!(c.params.first(), Some(p) if matches!(p.modifier, Some((ParamModifier::This | ParamModifier::ThisRef, _))))
             && args.len() != c.params.len();
         // (`=> M` is bound by lowering, where it infers.)
-        let arrow = args.iter().any(|a| self.before(a.span()).ends_with("=>"));
-        if c.gps.is_empty() || !method || extends || arrow || self.quiet > 0 {
+        let arrow = args.iter().any(|a| {
+            let t = self.text(a.span());
+            let t = t.strip_prefix("scope").or(t.strip_prefix("new")).unwrap_or(t);
+            t.trim_start().starts_with("=>") || self.before(a.span()).ends_with("=>")
+        });
+        // (The type `delegate void(String, params Span<Object>)` would lose
+        // its `params`.)
+        let src = self.ix.src(c.mem.part.file);
+        let spread = matches!(c.mem.m, Member::Method { constraints, .. }
+            if constraints.iter().any(|w| w.span.text(src).contains("params ")));
+        if spread || c.gps.is_empty() || !method || extends || arrow || self.quiet > 0 {
             return;
         }
         let map = self.bind_targs(c, vals);
@@ -3025,17 +3165,22 @@ impl<'a, 'x> Checker<'a, 'x> {
         let beside = cands.iter().any(|c| c.gps.is_empty());
         // (A delegate type is written only where nothing else tells the rest.)
         let told = |g: &&str| c.tys.iter().any(|t| t.names(g));
-        if bound.iter().any(|t| matches!(t, Ty::Fn { .. })) && !twins && c.gps.iter().all(told) {
+        let lambda = c.tys.iter().zip(args).any(|(t, a)| {
+            matches!((t, crate::lower::lambda_core(a)), (Ty::Param(_), Expr::Lambda { .. }))
+        });
+        if bound.iter().any(|t| matches!(t, Ty::Fn { .. })) && !twins && !lambda && c.gps.iter().all(told) {
             return;
         }
         let by_where = !c.gps.iter().all(told);
         // (Nor does it look into every argument: `F(Vec(1, 2))`.)
         let made = args.iter().any(|a| match a {
-            Expr::Call { .. } | Expr::Binary { .. } | Expr::Index { .. } => true,
+            Expr::Call { .. } | Expr::Binary { .. } | Expr::Index { .. } | Expr::Initializer { .. } => true,
+            // (A local that took its type from its value.)
+            Expr::Ident(s) => self.find_local(self.text(*s)).is_some_and(|l| !l.declared && !l.made && l.kind != LocalKind::Param),
             Expr::Prefix { kw: PrefixKw::Ref | PrefixKw::Out | PrefixKw::Mut, operand, .. } => !matches!(**operand, Expr::Ident(_)),
             _ => false,
         });
-        if !(twins || by_where || by_lambda || beside || made || bound.iter().any(|t| erased(t))) {
+        if !(twins || by_where || by_lambda || lambda || beside || made || bound.iter().any(|t| erased(t))) {
             return;
         }
         if let Some(list) = bound.iter().map(|t| self.written(t)).collect::<Option<Vec<_>>>() {

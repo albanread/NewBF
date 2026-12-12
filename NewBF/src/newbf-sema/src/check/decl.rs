@@ -19,10 +19,13 @@ impl<'a> Checker<'a, '_> {
                 if matches!(self.ix.resolve(t, &self.place), Found::Nothing)
                     && self.names_type(segments.last().map(|s| s.name))
                     && !self.corlib_base()
-                    && !UPSTREAM.lines().any(|l| segments.last().is_some_and(|s| self.text(s.name) == l))
                 {
                     let n = self.text(segments.last().map_or(*span, |s| s.name));
-                    self.refuse(*span, format!("the type `{n}` does not exist"));
+                    match UPSTREAM.lines().find(|l| l.strip_prefix('-').unwrap_or(l) == n) {
+                        None => self.refuse(*span, format!("the type `{n}` does not exist")),
+                        Some(l) if l.starts_with('-') => self.refuse(*span, format!("NewBF's corlib has no `{n}` yet")),
+                        Some(_) => {}
+                    }
                 }
                 for s in segments {
                     for a in &s.args {

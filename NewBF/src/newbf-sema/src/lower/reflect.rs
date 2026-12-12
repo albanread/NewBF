@@ -92,8 +92,30 @@ fn call_method(fb: &mut FunctionBuilder, structs: &StructTable, owner: StructId,
 
 fn fields_of(structs: &StructTable, m: &mut Module, id: StructId, owner: &str) -> Vec<FieldMeta> {
     let mut fields = reflected_fields(structs, id);
+    // N40: the static ones after them, by name; their place is an answer.
+    let globals: HashSet<&str> = m.globals.iter().map(|g| g.name.as_str()).collect();
+    let mut places: HashMap<String, String> = HashMap::default();
+    let mut of = Some(id);
+    while let Some(at) = of {
+        let prefix = structs.prefixes[at.0 as usize].as_str();
+        let mut own: Vec<FieldMeta> = structs
+            .statics
+            .iter()
+            .filter(|(sym, _)| globals.contains(sym.as_str()))
+            .filter_map(|(sym, &ty)| Some((sym, sym.strip_prefix(prefix)?, ty)))
+            .filter(|(_, n, _)| !n.contains(['.', '$']) && !places.contains_key(*n))
+            .map(|(_, n, ty)| FieldMeta { name: n.to_string(), ty, field_index: u32::MAX, query: None })
+            .collect();
+        own.sort_by(|a, b| a.name.cmp(&b.name));
+        places.extend(own.iter().map(|f| (f.name.clone(), format!("{prefix}{}", f.name))));
+        fields.extend(own);
+        of = structs.bases[at.0 as usize];
+    }
     for f in &mut fields {
         let mut answers = vec![(OWNER, owner.to_string())];
+        if f.field_index == u32::MAX {
+            answers.push((STATIC, places[&f.name].clone()));
+        }
         answers.extend(type_global(structs, f.ty, names::member_enum(structs, id, &f.name)).map(|g| (TYPE, g)));
         let name = format!("{}$field.{}", structs.prefixes[id.0 as usize], f.name);
         m.add_function(query_fn(&name, &answers, None));

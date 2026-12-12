@@ -54,7 +54,7 @@ class Program
 		let sh = scope Shape();
 		String names = scope String();
 		for (let f in typeof(Shape).GetFields()) names.AppendF("{} ", f.Name);
-		if (names != "mSides mName mScale mShade mWide mRaw ") return 1;
+		if (names != "mSides mName mScale mShade mWide mRaw sMade ") return 1;
 
 		FieldInfo f = typeof(Shape).GetField("mSides").Value;
 		if (f.FieldType != typeof(int32) || f.DeclaringType != typeof(Shape)) return 2;

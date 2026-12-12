@@ -253,8 +253,8 @@ pub(super) struct File<'a> {
     pub name: &'a str,
     pub src: &'a str,
     pub user: bool,
-    /// `using Ns;`
-    usings: Vec<String>,
+    /// `using Ns;`: the namespace it stands in, and `Ns`.
+    usings: Vec<(Rc<str>, String)>,
     /// `using static Type;`
     statics: Vec<&'a Type>,
 }
@@ -286,6 +286,8 @@ pub(super) struct Index<'a> {
     by_name: HashMap<&'a str, Vec<usize>>,
     exts: Vec<(Part<'a>, Rc<str>, Option<usize>)>,
     /// The names of extension methods (`this T x`), and of methods that never
+/// The cases more than one enum has.
+    pub twin_cases: crate::fxmap::HashSet<&'a str>,
     /// come back (`[NoReturn]`).
     pub ext_methods: crate::fxmap::HashSet<&'a str>,
     pub no_return: crate::fxmap::HashSet<&'a str>,
@@ -377,7 +379,7 @@ impl<'a> Index<'a> {
                 Item::Using { is_static, alias, target, .. } => match alias {
                     Some(a) => self.push(a.text(src), &ns, None, file, DeclKind::Alias(target), &[]),
                     None if *is_static => self.files[file].statics.push(target),
-                    None => self.files[file].usings.push(join("", target.span().text(src))),
+                    None => self.files[file].usings.push((ns.clone(), join("", target.span().text(src)))),
                 },
                 Item::Error(_) => {}
             }
@@ -455,6 +457,19 @@ impl<'a> Index<'a> {
 
     /// Give each extension to the type it extends.
     pub fn finish(&mut self) {
+        let mut cases: HashMap<&'a str, usize> = HashMap::default();
+        for (i, d) in self.decls.iter().enumerate() {
+            for p in &d.parts {
+                let src = self.files[p.file].src;
+                for m in &p.td.members {
+                    if let Member::EnumCase { name, .. } = m
+                        && *cases.entry(name.text(src)).or_insert(i) != i
+                    {
+                        self.twin_cases.insert(name.text(src));
+                    }
+                }
+            }
+        }
         self.no_return.extend(["FatalError", "NotImplemented", "ThrowUnimplemented"]);
         for (part, ns, outer) in std::mem::take(&mut self.exts) {
             let src = self.files[part.file].src;
@@ -539,8 +554,10 @@ impl<'a> Index<'a> {
                 None => ns = "",
             }
         }
+        let here = |ns: &str| ns.is_empty() || at.ns.strip_prefix(ns).is_some_and(|r| r.is_empty() || r.starts_with('.'));
+        let usings = &self.files[at.file].usings;
         let used: Vec<usize> =
-            tops.into_iter().filter(|&i| self.files[at.file].usings.iter().any(|u| **u == *self.decls[i].ns)).collect();
+            tops.into_iter().filter(|&i| usings.iter().any(|(ns, u)| **u == *self.decls[i].ns && here(ns))).collect();
         if let [i] = used[..] { Ok(i) } else { Err(Found::Maybe) }
     }
 

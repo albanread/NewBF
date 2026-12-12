@@ -98,6 +98,10 @@ pub(crate) fn edited(src: &str, edits: &[Edit], file: usize) -> Option<String> {
     let mut out = String::with_capacity(src.len() + mine.iter().map(|e| e.text.len()).sum::<usize>());
     let mut from = 0;
     for e in mine {
+        // (Inside what another one replaced.)
+        if (e.at as usize) < from {
+            continue;
+        }
         out.push_str(&src[from..e.at as usize]);
         out.push_str(&e.text);
         from = (e.at + e.over) as usize;

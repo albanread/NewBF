@@ -56,6 +56,24 @@ thread_local! {
     static STACK: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     /// N40: the type parameters of the code being lowered, innermost last.
     static PARAMS: RefCell<Vec<Vec<String>>> = const { RefCell::new(Vec::new()) };
+    /// N40: the type each generic method is declared in, by the file and the
+    /// place of its name: an instance is made far from its declaration.
+    static MEMBERS: RefCell<HashMap<(u32, u32), String>> = RefCell::new(HashMap::default());
+}
+
+/// The generic method named at `name` is declared in the current scope.
+pub(crate) fn note_member(name: newbf_lexer::Span) {
+    if let Some(full) = current() {
+        MEMBERS.with(|m| m.borrow_mut().insert((name.file.0, name.lo), full));
+    }
+}
+
+/// Enter the scope of a method [`note_member`] was told of.
+pub(crate) fn enter_member(name: newbf_lexer::Span) -> ScopeGuard {
+    match MEMBERS.with(|m| m.borrow().get(&(name.file.0, name.lo)).cloned()) {
+        Some(f) => enter(f),
+        None => ScopeGuard(false),
+    }
 }
 
 fn join_ns(a: &str, b: &str) -> String {
@@ -296,6 +314,7 @@ impl Scopes {
 /// Index every type declaration of the program (called at the start of each
 /// `StructTable::build`).
 pub(crate) fn build<'a>(files: impl Iterator<Item = (&'a [Item], &'a str)> + Clone) {
+    MEMBERS.with(|m| m.borrow_mut().clear());
     let mut s = Scopes::default();
     let mut counts = HashMap::default();
     let mut tops = Vec::new();

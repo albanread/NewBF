@@ -30,6 +30,13 @@ class List<T> : IEnumerable<T> {
 		this.mItems = Internal.Malloc(this.mCap * sizeof(T));
 		this.mCount = 0;
 	}
+	// N40: upstream's: the items of an array or a span.
+	public this(Span<T> span) {
+		this.mCap = span.Length < 1 ? 1 : span.Length;
+		this.mItems = Internal.Malloc(this.mCap * sizeof(T));
+		this.mCount = span.Length;
+		for (int i = 0; i < span.Length; i++) { this.mItems[i] = span.Ptr[i]; }
+	}
 	public ~this() { Internal.Free(this.mItems); }
 
 	public int Count() { return this.mCount; }
