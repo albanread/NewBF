@@ -296,6 +296,10 @@ struct StructTable {
     /// every user field (instance or static) of function type; `None` when
     /// same-named function fields disagree. Lets `o.mOp(a, b)` call through it.
     field_fn_sigs: HashMap<String, Option<(IrType, Vec<IrType>)>>,
+    /// N24: every delegate-typed field's (`Action mAct;`, `delegate int(int)
+    /// mD;`) signature by field name; `None` when two fields of that name
+    /// disagree. The field holds a `$Func` value (code, target).
+    field_dlg_sigs: HashMap<String, Option<(IrType, Vec<IrType>)>>,
     /// N8: `Type.field` → whether that field is a `T[]` array (so `delete
     /// obj.mItems` frees the block from its length header).
     array_fields: HashMap<String, bool>,
@@ -3611,7 +3615,13 @@ fn collect_insts_expr<'a>(
                     if n == "this" {
                         return this_ty;
                     }
-                    locals.iter().rev().find(|(ln, _)| ln == n).map(|(_, ty)| *ty)
+                    locals.iter().rev().find(|(ln, _)| ln == n).map(|(_, ty)| *ty).or_else(|| {
+                        // N24: `=> mAct` of a delegate-typed field of the type.
+                        let o = cur_owner?;
+                        t.field_dlg_sigs.get(n).cloned().flatten()?;
+                        let f = t.defs[o.0 as usize].fields.iter().find(|f| f.name == n)?;
+                        (f.ty == IrType::Struct(t.func_struct)).then_some(f.ty)
+                    })
                 };
                 if let Some(tys) = infer_targs(name, args, src, t, env, &lookup) {
                     match &**callee {
@@ -4086,6 +4096,24 @@ fn register_field_fn_sigs(items: &[Item], src: &str, t: &mut StructTable) {
                             t.field_fn_sigs.insert(key, None);
                         }
                         _ => {}
+                    }
+                }
+                Member::Field { name, ty, .. } => {
+                    let sig = match ty {
+                        AstType::Function { is_delegate: true, .. } => ret_fn_sig_of_ty(ty, src, t, &[]),
+                        _ => delegate_sig_of(ty, src, t, &[]),
+                    };
+                    if let Some(sig) = sig {
+                        let key = name.text(src).to_string();
+                        match t.field_dlg_sigs.get(&key) {
+                            None => {
+                                t.field_dlg_sigs.insert(key, Some(sig));
+                            }
+                            Some(prev) if *prev != Some(sig.clone()) => {
+                                t.field_dlg_sigs.insert(key, None);
+                            }
+                            _ => {}
+                        }
                     }
                 }
                 Member::Nested(n) => walk_type(n, src, t),
@@ -4784,6 +4812,14 @@ fn fill_fields_at(
             }
             let fty = match event_field_ty(m, id, src, t, env) {
                 Some(ev) => ev,
+                // N24: a delegate-typed field holds a `$Func` (code, target),
+                // as a delegate local does; a `function` field stays a bare
+                // code pointer.
+                None if matches!(ty, AstType::Function { is_delegate: true, .. })
+                    || delegate_sig_of(ty, src, t, env).is_some() =>
+                {
+                    IrType::Struct(t.func_struct)
+                }
                 None => lower_ty_env(ty, src, t, env),
             };
             elems.push(pointer_elem_env(ty, src, t, env));
@@ -5344,6 +5380,14 @@ fn append_extension_fields(
             }
             let fty = match event_field_ty(m, id, src, t, env) {
                 Some(ev) => ev,
+                // N24: a delegate-typed field holds a `$Func` (code, target),
+                // as a delegate local does; a `function` field stays a bare
+                // code pointer.
+                None if matches!(ty, AstType::Function { is_delegate: true, .. })
+                    || delegate_sig_of(ty, src, t, env).is_some() =>
+                {
+                    IrType::Struct(t.func_struct)
+                }
                 None => lower_ty_env(ty, src, t, env),
             };
             let elem = pointer_elem_env(ty, src, t, env);
@@ -11175,7 +11219,13 @@ impl<'a> Lowerer<'a> {
                     let k: usize = k.parse().ok()?;
                     return self.fn_sigs.get(base).and_then(|(_, p)| p.get(k).copied());
                 }
-                self.lookup(n).map(|(_, ty)| ty)
+                self.lookup(n).map(|(_, ty)| ty).or_else(|| {
+                    // N24: `=> mAct` of a delegate-typed field is its `$Func`.
+                    matches!(self.bare_member(n), Some(BareName::Field))
+                        .then(|| self.structs.field_dlg_sigs.get(n).cloned().flatten())
+                        .flatten()
+                        .map(|_| IrType::Struct(self.structs.func_struct))
+                })
             };
             infer_targs(name, args, src, self.structs, self.env, &lookup)
         };
@@ -13971,6 +14021,10 @@ impl<'a> Lowerer<'a> {
                     let f = self.coerce(f, ft, IrType::I64);
                     let m = self.fb.bin(IrBin::And, x, f.clone(), IrType::I64);
                     return (self.fb.cmp(CmpPred::Eq, m, f), IrType::Bool);
+                }
+                // N24: `mAct(args)` / `obj.mAct(args)` of a delegate-typed field.
+                if let Some(r) = self.try_delegate_field_call(callee, args, src) {
+                    return r;
                 }
                 // N4/DE-T3a: invoke-all — `e.N(args)`, bare `N(args)` inside
                 // the type, or `….N.Invoke(args)` on an `event` field.
@@ -20847,7 +20901,60 @@ impl<'a> Lowerer<'a> {
         (zero_of(IrType::I64), IrType::I64)
     }
 
+    /// N24: `target` names a delegate-typed field (`mAct`, `this.mAct`,
+    /// `obj.mAct`): the field access as a member expression and the
+    /// delegate's signature. Emits nothing.
+    fn delegate_field_of(&self, target: &Expr, src: &str) -> Option<(Expr, (IrType, Vec<IrType>))> {
+        let member = match strip_parens(target) {
+            Expr::Ident(s)
+                if self.lookup(s.text(src)).is_none()
+                    && matches!(self.bare_member(s.text(src)), Some(BareName::Field)) =>
+            {
+                implicit_this_member(*s)
+            }
+            e @ Expr::Member { conditional: false, .. } => e.clone(),
+            _ => return None,
+        };
+        let Expr::Member { base, name, .. } = &member else { return None };
+        let fname = name.text(src);
+        let sig = self.structs.field_dlg_sigs.get(fname)?.clone()?;
+        let owner = self.expr_struct_id(base, src)?;
+        let field = self.structs.defs[owner.0 as usize].fields.iter().find(|f| f.name == fname)?;
+        if field.ty != IrType::Struct(self.structs.func_struct) {
+            return None;
+        }
+        Some((member, sig))
+    }
+
+    /// N24: call a delegate-typed field: load its code and target and call
+    /// through them, as for a delegate local.
+    fn try_delegate_field_call(&mut self, callee: &Expr, args: &[Expr], src: &str) -> Option<(Value, IrType)> {
+        let (member, (ret, ptys)) = self.delegate_field_of(callee, src)?;
+        if ptys.len() != args.len() {
+            return None;
+        }
+        let (place, _) = self.lvalue(&member, src)?;
+        let fid = self.structs.func_struct;
+        let ca = self.fb.field_addr(place.clone(), fid, 0);
+        let code = self.fb.load(ca, IrType::Ptr);
+        let ta = self.fb.field_addr(place, fid, 1);
+        let target = self.fb.load(ta, IrType::Ptr);
+        let mut call_args = vec![target];
+        for (a, &p) in args.iter().zip(&ptys) {
+            let (v, t) = self.lower_arg_targeted(p, a, src).unwrap_or_else(|| self.arg_value(a, src));
+            call_args.push(self.coerce(v, t, p));
+        }
+        Some((self.fb.call_indirect(code, call_args, ret), ret))
+    }
+
     fn assign(&mut self, op: AssignOp, target: &Expr, value: &Expr, src: &str) -> (Value, IrType) {
+        // N24: a lambda stored in a delegate-typed field takes its
+        // parameter types from the field.
+        if matches!(op, AssignOp::Assign)
+            && let Some((_, sig)) = self.delegate_field_of(target, src)
+        {
+            self.record_inline_lambda_sigs(&[Some(sig)], std::slice::from_ref(value));
+        }
         if let Expr::Member { .. } = target
             && let Some(s) = self.strip_namespace(target, src)
         {
