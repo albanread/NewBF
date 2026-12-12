@@ -415,6 +415,10 @@ struct StructTable {
     /// monomorph reached is not emitted (its body may name the method's local
     /// functions, which exist only in a monomorph).
     template_lambdas: HashSet<String>,
+    /// N29: the generic extensions applied to each type monomorph, as
+    /// (mono id, extension name span file, span lo): emission lowers exactly
+    /// these.
+    applied_exts: HashSet<(StructId, u32, u32)>,
     /// FV-T6b: resolved inner signature `(ret, ptys)` for each INLINE-arg lambda
     /// symbol (`$lambdaN`). An inline lambda (`xs.Map<int32>(x => x*10)`) has no
     /// declared `function`-typed local to supply its param types; they come from
@@ -838,6 +842,12 @@ impl StructTable {
         // `M<T>(IEnumerator<T> e)` from a struct or class implementing
         // `IEnumerator<int>`. Step 4e recomputes them over every mono.
         collect_iface_bases(files, &monos, &mut t);
+        // N29: generic extensions join their template's monomorphs.
+        let mut gexts: GenericExts = HashMap::new();
+        for f in files {
+            index_generic_exts(&f.unit.items, f.src, &mut gexts);
+        }
+        apply_generic_exts(&monos, &gexts, &mut t);
         // 4d. Second generic-instantiation pass, now that fields are filled
         //     (GM-A3a). A *field-receiver* instance generic call `this.f.M<T>(…)`
         //     needs `f`'s declared type, which `instance_recv_owner` reads from
@@ -878,6 +888,7 @@ impl StructTable {
                 register_payload_enum_mono(*id, decl, decl_src, env, &mut t);
             }
         }
+        apply_generic_exts(&monos2, &gexts, &mut t);
         monos.extend(monos2);
         // 4e. Itables (IT-T2): populate the interface data tables now that every
         //     type's name/id and member layout exist, and BEFORE inheritance /
@@ -3197,6 +3208,20 @@ fn use_in_type<'a>(
             monos,
             env,
         );
+    }
+    // N29: `System.Collections.List<int>`: namespace segments, then the
+    // generic (as `lower_ty_env` reads it).
+    if let AstType::Path { segments, .. } = ty
+        && segments.len() > 1
+        && let Some(last) = segments.last()
+        && !last.args.is_empty()
+        && segments[..segments.len() - 1].iter().all(|g| g.args.is_empty())
+        && crate::scope::rn_path(
+            &segments[..segments.len() - 1].iter().map(|g| g.name.text(src).to_string()).collect::<Vec<_>>(),
+        )
+        .is_none()
+    {
+        record_inst(last.name.text(src), &last.args, src, generics, gmethods, t, seen, monos, env);
     }
     if let AstType::Pointer { inner, .. } | AstType::Nullable { inner, .. } = ty {
         use_in_type(inner, src, generics, gmethods, t, seen, monos, env);
@@ -5926,7 +5951,7 @@ fn fill_members_at(
 ///   distinct symbol/slot) still composes normally.
 fn fill_extension_at(td: &TypeDecl, id: StructId, kind: StructKind, src: &str, t: &mut StructTable) {
     let _sg = crate::scope::enter_decl(td);
-    append_extension_fields(td, id, kind, src, t);
+    append_extension_fields(td, id, kind, src, t, &[]);
     // Append ctors / methods / virtuals / property accessors. `fill_layout =
     // false` skips `fill_fields_at` (we just appended the layout) and the
     // base-recording (the base type already set `t.bases[id]`).
@@ -5937,15 +5962,98 @@ fn fill_extension_at(td: &TypeDecl, id: StructId, kind: StructKind, src: &str, t
 /// existing layout at `id`, preserving everything already there. Mirrors the
 /// field/static/property handling of [`fill_fields_at`] but **never** writes
 /// `$header` and **never** assigns `t.defs[id].fields` wholesale.
+/// N29: generic extensions (`extension Box<T> { … }`) by (simple name,
+/// arity): each applies to every monomorph of that template whose type
+/// arguments meet its `where` clauses.
+type GenericExts<'a> = HashMap<(String, usize), Vec<(&'a TypeDecl, &'a str)>>;
+
+fn index_generic_exts<'a>(items: &'a [Item], src: &'a str, out: &mut GenericExts<'a>) {
+    fn in_type<'a>(td: &'a TypeDecl, src: &'a str, out: &mut GenericExts<'a>) {
+        if td.kind == TypeKind::Extension && !td.generic_params.is_empty() {
+            let name = td.name.text(src).rsplit('.').next().unwrap_or("").to_string();
+            out.entry((name, td.generic_params.len())).or_default().push((td, src));
+        }
+        for m in &td.members {
+            if let Member::Nested(n) = m {
+                in_type(n, src, out);
+            }
+        }
+    }
+    for item in items {
+        match item {
+            Item::Namespace { body: Some(body), .. } => index_generic_exts(body, src, out),
+            Item::Type(td) => in_type(td, src, out),
+            _ => {}
+        }
+    }
+}
+
+/// N29: a generic extension's env for a monomorph: its own parameter names
+/// bound to the monomorph's type arguments, in order.
+fn generic_ext_env(ext: &TypeDecl, src: &str, mono_env: TyEnv) -> Vec<(String, IrType)> {
+    ext.generic_params
+        .iter()
+        .zip(mono_env)
+        .map(|(g, (_, ty))| (g.name.text(src).to_string(), *ty))
+        .collect()
+}
+
+/// N29: whether the monomorph's type arguments meet the extension's `where`
+/// clauses. Only interface bounds are checked (a class or struct must list
+/// the interface); other bounds are taken as met.
+fn generic_ext_applies(ext: &TypeDecl, src: &str, env: TyEnv, t: &StructTable) -> bool {
+    let _sg = crate::scope::enter_decl(ext);
+    ext.constraints.iter().all(|w| {
+        let Some((_, arg)) = env.iter().find(|(n, _)| n == w.name.text(src)) else { return true };
+        w.constraints.iter().all(|b| {
+            if !matches!(b, AstType::Path { .. }) {
+                return true;
+            }
+            let IrType::Ref(iid) = lower_ty_env(b, src, t, env) else { return true };
+            if !matches!(t.kinds[iid.0 as usize], StructKind::Interface) {
+                return true;
+            }
+            match *arg {
+                IrType::Ref(cid) => {
+                    cid == iid
+                        || t.iface_bases.get(cid.0 as usize).is_some_and(|v| v.contains(&iid))
+                }
+                IrType::Struct(sid) => t.struct_ifaces.get(&sid).is_some_and(|v| v.contains(&iid)),
+                _ => false,
+            }
+        })
+    })
+}
+
+/// N29: add each applicable generic extension's fields and members to the
+/// monomorphs `monos`.
+fn apply_generic_exts(monos: &MonoList<'_>, exts: &GenericExts<'_>, t: &mut StructTable) {
+    for (id, decl, decl_src, env) in monos {
+        let key = (decl.name.text(decl_src).to_string(), env.len());
+        let Some(list) = exts.get(&key) else { continue };
+        for &(ext, src) in list {
+            let eenv = generic_ext_env(ext, src, env);
+            if !generic_ext_applies(ext, src, &eenv, t) {
+                continue;
+            }
+            let kind = t.kinds[id.0 as usize];
+            let _sg = crate::scope::enter_decl(ext);
+            append_extension_fields(ext, *id, kind, src, t, &eenv);
+            fill_members_at(ext, *id, kind, &eenv, src, t, false);
+            t.applied_exts.insert((*id, ext.name.file.0, ext.name.lo));
+        }
+    }
+}
+
 fn append_extension_fields(
     td: &TypeDecl,
     id: StructId,
     _kind: StructKind,
     src: &str,
     t: &mut StructTable,
+    env: TyEnv,
 ) {
     let _sg = crate::scope::enter_decl(td);
-    let env: TyEnv = &[];
     let _sg = crate::scope::enter_decl(td);
     for m in &td.members {
         if let Member::Field {
@@ -8941,8 +9049,10 @@ fn lower_all(all: &[SourceFile<'_>]) -> Module {
     // Lower each monomorphized instantiation's methods/ctors at its mono id and
     // mangled prefix, with its type-parameter env (so a `T` resolves concretely).
     let mut generics: GenericDecls = HashMap::new();
+    let mut gexts: GenericExts = HashMap::new();
     for f in all {
         index_generic_decls(&f.unit.items, f.src, &mut generics);
+        index_generic_exts(&f.unit.items, f.src, &mut gexts);
     }
     for (id, name, env) in &structs.monos {
         // MX-T5: re-find the decl by (name, arity) — the mono's env length is its
@@ -8953,6 +9063,15 @@ fn lower_all(all: &[SourceFile<'_>]) -> Module {
             // MS-T7: a type monomorph's source file is the template's file; we
             // don't thread the per-mono file name here, so name sites `""`.
             lower_type_at(decl, Some(*id), &prefix, env, decl_src, "", &structs, &mut m);
+            // N29: and the generic extensions applied to it.
+            if let Some(list) = gexts.get(&(name.clone(), env.len())) {
+                for &(ext, esrc) in list {
+                    if structs.applied_exts.contains(&(*id, ext.name.file.0, ext.name.lo)) {
+                        let eenv = generic_ext_env(ext, esrc, env);
+                        lower_type_at(ext, Some(*id), &prefix, &eenv, esrc, "", &structs, &mut m);
+                    }
+                }
+            }
         }
     }
     // Emit each generic-*method* monomorph: re-find its decl via `(owner, name)`
@@ -21621,6 +21740,23 @@ impl<'a> Lowerer<'a> {
                 } else {
                     self.diag_at(tgt.span(), src, "this initializer entry names no field or settable property");
                 }
+            } else if let Some(cands) = &add_sigs
+                && let Expr::Tuple { elems, .. } = entry
+                && elems.len() > 1
+                && let Some(sig) = cands
+                    .iter()
+                    .find(|m| m.is_instance && m.params.len() == elems.len() + 1)
+                    .cloned()
+            {
+                // N29: `{ ("Abc", 123), … }` on a dictionary: each tuple's
+                // elements are `Add`'s arguments.
+                let mut call_args = vec![obj.clone()];
+                for (k, el) in elems.iter().enumerate() {
+                    let pt = sig.params[k + 1];
+                    let (v, vt) = self.lower_arg_targeted(pt, el, src).unwrap_or_else(|| self.expr(el, src));
+                    call_args.push(self.coerce(v, vt, pt));
+                }
+                self.fb.call(sig.full_name, call_args, sig.ret);
             } else if let Some(cands) = &add_sigs {
                 // Collection initializer: `obj.Add(entry)`.
                 let (v, vt) = self.expr(entry, src);
@@ -24641,6 +24777,21 @@ fn lower_ty_env(ty: &AstType, src: &str, structs: &StructTable, env: TyEnv) -> I
             if let Some((target, tsrc, aenv)) = structs.expand_alias(ty, src, env) {
                 return lower_ty_env(&target, &tsrc, structs, &aenv);
             }
+            let last = AstType::Path { span: *span, segments: vec![segments[segments.len() - 1].clone()] };
+            lower_ty_env(&last, src, structs, env)
+        }
+        // N29: `System.Collections.List<int>`: leading namespace segments
+        // (corlib's types are not in namespaces) before a generic last one.
+        AstType::Path { span, segments }
+            if segments.len() > 1
+                && !segments[segments.len() - 1].args.is_empty()
+                && segments[..segments.len() - 1].iter().all(|g| g.args.is_empty())
+                && crate::scope::rn_path(
+                    &segments[..segments.len() - 1].iter().map(|g| g.name.text(src).to_string()).collect::<Vec<_>>(),
+                )
+                .is_none()
+                && structs.expand_alias(ty, src, env).is_none() =>
+        {
             let last = AstType::Path { span: *span, segments: vec![segments[segments.len() - 1].clone()] };
             lower_ty_env(&last, src, structs, env)
         }

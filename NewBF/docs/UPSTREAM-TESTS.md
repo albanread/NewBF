@@ -23,12 +23,12 @@
 | Enums.bf | yes | 4 / 4 |  |
 | Expressions.bf | no | 0 / 0 | Expressions.bf:15: error: the name '{ |
 | ExtensionMethods.bf | yes | 1 / 1 |  |
-| Extensions.bf | no | 0 / 0 | Extensions.bf:347: error: cannot assign to 'ta.mTVal': not a storable place (in 'Extensions.TestTClass') |
+| Extensions.bf | no | 0 / 0 | Extensions.bf:383: error: the name 'LibA0' does not exist in the current context (in 'Extensions.TestDictionary') |
 | FileHandles.bf | yes | 0 / 0 |  |
 | Floats.bf | no | 0 / 0 | Floats.bf:117: error: no method 'ToString' matching these arguments on 'value' (in 'Floats.RoundTripTest') |
 | FuncRefs.bf | no | 0 / 0 | FuncRefs.bf:101: error: cannot infer the type arguments of generic method 'DoIt' from these arguments; write them explicitly ('DoIt<…>(…)') (in 'FuncRefs.TestA. |
 | Functions.bf | no | 0 / 0 | Functions.bf:216: error: no method 'Invoke' matching these arguments on 'func' (in 'Functions.Zoop.TestDefer') |
-| Generics.bf | no | 0 / 0 | Generics.bf:460: error: no 'Add' method takes this initializer entry (in 'Generics.TestBasics') |
+| Generics.bf | no | 0 / 0 | Generics.bf:460: error: member declarations, blocks and '[k] = v' entries inside an initializer are not supported yet (in 'Generics.TestBasics') |
 | Generics2.bf | no | 0 / 0 | Generics2.bf:73: error: the name 'mComparer' does not exist in the current context (an outside symbol needs an 'extern' with '[LinkName]') (in 'TestFunc$R3p.Che |
 | Globals.bf | no | 0 / 0 | Globals.bf:34: error: 'Compiler.EmitTypeBody' is supported only in an '[OnCompile]' generator or an 'IComptimeTypeApply.ApplyToType'; 'OnFieldInit' (an 'IOnFiel |
 | Helper.bf | yes | 0 / 0 |  |
