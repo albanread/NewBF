@@ -45,7 +45,6 @@ use llvm_sys::orc2::{
 use newbf_ir::Module as IrModule;
 
 use crate::jit_mm;
-use crate::lower::emit_module;
 
 // The corrected binding (see module docs). The alloc/finalize/destroy
 // callback types from `execution_engine` already match the C header.
@@ -104,19 +103,110 @@ fn take_error(err: LLVMErrorRef) -> String {
     }
 }
 
-/// Lower `ir` for the JIT: the checks (N10 undef lint, signature check) see
-/// the whole module, then, given `roots`, everything they do not reach is
-/// dropped (N27; `NEWBF_NO_DCE=1` keeps it).
+/// N34: the functions of `ir` that `roots` can reach, read from NewBF's IR:
+/// direct callees and `GlobalAddr` names, and for a class's `$cvdata` its
+/// vtable entries and `$destroy` thunk. Only these get a body in the JIT's
+/// LLVM module (the rest stay declarations); a reference the walk missed
+/// shows as a body-less declaration after the LLVM-side prune and makes
+/// [`jit_module`] emit the whole module instead, so the walk only has to be
+/// right in the common case to save time, never to be correct.
+fn ir_reachable<'a>(ir: &'a IrModule, roots: &[&str]) -> std::collections::HashSet<&'a str> {
+    use std::collections::{HashMap, HashSet};
+    let funcs: HashMap<&str, &newbf_ir::Function> =
+        ir.funcs.iter().filter(|f| !f.is_extern).map(|f| (f.name.as_str(), f)).collect();
+    let vtables: HashMap<&str, &newbf_ir::VtableDef> =
+        ir.vtables.iter().map(|v| (v.name.as_str(), v)).collect();
+    let mut seen: HashSet<&'a str> = HashSet::new();
+    let mut work: Vec<&'a str> = Vec::new();
+    let mut visit = |name: &str, seen: &mut HashSet<&'a str>, work: &mut Vec<&'a str>| {
+        if let Some((&k, _)) = funcs.get_key_value(name)
+            && seen.insert(k)
+        {
+            work.push(k);
+        }
+    };
+    for r in roots {
+        visit(r, &mut seen, &mut work);
+    }
+    let mut vt_seen: HashSet<&str> = HashSet::new();
+    while let Some(name) = work.pop() {
+        let f = funcs[name];
+        for inst in &f.insts {
+            let target = match &inst.kind {
+                newbf_ir::InstKind::Call { callee, .. } => callee.name.as_str(),
+                newbf_ir::InstKind::GlobalAddr { name } => name.as_str(),
+                _ => continue,
+            };
+            if let Some(vt) = vtables.get(target) {
+                if vt_seen.insert(vt.name.as_str()) {
+                    for e in &vt.entries {
+                        visit(e, &mut seen, &mut work);
+                    }
+                    if let Some(prefix) = vt.name.strip_suffix("$cvdata") {
+                        visit(&format!("{prefix}$destroy"), &mut seen, &mut work);
+                    }
+                }
+            } else {
+                visit(target, &mut seen, &mut work);
+            }
+        }
+    }
+    seen
+}
+
+/// Lower `ir` for the JIT. Given `roots`, only what they reach is lowered and
+/// kept (N27, N34; `NEWBF_NO_DCE=1` keeps everything); the checks (N10 undef
+/// lint, signature check) see what is lowered. Without `roots`, the whole
+/// module.
 fn jit_module<'ctx>(
     ctx: &'ctx Context,
     ir: &IrModule,
     lint: bool,
     roots: Option<&[&str]>,
 ) -> Result<inkwell::module::Module<'ctx>, String> {
-    let module = emit_module(ctx, ir);
+    let prune = roots.is_some() && std::env::var_os("NEWBF_NO_DCE").is_none();
+    if prune {
+        let t = std::time::Instant::now();
+        let keep = ir_reachable(ir, roots.unwrap());
+        newbf_ir::phase_time("  llvm: jit ir_reachable", t);
+        let module = jit_module_with(ctx, ir, lint, roots, Some(&keep))?;
+        // A function the IR walk missed is a declaration still referenced
+        // after the prune: lower the whole module instead.
+        let missed = module.get_functions().find(|f| {
+            f.count_basic_blocks() == 0 && {
+                let n = f.get_name().to_bytes();
+                std::str::from_utf8(n).is_ok_and(|n| {
+                    !keep.contains(n) && ir.funcs.iter().any(|g| !g.is_extern && g.name == n)
+                })
+            }
+        });
+        match missed {
+            None => return Ok(module),
+            Some(f) => {
+                if std::env::var_os("NEWBF_TIME").is_some() {
+                    eprintln!("[time]   llvm: jit prune missed {:?}; whole module", f.get_name());
+                }
+            }
+        }
+    }
+    jit_module_with(ctx, ir, lint, roots, None)
+}
+
+fn jit_module_with<'ctx>(
+    ctx: &'ctx Context,
+    ir: &IrModule,
+    lint: bool,
+    roots: Option<&[&str]>,
+    bodies: Option<&std::collections::HashSet<&str>>,
+) -> Result<inkwell::module::Module<'ctx>, String> {
+    let t = std::time::Instant::now();
+    let module = crate::lower::emit_module_bodies(ctx, ir, bodies);
+    newbf_ir::phase_time("  llvm: jit emit_module", t);
     // N10: a reachable `undef` operand is a compile error, not a value.
     if lint {
+        let t = std::time::Instant::now();
         crate::sig_lint::check_module(ir, &module)?;
+        newbf_ir::phase_time("  llvm: jit checks", t);
     }
     if let Some(roots) = roots
         && std::env::var_os("NEWBF_NO_DCE").is_none()
@@ -170,6 +260,16 @@ impl OrcJit {
         Self::from_ir_with(ir, rtdyld, false)
     }
 
+    /// N34: as [`Self::from_ir_sandbox`], but only `roots` and what they reach
+    /// are JIT-compiled (the comptime emission wrapper and the constant-fold
+    /// wrapper reach a few functions; compiling the whole corlib for each was
+    /// most of a comptime program's compile time).
+    pub fn from_ir_sandbox_entry(ir: &IrModule, roots: &[&str]) -> Result<OrcJit, String> {
+        let rtdyld = cfg!(windows)
+            || std::env::var_os("NEWBF_JIT_RTDYLD").is_some_and(|v| !v.is_empty() && v != "0");
+        Self::from_ir_inner(ir, rtdyld, false, Some(roots))
+    }
+
     /// As [`Self::from_ir`], forcing the RTDyld object layer over `jit_mm`
     /// (the Windows path; on POSIX a fallback to JITLink).
     pub fn from_ir_rtdyld(ir: &IrModule) -> Result<OrcJit, String> {
@@ -180,8 +280,10 @@ impl OrcJit {
     /// `Program.Main`, and anything else the host will [`Self::lookup`]) and
     /// what they reach are JIT-compiled. Every compile lowers the whole
     /// corlib; compiling the functions a program never calls was most of a
-    /// hello-sized run. The checks see the whole module first, as on the AOT
-    /// path. `__newbf_alloc_sites` is always kept (the guard looks it up);
+    /// hello-sized run. NewBF's own undef lint and signature check have
+    /// seen the whole program; the LLVM-side undef lint sees what is compiled
+    /// (N34; the AOT path and the gate's `verify_module` run it over the
+    /// whole module). `__newbf_alloc_sites` is always kept (the guard looks it up);
     /// the runtime seam (`corlib_seam_symbols`) is declarations, untouched.
     /// `NEWBF_NO_DCE=1` turns the pruning off.
     pub fn from_ir_entry(ir: &IrModule, roots: &[&str]) -> Result<OrcJit, String> {

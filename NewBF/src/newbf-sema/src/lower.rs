@@ -9611,7 +9611,10 @@ pub fn lower_program(files: &[SourceFile<'_>], _program: &Program) -> Module {
         .map(|(i, unit)| (prelude[i].1, unit))
         .chain(files.iter().map(|f| (f.src, f.unit)))
         .collect();
+    newbf_ir::phase_time("  lower: prelude parse", t_lp);
+    let t_rg = std::time::Instant::now();
     let gen_rewrites = rewrite_generators(&gen_inputs);
+    newbf_ir::phase_time("  lower: source pre-passes", t_rg);
     // Index → position in `gen_rewrites`, so the `all`-build below can substitute
     // the rewritten unit/source in place of the original.
     let rewrite_at: HashMap<usize, usize> = gen_rewrites
@@ -9666,7 +9669,7 @@ pub fn lower_program(files: &[SourceFile<'_>], _program: &Program) -> Module {
             .map(|f| (f.src.as_ptr() as usize, f.src.len(), f.name.to_string()))
             .collect()
     });
-    newbf_ir::phase_time("  lower: prelude parse+generators", t_lp);
+    newbf_ir::phase_time("  lower: prelude parse+pre-passes", t_lp);
     // N29: a tuple of values whose types are known only while lowering
     // (`(a, (int64?)3)`, `(n.mVal, n)`) has no struct in the table the first
     // time: lowering records its shape, and the program is lowered again with

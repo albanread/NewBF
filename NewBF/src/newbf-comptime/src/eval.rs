@@ -116,7 +116,9 @@ pub fn eval_const(module: &IrModule, name: &str, ret: IrType) -> Result<i64, Eva
         }
     };
 
-    let jit = OrcJit::from_ir(module).map_err(EvalError::Jit)?;
+    let t = std::time::Instant::now();
+    // N34: only `name` and what it reaches are compiled.
+    let jit = OrcJit::from_ir_entry(module, &[name]).map_err(EvalError::Jit)?;
     let addr = jit
         .lookup(name)
         .ok_or_else(|| EvalError::SymbolNotFound {
@@ -129,6 +131,7 @@ pub fn eval_const(module: &IrModule, name: &str, ret: IrType) -> Result<i64, Eva
     // (RAX on Win64); the upper bits are undefined for sub-64-bit returns, which
     // is exactly why we mask before extending below.
     let f: extern "C" fn() -> i64 = unsafe { std::mem::transmute(addr) };
+    newbf_ir::phase_time("  comptime: eval jit", t);
     let raw = f() as u64;
 
     Ok(extend_to_i64(raw, bits, signed))

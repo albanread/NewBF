@@ -35,7 +35,7 @@ diagnostic, that is a bug: please add a corpus program that shows it.
 
 **No undefined values.** Every compile runs an `undef` lint twice: over
 NewBF's own IR after lowering, and over the LLVM IR after codegen, before
-optimisation. A value NewBF could not compute used to become an LLVM
+optimisation (under the JIT, over the functions the program reaches). A value NewBF could not compute used to become an LLVM
 `undef`. Such a program could give the right answer on arm64 and a wrong
 one on x86-64. Now it is an error that names the function and the line:
 
@@ -333,7 +333,9 @@ lowering per corlib file, LLVM emission, codegen, link);
 `NEWBF_NO_DCE=1` keeps every function (to compare, or to inspect an
 object). The JIT prunes the same way (N27): `newbf-driver run` and a host
 calling `OrcJit::from_ir_entry(&module, &["Program.Main"])` compile only the
-entry and what it reaches (hello: 0.12 s to 0.02 s); `OrcJit::from_ir` still
+entry and what it reaches (hello: 0.12 s to 0.02 s). Since N34 the rest is
+not even lowered to LLVM, and the comptime generators and constant folds
+compile only what they reach (a comptime program: 0.45 s to 0.05 s); `OrcJit::from_ir` still
 compiles everything, for hosts that look up other symbols.
 
 **N27 additions**: `T[N](a, b)` builds a fixed-size array, also as a

@@ -47,6 +47,18 @@ use newbf_ir::{
 /// Lower an IR module into an `inkwell` module owned by `ctx`. Both must
 /// outlive any JIT engine or object emission built from the result.
 pub fn emit_module<'ctx>(ctx: &'ctx Context, ir: &IrModule) -> LlvmModule<'ctx> {
+    emit_module_bodies(ctx, ir, None)
+}
+
+/// N34: as [`emit_module`], but only the functions in `bodies` (when given)
+/// are lowered; every other function is still declared, with its real
+/// signature, so a reference to one is visible as a body-less declaration
+/// (the JIT checks for those and falls back to the whole module).
+pub fn emit_module_bodies<'ctx>(
+    ctx: &'ctx Context,
+    ir: &IrModule,
+    bodies: Option<&std::collections::HashSet<&str>>,
+) -> LlvmModule<'ctx> {
     let module = ctx.create_module(&ir.name);
     let builder = ctx.create_builder();
     // RF-T2: the canonical `%ClassVData = { i32 mType, [0 x ptr] }` GEP type.
@@ -83,7 +95,7 @@ pub fn emit_module<'ctx>(ctx: &'ctx Context, ir: &IrModule) -> LlvmModule<'ctx> 
     cg.emit_alloc_sites(ir);
     cg.emit_globals(ir);
     for f in &ir.funcs {
-        if !f.is_extern {
+        if !f.is_extern && bodies.is_none_or(|b| b.contains(f.name.as_str())) {
             cg.lower_function(f);
         }
     }

@@ -604,7 +604,8 @@ fn run_generators(module: &IrModule) -> Result<Vec<(i32, String)>, String> {
     wb.ret(None);
     sandbox.add_function(wb.finish());
 
-    let jit = OrcJit::from_ir_sandbox(&sandbox)
+    let t = std::time::Instant::now();
+    let jit = OrcJit::from_ir_sandbox_entry(&sandbox, &["$ct_emit_run"])
         .map_err(|e| format!("comptime: emission sandbox JIT build failed: {e}"))?;
     // Bind the host shims by address BEFORE the lookup (the absolute definition
     // wins over the process-search generator → no duplicate-definition error).
@@ -628,6 +629,7 @@ fn run_generators(module: &IrModule) -> Result<Vec<(i32, String)>, String> {
     // this fn returns after the call). The generators run in-process and push
     // into EMIT_SINK via the bound shim.
     let run: extern "C" fn() = unsafe { std::mem::transmute(addr) };
+    newbf_ir::phase_time("  comptime: generators jit", t);
     run();
 
     // CR-T0: a malformed `Compiler.EmitTypeBody` argument pushed a diagnostic into

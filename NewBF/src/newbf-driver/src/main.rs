@@ -664,11 +664,14 @@ fn run(input: &str) {
             std::process::exit(1);
         }
     };
+    newbf_ir::phase_time("  jit: build", t);
+    let t2 = std::time::Instant::now();
     newbf_llvm::register_alloc_sites_from_jit(&jit, &module);
     let Some(addr) = jit.lookup(&entry.0) else {
         eprintln!("run: {} did not resolve", entry.0);
         std::process::exit(1);
     };
+    newbf_ir::phase_time("  jit: materialize (lookup)", t2);
     newbf_ir::phase_time("jit", t);
     let t = std::time::Instant::now();
     // SAFETY: the entry is a nullary `static Main()`; an `int32` result is the
