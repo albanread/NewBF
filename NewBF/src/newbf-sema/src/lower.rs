@@ -11520,6 +11520,7 @@ fn lower_all(all: &[SourceFile<'_>]) -> Module {
     crate::by_addr::rewrite(&mut m, &large_structs(&structs));
     // N4: move the lowering diagnostics (unresolved bare names) into the module.
     m.diagnostics = LOWER_DIAGS.with(|d| std::mem::take(&mut *d.borrow_mut()));
+    place_diags(all, &mut m.diagnostics);
     m.diagnostics.dedup();
     inject_static_inits(&mut m);
     for symbol in MIXIN_JOBS.with(|v| std::mem::take(&mut *v.borrow_mut())) {
@@ -11541,21 +11542,49 @@ fn lower_all(all: &[SourceFile<'_>]) -> Module {
     m
 }
 
+/// Whether the literal `n` may stand for a value of the integer type `t`. At
+/// 32 bits and more a hexadecimal one may be meant as its bits.
+fn int_fits(n: i128, t: IrType) -> bool {
+    let bits = t.bit_width();
+    let max = if t.is_signed() && bits < 32 { (1i128 << (bits - 1)) - 1 } else { (1i128 << bits) - 1 };
+    let min = if t.is_signed() || bits >= 32 { -(1i128 << (bits - 1)) } else { 0 };
+    n >= min && n <= max
+}
+
+/// What sets off the place in a message of `diag_here`.
+const DIAG_AT: char = '\u{1}';
+
+fn span_place(all: &[SourceFile], file: u32, lo: u32) -> Option<String> {
+    all.iter()
+        .enumerate()
+        .find(|(i, sf)| sf.file.0 == file || file == GENERATOR_FILE_BASE + *i as u32)
+        .map(|(_, sf)| {
+            let line = sf.src.get(..lo as usize).map_or(0, |p| p.matches('\n').count() + 1);
+            format!("{}:{line}", if sf.name.is_empty() { "<input>" } else { sf.name })
+        })
+}
+
+/// The places of the messages `diag_here` made.
+fn place_diags(all: &[SourceFile], diags: &mut [String]) {
+    for d in diags {
+        let Some(rest) = d.strip_prefix(DIAG_AT) else { continue };
+        let mut parts = rest.splitn(3, DIAG_AT);
+        let (Some(at), Some(file), Some(msg)) = (parts.next(), parts.next(), parts.next()) else { continue };
+        let place = at
+            .split_once(':')
+            .and_then(|(f, lo)| span_place(all, f.parse().ok()?, lo.parse().ok()?))
+            .unwrap_or_else(|| file.to_string());
+        *d = format!("{place}{msg}");
+    }
+}
+
 /// N10: one diagnostic per reachable `undef` use, naming the function and
 /// `file:line`. N18: a file rewritten for its generators is re-parsed under
 /// `GENERATOR_FILE_BASE + index` (its index in `all`), so its spans match it
 /// by that id too; a use with no span of its own takes the first
 /// span in its function, so no hit is placeless.
 fn lint_undefs(all: &[SourceFile], m: &mut Module) {
-    let at_of = |sp: Span| -> Option<String> {
-        all.iter()
-            .enumerate()
-            .find(|(i, sf)| sf.file == sp.file || sp.file.0 == GENERATOR_FILE_BASE + *i as u32)
-            .map(|(_, sf)| {
-                let line = sf.src.get(..sp.lo as usize).map_or(0, |p| p.matches('\n').count() + 1);
-                format!("{}:{line}", if sf.name.is_empty() { "<input>" } else { sf.name })
-            })
-    };
+    let at_of = |sp: Span| span_place(all, sp.file.0, sp.lo);
     let mut seen = HashSet::default();
     for f in &m.funcs {
         let uses = newbf_ir::undef_uses(f);
@@ -14909,6 +14938,14 @@ impl<'a> Lowerer<'a> {
     }
 
     /// N8: a lowering diagnostic at `s`'s line (`file:line: error: msg (in fn)`).
+    /// N38: an error at the statement being lowered, for where no source is at
+    /// hand: [`place_diags`] finds its file and line.
+    fn diag_here(&self, msg: &str) {
+        let at = self.fb.cur_span().map_or(String::new(), |s| format!("{}:{}", s.file.0, s.lo));
+        let msg = format!("{DIAG_AT}{at}{DIAG_AT}{}{DIAG_AT}: error: {msg} (in `{}`)", self.file_name, self.fb.name());
+        LOWER_DIAGS.with(|d| d.borrow_mut().push(msg));
+    }
+
     fn diag_at(&self, s: Span, src: &str, msg: &str) {
         let line = src.get(..s.lo as usize).map_or(0, |p| p.matches('\n').count() + 1);
         let file = if self.file_name.is_empty() { file_of_src(src) } else { self.file_name.clone() };
@@ -19606,7 +19643,7 @@ impl<'a> Lowerer<'a> {
                 {
                     let (v, t) = self.expr(&args[0], src);
                     let to = primitive(n);
-                    return (self.coerce(v, t, to), to);
+                    return (self.coerce_cast(v, t, to), to);
                 }
                 // N17: `Outer.S(1)` — a dotted value-struct type, likewise.
                 if matches!(&**callee, Expr::Member { .. })
@@ -30510,13 +30547,7 @@ impl<'a> Lowerer<'a> {
                 return self.box_value(v, t, &key, None).0;
             }
             if t == IrType::Ptr && !self.explicit_conv && !matches!(v, Value::Const(_)) {
-                LOWER_DIAGS.with(|d| {
-                    d.borrow_mut().push(format!(
-                        "{}: error: NewBF cannot box a pointer or an array into an `Object` (in `{}`)",
-                        self.file_name,
-                        self.fb.name(),
-                    ))
-                });
+                self.diag_here("NewBF cannot box a pointer or an array into an `Object`");
             }
             return v;
         }
@@ -30740,6 +30771,22 @@ impl<'a> Lowerer<'a> {
             self.fb.store(vp, val);
             return b;
         }
+        // N38: what upstream refuses without a cast and cannot be right: a
+        // fraction into an integer, a literal its type has no room for.
+        if !self.explicit_conv && to.is_int() {
+            if from.is_float() {
+                let t = self.ir_type_full_name(from).unwrap_or_default();
+                let to = self.ir_type_full_name(to).unwrap_or_default();
+                self.diag_here(&format!("cannot convert `{t}` to `{to}` without a cast"));
+            } else if let Value::Const(Const::Int(n, _)) = &v
+                && from.is_int()
+                && from.bit_width() > to.bit_width()
+                && !int_fits(*n, to)
+            {
+                let t = self.ir_type_full_name(to).unwrap_or_default();
+                self.diag_here(&format!("the value {n} does not fit in `{t}`"));
+            }
+        }
         match (from, to) {
             // Same-width integers share one LLVM type (signedness isn't in the
             // type), so no cast is needed.
@@ -30792,14 +30839,7 @@ impl<'a> Lowerer<'a> {
                     && !self.class_is_a(b, a) =>
             {
                 let n = |i: StructId| self.structs.prefixes[i.0 as usize].trim_end_matches('.').to_string();
-                let msg = format!(
-                    "{}: error: cannot convert `{}` to `{}` (in `{}`)",
-                    self.file_name,
-                    n(a),
-                    n(b),
-                    self.fb.name(),
-                );
-                LOWER_DIAGS.with(|d| d.borrow_mut().push(msg));
+                self.diag_here(&format!("cannot convert `{}` to `{}`", n(a), n(b)));
                 Value::Const(Const::Null)
             }
             (a, b) if a.is_pointer() && b.is_pointer() => v,
@@ -30812,13 +30852,7 @@ impl<'a> Lowerer<'a> {
                     && !matches!(self.structs.kinds[id.0 as usize], StructKind::Value) =>
             {
                 let name = self.structs.prefixes[id.0 as usize].trim_end_matches('.').to_string();
-                LOWER_DIAGS.with(|d| {
-                    d.borrow_mut().push(format!(
-                        "{}: error: cannot convert a number to `{name}` (in `{}`)",
-                        self.file_name,
-                        self.fb.name(),
-                    ))
-                });
+                self.diag_here(&format!("cannot convert a number to `{name}`"));
                 Value::Const(Const::Null)
             }
             (a, b) if a.is_int() && b.is_pointer() => self.fb.cast(CastKind::IntToPtr, v, to),
@@ -32090,6 +32124,7 @@ fn const_field_init(init: &Expr, fty: IrType, src: &str) -> Option<Const> {
         (Const::Float(..), t) if !t.is_float() => None,
         (Const::Bool(_), t) if t != IrType::Bool => None,
         (Const::Int(..), IrType::Bool) => None,
+        (Const::Int(v, _), t @ IrType::Int { .. }) if !int_fits(v, t) => None,
         // `Object o = 5;` boxes; a number is no other class.
         (Const::Int(..), IrType::Ref(_)) => None,
         (c, _) => Some(c),

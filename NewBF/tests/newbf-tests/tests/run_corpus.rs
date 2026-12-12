@@ -337,6 +337,34 @@ fn generic_emission_that_differs_per_instance_is_a_diagnostic() {
     );
 }
 
+/// N38: a fraction into an integer, and a literal its type has no room for,
+/// need a cast (as upstream); they used to be cut short without a word.
+#[test]
+fn narrowing_without_a_cast_is_a_diagnostic() {
+    let src = "class Program {\n\
+               \tstatic void Take(uint8 x) { }\n\
+               \tpublic static int32 Main() {\n\
+               \t\tint i = 2.5;\n\
+               \t\tuint8 b = 300;\n\
+               \t\tTake(1000);\n\
+               \t\tint c = (int)2.5;\n\
+               \t\tuint8 d = (uint8)300;\n\
+               \t\tuint8 e = 255;\n\
+               \t\treturn 0;\n\
+               \t}\n\
+               }\n";
+    let (unit, _) = parse_file(src, FileId(0));
+    let files = [SourceFile { file: FileId(0), src, unit: &unit, name: "n.bf" }];
+    let (module, emit) = newbf_comptime::run_emission(&files).expect("emission runs");
+    let mut all: Vec<String> = module.diagnostics.iter().chain(emit.diagnostics.iter()).cloned().collect();
+    all.sort();
+    all.dedup();
+    assert_eq!(all.len(), 3, "{all:?}");
+    for (d, want) in all.iter().zip(["n.bf:4", "n.bf:5", "n.bf:6"]) {
+        assert!(d.contains(want), "{d}");
+    }
+}
+
 /// N19: no silent defaults. A call that resolves to nothing used to lower to
 /// an `undef` that the undef lint never saw when the value was discarded (an
 /// expression statement): the program compiled and the call never ran. An
