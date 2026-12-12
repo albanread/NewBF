@@ -23367,6 +23367,35 @@ impl<'a> Lowerer<'a> {
                 );
                 continue;
             }
+            // N33: a compound entry (`mB += 10`) on a field reads and
+            // combines (it used to store the right-hand side alone); on a
+            // property, or a field that is not a number, it is a diagnostic.
+            if let Expr::Assign { target: tgt, op, .. } = entry
+                && let Some(bop) = compound_op(*op)
+            {
+                let fi = match &**tgt {
+                    Expr::Ident(nm) => fields.iter().position(|(n, _)| n == nm.text(src)),
+                    _ => None,
+                };
+                let Expr::Assign { value, .. } = entry else { unreachable!() };
+                match fi {
+                    Some(i) if matches!(fields[i].1, IrType::Int { .. } | IrType::Float { .. }) => {
+                        let fty = fields[i].1;
+                        let fp = self.fb.field_addr(obj.clone(), id, i as u32);
+                        let cur = self.fb.load(fp.clone(), fty);
+                        let (v, vt) = self.expr(value, src);
+                        let rv = self.coerce(v, vt, fty);
+                        let nv = self.arith(bop, cur, rv, fty);
+                        self.fb.store(fp, nv);
+                    }
+                    _ => self.diag_at(
+                        entry.span(),
+                        src,
+                        "a compound initializer entry is supported only on a numeric field",
+                    ),
+                }
+                continue;
+            }
             if let Expr::Assign { target: tgt, value, .. } = entry
                 && let Expr::Ident(nm) = &**tgt
                 && let Some(i) = fields.iter().position(|(n, _)| n == nm.text(src))
