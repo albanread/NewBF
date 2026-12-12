@@ -16,6 +16,12 @@ cargo build -j 8 --workspace --offline
 ./target/debug/newbf-driver compile prog.bf -o prog && ./prog; echo $?
 ```
 
+Or run it under the JIT, with no object and no link (N27):
+
+```sh
+./target/debug/newbf-driver run prog.bf; echo $?
+```
+
 `Program.Main` returns an `int32`, and that value becomes the exit code. A
 corpus program states the value it should return in its first line, in the
 form `// expect: N`.
@@ -325,7 +331,23 @@ GlobalDCE over internalized symbols), so unused corlib types cost almost
 nothing in the object. `NEWBF_TIME=1` prints each phase's time (parse,
 lowering per corlib file, LLVM emission, codegen, link);
 `NEWBF_NO_DCE=1` keeps every function (to compare, or to inspect an
-object).
+object). The JIT prunes the same way (N27): `newbf-driver run` and a host
+calling `OrcJit::from_ir_entry(&module, &["Program.Main"])` compile only the
+entry and what it reaches (hello: 0.12 s to 0.02 s); `OrcJit::from_ir` still
+compiles everything, for hosts that look up other symbols.
+
+**N27 additions**: `T[N](a, b)` builds a fixed-size array, also as a
+parameter's default (`sized_ctor_default.bf`). `System.StringView` (pointer
+and length; a String or a string literal converts to it;
+`stringview_basic.bf`). `int32.MaxValue` … `double.MinValue`,
+`float.PositiveInfinity`/`NegativeInfinity`/`NaN`, `f.IsNaN`, `IsInfinity`,
+`IsFinite`, `IsNegative`, `BitConverter.Convert<TFrom, TTo>`
+(`prim_max_min.bf`, `float_special_values.bf`). `-0.0f` is negative zero and
+`!=` is true for NaN (both were wrong). `=> Math.Pow` picks the overload
+the target function type names (`method_ref_overload.bf`). A non-generic
+`typealias` works; the corlib has System.Interop's `c_int`, `c_long`, ….
+`ref c_int r = ref e.UnderlyingRef` and `e.ToString(str)` (the case name)
+on an enum (`enum_crepr_underlying_ref.bf`).
 
 **Comptime and reflection**: `[Comptime]` evaluation, `EmitTypeBody`
 generators, `typeof`, field and method reflection (`comptime_*`,
