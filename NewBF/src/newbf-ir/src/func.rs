@@ -264,6 +264,47 @@ impl FunctionBuilder {
         slot
     }
 
+    /// N38: when `v` is a `phi` of texts (and `null`s, and more such), the same
+    /// of the `String` objects of the literals.
+    pub fn literal_phi(&mut self, v: &Value, ty: IrType) -> Option<Value> {
+        let Value::Inst(id) = v else { return None };
+        let InstKind::Phi { incomings } = &self.insts[id.0 as usize].kind else { return None };
+        let incomings = incomings.clone();
+        if !incomings.iter().all(|(_, v)| self.is_literal(v, 0)) {
+            return None;
+        }
+        let of = incomings
+            .into_iter()
+            .map(|(b, v)| {
+                let o = match &v {
+                    Value::Const(Const::Str(s)) => {
+                        self.emit_in_entry(InstKind::GlobalAddr { name: format!("{}{s}", crate::STR_LIT) }, IrType::Ptr)
+                    }
+                    Value::Const(_) => v,
+                    _ => self.literal_phi(&v, ty)?,
+                };
+                Some((b, o))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let new = InstId(self.insts.len() as u32);
+        self.insts.push(InstData { kind: InstKind::Phi { incomings: of }, ty, span: self.insts[id.0 as usize].span });
+        let b = self.blocks.iter_mut().rev().find(|b| b.insts.contains(id))?;
+        let at = b.insts.iter().position(|i| i == id)?;
+        b.insts.insert(at + 1, new);
+        Some(Value::Inst(new))
+    }
+
+    fn is_literal(&self, v: &Value, depth: u32) -> bool {
+        match v {
+            Value::Const(Const::Str(_) | Const::Null) => true,
+            Value::Inst(id) if depth < 8 => {
+                matches!(&self.insts[id.0 as usize].kind, InstKind::Phi { incomings }
+                    if incomings.iter().all(|(_, v)| self.is_literal(v, depth + 1)))
+            }
+            _ => false,
+        }
+    }
+
     pub fn load(&mut self, ptr: Value, ty: IrType) -> Value {
         self.emit(InstKind::Load { ptr }, ty, None)
     }

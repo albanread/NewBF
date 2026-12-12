@@ -18,7 +18,7 @@ class Program {
 
 		int32 listsum = xs[0] + xs[1] + xs[2]; // 5 + 20 + 15 = 40
 
-		String s = "ABC";
+		String s = new String("ABC");
 		int32 strsum = s[0] + s[2]; // 'A'(65) + 'C'(67) = 132
 
 		delete xs;

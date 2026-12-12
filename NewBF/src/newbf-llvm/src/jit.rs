@@ -134,6 +134,7 @@ pub fn ir_reachable<'a>(ir: &'a IrModule, roots: &[&str]) -> std::collections::H
         for inst in &f.insts {
             let target = match &inst.kind {
                 newbf_ir::InstKind::Call { callee, .. } => callee.name.as_str(),
+                newbf_ir::InstKind::GlobalAddr { name } if name.starts_with(newbf_ir::STR_LIT) => newbf_ir::STR_LIT_CLASS,
                 newbf_ir::InstKind::GlobalAddr { name } => name.as_str(),
                 _ => continue,
             };

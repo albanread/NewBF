@@ -7,7 +7,7 @@
 //   r = 7*100 + (-1 + 1) + 72 + 104 = 700 + 0 + 72 + 104 = 876
 class Program {
 	public static int32 Main() {
-		String s = "Hello, World";
+		String s = new String("Hello, World");
 		int32 idx = s.IndexOf("World");
 		int32 miss = s.IndexOf("xyz");
 		String up = scope String(s);

@@ -8,10 +8,10 @@
 //   EndsWith("He")    → false →   (none)
 class Program {
 	public static int32 Main() {
-		String s = "Hello";
-		String pre = "He";
-		String bad = "lo";
-		String suf = "llo";
+		String s = new String("Hello");
+		String pre = new String("He");
+		String bad = new String("lo");
+		String suf = new String("llo");
 		int32 r = 0;
 		if (s.StartsWith(pre)) { r = r + 1000; }
 		if (s.StartsWith(bad)) { r = r + 1; }

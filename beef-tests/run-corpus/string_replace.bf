@@ -5,7 +5,7 @@
 // dots, last dot at index 5.
 class Program {
 	public static int32 Main() {
-		String s = "a.b.c.d";
+		String s = new String("a.b.c.d");
 		String r = s.Replace('.', '-');
 		int32 dots = s.Count('.');         // 3
 		int32 last = s.LastIndexOf('.');   // 5

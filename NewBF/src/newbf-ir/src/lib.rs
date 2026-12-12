@@ -52,6 +52,12 @@ pub fn user_name(text: &str) -> std::borrow::Cow<'_, str> {
 pub use print::{format_function, format_ir, format_reflection};
 pub use ty::{IrType, StructId};
 
+/// N38: `globaladdr` of this and a text names the corlib `String` object of a
+/// literal. It is made by the backend where it is used, one per text.
+pub const STR_LIT: &str = "$strlit:";
+/// The class data a literal's object points to.
+pub const STR_LIT_CLASS: &str = "String.$cvdata";
+
 #[cfg(test)]
 mod tests {
     use super::*;

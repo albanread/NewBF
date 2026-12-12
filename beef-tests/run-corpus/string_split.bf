@@ -5,7 +5,7 @@
 //   "a,bb,ccc".Split(',') → ["a","bb","ccc"]  (Count 3, lengths 1/2/3)
 class Program {
 	public static int32 Main() {
-		String s = "a,bb,ccc";
+		String s = new String("a,bb,ccc");
 		String[] parts = s.Split(',');
 		int32 r = (int32)parts.Count * 100;   // 300
 		r = r + (int32)parts[0].Length();     // + 1

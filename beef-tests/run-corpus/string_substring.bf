@@ -9,7 +9,7 @@
 //   total                                          = 32
 class Program {
 	public static int32 Main() {
-		String s = "abcdef";
+		String s = new String("abcdef");
 		String sub = s.Substring(2, 3);
 		int32 r = sub.Length() * 10 + (sub.CharAt(0) - 'a');
 		delete sub;

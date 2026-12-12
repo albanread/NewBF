@@ -6,8 +6,8 @@
 //   sum = 97+98+99+100+33 = 427, len 5 -> 5*1000 + 427
 class Program {
 	public static int32 Main() {
-		String s = "ab";
-		String t = "cd";
+		String s = new String("ab");
+		String t = new String("cd");
 		s.Append(t);
 		s.Append('!');
 		int32 sum = 0;

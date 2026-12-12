@@ -12,6 +12,10 @@
 //! before, which `defer` it is, and the values it kept. Each exit of the scope
 //! jumps to one block, the drain, which takes the nodes newest first and
 //! comes back.
+//!
+//! N38: once a method has such a list, what its `scope::` and, after the first
+//! node, its own block's `defer` and `scope` leave behind are nodes as well:
+//! the list is then the one order.
 
 use super::*;
 
@@ -38,17 +42,19 @@ pub(super) struct DeferList {
     drain: BlockId,
     back: Vec<BlockId>,
     sites: Vec<DeferSite>,
-    /// Where the newest registration stands among the frame's `scope`
-    /// allocations and `defer`s.
+    /// Where the first registration stands among the frame's `scope`
+    /// allocations and `defer`s: what came before waits for the list.
     at: (usize, usize),
+    /// The block's own `scope` allocations among the nodes.
+    cells: Vec<ScopeAlloc>,
 }
 
-struct DeferSite {
-    st: Stmt,
-    file: String,
-    src: std::rc::Rc<str>,
-    scopes: Vec<HashMap<String, Binding>>,
-    kept: Vec<(Value, IrType)>,
+enum DeferSite {
+    Run { st: Box<Stmt>, file: String, src: std::rc::Rc<str>, scopes: Vec<HashMap<String, Binding>>, kept: Vec<(Value, IrType)> },
+    /// An object of this class, or a closure's env, that the node keeps.
+    Free(Option<StructId>),
+    /// One of the block's own.
+    Alloc(ScopeAlloc),
 }
 
 enum Target {
@@ -80,7 +86,7 @@ impl Lowerer<'_> {
         let head = self.fb.entry_null_slot();
         let state = self.fb.alloca(IrType::I64);
         let drain = self.fb.create_block("defer.drain");
-        self.defer_lists.push(DeferList { frame, scopes, head, state, drain, back: Vec::new(), sites: Vec::new(), at: (0, 0) });
+        self.defer_lists.push(DeferList { frame, scopes, head, state, drain, back: Vec::new(), sites: Vec::new(), at: (0, 0), cells: Vec::new() });
         self.defer_lists.len() - 1
     }
 
@@ -105,7 +111,7 @@ impl Lowerer<'_> {
             Target::Method => (1.min(here), 0),
             Target::Mixin => self.mixin_stack.last().map_or((here, 0), |m| (m.frame, m.scopes)),
         };
-        let wide = frame < here;
+        let wide = frame < here || self.defer_lists.iter().any(|l| l.frame == here && !l.sites.is_empty());
         let mut kept = Kept { src: String::new(), locals: Vec::new() };
         let st = self.keep_operands(body, wide, &mut kept, src);
         let text: std::rc::Rc<str> = if kept.locals.is_empty() { src.into() } else { std::mem::take(&mut kept.src).into() };
@@ -126,8 +132,70 @@ impl Lowerer<'_> {
             return;
         }
         let li = self.defer_list(frame, scopes);
-        let vals: Vec<(Value, IrType)> = kept.locals.iter().filter_map(|n| self.lookup(n)).collect();
-        // The node: the one before, the site, the kept values.
+        let kept: Vec<(Value, IrType)> = kept.locals.iter().filter_map(|n| self.lookup(n)).collect();
+        // A block reads the variables of the scope it waits for; a call reads
+        // what it kept. What is bound to an address computed here is not
+        // there at the end.
+        let depth = self.defer_lists[li].scopes;
+        let is_block = matches!(body, Stmt::Block { .. });
+        let mut names: Vec<HashMap<String, Binding>> = self.scopes.clone();
+        if is_block && depth > 0 {
+            names.truncate(depth);
+        }
+        for s in &mut names {
+            s.retain(|_, b| !matches!(b.0, Value::Inst(_)) || self.fb.alloca_elem(&b.0).is_some());
+        }
+        let vals = kept.iter().map(|(slot, t)| (self.fb.load(slot.clone(), *t), *t)).collect();
+        let file = if self.file_name.is_empty() { file_of_src(src) } else { self.file_name.clone() };
+        self.add_node(li, vals, DeferSite::Run { st: Box::new(st), file, src: text, scopes: names, kept });
+    }
+
+    /// What `scope::` in an inner block made joins the method's list, when it
+    /// has one.
+    pub(super) fn scope_node(&mut self, obj: &Value, id: Option<StructId>) -> bool {
+        let Some(li) = self.defer_lists.iter().position(|l| l.frame == 1) else { return false };
+        self.add_node(li, vec![(obj.clone(), IrType::Ptr)], DeferSite::Free(id));
+        true
+    }
+
+    /// After a statement of the block that has the list: its `scope`
+    /// allocations join the list too.
+    pub(super) fn adopt_allocs(&mut self) {
+        let here = self.scope_allocs.len() - 1;
+        let Some(li) = self.defer_lists.iter().position(|l| l.frame == here && !l.sites.is_empty()) else { return };
+        let from = self.defer_lists[li].at.0;
+        let frame = &mut self.scope_allocs[here].1;
+        if frame.len() <= from || self.terminated {
+            return;
+        }
+        for a in frame.split_off(from) {
+            let a = match a {
+                ScopeAlloc::Direct { val, id, bind_slot } => {
+                    let slot = self.fb.entry_null_slot();
+                    self.fb.store(slot.clone(), val);
+                    ScopeAlloc::Slot { slot, id, bind_slot }
+                }
+                a => a,
+            };
+            self.defer_lists[li].cells.push(a.clone());
+            self.add_node(li, Vec::new(), DeferSite::Alloc(a));
+        }
+    }
+
+    /// The cell of the local `bind_slot`'s object among the nodes.
+    pub(super) fn node_cell(&self, bind_slot: &Value) -> Option<Value> {
+        self.defer_lists.iter().flat_map(|l| &l.cells).find_map(|a| match a {
+            ScopeAlloc::Slot { slot, bind_slot: Some(b), .. } | ScopeAlloc::RawSlot { slot, bind_slot: Some(b) }
+                if b == bind_slot =>
+            {
+                Some(slot.clone())
+            }
+            _ => None,
+        })
+    }
+
+    /// Add a node to the list: the one before, the site, the values.
+    fn add_node(&mut self, li: usize, vals: Vec<(Value, IrType)>, site: DeferSite) {
         let mut size = Value::int(16, IrType::I64);
         let mut at = Vec::new();
         for (_, t) in &vals {
@@ -143,35 +211,21 @@ impl Lowerer<'_> {
         let head = self.defer_lists[li].head.clone();
         let before = self.fb.load(head.clone(), IrType::Ptr);
         self.fb.store(node.clone(), before);
-        let site = self.defer_lists[li].sites.len();
+        let nth = self.defer_lists[li].sites.len();
         let a = self.fb.elem_addr(node.clone(), IrType::I64, Value::int(1, IrType::I64));
-        self.fb.store(a, Value::int(site as i128, IrType::I64));
-        for ((slot, t), off) in vals.iter().zip(at) {
-            let v = self.fb.load(slot.clone(), *t);
+        self.fb.store(a, Value::int(nth as i128, IrType::I64));
+        for ((v, _), off) in vals.into_iter().zip(at) {
             let a = self.fb.elem_addr(node.clone(), IrType::U8, off);
             self.fb.store(a, v);
         }
         self.fb.store(head, node);
-        // A block reads the variables of the scope it waits for; a call reads
-        // what it kept. What is bound to an address computed here is not
-        // there at the end.
-        let depth = self.defer_lists[li].scopes;
-        let is_block = matches!(body, Stmt::Block { .. });
-        let mut names: Vec<HashMap<String, Binding>> = self.scopes.clone();
-        if is_block && depth > 0 {
-            names.truncate(depth);
-        }
-        for s in &mut names {
-            s.retain(|_, b| !matches!(b.0, Value::Inst(_)) || self.fb.alloca_elem(&b.0).is_some());
-        }
-        let at = (
-            self.scope_allocs[frame].1.len(),
-            self.defers.get(frame).map_or(0, |d| d.len()),
-        );
-        let file = if self.file_name.is_empty() { file_of_src(src) } else { self.file_name.clone() };
+        let frame = self.defer_lists[li].frame;
+        let at = (self.scope_allocs[frame].1.len(), self.defers.get(frame).map_or(0, |d| d.len()));
         let l = &mut self.defer_lists[li];
-        l.at = at;
-        l.sites.push(DeferSite { st, file, src: text, scopes: names, kept: vals });
+        if l.sites.is_empty() {
+            l.at = at;
+        }
+        l.sites.push(site);
     }
 
     /// The deferred statement with its receiver, its arguments and the pointer
@@ -369,8 +423,32 @@ impl Lowerer<'_> {
             let mine = self.fb.cmp(CmpPred::Eq, which.clone(), Value::int(k as i128, IrType::I64));
             self.fb.cond_br(mine, run, next);
             self.fb.switch_to(run);
+            let (st, file, src, scopes, kept) = match s {
+                DeferSite::Run { st, file, src, scopes, kept } => (st, file, src, scopes, kept),
+                DeferSite::Free(id) => {
+                    let a = self.fb.elem_addr(node.clone(), IrType::U8, Value::int(16, IrType::I64));
+                    let obj = self.fb.load(a, IrType::Ptr);
+                    self.fb.call("newbf_free", vec![node.clone()], IrType::Void);
+                    match id {
+                        Some(id) => self.emit_destroy(obj, id),
+                        None => {
+                            self.fb.call("newbf_free", vec![obj], IrType::Void);
+                        }
+                    }
+                    self.fb.br(l.drain);
+                    self.fb.switch_to(next);
+                    continue;
+                }
+                DeferSite::Alloc(a) => {
+                    self.fb.call("newbf_free", vec![node.clone()], IrType::Void);
+                    self.free_scope_alloc(&a);
+                    self.fb.br(l.drain);
+                    self.fb.switch_to(next);
+                    continue;
+                }
+            };
             let mut off = Value::int(16, IrType::I64);
-            for (slot, t) in &s.kept {
+            for (slot, t) in &kept {
                 let a = self.fb.elem_addr(node.clone(), IrType::U8, off.clone());
                 let v = self.fb.load(a, *t);
                 self.fb.store(slot.clone(), v);
@@ -380,7 +458,7 @@ impl Lowerer<'_> {
                 off = self.fb.bin(IrBin::Add, off, n, IrType::I64);
             }
             self.fb.call("newbf_free", vec![node.clone()], IrType::Void);
-            let scopes = std::mem::replace(&mut self.scopes, s.scopes);
+            let scopes = std::mem::replace(&mut self.scopes, scopes);
             let loops = std::mem::take(&mut self.loops);
             self.scopes.push(HashMap::default());
             let lists = std::mem::take(&mut self.defer_lists);
@@ -388,13 +466,13 @@ impl Lowerer<'_> {
             let b = self.fb.current_block();
             let frames = std::mem::replace(&mut self.scope_allocs, vec![(b, Vec::new()), (b, Vec::new()), (b, Vec::new())]);
             let inner = std::mem::replace(&mut self.defer_drain, true);
-            let file = std::mem::replace(&mut self.file_name, s.file);
-            self.stmt(&s.st, &s.src);
+            let file = std::mem::replace(&mut self.file_name, file);
+            self.stmt(&st, &src);
             self.file_name = file;
             self.defer_drain = inner;
             if !self.terminated {
                 let defs = self.defers.iter().flatten().cloned().collect();
-                self.run_cleanups(defs, 0, &s.src);
+                self.run_cleanups(defs, 0, &src);
             }
             self.scope_allocs = frames;
             self.defers = defers;

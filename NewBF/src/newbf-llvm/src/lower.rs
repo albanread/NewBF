@@ -87,8 +87,11 @@ pub fn emit_module_bodies<'ctx>(
         explicit: ir.explicit_layouts.clone(),
         classvdata_ty,
         target_data,
+        string_ty: None,
+        literals: Default::default(),
     };
     cg.build_struct_types(ir);
+    cg.string_ty = ir.structs.iter().position(|s| s.name == "String").map(|i| cg.struct_types[i]);
     cg.declare_all(ir);
     cg.emit_classvdata(ir);
     cg.emit_metadata(ir);
@@ -133,6 +136,8 @@ pub fn emit_module_aot<'ctx>(ctx: &'ctx Context, ir: &IrModule) -> LlvmModule<'c
             .get_struct_type("ClassVData")
             .unwrap_or_else(|| ctx.opaque_struct_type("ClassVData")),
         target_data,
+        string_ty: None,
+        literals: Default::default(),
     };
     cg.emit_aot_bootstrap(ir);
     module
@@ -216,6 +221,9 @@ struct Codegen<'ctx, 'a> {
     /// RF-T4: the host data layout, for concrete struct sizes (`%struct.Type`'s
     /// `mSize` is a const i32 — `get_abi_size(struct_type)` truncated to i32).
     target_data: inkwell::targets::TargetData,
+    /// N38: the corlib `String`, and the literals made so far.
+    string_ty: Option<StructType<'ctx>>,
+    literals: std::cell::RefCell<std::collections::HashMap<String, PointerValue<'ctx>>>,
 }
 
 impl<'ctx> Codegen<'ctx, '_> {
@@ -412,17 +420,34 @@ impl<'ctx> Codegen<'ctx, '_> {
     /// return a `ptr` to its first byte (a `char8*`). Same shape as `Const::Str`
     /// lowering, but reusable for metadata name strings.
     fn emit_cstr(&self, s: &str) -> PointerValue<'ctx> {
-        let i8t = self.ctx.i8_type();
-        let bytes: Vec<_> = s
-            .bytes()
-            .chain(std::iter::once(0u8))
-            .map(|b| i8t.const_int(u64::from(b), false))
-            .collect();
-        let arr = i8t.const_array(&bytes);
+        let arr = self.ctx.const_string(s.as_bytes(), true);
         let g = self.module.add_global(arr.get_type(), None, ".str.meta");
         g.set_initializer(&arr);
         g.set_constant(true);
         g.set_linkage(inkwell::module::Linkage::Private);
+        g.as_pointer_value()
+    }
+
+    /// N38: the `String` object of a literal: constant, its capacity 0.
+    fn string_literal(&self, s: &str) -> PointerValue<'ctx> {
+        if let Some(p) = self.literals.borrow().get(s) {
+            return *p;
+        }
+        let null = self.ctx.ptr_type(AddressSpace::default()).const_null();
+        let Some(ty) = self.string_ty else { return null };
+        let int = self.ctx.i64_type();
+        let class = self.module.get_global(newbf_ir::STR_LIT_CLASS).map_or(null, |g| g.as_pointer_value());
+        let init = ty.const_named_struct(&[
+            class.into(),
+            self.emit_cstr(s).into(),
+            int.const_int(s.len() as u64, false).into(),
+            int.const_zero().into(),
+        ]);
+        let g = self.module.add_global(ty, None, ".strlit");
+        g.set_initializer(&init);
+        g.set_constant(true);
+        g.set_linkage(inkwell::module::Linkage::Private);
+        self.literals.borrow_mut().insert(s.to_string(), g.as_pointer_value());
         g.as_pointer_value()
     }
 
@@ -1041,13 +1066,7 @@ impl<'ctx> Codegen<'ctx, '_> {
             Const::Str(s) => {
                 // A private, NUL-terminated `[N x i8]` constant; the value is
                 // a `ptr` to its first byte (a C `char*`).
-                let i8t = self.ctx.i8_type();
-                let bytes: Vec<_> = s
-                    .bytes()
-                    .chain(std::iter::once(0u8))
-                    .map(|b| i8t.const_int(u64::from(b), false))
-                    .collect();
-                let arr = i8t.const_array(&bytes);
+                let arr = self.ctx.const_string(s.as_bytes(), true);
                 let g = self.module.add_global(arr.get_type(), None, ".str");
                 g.set_initializer(&arr);
                 g.set_constant(true);
@@ -1411,6 +1430,9 @@ impl<'ctx> Codegen<'ctx, '_> {
                         .basic()
                         .map(|v| self.reconcile_to(v, ty))
                 }
+            }
+            InstKind::GlobalAddr { name } if name.starts_with(newbf_ir::STR_LIT) => {
+                Some(self.string_literal(&name[newbf_ir::STR_LIT.len()..]).into())
             }
             InstKind::GlobalAddr { name } => self
                 .module

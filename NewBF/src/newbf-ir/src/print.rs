@@ -254,6 +254,7 @@ impl Printer<'_> {
                 let a: Vec<String> = args.iter().map(|v| self.value(v)).collect();
                 format!("call {} @{}({})", ty.mnemonic(), callee.name, a.join(", "))
             }
+            InstKind::GlobalAddr { name } if name.starts_with(crate::STR_LIT) => format!("globaladdr @{}", name.escape_debug()),
             InstKind::GlobalAddr { name } => format!("globaladdr @{name}"),
             InstKind::CallIndirect { callee, args } => {
                 let a: Vec<String> = args.iter().map(|v| self.value(v)).collect();

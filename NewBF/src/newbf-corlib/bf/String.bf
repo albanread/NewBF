@@ -43,7 +43,10 @@ class String {
 		this.mPtr = Internal.Malloc(this.mCapacity);
 		this.mLength = 0;
 	}
-	public ~this() { Internal.Free(this.mPtr); }
+	public ~this() {
+		if (this.mCapacity == 0) { Runtime.FatalError("a string literal cannot be deleted: it is the program's own"); }
+		Internal.Free(this.mPtr);
+	}
 	public int AllocSize { get { return this.mCapacity; } }
 
 	public int Length() { return this.mLength; }
@@ -323,6 +326,7 @@ class String {
 		this.Append(c);
 	}
 	void Grow() {
+		if (this.mCapacity == 0) { Runtime.FatalError("a string literal cannot be changed: make a String of it first (scope String(text))"); }
 		int nc = this.mCapacity * 2;
 		char8* nb = Internal.Malloc(nc);
 		Internal.MemCpy(nb, this.mPtr, this.mLength);

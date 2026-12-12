@@ -5,7 +5,7 @@
 // bytes printed are asserted by the console_output capture test.
 class Program {
 	public static int32 Main() {
-		String s = "Hello, world!";
+		String s = new String("Hello, world!");
 		Console.WriteLine(s);
 		int32 n = s.Length();
 		delete s;

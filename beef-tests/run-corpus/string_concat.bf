@@ -5,8 +5,8 @@
 // char '!' = 33). Result = 13*100 + 33 = 1333.
 class Program {
 	public static int32 Main() {
-		String a = "Hello, ";
-		String b = "World";
+		String a = new String("Hello, ");
+		String b = new String("World");
 		String c = a + b;          // "Hello, World" (len 12)
 		String d = c + '!';        // "Hello, World!" (len 13)
 		int32 r = (int32)d.Length() * 100 + d.CharAt(12);  // 1300 + 33 = 1333

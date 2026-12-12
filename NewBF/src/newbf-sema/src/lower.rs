@@ -14145,7 +14145,14 @@ fn emit_closure(
         }
         // N15: a captured `this` (the body names `this` or a member).
         if n == "this" {
-            lw.this_slot = Some((addr, *t));
+            lw.this_slot = Some(match *t {
+                IrType::Struct(id) => {
+                    let slot = lw.fb.alloca(IrType::Ref(id));
+                    lw.fb.store(slot.clone(), addr);
+                    (slot, IrType::Ref(id))
+                }
+                t => (addr, t),
+            });
             continue;
         }
         let elem = cap_elems.iter().find(|(en, _, _)| en == n);
@@ -15713,6 +15720,9 @@ impl<'a> Lowerer<'a> {
                         continue;
                     }
                     self.stmt(st, src);
+                    if !self.defer_lists.is_empty() {
+                        self.adopt_allocs();
+                    }
                     if self.terminated {
                         // N16: a local function declared after the block's
                         // `return` is still emitted (an earlier statement may
@@ -18435,6 +18445,11 @@ impl<'a> Lowerer<'a> {
             && let Some(mine @ (ScopeAlloc::Direct { .. } | ScopeAlloc::Slot { .. })) = frame.last().cloned()
         {
             frame.pop();
+            if let ScopeAlloc::Direct { id, .. } | ScopeAlloc::Slot { id, .. } = mine
+                && self.scope_node(&r.0, Some(id))
+            {
+                return r;
+            }
             let moved = match mine {
                 ScopeAlloc::Direct { id, .. } | ScopeAlloc::Slot { id, .. } if looped => {
                     self.chain_alloc(r.0.clone(), Some(id))
@@ -18468,6 +18483,9 @@ impl<'a> Lowerer<'a> {
             && !self.scope_allocs.is_empty()
         {
             let of_method = is_method_scope(e, src) && self.scope_allocs.len() > 2;
+            if of_method && self.scope_node(&env, None) {
+                return;
+            }
             if of_method && !self.loops.is_empty() {
                 let c = self.chain_alloc(env, None);
                 self.scope_allocs[1].1.push(c);
@@ -19113,7 +19131,7 @@ impl<'a> Lowerer<'a> {
                 let Some(name) = self.structs.lambda_names.get(span).cloned() else {
                     return (undef(IrType::I64), IrType::I64);
                 };
-                let caps = self.detect_captures(body, params, src);
+                let mut caps = self.detect_captures(body, params, src);
                 let by_ref = lambda_captures_by_ref(*span, src);
                 let named: Vec<Option<bool>> = caps.iter().map(|(n, _, _)| capture_named(*span, src, n)).collect();
                 let some_named = named.iter().any(Option::is_some);
@@ -19132,6 +19150,19 @@ impl<'a> Lowerer<'a> {
                 } else {
                     vec![false; caps.len()]
                 };
+                // N38: a struct's `this` is copied as any other capture.
+                if !is_bare_lambda(*span, src) {
+                    for (i, (n, slot, ty)) in caps.iter_mut().enumerate() {
+                        if n == "this"
+                            && !by_refs[i]
+                            && let IrType::Ref(id) = *ty
+                            && matches!(self.structs.kinds[id.0 as usize], StructKind::Value)
+                        {
+                            *slot = self.fb.load(slot.clone(), *ty);
+                            *ty = IrType::Struct(id);
+                        }
+                    }
+                }
                 for ((n, _, _), _) in caps.iter().zip(&by_refs).filter(|(_, r)| **r) {
                     self.structs.lambda_by_ref.borrow_mut().insert(format!("{name}\0{n}"));
                 }
@@ -25805,7 +25836,7 @@ impl<'a> Lowerer<'a> {
         let key = self.arg_box_of(&v).map(str::to_string);
         match t {
             IrType::Int { .. } if string_id.is_some() && let Some(en) = key.as_deref().filter(|k| self.structs.enums.contains_key(k)) => {
-                let out = self.construct_string(Value::str(String::new()));
+                let out = self.string_of(string_id.unwrap(), Value::str(String::new()));
                 let x = self.coerce(v, t, IrType::I64);
                 self.append_enum_name(x, out.clone(), en);
                 set(self, "mKind", kind(5));
@@ -25845,7 +25876,7 @@ impl<'a> Lowerer<'a> {
             }
             IrType::Ref(id) | IrType::Struct(id) if string_id.is_some() => {
                 let sid = string_id.unwrap();
-                let out = self.construct_string(Value::str(String::new()));
+                let out = self.string_of(sid, Value::str(String::new()));
                 let sig = self.structs.methods[id.0 as usize]
                     .get("ToString")
                     .and_then(|c| pick_overload(c, &[IrType::Ref(sid)], true))
@@ -26474,7 +26505,7 @@ impl<'a> Lowerer<'a> {
             if matches!(v, Value::Const(Const::Str(_)))
                 && let Some(&s) = self.structs.by_name.raw("String")
             {
-                return (self.construct_string(v), IrType::Ref(s));
+                return (self.string_of(s, v), IrType::Ref(s));
             }
             return match self.box_key_expr(inner, t, src) {
                 Some(key) => self.box_value(v, t, &key, Some((*span, src))),
@@ -26640,6 +26671,13 @@ impl<'a> Lowerer<'a> {
         // N37: `String s = null;` is no String (it made one of the bytes at 0).
         if matches!(cstr, Value::Const(Const::Null)) {
             return cstr;
+        }
+        // N38: a literal is one object, which nobody owns, as upstream's.
+        if let Value::Const(Const::Str(s)) = &cstr {
+            return self.fb.global_addr(format!("{}{s}", newbf_ir::STR_LIT));
+        }
+        if let Some(p) = self.fb.literal_phi(&cstr, IrType::Ref(id)) {
+            return p;
         }
         // N37: nor is one of `c ? null : "a"`, when it is null.
         if !matches!(cstr, Value::Const(_)) {
@@ -26907,6 +26945,10 @@ impl<'a> Lowerer<'a> {
     /// null-guarded frame cleanup is a no-op. Searches every open frame (the
     /// deleted binding may live in an outer frame than the current point).
     fn deregister_scope_binding(&mut self, bind_slot: &Value) {
+        if let Some(cell) = self.node_cell(bind_slot) {
+            self.fb.store(cell, Value::Const(Const::Null));
+            return;
+        }
         // Find which frame + which entry; collect the action, then apply it
         // (avoids holding a mutable borrow across the `store`).
         let mut found: Option<(usize, usize)> = None;
@@ -30631,7 +30673,10 @@ impl<'a> Lowerer<'a> {
             && let IrType::Struct(sid) = to
             && self.structs.by_name.get("StringView") == Some(&sid)
         {
-            let n = self.fb.call("StringView.CStrLen".to_string(), vec![v.clone()], IrType::I64);
+            let n = match &v {
+                Value::Const(Const::Str(s)) => Value::int(s.len() as i128, IrType::I64),
+                _ => self.fb.call("StringView.CStrLen".to_string(), vec![v.clone()], IrType::I64),
+            };
             let slot = self.fb.alloca(to);
             self.fb.store(slot.clone(), zero_of(to));
             let fa = self.fb.field_addr(slot.clone(), sid, 0);

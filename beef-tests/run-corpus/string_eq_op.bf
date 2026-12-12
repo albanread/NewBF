@@ -4,9 +4,9 @@
 // other classes keep reference identity.)
 class Program {
 	public static int32 Main() {
-		String a = "hello";
-		String b = "hello";   // distinct object, equal value
-		String c = "world";
+		String a = new String("hello");
+		String b = new String("hello");   // distinct object, equal value
+		String c = new String("world");
 		int32 r = 0;
 		if (a == b) { r = r + 40; }    // value-equal -> +40
 		if (a != c) { r = r + 2; }     // value-unequal -> +2

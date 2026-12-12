@@ -23,9 +23,7 @@ class Console {
 
 	public static void WriteLine(String s) {
 		Console.Write(s);
-		String nl = "\n";
-		Console.Write(nl);
-		delete nl;
+		Console.Write("\n");
 	}
 
 	// Decimal rendering of an int, printed with a trailing newline. Selected
@@ -49,15 +47,7 @@ class Console {
 	// Print a bool as `true`/`false` with a trailing newline. Selected over the
 	// int/String overloads by the argument's type.
 	public static void WriteLine(bool b) {
-		if (b) {
-			String t = "true";
-			Console.WriteLine(t);
-			delete t;
-		} else {
-			String f = "false";
-			Console.WriteLine(f);
-			delete f;
-		}
+		Console.WriteLine(b ? (String)"true" : (String)"false");
 	}
 
 	// N37: `Write(x)` / `WriteLine(x)` of a value whose type has a text of its

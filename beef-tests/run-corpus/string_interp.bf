@@ -5,7 +5,7 @@
 // "hi Bob! n=42" — length 12, last char '2' (= 50). Result = 12*90 + 50 + 1 = 1131.
 class Program {
 	public static int32 Main() {
-		String who = "Bob";
+		String who = new String("Bob");
 		int n = 42;
 		String s = $"hi {who}! n={n}";   // "hi Bob! n=42"
 		int32 len = (int32)s.Length();   // 12
