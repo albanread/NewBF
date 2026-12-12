@@ -518,6 +518,8 @@ fn run_emission_inner(
                      (no matching type registered this round)"
                 ));
             };
+            // N36: the owner as the program names it.
+            let qual = newbf_ir::user_name(qual).into_owned();
             let key: EmitKey = (qual.clone(), normalize(&text));
             if seen.insert(key) {
                 new_units.push((qual.clone(), text));

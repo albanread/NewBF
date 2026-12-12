@@ -794,6 +794,18 @@ a fixed-size array with `for (int i < a.Count)`.
   their full name (`NsB.Foo.`). Names that do not clash resolve as before:
   a leading namespace in an expression is dropped. `System` and its
   sub-namespaces are the root namespace (NewBF's corlib is declared there).
+- **A program's own types named like the corlib's** (N36,
+  `user_types_corlib_names.bf`, `user_types_namespaced.bf`): `class Pool`,
+  `struct Range`, `class List<T>`, `enum Type`, at the top level, in a
+  namespace or nested. The program means its own; the corlib's code and the
+  compiler's uses (`String` for a literal, `Range` for `0..<n`) stay on the
+  corlib's, which the program reaches as `System.Pool`,
+  `System.Collections.List<int>`. A source pre-pass (`user_types.rs`) gives
+  such a type a name of its own inside the compiler (`Pool__nbuser1`, which
+  symbols and the debugger show); type names, `nameof` and diagnostics show
+  `Pool`.
+- **A member named like a type** (`Tank Tank { get; set; }`; N36): in
+  `Tank.x` the name is the member's unless `x` is a static of the type.
 - **Anonymous struct types** are not supported.
 - **Enums**: a payload enum keeps its tag first (`{tag, payload…}`), so its
   size can differ from upstream's (an enum with `case Two(int a, int b)`

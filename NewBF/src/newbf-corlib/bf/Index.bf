@@ -6,10 +6,7 @@
 // `^n` is `Index.FromEnd(n)`; a range with an `^n` operand or an open end
 // (`1...`, `...^2`, `...`) is an `IndexRange`. Sema builds them through the
 // `Make…` statics (not in upstream). IndexRange's fields are public
-// (upstream's are protected and read with `[Friend]`). A program that
-// declares its own `Index` or `IndexRange` gets no Index.bf, and the
-// `IndexRange` indexers of Span and List (between `NEWBF-INDEXRANGE`
-// markers) are cut out with it.
+// (upstream's are protected and read with `[Friend]`).
 namespace System
 {
 	enum Index

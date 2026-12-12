@@ -32,7 +32,9 @@ impl Value {
         Value::Const(Const::Bool(v))
     }
     pub fn str(s: impl Into<String>) -> Value {
-        Value::Const(Const::Str(s.into()))
+        let s: String = s.into();
+        // N36: a type's name as the program wrote it.
+        Value::Const(Const::Str(if s.contains(crate::USER_MARK) { crate::user_name(&s).into_owned() } else { s }))
     }
 }
 

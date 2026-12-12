@@ -250,6 +250,8 @@ struct StructTable {
     ret_events: HashMap<String, (IrType, Vec<IrType>)>,
     /// N35: some type declares `operator->`.
     has_arrow_op: bool,
+    /// N36: names that are both a type and some type's field or property.
+    type_members: HashSet<String>,
     /// N35: some class converts to another by an operator of its own.
     has_class_conv: bool,
     /// N35: the operators marked `[Commutable]`, and the conversions marked
@@ -1070,6 +1072,16 @@ impl StructTable {
                     && v.iter().any(|s| !s.is_instance && matches!((&*s.params, s.ret), ([IrType::Ref(_)], IrType::Ref(_))))
             })
         });
+        for d in &t.defs {
+            t.type_members.extend(d.fields.iter().filter(|f| t.by_name.contains_key(f.name.as_str())).map(|f| f.name.clone()));
+        }
+        for k in t.methods.iter().flat_map(|m| m.keys()) {
+            if let Some(p) = k.strip_prefix("get_")
+                && t.by_name.contains_key(p)
+            {
+                t.type_members.insert(p.to_string());
+            }
+        }
         t.has_arrow_op =
             t.methods.iter().any(|m| m.keys().any(|k| k.starts_with("operator") && k.ends_with("->")));
         // MX-T2: collect every declared mixin into `t.mixins` (collection only —
@@ -3539,17 +3551,13 @@ fn use_in_type<'a>(
             env,
         );
     }
-    // N29: `System.Collections.List<int>`: namespace segments, then the
-    // generic (as `lower_ty_env` reads it).
+    // N29: `System.Collections.List<int>`: namespace segments (N36: or types,
+    // `Outer.List<int>`), then the generic (as `lower_ty_env` reads it).
     if let AstType::Path { segments, .. } = ty
         && segments.len() > 1
         && let Some(last) = segments.last()
         && !last.args.is_empty()
         && segments[..segments.len() - 1].iter().all(|g| g.args.is_empty())
-        && crate::scope::rn_path(
-            &segments[..segments.len() - 1].iter().map(|g| g.name.text(src).to_string()).collect::<Vec<_>>(),
-        )
-        .is_none()
     {
         record_inst(last.name.text(src), &last.args, src, generics, gmethods, t, seen, monos, env);
     }
@@ -8816,7 +8824,7 @@ fn assign_type_ids_and_meta(structs: &StructTable, m: &mut Module) {
         m.add_type_meta(TypeMeta {
             type_id,
             struct_id: *id,
-            name: type_meta_simple_name(&structs.defs[i].name),
+            name: newbf_ir::user_name(&type_meta_simple_name(&structs.defs[i].name)).into_owned(),
             policy,
             is_ref: true,
             fields,
@@ -10162,55 +10170,27 @@ pub fn lower_program(files: &[SourceFile<'_>], _program: &Program) -> Module {
     // owned here for the duration of lowering.
     let t_lp = std::time::Instant::now();
     let prelude = newbf_corlib::prelude();
-    // N31: corlib's `Range`/`ClosedRange` give way to a program's own type
-    // of either name (NewBF keys types by simple name; upstream's are in
-    // `System`, which a program's namespace shadows).
-    fn declares(items: &[Item], src: &str, names: &[&str]) -> bool {
-        items.iter().any(|it| match it {
-            Item::Namespace { body: Some(b), .. } => declares(b, src, names),
-            Item::Type(td) => names.contains(&td.name.text(src)),
-            _ => false,
-        })
-    }
-    let user_range = files.iter().any(|f| declares(&f.unit.items, f.src, &["Range", "ClosedRange"]));
-    // N32: likewise `Index`/`IndexRange`, which also takes the `IndexRange`
-    // indexers out of Span.bf and List.bf (cut between markers, blanked so
-    // spans keep their offsets).
-    let user_index = files.iter().any(|f| declares(&f.unit.items, f.src, &["Index", "IndexRange"]));
     // N35: Numerics.bf only for a program that names one of its types.
     let vectors = ["float4", "int32_4", "bool4"];
-    let use_numerics = files.iter().any(|f| vectors.iter().any(|v| f.src.contains(v)))
-        && !files.iter().any(|f| declares(&f.unit.items, f.src, &vectors));
-    let use_counted = files.iter().any(|f| f.src.contains("RefCounted"))
-        && !files.iter().any(|f| declares(&f.unit.items, f.src, &["IRefCounted"]));
-    let cut_index = |t: &str| -> String {
-        let mut out = String::with_capacity(t.len());
-        let mut rest = t;
-        while let Some(a) = rest.find("// NEWBF-INDEXRANGE-BEGIN") {
-            let Some(b) = rest[a..].find("// NEWBF-INDEXRANGE-END") else { break };
-            out.push_str(&rest[..a]);
-            out.extend(rest[a..a + b].chars().map(|c| if c == '\n' { '\n' } else { ' ' }));
-            rest = &rest[a + b..];
-        }
-        out.push_str(rest);
-        out
-    };
+    let use_numerics = files.iter().any(|f| vectors.iter().any(|v| f.src.contains(v)));
+    let use_counted = files.iter().any(|f| f.src.contains("RefCounted"));
     let prelude_units: Vec<CompUnit> = prelude
         .iter()
         .enumerate()
         .map(|(i, ns)| {
-            let text = if (user_range && ns.0 == "Range.bf")
-                || (user_index && ns.0 == "Index.bf")
-                || (!use_numerics && ns.0 == "Numerics.bf")
-                || (!use_counted && ns.0 == "RefCounted.bf")
-            {
-                String::new()
-            } else if user_index && matches!(ns.0, "Span.bf" | "List.bf") {
-                cut_index(ns.1)
-            } else {
-                ns.1.to_string()
-            };
-            parse_file(&text, FileId(10_000u32 + i as u32)).0
+            let left_out = (!use_numerics && ns.0 == "Numerics.bf") || (!use_counted && ns.0 == "RefCounted.bf");
+            parse_file(if left_out { "" } else { ns.1 }, FileId(10_000u32 + i as u32)).0
+        })
+        .collect();
+    // N36: the program's types named like corlib ones get names of their own.
+    let user: Vec<(&str, &CompUnit, FileId)> = files.iter().map(|f| (f.src, f.unit, f.file)).collect();
+    let renamed = crate::user_types::rename(&prelude_units, prelude, &user);
+    let files: Vec<SourceFile<'_>> = files
+        .iter()
+        .enumerate()
+        .map(|(i, f)| match renamed.get(i) {
+            Some(Some((src, unit))) => SourceFile { file: f.file, src, unit, name: f.name },
+            _ => SourceFile { file: f.file, src: f.src, unit: f.unit, name: f.name },
         })
         .collect();
 
@@ -10904,6 +10884,11 @@ fn lower_all(all: &[SourceFile<'_>]) -> Module {
     // diagnostic of its own: error recovery after a diagnostic yields undef.
     if m.diagnostics.is_empty() {
         lint_undefs(all, &mut m);
+    }
+    for d in &mut m.diagnostics {
+        if d.contains(newbf_ir::USER_MARK) {
+            *d = newbf_ir::user_name(d).into_owned();
+        }
     }
     newbf_ir::phase_time("  lower: tail+lint", t_ph);
     m
@@ -11932,6 +11917,33 @@ fn implicit_this_member(s: Span) -> Expr {
         name: s,
         conditional: false,
     }
+}
+
+/// N36: in the operand of a `new` or `scope`, `Foo(1).x.y` is a member of
+/// the object `Foo(1)` makes: the same expression with that call put through
+/// `alloc`. `None` when the operand is the call itself.
+fn alloc_first(e: &Expr, alloc: &dyn Fn(&Expr) -> Expr) -> Option<Expr> {
+    fn has_call(e: &Expr) -> bool {
+        match e {
+            Expr::Call { .. } => true,
+            Expr::Member { base, .. } | Expr::Index { base, .. } => has_call(base),
+            _ => false,
+        }
+    }
+    let base_of = |b: &Expr| match b {
+        Expr::Call { callee, .. } if !has_call(callee) => Some(alloc(b)),
+        _ => alloc_first(b, alloc),
+    };
+    Some(match e {
+        Expr::Member { span, base, name, conditional } => {
+            Expr::Member { span: *span, base: Box::new(base_of(base)?), name: *name, conditional: *conditional }
+        }
+        Expr::Index { span, base, args } => Expr::Index { span: *span, base: Box::new(base_of(base)?), args: args.clone() },
+        Expr::Call { span, callee, args } if has_call(callee) => {
+            Expr::Call { span: *span, callee: Box::new(alloc_first(callee, alloc)?), args: args.clone() }
+        }
+        _ => return None,
+    })
 }
 
 thread_local! {
@@ -14426,6 +14438,38 @@ impl<'a> Lowerer<'a> {
             Expr::Member { base, .. } => self.names_type_path(base, src),
             _ => false,
         }
+    }
+
+    /// N36: `Tank.x` or `Tank.F()` where `Tank` is a member of `this` as
+    /// well as a type: the member's, unless `x` is a static of the type.
+    fn member_not_type(&self, e: &Expr, src: &str) -> Option<Expr> {
+        let m = match e {
+            Expr::Call { callee, .. } => &**callee,
+            _ => e,
+        };
+        let Expr::Member { span, base, name, conditional } = m else { return None };
+        let Expr::Ident(n) = &**base else { return None };
+        let word = n.text(src);
+        if !self.structs.type_members.contains(word) || !matches!(self.bare_member(word), Some(BareName::Field | BareName::Property)) {
+            return None;
+        }
+        let x = name.text(src);
+        let mut cur = self.structs.by_name.get(word).copied();
+        while let Some(id) = cur {
+            let i = id.0 as usize;
+            if self.structs.statics.contains_key(&format!("{}{x}", self.structs.prefixes[i]))
+                || [x.to_string(), format!("get_{x}")].iter().any(|k| self.structs.methods[i].get(k).is_some_and(|c| c.iter().any(|m| !m.is_instance)))
+                || self.structs.by_name.contains_key(&format!("{}{x}", self.structs.prefixes[i]))
+            {
+                return None;
+            }
+            cur = self.structs.bases[i];
+        }
+        let m = Expr::Member { span: *span, base: Box::new(implicit_this_member(*n)), name: *name, conditional: *conditional };
+        Some(match e {
+            Expr::Call { span, args, .. } => Expr::Call { span: *span, callee: Box::new(m), args: args.clone() },
+            _ => m,
+        })
     }
 
     /// N19: `e` is a bare name that names a type and no local.
@@ -17467,6 +17511,11 @@ impl<'a> Lowerer<'a> {
     }
 
     fn expr(&mut self, e: &Expr, src: &str) -> (Value, IrType) {
+        if !self.structs.type_members.is_empty()
+            && let Some(e2) = self.member_not_type(e, src)
+        {
+            return self.expr(&e2, src);
+        }
         if self.structs.has_arrow_op
             && let Some(e2) = self.arrow_operator(e, src)
         {
@@ -17558,6 +17607,18 @@ impl<'a> Lowerer<'a> {
                 value: value.clone(),
             };
             return self.expr(&synth, src);
+        }
+        // N36: `new Foo(1).mN`, `scope Foo().Go()`: the object, then its
+        // member.
+        if let Expr::Prefix { span, kw: kw @ (PrefixKw::New | PrefixKw::Scope), qualifier, operand } = e
+            && let Some(e2) = alloc_first(operand, &|c| Expr::Prefix {
+                span: Span { file: span.file, lo: span.lo, hi: c.span().hi },
+                kw: *kw,
+                qualifier: *qualifier,
+                operand: Box::new(c.clone()),
+            })
+        {
+            return self.expr(&e2, src);
         }
         // N35: `d.TryGetValue(k, let v)` is `out let v`, as upstream.
         if let Expr::Call { span, callee, args } = e
@@ -18583,6 +18644,7 @@ impl<'a> Lowerer<'a> {
                 // runs the destructors.
                 let alloc = if q.text(src) == "null" { None } else { self.custom_allocator(*q, src) };
                 let (v, t) = self.expr(operand, src);
+                let done = self.skip_if_null(&v);
                 if let IrType::Ref(id) = t
                     && !is_interface(self.structs, id)
                 {
@@ -18599,6 +18661,8 @@ impl<'a> Lowerer<'a> {
                         self.diag_at(*q, src, &format!("`delete:{qn}`: `{qn}` has no `Free(void*)` method"));
                     }
                 }
+                self.fb.br(done);
+                self.fb.switch_to(done);
                 (Value::Const(Const::Undef(IrType::Void)), IrType::Void)
             }
             Expr::Prefix {
@@ -19970,6 +20034,11 @@ impl<'a> Lowerer<'a> {
     }
 
     fn lvalue_new(&mut self, e: &Expr, src: &str) -> Option<(Value, IrType)> {
+        if !self.structs.type_members.is_empty()
+            && let Some(e2) = self.member_not_type(e, src)
+        {
+            return self.lvalue(&e2, src);
+        }
         if self.structs.has_arrow_op
             && let Some(e2) = self.arrow_operator(e, src)
         {
@@ -23607,6 +23676,7 @@ impl<'a> Lowerer<'a> {
                 // A distinct id each (past the class registry), as `Type ==`
                 // compares ids.
                 let type_id = VALUE_TYPE_ID_BASE + v.len() as u32;
+                let name = newbf_ir::user_name(&name).into_owned();
                 v.push(ValueTypeMeta { global: global.clone(), name, struct_id, size, flags, type_id });
             }
         });
@@ -23852,7 +23922,7 @@ impl<'a> Lowerer<'a> {
             Some((sp, src)) => {
                 let id = self.alloc_sites.len() as i32;
                 self.alloc_sites.push(AllocSite {
-                    function: self.fb.name().to_string(),
+                    function: newbf_ir::user_name(self.fb.name()).into_owned(),
                     file: self.file_name.clone(),
                     line: line_of(src, sp),
                 });
@@ -24972,10 +25042,13 @@ impl<'a> Lowerer<'a> {
         if self.is_array_expr(operand, src)
         {
             let (ptr, _) = self.expr(operand, src);
+            let done = self.skip_if_null(&ptr);
             let base = self
                 .fb
                 .elem_addr(ptr, IrType::U8, Value::int(-8, IrType::I64));
             self.fb.call("newbf_free", vec![base], IrType::Void);
+            self.fb.br(done);
+            self.fb.switch_to(done);
             return (Value::Const(Const::Undef(IrType::Void)), IrType::Void);
         }
         let (v, t) = self.expr(operand, src);
@@ -25020,6 +25093,12 @@ impl<'a> Lowerer<'a> {
             // the real destructor chain from the object's ClassVData.
             if is_interface(self.structs, id) {
                 self.emit_destroy_dynamic(v);
+            } else if !self.has_subclass(id) && (!dtor_chain(self.structs, id).is_empty() || has_field_dtors(self.structs, id)) {
+                // N36: `delete null` runs no destructor.
+                let done = self.skip_if_null(&v);
+                self.emit_destroy(v, id);
+                self.fb.br(done);
+                self.fb.switch_to(done);
             } else {
                 self.emit_destroy(v, id);
             }
@@ -25039,6 +25118,17 @@ impl<'a> Lowerer<'a> {
             self.deregister_scope_binding(&bind_slot);
         }
         (Value::Const(Const::Undef(IrType::Void)), IrType::Void)
+    }
+
+    /// N36: go on in a new block when `v` is not null, else at the returned
+    /// one (which the caller joins).
+    fn skip_if_null(&mut self, v: &Value) -> BlockId {
+        let live = self.fb.create_block("del.some");
+        let done = self.fb.create_block("del.none");
+        let some = self.fb.cmp(CmpPred::Ne, v.clone(), Value::Const(Const::Null));
+        self.fb.cond_br(some, live, done);
+        self.fb.switch_to(live);
+        done
     }
 
     /// Remove the `scope`-tracking for the local whose storage slot is `bind_slot`
@@ -29454,14 +29544,11 @@ fn lower_ty_env(ty: &AstType, src: &str, structs: &StructTable, env: TyEnv) -> I
         }
         // N29: `System.Collections.List<int>`: leading namespace segments
         // (corlib's types are not in namespaces) before a generic last one.
+        // N36: or the type it is nested in (`Outer.Inner<int>`).
         AstType::Path { span, segments }
             if segments.len() > 1
                 && !segments[segments.len() - 1].args.is_empty()
                 && segments[..segments.len() - 1].iter().all(|g| g.args.is_empty())
-                && crate::scope::rn_path(
-                    &segments[..segments.len() - 1].iter().map(|g| g.name.text(src).to_string()).collect::<Vec<_>>(),
-                )
-                .is_none()
                 && structs.expand_alias(ty, src, env).is_none() =>
         {
             let last = AstType::Path { span: *span, segments: vec![segments[segments.len() - 1].clone()] };

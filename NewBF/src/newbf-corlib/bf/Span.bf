@@ -99,7 +99,13 @@ struct Span<T>
 		set { mPtr[index] = value; }
 	}
 
-	// NEWBF-INDEXRANGE-BEGIN
+	// N36: `span[^1]`.
+	public T this[Index index]
+	{
+		get { return mPtr[index.Get(mLength)]; }
+		set { mPtr[index.Get(mLength)] = value; }
+	}
+
 	// N32: `span[1...]`, `span[...^2]`: a sub-span (upstream's checks left
 	// out).
 	public Span<T> this[IndexRange range]
@@ -113,7 +119,6 @@ struct Span<T>
 			return .(mPtr + start, end - start);
 		}
 	}
-	// NEWBF-INDEXRANGE-END
 
 	// N32: the elements last to first (upstream's nested ReverseEnumerator).
 	public SpanReverseEnumerator<T> Reversed

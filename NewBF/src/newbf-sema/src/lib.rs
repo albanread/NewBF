@@ -37,6 +37,7 @@ mod mixin_fold;
 mod const_type;
 mod ref_ret;
 mod nested_lift;
+mod user_types;
 
 pub use api::{ApiImport, ResolvedApi, discover_extern_methods, resolve_apis};
 pub use build::SourceFile;

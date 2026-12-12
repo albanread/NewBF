@@ -33,6 +33,22 @@ pub use module::{
     StructDef, TypeMeta, ValueTypeMeta, VtableDef,
 };
 pub use lint::{UndefUse, undef_uses};
+
+/// N36: what a program's type named like a corlib one has after its name
+/// inside the compiler, before a number (`Pool__nbuser1`).
+pub const USER_MARK: &str = "__nbuser";
+
+/// N36: `text` as the program wrote its names: without [`USER_MARK`]s.
+pub fn user_name(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains(USER_MARK) {
+        return text.into();
+    }
+    let mut out = String::with_capacity(text.len());
+    for (i, part) in text.split(USER_MARK).enumerate() {
+        out.push_str(if i == 0 { part } else { part.trim_start_matches(|c: char| c.is_ascii_digit()) });
+    }
+    out.into()
+}
 pub use print::{format_function, format_ir, format_reflection};
 pub use ty::{IrType, StructId};
 
