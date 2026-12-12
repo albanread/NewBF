@@ -1,4 +1,4 @@
-**Totals: 32/78 files compiled; 50/50 `[Test]` methods passed** (the total counts only files that compiled).
+**Totals: 34/78 files compiled; 56/56 `[Test]` methods passed** (the total counts only files that compiled).
 
 | file | compiled? | passed / total | first diagnostic |
 |---|---|---|---|
@@ -47,7 +47,7 @@
 | MethodCalls.bf | no | 0 / 0 | MethodCalls.bf:286: error: cannot infer the type arguments of generic method 'AddFloats' from these arguments; write them explicitly ('AddFloats<…>(…)') (in 'Me |
 | MethodSelection.bf | no | 0 / 0 | MethodSelection.bf:135: error: the name 'Handler' does not exist in the current context (in 'MethodSelection.TestBasics') |
 | Mixins.bf | no | 0 / 0 | Mixins.bf:182: error: no method 'MixA' matching these arguments on 'mc' (in 'Mixins.TestBasics') |
-| NullConditional.bf | no | 0 / 0 | NullConditional.bf:81: error: a declaration as a condition needs a nullable value or a reference (in 'NullConditional.TestBasic') |
+| NullConditional.bf | yes | 3 / 3 |  |
 | Nullable.bf | yes | 3 / 3 |  |
 | Numerics.bf | no | 0 / 0 | Numerics.bf:18: error: the name 'bool4' does not exist in the current context (in 'Numerics.TestNativeVectors') |
 | Objects.bf | yes | 2 / 2 |  |
@@ -71,7 +71,7 @@
 | Switches.bf | yes | 2 / 2 |  |
 | Threads.bf | no | 0 / 0 | Threads.bf:13: error: no method 'Start' matching these arguments on 'thread' (in 'Threads.TestJoinAfterJoined') |
 | TrackedAlloc.bf | yes | 0 / 0 |  |
-| Tuples.bf | no | 0 / 0 | Tuples.bf:34: error: cannot resolve 'tVal1 = (int32 a, float b)(2, 3.0f)': NewBF found no member, method or value for it (in 'Tuples.TestBasic') |
+| Tuples.bf | yes | 3 / 3 |  |
 | TypeLookup.bf | yes | 0 / 0 |  |
 | TypeNames.bf | no | 0 / 0 | TypeNames.bf:32: error: undefined value reaches code: cmp eq is undef:i64 (in 'TypeNames.TestNames') |
 | TypedAllocatorMixins.bf | no | 0 / 0 | TypedAllocatorMixins.bf:45: error: 'new:ScopedAllocTyped!': mixin allocators are not supported yet (in 'TypedAllocatorMixins.AllocateList') |

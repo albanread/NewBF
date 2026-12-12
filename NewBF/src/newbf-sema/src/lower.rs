@@ -764,6 +764,20 @@ impl StructTable {
                 &[],
             );
         }
+        // N29: `Nullable<T>`s an earlier lowering round needed (a value `?.`).
+        let extra_n = EXTRA_NULLABLES.with(|e| e.borrow().clone());
+        if let Some(&(decl, decl_src)) = generics.get(&("Nullable".to_string(), 1)) {
+            for e in &extra_n {
+                let ty = match e {
+                    TupElem::Plain(t) => Some(*t),
+                    TupElem::Struct(n) => t.defs.iter().position(|d| &d.name == n).map(|i| IrType::Struct(StructId(i as u32))),
+                    TupElem::Ref(_) => None,
+                };
+                if let Some(ty) = ty {
+                    record_inst_tys("Nullable", decl, decl_src, &[ty], &generics, &gmethods, &mut t, &mut seen, &mut monos);
+                }
+            }
+        }
         // 3b. Register a synthetic value struct per distinct tuple shape used in a
         //     type position. Must precede the field/member fill below: a method's
         //     `(int32,int32)` return/param and a tuple field have to resolve to the
@@ -888,6 +902,23 @@ impl StructTable {
         // indexes correctly). Walks each file at its `files`-slice index so the
         // recorded `src_file` matches `srcs`. Behavior-preserving: nothing reads
         // `t.mixins` during lowering yet.
+        // N29: tuple shapes an earlier lowering round met (`lower_program`).
+        let extra = EXTRA_TUPLES.with(|e| e.borrow().clone());
+        for shape in &extra {
+            let tys: Option<Vec<IrType>> = shape
+                .iter()
+                .map(|e| match e {
+                    TupElem::Plain(t) => Some(*t),
+                    TupElem::Struct(n) | TupElem::Ref(n) => {
+                        let id = StructId(t.defs.iter().position(|d| &d.name == n)? as u32);
+                        Some(if matches!(e, TupElem::Struct(_)) { IrType::Struct(id) } else { IrType::Ref(id) })
+                    }
+                })
+                .collect();
+            if let Some(tys) = tys {
+                register_tuple_shape(&tys, &mut t);
+            }
+        }
         for (i, f) in files.iter().enumerate() {
             collect_mixins(&f.unit.items, "", i, f.src, &mut t);
         }
@@ -3165,7 +3196,24 @@ fn record_inst<'a>(
         use_in_type(a, src, generics, gmethods, t, seen, monos, env);
     }
     let argtys: Vec<IrType> = args.iter().map(|a| lower_ty_env(a, src, t, env)).collect();
-    let mangled = mangle_generic(name, &argtys);
+    record_inst_tys(name, decl, decl_src, &argtys, generics, gmethods, t, seen, monos);
+}
+
+/// The second half of [`record_inst`], from the type arguments' IR types
+/// (N29: also for a `Nullable<T>` an earlier lowering round asked for).
+#[allow(clippy::too_many_arguments)] // recursive collector: threaded visitor state
+fn record_inst_tys<'a>(
+    name: &str,
+    decl: &'a TypeDecl,
+    decl_src: &'a str,
+    argtys: &[IrType],
+    generics: &GenericDecls<'a>,
+    gmethods: &GenMethodDecls<'a>,
+    t: &mut StructTable,
+    seen: &mut Vec<String>,
+    monos: &mut MonoList<'a>,
+) {
+    let mangled = mangle_generic(name, argtys);
     if !seen.iter().any(|s| s == &mangled) {
         seen.push(mangled.clone());
         let kind = struct_kind(decl).unwrap_or(StructKind::Value);
@@ -3173,7 +3221,7 @@ fn record_inst<'a>(
         let inst_env: Vec<(String, IrType)> = decl
             .generic_params
             .iter()
-            .zip(&argtys)
+            .zip(argtys)
             .map(|(gp, ty)| (gp.name.text(decl_src).to_string(), *ty))
             .collect();
         // Transitively collect the instantiations this mono's *own body* needs,
@@ -8502,7 +8550,6 @@ pub fn lower_program(files: &[SourceFile<'_>], _program: &Program) -> Module {
         });
     }
 
-    let mut m = Module::new("program");
     // N19: the file of each source text, for a diagnostic raised where the
     // lowerer was not told its file name (local fns, generic monomorphs).
     SRC_NAMES.with(|n| {
@@ -8512,15 +8559,74 @@ pub fn lower_program(files: &[SourceFile<'_>], _program: &Program) -> Module {
             .collect()
     });
     newbf_ir::phase_time("  lower: prelude parse+generators", t_lp);
+    // N29: a tuple of values whose types are known only while lowering
+    // (`(a, (int64?)3)`, `(n.mVal, n)`) has no struct in the table the first
+    // time: lowering records its shape, and the program is lowered again with
+    // those shapes registered (a program without such tuples lowers once).
+    let mut extra: Vec<Vec<TupElem>> = Vec::new();
+    let mut extra_n: Vec<TupElem> = Vec::new();
+    for round in 0.. {
+        EXTRA_TUPLES.with(|e| *e.borrow_mut() = extra.clone());
+        EXTRA_NULLABLES.with(|e| *e.borrow_mut() = extra_n.clone());
+        MISSING_TUPLES.with(|e| e.borrow_mut().clear());
+        MISSING_NULLABLES.with(|e| e.borrow_mut().clear());
+        let m = lower_all(&all);
+        let missing = MISSING_TUPLES.with(|e| std::mem::take(&mut *e.borrow_mut()));
+        let missing_n = MISSING_NULLABLES.with(|e| std::mem::take(&mut *e.borrow_mut()));
+        let fresh: Vec<Vec<TupElem>> = missing.into_iter().filter(|s| !extra.contains(s)).collect();
+        let fresh_n: Vec<TupElem> = missing_n.into_iter().filter(|s| !extra_n.contains(s)).collect();
+        if (fresh.is_empty() && fresh_n.is_empty()) || round == 3 {
+            EXTRA_TUPLES.with(|e| e.borrow_mut().clear());
+            EXTRA_NULLABLES.with(|e| e.borrow_mut().clear());
+            return m;
+        }
+        for f in fresh {
+            if !extra.contains(&f) {
+                extra.push(f);
+            }
+        }
+        for f in fresh_n {
+            if !extra_n.contains(&f) {
+                extra_n.push(f);
+            }
+        }
+        LOWER_DIAGS.with(|d| d.borrow_mut().clear());
+    }
+    unreachable!()
+}
+
+/// N29: an element of a tuple shape found while lowering, by name, so a
+/// second `StructTable::build` maps it to its own ids.
+#[derive(Clone, PartialEq, Debug)]
+enum TupElem {
+    Plain(IrType),
+    Struct(String),
+    Ref(String),
+}
+
+thread_local! {
+    /// N29: tuple shapes lowering met without a registered struct.
+    static MISSING_TUPLES: RefCell<Vec<Vec<TupElem>>> = const { RefCell::new(Vec::new()) };
+    /// N29: tuple shapes to register (found by an earlier lowering round).
+    static EXTRA_TUPLES: RefCell<Vec<Vec<TupElem>>> = const { RefCell::new(Vec::new()) };
+    /// N29: `Nullable<T>`s lowering needed and found no monomorph for (a
+    /// `?.` read of a value), by `T`; and those to instantiate.
+    static MISSING_NULLABLES: RefCell<Vec<TupElem>> = const { RefCell::new(Vec::new()) };
+    static EXTRA_NULLABLES: RefCell<Vec<TupElem>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The body of [`lower_program`], once per lowering round.
+fn lower_all(all: &[SourceFile<'_>]) -> Module {
+    let mut m = Module::new("program");
     let t_ph = std::time::Instant::now();
-    let mut structs = StructTable::build(&all);
+    let mut structs = StructTable::build(all);
     newbf_ir::phase_time("  lower: StructTable::build", t_ph);
     let t_ph = std::time::Instant::now();
     // Collect anonymous lambdas (paramless, target-typed) before lowering: each
     // gets a `$lambdaN` symbol recorded by span (so `Expr::Lambda` lowers to its
     // address) and its body is queued to emit as a free function below.
     let mut local_fn_emits: Vec<LocalFnEmit> = Vec::new();
-    for f in &all {
+    for f in all {
         collect_local_fns(&f.unit.items, f.src, &mut structs, &mut local_fn_emits);
     }
     let mut lambda_emits: Vec<LambdaEmit> = Vec::new();
@@ -8529,7 +8635,7 @@ pub fn lower_program(files: &[SourceFile<'_>], _program: &Program) -> Module {
     // each carries only its symbol + param-name spans + body; the emit pass
     // below fills in the types from `structs.inline_lambda_sigs`.
     let mut inline_lambda_emits: Vec<InlineLambdaEmit> = Vec::new();
-    for f in &all {
+    for f in all {
         collect_lambdas(
             &f.unit.items,
             f.src,
@@ -8564,7 +8670,7 @@ pub fn lower_program(files: &[SourceFile<'_>], _program: &Program) -> Module {
         });
     }
     newbf_ir::phase_time("  lower: lambdas+layout+meta", t_ph);
-    for f in &all {
+    for f in all {
         let t_f = std::time::Instant::now();
         lower_items(&f.unit.items, "", f.src, f.name, &structs, &mut m);
         newbf_ir::phase_time(&format!("    lower_items {}", f.name), t_f);
@@ -8584,7 +8690,7 @@ pub fn lower_program(files: &[SourceFile<'_>], _program: &Program) -> Module {
     // Lower each monomorphized instantiation's methods/ctors at its mono id and
     // mangled prefix, with its type-parameter env (so a `T` resolves concretely).
     let mut generics: GenericDecls = HashMap::new();
-    for f in &all {
+    for f in all {
         index_generic_decls(&f.unit.items, f.src, &mut generics);
     }
     for (id, name, env) in &structs.monos {
@@ -8608,7 +8714,7 @@ pub fn lower_program(files: &[SourceFile<'_>], _program: &Program) -> Module {
     newbf_ir::phase_time("  lower: type monos", t_ph);
     let t_ph = std::time::Instant::now();
     let mut gmethods: GenMethodDecls = HashMap::new();
-    for f in &all {
+    for f in all {
         index_generic_methods(&f.unit.items, f.src, &structs, &mut gmethods);
     }
     // GM-B1: index each type monomorph's generic methods under
@@ -8989,7 +9095,7 @@ pub fn lower_program(files: &[SourceFile<'_>], _program: &Program) -> Module {
     // that happens to read right on one target. Only when lowering raised no
     // diagnostic of its own: error recovery after a diagnostic yields undef.
     if m.diagnostics.is_empty() {
-        lint_undefs(&all, &mut m);
+        lint_undefs(all, &mut m);
     }
     newbf_ir::phase_time("  lower: tail+lint", t_ph);
     m
@@ -15743,8 +15849,26 @@ impl<'a> Lowerer<'a> {
                     let to = lower_value_ty(ty, src, self.structs, self.env);
                     return (self.coerce(v, vt, to), to);
                 }
-                let (v, vt) = self.expr(operand, src);
                 let to = lower_ty_env(ty, src, self.structs, self.env);
+                // N29: `(int32 a, float b)(2, 3.0f)`: a tuple type applied to
+                // values builds the tuple, each element converted.
+                if let IrType::Struct(id) = to
+                    && self.is_tuple_struct(id)
+                    && let Expr::Tuple { elems, .. } = strip_parens(operand)
+                    && let Some(r) = self.build_tuple(Some(id), elems, src)
+                {
+                    return r;
+                }
+                if let AstType::Tuple { elems: tys, .. } = ty
+                    && !matches!(to, IrType::Struct(_))
+                {
+                    // Not registered yet: the next lowering round has it.
+                    let etys: Vec<IrType> = tys.iter().map(|e| lower_ty_env(e, src, self.structs, self.env)).collect();
+                    self.note_missing_tuple(&etys);
+                    let _ = self.expr(operand, src);
+                    return (Value::Const(Const::Zero(IrType::Ptr)), IrType::Ptr);
+                }
+                let (v, vt) = self.expr(operand, src);
                 (self.coerce(v, vt, to), to)
             }
             // Bare `.Case` (a `DotIdent`) — a payloadless payload-enum case
@@ -15895,7 +16019,9 @@ impl<'a> Lowerer<'a> {
         self.switch(rhs_b);
         let (rv, rt) = self.expr(rhs, src);
         let rhs_end = self.fb.current_block();
-        let ty = common_type(lt, rt);
+        // N29: `str ?? view` (a reference, then a value struct it converts
+        // to) is the value struct, upstream's "only the lhs can be cast".
+        let ty = if matches!(lt, IrType::Ref(_)) && matches!(rt, IrType::Struct(_)) { rt } else { common_type(lt, rt) };
         self.fb.switch_to(rhs_end);
         let r2 = self.coerce(rv, rt, ty);
         self.fb.br(join_b);
@@ -16160,6 +16286,21 @@ impl<'a> Lowerer<'a> {
             && let Some(res) = self.nullable_binary(op, (l.clone(), lt), (r.clone(), rt), lhs, rhs, src)
         {
             return res;
+        }
+        // N29: `t == (a: 1, b: 2)` compares tuples element by element.
+        if matches!(op, AstBin::Eq | AstBin::Ne)
+            && let (IrType::Struct(a), IrType::Struct(b)) = (lt, rt)
+            && self.is_tuple_struct(a)
+            && self.is_tuple_struct(b)
+        {
+            let Some(eq) = self.tuple_eq(l.clone(), lt, r.clone(), rt) else {
+                self.diag_at(lhs.span(), src, "these tuples cannot be compared: their elements differ in number or have no `==`");
+                return (Value::bool(false), IrType::Bool);
+            };
+            if op == AstBin::Ne {
+                return (self.fb.cmp(CmpPred::Eq, eq, Value::bool(false)), IrType::Bool);
+            }
+            return (eq, IrType::Bool);
         }
         // N23: `typeof(A) == typeof(B)` is decided here. Every non-class
         // type shares one sentinel `Type` (NewBF emits metadata for classes
@@ -16841,6 +16982,54 @@ impl<'a> Lowerer<'a> {
             (*disc, ptys.clone())
         };
         Some(self.build_enum_value(id, disc, &ptys, args, src))
+    }
+
+    /// N29: `l == r` of two values as a tuple element compares them: tuples
+    /// element by element, a user type by its `operator==` (or `<=>` giving
+    /// 0), references by identity, numbers in their common type. `None` when
+    /// they cannot be compared.
+    fn tuple_eq(&mut self, l: Value, lt: IrType, r: Value, rt: IrType) -> Option<Value> {
+        if let (IrType::Struct(a), IrType::Struct(b)) = (lt, rt)
+            && self.is_tuple_struct(a)
+            && self.is_tuple_struct(b)
+        {
+            let fa: Vec<IrType> = self.structs.defs[a.0 as usize].fields.iter().map(|f| f.ty).collect();
+            let fb: Vec<IrType> = self.structs.defs[b.0 as usize].fields.iter().map(|f| f.ty).collect();
+            if fa.len() != fb.len() {
+                return None;
+            }
+            let ls = self.fb.alloca(lt);
+            self.fb.store(ls.clone(), l);
+            let rs = self.fb.alloca(rt);
+            self.fb.store(rs.clone(), r);
+            let mut acc = Value::bool(true);
+            for (i, (&x, &y)) in fa.iter().zip(&fb).enumerate() {
+                let xa = self.fb.field_addr(ls.clone(), a, i as u32);
+                let xv = self.fb.load(xa, x);
+                let ya = self.fb.field_addr(rs.clone(), b, i as u32);
+                let yv = self.fb.load(ya, y);
+                let e = self.tuple_eq(xv, x, yv, y)?;
+                acc = self.fb.bin(IrBin::And, acc, e, IrType::Bool);
+            }
+            return Some(acc);
+        }
+        if matches!(lt, IrType::Struct(_) | IrType::Ref(_)) || matches!(rt, IrType::Struct(_) | IrType::Ref(_)) {
+            if let Some((v, vt)) = self.try_operator_overload("==", l.clone(), lt, r.clone(), rt) {
+                return Some(self.coerce_bool(v, vt));
+            }
+            if let Some((v, vt)) = self.try_operator_overload("<=>", l.clone(), lt, r.clone(), rt) {
+                let z = zero_of(vt);
+                return Some(self.fb.cmp(CmpPred::Eq, v, z));
+            }
+            if matches!(lt, IrType::Ref(_) | IrType::Ptr) && matches!(rt, IrType::Ref(_) | IrType::Ptr) {
+                return Some(self.fb.cmp(CmpPred::Eq, l, r));
+            }
+            return None;
+        }
+        let ty = common_type(lt, rt);
+        let a = self.coerce(l, lt, ty);
+        let b = self.coerce(r, rt, ty);
+        Some(self.fb.cmp(cmp_pred(AstBin::Eq, ty), a, b))
     }
 
     /// Resolve `l <sym> r` to a user-defined `operator <sym>`: scan both operand
@@ -19133,7 +19322,7 @@ impl<'a> Lowerer<'a> {
                     _ => return None,
                 },
             },
-            Expr::Member { base, name, .. } => {
+            Expr::Member { base, name, conditional, .. } => {
                 // N21: `Type.sAggregate`.
                 if let Some((_, IrType::Struct(sid))) = self.static_member_sym(base, name.text(src), src) {
                     return Some(sid);
@@ -19144,7 +19333,9 @@ impl<'a> Lowerer<'a> {
                     .fields
                     .iter()
                     .position(|f| f.name == fname)?;
-                self.structs.defs[owner.0 as usize].fields[fidx].ty
+                let fty = self.structs.defs[owner.0 as usize].fields[fidx].ty;
+                // N29: a value read through `?.` is a `T?`.
+                if *conditional { self.qdot_result_ty(fty) } else { fty }
             }
             // N11: an element of a fixed-size array.
             Expr::Index { base, args, .. } if args.len() == 1 => {
@@ -19172,7 +19363,9 @@ impl<'a> Lowerer<'a> {
             let this_v = self.fb.load(slot, this_ty);
             return Some((this_v, parent));
         }
-        match self.lvalue(base, src) {
+        // N29: `(a?.b?.mInt)` is a `T?` value, not the field's place.
+        let qdot = matches!(strip_parens(base), Expr::Member { conditional: true, .. });
+        match if qdot { None } else { self.lvalue(base, src) } {
             Some((place, IrType::Struct(id))) => Some((place, id)),
             // IT-T4: the `Ref` arm returns `(body, id)` for BOTH class and
             // interface receivers (an interface-typed value is `Ref(iface_id)`,
@@ -20725,6 +20918,28 @@ impl<'a> Lowerer<'a> {
         self.build_tuple(Some(id), elems, src)
     }
 
+    /// N29: record a tuple shape with no struct yet, for the next lowering
+    /// round (`lower_program`).
+    fn note_missing_tuple(&self, etys: &[IrType]) {
+        if etys.iter().any(|t| matches!(t, IrType::Void)) {
+            return;
+        }
+        let shape: Vec<TupElem> = etys
+            .iter()
+            .map(|t| match t {
+                IrType::Struct(id) => TupElem::Struct(self.structs.defs[id.0 as usize].name.clone()),
+                IrType::Ref(id) => TupElem::Ref(self.structs.defs[id.0 as usize].name.clone()),
+                other => TupElem::Plain(*other),
+            })
+            .collect();
+        MISSING_TUPLES.with(|m| {
+            let mut m = m.borrow_mut();
+            if !m.contains(&shape) {
+                m.push(shape);
+            }
+        });
+    }
+
     /// Build a tuple value: a synthetic value struct whose fields "0".."n-1" hold
     /// the elements. With a `target` (from a tuple-typed annotation) each element
     /// coerces to its declared field type; without one the shape is inferred from
@@ -20736,12 +20951,25 @@ impl<'a> Lowerer<'a> {
         elems: &[Expr],
         src: &str,
     ) -> Option<(Value, IrType)> {
-        let vals: Vec<(Value, IrType)> = elems.iter().map(|e| self.expr(e, src)).collect();
+        // N29: a named element (`(a: 102, b: 203)`) is its value.
+        let vals: Vec<(Value, IrType)> = elems
+            .iter()
+            .map(|e| match e {
+                Expr::Named { value, .. } => self.expr(value, src),
+                _ => self.expr(e, src),
+            })
+            .collect();
         let id = match target {
             Some(id) => id,
             None => {
                 let etys: Vec<IrType> = vals.iter().map(|(_, t)| *t).collect();
-                *self.structs.tuples.get(&type_codes(&etys))?
+                match self.structs.tuples.get(&type_codes(&etys)) {
+                    Some(&id) => id,
+                    None => {
+                        self.note_missing_tuple(&etys);
+                        return None;
+                    }
+                }
             }
         };
         let ftys: Vec<IrType> = self.structs.defs[id.0 as usize]
@@ -21306,10 +21534,36 @@ impl<'a> Lowerer<'a> {
             .position(|f| f.name == name)
             .map(|i| (i as u32, self.structs.defs[id.0 as usize].fields[i].ty));
         let Some((idx, fty)) = field else {
-            // Not a plain field (a property/method) — degrade to a guarded plain
-            // read isn't worth it; just read non-conditionally on the value.
+            // N29: a property (`s?.Length`, `b?.Val`): null-guard the plain
+            // member read, as `?.M()` is (the base is read again, so only a
+            // side-effect-free one).
+            if is_idempotent(base) {
+                let is_null = self.fb.cmp(CmpPred::Eq, bv, Value::Const(Const::Null));
+                let entry = self.fb.current_block();
+                let nonnull_b = self.fb.create_block("qprop.nonnull");
+                let join_b = self.fb.create_block("qprop.join");
+                self.fb.cond_br(is_null, join_b, nonnull_b);
+                self.switch(nonnull_b);
+                let member = Expr::Member {
+                    span: base.span(),
+                    base: Box::new(base.clone()),
+                    name: field_name_span(base, name, src),
+                    conditional: false,
+                };
+                let (v, vt) = self.expr(&member, src);
+                let nty = self.qdot_result_ty(vt);
+                let v = self.coerce(v, vt, nty);
+                let nn_end = self.fb.current_block();
+                self.fb.br(join_b);
+                self.switch(join_b);
+                let r = self.fb.phi(vec![(entry, zero_of(nty)), (nn_end, v)], nty);
+                return (r, nty);
+            }
             return self.member_field_on(bv, bt, name);
         };
+        // N29: a value read through `?.` is a `T?` (no value when the base
+        // is null), as upstream types it; a reference stays itself.
+        let nty = self.qdot_result_ty(fty);
         let is_null = self.fb.cmp(CmpPred::Eq, bv.clone(), Value::Const(Const::Null));
         let entry = self.fb.current_block();
         let nonnull_b = self.fb.create_block("qdot.nonnull");
@@ -21318,13 +21572,37 @@ impl<'a> Lowerer<'a> {
         self.switch(nonnull_b);
         let fp = self.fb.field_addr(bv, id, idx);
         let v = self.fb.load(fp, fty);
+        let v = self.coerce(v, fty, nty);
         let nn_end = self.fb.current_block();
         self.fb.br(join_b);
         self.switch(join_b);
         let r = self
             .fb
-            .phi(vec![(entry, zero_of(fty)), (nn_end, v)], fty);
-        (r, fty)
+            .phi(vec![(entry, zero_of(nty)), (nn_end, v)], nty);
+        (r, nty)
+    }
+
+    /// N29: the type of a `?.` read of a `ty` value: its `Nullable<T>` when
+    /// `ty` is a value type (recorded for the next lowering round when that
+    /// monomorph does not exist yet), else `ty`.
+    fn qdot_result_ty(&self, ty: IrType) -> IrType {
+        if !nullable_wraps(ty) || nullable_inner(self.structs, ty).is_some() {
+            return ty;
+        }
+        if let Some(id) = nullable_struct(self.structs, ty) {
+            return IrType::Struct(id);
+        }
+        let e = match ty {
+            IrType::Struct(id) => TupElem::Struct(self.structs.defs[id.0 as usize].name.clone()),
+            other => TupElem::Plain(other),
+        };
+        MISSING_NULLABLES.with(|m| {
+            let mut m = m.borrow_mut();
+            if !m.contains(&e) {
+                m.push(e);
+            }
+        });
+        ty
     }
 
     /// `a?.M(args)` — null-guard a method call. Evaluates `a` once for the null
@@ -21351,14 +21629,16 @@ impl<'a> Lowerer<'a> {
         self.fb.cond_br(is_null, join_b, nonnull_b);
         self.switch(nonnull_b);
         let (rv, rty) = self.lower_method_call(base, mname, args, src);
+        let nty = if rty == IrType::Void { rty } else { self.qdot_result_ty(rty) };
+        let rv = if rty == IrType::Void { rv } else { self.coerce(rv, rty, nty) };
         let nn_end = self.fb.current_block();
         self.fb.br(join_b);
         self.switch(join_b);
         if rty == IrType::Void {
             return (Value::Const(Const::Undef(IrType::Void)), IrType::Void);
         }
-        let r = self.fb.phi(vec![(entry, zero_of(rty)), (nn_end, rv)], rty);
-        (r, rty)
+        let r = self.fb.phi(vec![(entry, zero_of(nty)), (nn_end, rv)], nty);
+        (r, nty)
     }
 
     /// Read field `name` directly from an already-evaluated base value (used when
@@ -22556,6 +22836,11 @@ impl<'a> Lowerer<'a> {
     }
 
     fn assign(&mut self, op: AssignOp, target: &Expr, value: &Expr, src: &str) -> (Value, IrType) {
+        if matches!(op, AssignOp::Assign)
+            && let Expr::Tuple { elems, .. } = target
+        {
+            return self.tuple_assign(elems, value, src);
+        }
         // N24: a lambda stored in a delegate-typed field takes its
         // parameter types from the field.
         if matches!(op, AssignOp::Assign)
@@ -22631,6 +22916,54 @@ impl<'a> Lowerer<'a> {
             Some(r) => r,
             None => self.expr(value, src),
         };
+        self.assign_value(op, target, rhs, rhs_ty, src)
+    }
+
+    /// N29: `(var a, obj.Prop, int b) = tuple;`: each declared element
+    /// declares a local, `_` skips, any other element is assigned (a place,
+    /// a property, an indexer) its field of the tuple.
+    fn tuple_assign(&mut self, elems: &[Expr], value: &Expr, src: &str) -> (Value, IrType) {
+        let (v, vt) = self.expr(value, src);
+        let IrType::Struct(id) = vt else {
+            self.diag_at(value.span(), src, "a tuple assignment needs a tuple value");
+            return (v, vt);
+        };
+        let ftys: Vec<IrType> = self.structs.defs[id.0 as usize].fields.iter().map(|f| f.ty).collect();
+        if !self.is_tuple_struct(id) || ftys.len() != elems.len() {
+            self.diag_at(value.span(), src, "the tuple value has a different number of elements than the assignment");
+            return (v, vt);
+        }
+        let slot = self.fb.alloca(vt);
+        self.fb.store(slot.clone(), v.clone());
+        for (i, (e, &fty)) in elems.iter().zip(&ftys).enumerate() {
+            let fa = self.fb.field_addr(slot.clone(), id, i as u32);
+            let fv = self.fb.load(fa, fty);
+            match e {
+                Expr::CondDecl { ty, name, .. } => {
+                    let bt = match ty {
+                        Some(AstType::Var(_)) | None => fty,
+                        Some(t) => lower_value_ty(t, src, self.structs, self.env),
+                    };
+                    let pe = match ty {
+                        Some(t @ AstType::Pointer { .. }) => pointer_elem_env(t, src, self.structs, self.env),
+                        _ => None,
+                    };
+                    let cv = self.coerce(fv, fty, bt);
+                    let local = self.fb.alloca(bt);
+                    self.fb.store(local.clone(), cv);
+                    self.bind(name.text(src), local, bt, pe);
+                }
+                Expr::Ident(n) if n.text(src) == "_" => {}
+                other => {
+                    let _ = self.assign_value(AssignOp::Assign, other, fv, fty, src);
+                }
+            }
+        }
+        (v, vt)
+    }
+
+    /// The tail of [`Self::assign`]: store an evaluated value into `target`.
+    fn assign_value(&mut self, op: AssignOp, target: &Expr, rhs: Value, rhs_ty: IrType, src: &str) -> (Value, IrType) {
         // Resolve the target to a place (local slot or struct field). The
         // stored value takes the place's type so later loads stay consistent.
         if let Some((slot, ty)) = self.lvalue(target, src) {

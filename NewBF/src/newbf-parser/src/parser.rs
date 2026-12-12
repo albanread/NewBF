@@ -1103,6 +1103,14 @@ impl<'a> Parser<'a> {
     fn paren_or_cast(&mut self) -> Expr {
         let save = self.save();
         let lo = self.start();
+        // N29: `(var a, obj.P, int b) = t;` — a tuple assignment target with
+        // declarations (`try_tuple_pattern`'s shape).
+        if let Some(t) = self.try_tuple_pattern() {
+            if self.at(TokenKind::Assign) {
+                return t;
+            }
+            self.restore(save);
+        }
         self.bump(); // (
         let ty = self.ty();
         let could_be_cast = self.diagnostics.len() == save.diag_len && self.at(TokenKind::RParen);
@@ -1146,6 +1154,21 @@ impl<'a> Parser<'a> {
             }
         }
         self.restore(save);
+        // N29: `(int32 a, float b)(2, 3.0f)` — a tuple type (names allowed)
+        // applied to a tuple of values: a cast that builds the tuple.
+        {
+            let ty = self.ty();
+            if self.diagnostics.len() == save.diag_len
+                && matches!(&ty, Type::Tuple { elems, .. } if elems.len() >= 2)
+                && self.at(TokenKind::LParen)
+            {
+                let operand = self.paren_or_cast();
+                if self.diagnostics.len() == save.diag_len && matches!(operand, Expr::Tuple { .. }) {
+                    return Expr::Cast { span: self.finish(lo), ty, operand: Box::new(operand) };
+                }
+            }
+            self.restore(save);
+        }
         self.bump(); // (
         // Empty `()` — unit, or a zero-param lambda `() => …`.
         if self.at(TokenKind::RParen) {
