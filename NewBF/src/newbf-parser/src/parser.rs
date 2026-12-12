@@ -455,7 +455,11 @@ impl<'a> Parser<'a> {
             if !after_alloc
                 && let Expr::Lambda { body, .. } = &lam
                 && let Stmt::Expr { expr, .. } = &**body
-                && is_name_path(expr)
+                // N35: `=> obj.M<float>` too.
+                && is_name_path(match expr {
+                    Expr::Generic { base, .. } => base,
+                    e => e,
+                })
             {
                 return expr.clone();
             }
@@ -1220,6 +1224,13 @@ impl<'a> Parser<'a> {
         let could_be_cast = self.diagnostics.len() == save.diag_len && self.at(TokenKind::RParen);
         if could_be_cast {
             self.bump(); // )
+            // N35: `(.)=> C.M` and `(function …)=> C.M`: the method
+            // reference after the arrow is the operand.
+            if self.at(TokenKind::FatArrow) && matches!(ty, Type::Function { .. } | Type::Var(_)) {
+                self.bump();
+                let operand = self.unary();
+                return Expr::Cast { span: self.finish(lo), ty, operand: Box::new(operand) };
+            }
             // A bare-identifier "type" only commits to a cast before an
             // unambiguous unary start. A *definite* type (pointer / generic
             // / array / tuple) also commits before `& * - + ~ ! ++ --`

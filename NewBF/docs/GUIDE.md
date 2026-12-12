@@ -532,7 +532,12 @@ does not know its type here, so `AppendF(fmt, params objects)` of a
 `Span<Object>` that is not empty stops the program with an error. Generic
 methods may differ only in their number of arguments (`generic_by_arity.bf`). A
 static property is read and assigned by its bare name inside its type
-(`static_property_bare.bf`).
+(`static_property_bare.bf`). A `function R(C this, …)` value takes `=> C.M`
+(that class's own method), `=> obj.M` (the override `obj` has), `=> obj.M<T>`,
+`=> T.M`, and by assignment as well as in a declaration; `this` may be a class
+derived from the method's, and with `(.)=> C.M` or `(function …)=> C.M` a base
+of it. `mut S this` passes the struct's address. A method or function value
+whose parameters do not fit is an error (`fn_this_refs.bf`).
 
 **Comptime and reflection**: `[Comptime]` evaluation, `EmitTypeBody`
 generators, `typeof`, field and method reflection (`comptime_*`,

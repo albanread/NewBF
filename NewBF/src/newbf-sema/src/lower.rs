@@ -650,6 +650,9 @@ struct MethodRefThunk {
     /// N17: the method's vtable slot when it is virtual: the thunk calls
     /// through the receiver's vtable, so an override runs.
     vslot: Option<usize>,
+    /// N35: `$self`, when not null, is the method to call: the override the
+    /// object named in `=> obj.M` had when the reference was made.
+    dynamic: bool,
     /// N18: bytes from `$self` to the receiver's `this`. 0 for an object or a
     /// `(ref s)` place; 7 for a struct bound by copy, whose `$self` is a
     /// closure-style env + 1 (the tag bit) holding the copy at word 1.
@@ -10734,7 +10737,7 @@ fn dtor_exit_calls(structs: &StructTable, id: StructId, fdtors: &[String]) -> Ve
 fn is_ref_fn_param(t: &AstType, src: &str) -> bool {
     let Some(before) = src.get(..t.span().lo as usize) else { return false };
     let b = before.trim_end();
-    (b.ends_with("ref") || b.ends_with("out"))
+    (b.ends_with("ref") || b.ends_with("out") || b.ends_with("mut"))
         && !b[..b.len() - 3].ends_with(|c: char| c.is_alphanumeric() || c == '_')
 }
 
@@ -11378,6 +11381,15 @@ fn emit_method_ref_thunk(thunk: &MethodRefThunk) -> Function {
         let slot = fb.alloca(sty);
         fb.store(slot.clone(), args[0].clone());
         args[0] = slot;
+    }
+    if thunk.dynamic {
+        let (known, unknown) = (fb.create_block("mref.known"), fb.create_block("mref.virtual"));
+        let has = fb.cmp(CmpPred::Ne, Value::Param(0), Value::Const(Const::Null));
+        fb.cond_br(has, known, unknown);
+        fb.switch_to(known);
+        let r = fb.call_indirect(Value::Param(0), args.clone(), thunk.ret);
+        fb.ret((thunk.ret != IrType::Void).then_some(r));
+        fb.switch_to(unknown);
     }
     let r = match thunk.vslot {
         Some(slot) if !args.is_empty() => {
@@ -13098,6 +13110,9 @@ struct Lowerer<'a> {
     /// N16: the `function`/`delegate` type a local's initializer `=> M` is
     /// assigned to: (the name's span, param types, is a delegate).
     want_fn: Option<(Span, Vec<IrType>, bool)>,
+    /// N35: arguments for a `function`/delegate parameter, about to be
+    /// lowered, with its parameter types ([`Self::fn_targeted`]).
+    fn_targets: HashMap<Span, Vec<IrType>>,
     /// N35: the `params xs` argument just lowered: the value offered to the
     /// overloads, the value of `xs` itself, its place and source.
     params_fwd: Option<(Value, (Value, IrType), Span, String)>,
@@ -13241,6 +13256,7 @@ impl<'a> Lowerer<'a> {
             lf_declared: HashSet::new(),
             lf_by_name: HashMap::new(),
             want_fn: None,
+            fn_targets: HashMap::new(),
             params_fwd: None,
             want_fn_any: false,
             gen_owner_override: None,
@@ -14504,8 +14520,13 @@ impl<'a> Lowerer<'a> {
                             Some(t @ AstType::Pointer { .. }) => pointer_elem_env(t, src, self.structs, self.env),
                             _ => None,
                         };
+                        let fn_sig = ty.as_ref().and_then(|t| {
+                            let d = self.fn_ty_is_delegate(t, src)?;
+                            Some((local_fn_sig_ty(t, src, self.structs, self.env)?.1, d))
+                        });
                         let (v, t) = self
                             .value_struct_alloc_dot(ptr_el, e, src)
+                            .or_else(|| fn_sig.and_then(|(p, d)| self.fn_targeted(&p, Some(d), false, e, src)))
                             .or_else(|| declared.and_then(|target| self.lower_arg_targeted(target, e, src)))
                             .unwrap_or_else(|| self.expr_enum_hinted(e, hint.as_deref(), src));
                         self.arr_target = saved_arr;
@@ -16138,6 +16159,7 @@ impl<'a> Lowerer<'a> {
                             ret: sig.ret,
                             params,
                             bound: false,
+                            dynamic: false,
                             vslot,
                             self_offset: 0,
                             spill_this,
@@ -16151,11 +16173,225 @@ impl<'a> Lowerer<'a> {
         None
     }
 
+    /// N35: whether function type `t` is a delegate; `None` for other types.
+    fn fn_ty_is_delegate(&self, t: &AstType, src: &str) -> Option<bool> {
+        if let AstType::Function { is_delegate, .. } = t {
+            return Some(*is_delegate);
+        }
+        delegate_sig_of(t, src, self.structs, self.env)?;
+        Some(!self.structs.fn_typedefs.contains(t.span().text(src).trim()))
+    }
+
+    /// N35: whether a function taking `takes` can be called with a `given`:
+    /// the same type, or a class derived from it; with an explicit cast also
+    /// a base of it.
+    fn fn_param_fits(&self, given: IrType, takes: IrType, explicit: bool) -> bool {
+        let (given, takes) = (self.structs.canon(given), self.structs.canon(takes));
+        if given == takes {
+            return true;
+        }
+        let (IrType::Ref(g), IrType::Ref(t)) = (given, takes) else { return false };
+        let is_a = |c: StructId, b: StructId| {
+            let mut cur = Some(c);
+            while let Some(id) = cur {
+                if id == b || self.structs.iface_bases[id.0 as usize].contains(&b) {
+                    return true;
+                }
+                cur = self.structs.bases[id.0 as usize];
+            }
+            false
+        };
+        is_a(g, t) || (explicit && is_a(t, g))
+    }
+
+    /// N35: the parameter types of the function value `e`.
+    fn fn_value_ptys(&self, e: &Expr, src: &str) -> Option<Vec<IrType>> {
+        match strip_parens(e) {
+            Expr::Ident(n) => {
+                self.lookup(n.text(src))?;
+                self.fn_sigs.get(n.text(src)).map(|s| s.1.clone())
+            }
+            _ => None,
+        }
+    }
+
+    /// N35: `e` where a `function` or delegate of parameters `want` is wanted:
+    /// `=> obj.M`, `=> C.M`, `=> M` and `=> obj.M<T>` of an instance method
+    /// (bound to the object for a delegate; unbound, with its `this` the first
+    /// parameter, for a `function R(C this, …)`), `(.)=> C.M` and
+    /// `(function …)=> C.M` (`explicit`: the types of `this` need only be
+    /// related), and the check that a function value's parameters fit.
+    /// `None`: none of these; the ordinary paths decide.
+    fn fn_targeted(
+        &mut self,
+        want: &[IrType],
+        is_delegate: Option<bool>,
+        explicit: bool,
+        e: &Expr,
+        src: &str,
+    ) -> Option<(Value, IrType)> {
+        let func = IrType::Struct(self.structs.func_struct);
+        let misfit = |lw: &Self, what: &str| {
+            lw.diag_at(e.span(), src, &format!("{what} does not fit the function type it is given to"));
+            Some((zero_of(func), func))
+        };
+        let core = strip_parens(e);
+        if let Expr::Cast { ty, operand, .. } = core {
+            return match ty {
+                AstType::Var(_) => self.fn_targeted(want, is_delegate, true, operand, src),
+                AstType::Function { params, is_delegate: d, .. } => {
+                    let own: Vec<IrType> = params.iter().map(|p| fn_param_ty(p, src, self.structs, self.env)).collect();
+                    if own.len() != want.len() || !want.iter().zip(&own).all(|(&w, &o)| self.fn_param_fits(w, o, explicit)) {
+                        return misfit(self, "this function type");
+                    }
+                    self.fn_targeted(&own, Some(*d), true, operand, src)
+                }
+                _ => None,
+            };
+        }
+        if let Some(have) = self.fn_value_ptys(core, src) {
+            let fits = have.len() == want.len()
+                && want.iter().zip(&have).all(|(&w, &h)| self.fn_param_fits(w, h, explicit));
+            return if fits { None } else { misfit(self, "this function value") };
+        }
+        let after_arrow = src.get(..core.span().lo as usize).is_some_and(|s| s.trim_end().ends_with("=>"));
+        if !after_arrow || is_delegate == Some(true) {
+            return None;
+        }
+        let (named, targs) = match core {
+            Expr::Generic { base, args, .. } => (&**base, Some(args)),
+            c => (c, None),
+        };
+        // The type that has the method, and the object whose override is meant.
+        let (owner, recv, name): (StructId, Option<&Expr>, Span) = match named {
+            Expr::Ident(n) => {
+                if self.lookup(n.text(src)).is_some() || self.local_fns.contains_key(n.text(src)) {
+                    return None;
+                }
+                (self.cur_type?, None, *n)
+            }
+            Expr::Member { base, name, conditional: false, .. } => {
+                if let Expr::Ident(b) = strip_parens(base)
+                    && self.lookup(b.text(src)).is_none()
+                    && let Some((_, IrType::Ref(id) | IrType::Struct(id))) = self.env.iter().find(|(n, _)| n == b.text(src))
+                {
+                    // `=> T.M`.
+                    if let Some(r) = self.static_method_ref(*id, name.text(src)) {
+                        return Some(r);
+                    }
+                    (*id, None, *name)
+                } else if self.names_type_path(base, src) {
+                    (qualified_gen_owner(base, src, self.structs)?, None, *name)
+                } else {
+                    (self.expr_struct_id(base, src)?, Some(&**base), *name)
+                }
+            }
+            _ => return None,
+        };
+        let n = name.text(src);
+        let mut sigs: Vec<(StructId, MethodSig)> = Vec::new();
+        if let Some(targs) = targs {
+            let tys: Vec<IrType> = targs.iter().map(|a| targ_ty(a, src, self.structs, self.env)).collect();
+            let key = (Some(owner), n.to_string(), type_codes(&tys));
+            let found = self.structs.gen_method_sigs.get(&key).cloned();
+            let sig = found.or_else(|| self.structs.gen_method_sigs.get(&(None, key.1, key.2)).cloned())?;
+            if !sig.is_instance {
+                // `=> M<int>` of a static generic method.
+                if sig.params.len() != want.len() {
+                    return misfit(self, &format!("the method `{n}`"));
+                }
+                return Some((self.static_thunk(&sig), IrType::Ptr));
+            }
+            sigs.push((owner, sig));
+        } else {
+            let mut cur = Some(owner);
+            while let Some(id) = cur {
+                if let Some(c) = self.structs.methods[id.0 as usize].get(n) {
+                    sigs.extend(c.iter().map(|s| (id, s.clone())));
+                    break;
+                }
+                cur = self.structs.bases[id.0 as usize];
+            }
+        }
+        sigs.retain(|(_, s)| s.is_instance && s.variadic.is_none());
+        // A static overload, or a delegate of the method bound to its object.
+        if sigs.is_empty() || (is_delegate.is_none() && sigs.iter().any(|(_, s)| s.params.len() == want.len() + 1)) {
+            return None;
+        }
+        let rest_fits = |s: &MethodSig| {
+            s.params.len() == want.len() && s.params[1..].iter().zip(&want[1..]).all(|(&p, &w)| self.fn_param_fits(w, p, explicit))
+        };
+        let Some((id, sig)) = sigs.iter().find(|(_, s)| rest_fits(s)).cloned() else {
+            return misfit(self, &format!("the method `{n}`"));
+        };
+        let is_ref = matches!(self.structs.kinds[id.0 as usize], StructKind::Ref);
+        let this_fits = match want[0] {
+            // A `mut S this` passes the struct's address.
+            IrType::Ptr => !is_ref,
+            w if is_ref => self.fn_param_fits(w, IrType::Ref(id), explicit),
+            w => w == IrType::Struct(id),
+        };
+        if !this_fits {
+            return misfit(self, &format!("the method `{n}`"));
+        }
+        // N35: `=> obj.M` is the override `obj` has now; `=> C.M` is `C`'s.
+        let vslot = self.structs.vslots[id.0 as usize].get(n).copied().filter(|_| targs.is_none());
+        let picked = match (named, vslot) {
+            (Expr::Ident(_), Some(slot)) if self.this_slot.is_some() => {
+                let (place, ty) = self.this_slot.clone()?;
+                Some((self.fb.load(place, ty), slot))
+            }
+            (_, Some(slot)) if let Some(r) = recv => Some((self.struct_base(r, src)?.0, slot)),
+            _ => None,
+        };
+        let spill_this = matches!(want[0], IrType::Struct(_));
+        let kind = match (spill_this, picked.is_some()) {
+            (true, _) => "$mrefv$",
+            (_, true) => "$mrefd$",
+            _ => "$mrefn$",
+        };
+        let thunk_sym = format!("{kind}{}", sig.full_name);
+        let mut params = vec![want[0]];
+        params.extend(sig.params.iter().skip(1).copied());
+        self.structs.method_ref_thunks.borrow_mut().entry(thunk_sym.clone()).or_insert_with(|| MethodRefThunk {
+            thunk_sym: thunk_sym.clone(),
+            callee: sig.full_name.clone(),
+            ret: sig.ret,
+            params,
+            bound: false,
+            vslot: picked.as_ref().map(|p| p.1),
+            dynamic: picked.is_some(),
+            self_offset: 0,
+            spill_this,
+        });
+        let code = self.fb.global_addr(thunk_sym);
+        let target = match picked {
+            Some((obj, slot)) => {
+                let vtbl = self.load_vtable_base(obj);
+                let sp = self.fb.elem_addr(vtbl, IrType::Ptr, Value::int(slot as i128, IrType::I64));
+                self.fb.load(sp, IrType::Ptr)
+            }
+            None => Value::Const(Const::Null),
+        };
+        Some((self.build_func_value(code, target), func))
+    }
+
     /// N18: `M(=> GetB)` / `o.M(scope => GetB)` with a non-generic callee:
     /// target the method-ref argument by the candidates' function-typed
     /// parameter at its position (when they agree), as a generic callee's
     /// inferred parameter does.
     fn prime_fn_arg_target(&mut self, cands: &[MethodSig], args: &[Expr], src: &str) {
+        for (i, a) in args.iter().enumerate() {
+            let mut sigs = cands.iter().filter_map(|s| {
+                let explicit = s.params.len() - usize::from(s.is_instance);
+                (explicit == args.len()).then(|| s.param_fn_sigs.get(i).cloned().flatten()).flatten()
+            });
+            if let Some((_, ptys)) = sigs.next()
+                && sigs.all(|(_, p)| p == ptys)
+            {
+                self.fn_targets.insert(a.span(), ptys);
+            }
+        }
         for (i, a) in args.iter().enumerate() {
             let a = self.alloc_method_ref(a, src).unwrap_or(a);
             let Expr::Ident(n) = strip_parens(a) else { continue };
@@ -17576,6 +17812,24 @@ impl<'a> Lowerer<'a> {
                 // / `.Case[(…)]`) diverts to the pending-aware lowerer. The hot path
                 // (no pending args, or a non-`Ident` callee) runs the eager
                 // `arg_vals` loop below verbatim — byte-identical to pre-TA-4.
+                // N35: a function value's parameters type its arguments.
+                if let Expr::Ident(s) = &**callee
+                    && let Some((ret, ptys)) = self.fn_sigs.get(s.text(src)).cloned()
+                    && !self.local_fns.contains_key(s.text(src))
+                    && let Some((slot, _)) = self.lookup(s.text(src))
+                {
+                    let Some(rest) = self.fn_targeted_args(&ptys, args, *s, src) else {
+                        return (zero_of(ret), ret);
+                    };
+                    let fid = self.structs.func_struct;
+                    let ca = self.fb.field_addr(slot.clone(), fid, 0);
+                    let code = self.fb.load(ca, IrType::Ptr);
+                    let ta = self.fb.field_addr(slot, fid, 1);
+                    let target = self.fb.load(ta, IrType::Ptr);
+                    let mut call_args: Vec<Value> = vec![target];
+                    call_args.extend(rest);
+                    return (self.fb.call_indirect(code, call_args, ret), ret);
+                }
                 if let Expr::Ident(s) = &**callee
                     && let Some(c) = self.methods.get(s.text(src))
                 {
@@ -21039,6 +21293,12 @@ impl<'a> Lowerer<'a> {
     fn try_method_ref(&mut self, base: &Expr, name: &str, src: &str) -> Option<(Value, IrType)> {
         if let Expr::Ident(s) = base {
             let tyname = s.text(src);
+            // N35: `=> T.M` of a type parameter.
+            if self.lookup(tyname).is_none()
+                && let Some((_, IrType::Ref(id) | IrType::Struct(id))) = self.env.iter().find(|(n, _)| n == tyname)
+            {
+                return self.static_method_ref(*id, name);
+            }
             // N18: `=> E.M` of a plain enum's instance method, unbound by a
             // `function R(E this, …)` target: the receiver is passed by value
             // (a `mut` method gets the address of a spilled copy).
@@ -21066,6 +21326,7 @@ impl<'a> Lowerer<'a> {
                         ret: em.ret,
                         params,
                         bound: false,
+                        dynamic: false,
                         vslot: None,
                         self_offset: 0,
                         spill_this: em.is_mut,
@@ -21213,25 +21474,28 @@ impl<'a> Lowerer<'a> {
                 // thunk and return the thunk's bare `Ptr` address (it coerces to
                 // `Func${code, target=null}` at the boundary like a non-capturing
                 // lambda). The thunk is emitted once in the emit pass.
-                let thunk_sym = format!("$mref${}", sig.full_name);
-                self.structs
-                    .method_ref_thunks
-                    .borrow_mut()
-                    .entry(sig.full_name.clone())
-                    .or_insert_with(|| MethodRefThunk {
-                        thunk_sym: thunk_sym.clone(),
-                        callee: sig.full_name.clone(),
-                        ret: sig.ret,
-                        params: sig.params.clone(),
-                        bound: false,
-                        vslot: None,
-                        self_offset: 0,
-                        spill_this: false,
-                    });
-                return Some((self.fb.global_addr(thunk_sym), IrType::Ptr));
+                let sig = sig.clone();
+                return Some((self.static_thunk(&sig), IrType::Ptr));
             }
         }
         None
+    }
+
+    /// The thunk a static method is called through as a function value.
+    fn static_thunk(&mut self, sig: &MethodSig) -> Value {
+        let thunk_sym = format!("$mref${}", sig.full_name);
+        self.structs.method_ref_thunks.borrow_mut().entry(sig.full_name.clone()).or_insert_with(|| MethodRefThunk {
+            thunk_sym: thunk_sym.clone(),
+            callee: sig.full_name.clone(),
+            ret: sig.ret,
+            params: sig.params.clone(),
+            bound: false,
+            dynamic: false,
+            vslot: None,
+            self_offset: 0,
+            spill_this: false,
+        });
+        self.fb.global_addr(thunk_sym)
     }
 
     /// FV-T5: a BOUND instance method ref `obj.M` in a value position (e.g. passed
@@ -21291,6 +21555,7 @@ impl<'a> Lowerer<'a> {
                 ret: sig.ret,
                 params: explicit,
                 bound: true,
+                dynamic: false,
                 vslot,
                 self_offset: if by_copy { 7 } else { 0 },
                 spill_this: false,
@@ -24420,6 +24685,12 @@ impl<'a> Lowerer<'a> {
     /// (typed `Ptr`), so the callee — whose matching param is also `Ptr` — can
     /// mutate the caller's variable. Every other argument is an ordinary value.
     fn arg_value(&mut self, a: &Expr, src: &str) -> (Value, IrType) {
+        if !self.fn_targets.is_empty()
+            && let Some(ptys) = self.fn_targets.remove(&a.span())
+            && let Some(r) = self.fn_targeted(&ptys, None, false, a, src)
+        {
+            return r;
+        }
         // N35: `params xs`: see `pack_variadic_args`.
         if let Expr::Prefix { span: at, kw: PrefixKw::Params, operand, .. } = a {
             let (v, t) = self.expr(operand, src);
@@ -24943,6 +25214,11 @@ impl<'a> Lowerer<'a> {
         };
         if !arity_ok {
             return None;
+        }
+        for (a, s) in args.iter().zip(&sig.param_fn_sigs) {
+            if let Some((_, ptys)) = s {
+                self.fn_targets.insert(a.span(), ptys.clone());
+            }
         }
 
         // FV-T6b: before evaluating the args, record any INLINE-lambda arg's
@@ -26066,6 +26342,17 @@ impl<'a> Lowerer<'a> {
         for (i, a) in args.iter().enumerate() {
             let p = if i < fixed { ptys.get(i).copied() } else { variadic };
             let forwarded = matches!(a, Expr::Prefix { kw: PrefixKw::Params, .. });
+            // A struct given for `mut S this` (or `ref S`): its address.
+            if p == Some(IrType::Ptr)
+                && !matches!(a, Expr::Prefix { .. })
+                && matches!(strip_parens(a), Expr::Ident(_) | Expr::Member { .. } | Expr::This(_) | Expr::Index { .. })
+                && let Some(id) = self.expr_struct_id(a, src)
+                && !matches!(self.structs.kinds[id.0 as usize], StructKind::Ref | StructKind::Interface)
+                && let Some((place, IrType::Struct(_))) = self.lvalue(a, src)
+            {
+                vals.push((place, IrType::Ptr));
+                continue;
+            }
             let targeted = p.filter(|_| !forwarded).and_then(|p| self.lower_arg_targeted(p, a, src));
             vals.push(targeted.unwrap_or_else(|| self.arg_value(a, src)));
         }
@@ -26198,8 +26485,15 @@ impl<'a> Lowerer<'a> {
             && let Some((slot, ty)) = self.lvalue(target, src)
         {
             let hint = self.enum_of_expr(target, src);
-            let (rhs, rhs_ty) = self
-                .lower_arg_targeted(ty, value, src)
+            let fn_sig = match strip_parens(target) {
+                Expr::Ident(n) if matches!(ty, IrType::Struct(id) if self.structs.is_func(id)) => {
+                    self.fn_sigs.get(n.text(src)).map(|s| s.1.clone())
+                }
+                _ => None,
+            };
+            let (rhs, rhs_ty) = fn_sig
+                .and_then(|p| self.fn_targeted(&p, None, false, value, src))
+                .or_else(|| self.lower_arg_targeted(ty, value, src))
                 .unwrap_or_else(|| self.expr_enum_hinted(value, hint.as_deref(), src));
             let rhs = self.coerce(rhs, rhs_ty, ty);
             self.fb.store(slot, rhs.clone());

@@ -1,4 +1,4 @@
-**Totals: 48/78 files compiled; 107/107 `[Test]` methods passed** (the total counts only files that compiled).
+**Totals: 49/78 files compiled; 114/114 `[Test]` methods passed** (the total counts only files that compiled).
 
 | file | compiled? | passed / total | first diagnostic |
 |---|---|---|---|
@@ -27,7 +27,7 @@
 | FileHandles.bf | yes | 0 / 0 |  |
 | Floats.bf | yes | 16 / 16 |  |
 | FuncRefs.bf | yes | 5 / 5 |  |
-| Functions.bf | no | 0 / 0 | Functions.bf:441: error: cannot resolve 'func0 = => ClassA.GetB': NewBF found no member, method or value for it (in 'Functions.TestBasics') |
+| Functions.bf | yes | 7 / 7 |  |
 | Generics.bf | no | 0 / 0 | Generics.bf:466: error: the name 'LibA0' does not exist in the current context (in 'Generics.TestBasics') |
 | Generics2.bf | no | 0 / 0 | Generics2.bf:78: error: the name 'mComparer' does not exist in the current context (an outside symbol needs an 'extern' with '[LinkName]') (in 'TestFunc$R5S109. |
 | Globals.bf | no | 0 / 0 | Globals.bf:124: error: the name 'LibSpace' does not exist in the current context (in 'Globals.TestBasics') |
