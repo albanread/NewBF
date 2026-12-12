@@ -1,4 +1,4 @@
-**Totals: 36/78 files compiled; 57/57 `[Test]` methods passed** (the total counts only files that compiled).
+**Totals: 37/78 files compiled; 59/59 `[Test]` methods passed** (the total counts only files that compiled).
 
 | file | compiled? | passed / total | first diagnostic |
 |---|---|---|---|
@@ -14,14 +14,14 @@
 | ConstEval.bf | no | 0 / 0 | ConstEval.bf:87: error: cannot iterate over 'numList.Split(',')': NewBF knows no enumerator for its type (in 'ConstEval.GetSorted') |
 | ConstExprs.bf | no | 0 / 0 | ConstExprs.bf:120: error: no enum has a case named '.CONST' (in 'ConstExprs.TestBasics') |
 | ConstraintReification.bf | no | 0 / 0 | ConstraintReification.bf:39: error: undefined value reaches code: cmp sge is undef:i64 (in 'ConstraintReification.GetRuntimeType') |
-| Constraints.bf | no | 0 / 0 | Constraints.bf:35: error: cannot iterate over 'param1': NewBF knows no enumerator for its type (in 'Constraints.Method2$pS88') |
+| Constraints.bf | no | 0 / 0 | Constraints.bf:35: error: cannot iterate over 'param1': NewBF knows no enumerator for its type (in 'Constraints.Method2$pS89') |
 | CrashCatcher.bf | yes | 0 / 0 |  |
 | CustomObjectAlloc.bf | yes | 1 / 1 |  |
 | Defaults.bf | yes | 1 / 1 |  |
 | Delegates.bf | no | 0 / 0 | Delegates.bf:278: error: undefined value reaches code: stored value is undef:ptr (in 'Delegates.TestCasting') |
 | EmittedInterfaces.bf | yes | 1 / 1 |  |
 | Enums.bf | yes | 4 / 4 |  |
-| Expressions.bf | no | 0 / 0 | Expressions.bf:15: error: the name '{ |
+| Expressions.bf | yes | 2 / 2 |  |
 | ExtensionMethods.bf | yes | 1 / 1 |  |
 | Extensions.bf | no | 0 / 0 | Extensions.bf:383: error: the name 'LibA0' does not exist in the current context (in 'Extensions.TestDictionary') |
 | FileHandles.bf | yes | 0 / 0 |  |
@@ -29,7 +29,7 @@
 | FuncRefs.bf | no | 0 / 0 | FuncRefs.bf:101: error: cannot infer the type arguments of generic method 'DoIt' from these arguments; write them explicitly ('DoIt<…>(…)') (in 'FuncRefs.TestA. |
 | Functions.bf | no | 0 / 0 | Functions.bf:216: error: no method 'Invoke' matching these arguments on 'func' (in 'Functions.Zoop.TestDefer') |
 | Generics.bf | no | 0 / 0 | Generics.bf:460: error: member declarations, blocks and '[k] = v' entries inside an initializer are not supported yet (in 'Generics.TestBasics') |
-| Generics2.bf | no | 0 / 0 | Generics2.bf:73: error: the name 'mComparer' does not exist in the current context (an outside symbol needs an 'extern' with '[LinkName]') (in 'TestFunc$R3p.Che |
+| Generics2.bf | no | 0 / 0 | Generics2.bf:73: error: the name 'mComparer' does not exist in the current context (an outside symbol needs an 'extern' with '[LinkName]') (in 'TestFunc$R4p.Che |
 | Globals.bf | no | 0 / 0 | Globals.bf:34: error: 'Compiler.EmitTypeBody' is supported only in an '[OnCompile]' generator or an 'IComptimeTypeApply.ApplyToType'; 'OnFieldInit' (an 'IOnFiel |
 | Helper.bf | yes | 0 / 0 |  |
 | Indexers.bf | yes | 1 / 1 |  |
@@ -73,7 +73,7 @@
 | TrackedAlloc.bf | yes | 0 / 0 |  |
 | Tuples.bf | yes | 3 / 3 |  |
 | TypeLookup.bf | yes | 0 / 0 |  |
-| TypeNames.bf | no | 0 / 0 | TypeNames.bf:32: error: undefined value reaches code: cmp eq is undef:i64 (in 'TypeNames.TestNames') |
+| TypeNames.bf | no | 0 / 0 | TypeNames.bf:32: error: no method 'GetFullName' matching these arguments on 'typeof' (in 'TypeNames.TestNames') |
 | TypedAllocatorMixins.bf | no | 0 / 0 | TypedAllocatorMixins.bf:45: error: 'new:ScopedAllocTyped!': mixin allocators are not supported yet (in 'TypedAllocatorMixins.AllocateList') |
 | Unions.bf | yes | 1 / 1 |  |
 | UsingField.bf | no | 0 / 0 | UsingField.bf:58: error: the name 'mX' does not exist in the current context (in 'UsingField.Vector2.$ctor2') |

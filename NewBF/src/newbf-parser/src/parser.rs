@@ -1071,8 +1071,22 @@ impl<'a> Parser<'a> {
     /// condition, argument, or RHS). The statements are parsed (so inner
     /// errors are still reported); the block's value is a placeholder.
     fn block_expr(&mut self, lo: u32) -> Expr {
-        let _ = self.block();
-        Expr::Ident(self.finish(lo))
+        let Stmt::Block { mut stmts, .. } = self.block() else { unreachable!() };
+        // N30: the last expression statement, written with no `;` before
+        // the `}`, is the block's value.
+        let close = self.pos.checked_sub(2).and_then(|i| self.toks.get(i)).map(|t| t.kind);
+        let value = match stmts.last() {
+            Some(Stmt::Expr { .. }) if close != Some(TokenKind::Semicolon) => match stmts.pop() {
+                Some(Stmt::Expr { expr, .. }) => Some(Box::new(expr)),
+                _ => None,
+            },
+            _ => None,
+        };
+        Expr::Block {
+            span: self.finish(lo),
+            stmts,
+            value,
+        }
     }
 
     /// Consume a balanced `open … close` run (current token is `open`).

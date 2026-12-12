@@ -40,3 +40,9 @@ class Internal {
 static class GC {
 	public static void Collect(bool async = true) { }
 }
+
+// N30: what `new Object()` / `scope Object()` makes. NewBF has no `Object`
+// class (a value of type `Object` is any object reference), so a plain
+// object of no fields stands in for upstream's root object.
+class __NewBFObject {
+}

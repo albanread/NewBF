@@ -237,6 +237,15 @@ impl Printer<'_> {
             Expr::DotIdent { name, .. } => {
                 self.line(d, &format!("DotIdent .{}", self.txt(*name)));
             }
+            Expr::Block { stmts, value, .. } => {
+                self.line(d, "BlockExpr");
+                for st in stmts {
+                    self.stmt(st, d + 1);
+                }
+                if let Some(v) = value {
+                    self.expr(v, d + 1);
+                }
+            }
             Expr::Tuple { elems, .. } => {
                 self.line(d, "Tuple");
                 for e in elems {

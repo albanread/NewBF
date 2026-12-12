@@ -4269,6 +4269,17 @@ fn collect_insts_expr<'a>(
                 );
             }
         }
+        // N30: a block expression's statements and value, its locals scoped.
+        Expr::Block { stmts, value, .. } => {
+            let mark = locals.len();
+            for st in stmts {
+                collect_insts_stmt(st, src, generics, gmethods, t, seen, monos, env, cur_owner, locals);
+            }
+            if let Some(v) = value {
+                collect_insts_expr(v, src, generics, gmethods, t, seen, monos, env, cur_owner, locals);
+            }
+            locals.truncate(mark);
+        }
         // N22: `(int32)Method3(d)` and `name: M(x)` demand the call's monomorph
         // like a bare `M(x)` does (the lowerer lowers the operand either way).
         Expr::Cast { ty, operand, .. } => {
@@ -6579,6 +6590,19 @@ fn local_fn_bodies<'a>(stmt: &'a Stmt, out: &mut Vec<&'a Stmt>) {
     }
 }
 
+/// N30: the expressions of a block expression: those of its statements
+/// (shallow, as [`for_each_stmt_expr`]), then its value.
+fn block_expr_parts(e: &Expr) -> Vec<&Expr> {
+    let mut out = Vec::new();
+    if let Expr::Block { stmts, value, .. } = e {
+        for st in stmts {
+            collect_stmt_exprs(st, &mut out);
+        }
+        out.extend(value.as_deref());
+    }
+    out
+}
+
 fn collect_stmt_exprs<'a>(stmt: &'a Stmt, out: &mut Vec<&'a Expr>) {
     for_each_stmt_expr(stmt, &mut |e| out.push(e));
 }
@@ -6752,6 +6776,16 @@ fn collect_lambdas_expr<'a>(
                 collect_lambdas_expr(el, src, structs, inline);
             }
         }
+        Expr::Block { stmts, value, .. } => {
+            let mut es: Vec<&'a Expr> = Vec::new();
+            for st in stmts {
+                collect_stmt_exprs(st, &mut es);
+            }
+            es.extend(value.as_deref());
+            for e in es {
+                collect_lambdas_expr(e, src, structs, inline);
+            }
+        }
         Expr::Named { value, .. } => collect_lambdas_expr(value, src, structs, inline),
         _ => {}
     }
@@ -6888,6 +6922,16 @@ fn lambda_bodies_in<'a>(e: &'a Expr, out: &mut Vec<&'a Stmt>) {
         Expr::Tuple { elems, .. } => {
             for a in elems {
                 lambda_bodies_in(a, out);
+            }
+        }
+        Expr::Block { stmts, value, .. } => {
+            let mut es: Vec<&'a Expr> = Vec::new();
+            for st in stmts {
+                collect_stmt_exprs(st, &mut es);
+            }
+            es.extend(value.as_deref());
+            for e in es {
+                lambda_bodies_in(e, out);
             }
         }
         _ => {}
@@ -7255,6 +7299,9 @@ fn expr_has_lambda(e: &Expr) -> bool {
         }
         Expr::Tuple { elems, .. } => elems.iter().any(expr_has_lambda),
         Expr::Named { value, .. } => expr_has_lambda(value),
+        Expr::Block { stmts, value, .. } => {
+            stmts.iter().any(stmt_has_lambda_or_localfn) || value.as_deref().is_some_and(expr_has_lambda)
+        }
         _ => false,
     }
 }
@@ -7651,6 +7698,7 @@ fn expr_assigns_name(e: &Expr, name: &str, src: &str) -> bool {
         }
         Expr::Tuple { elems, .. } => elems.iter().any(|a| expr_assigns_name(a, name, src)),
         Expr::Named { value, .. } => expr_assigns_name(value, name, src),
+        Expr::Block { .. } => block_expr_parts(e).iter().any(|a| expr_assigns_name(a, name, src)),
         _ => false,
     }
 }
@@ -7904,6 +7952,7 @@ fn expr_has_free_name(e: &Expr, bound: &HashSet<String>, src: &str) -> bool {
         }
         Expr::Tuple { elems, .. } => elems.iter().any(|a| expr_has_free_name(a, bound, src)),
         Expr::Named { value, .. } => expr_has_free_name(value, bound, src),
+        Expr::Block { .. } => block_expr_parts(e).iter().any(|a| expr_has_free_name(a, bound, src)),
         _ => false,
     }
 }
@@ -7969,6 +8018,11 @@ fn collect_free_names(e: &Expr, bound: &HashSet<String>, src: &str, out: &mut Ve
             }
         }
         Expr::Named { value, .. } => collect_free_names(value, bound, src, out),
+        Expr::Block { .. } => {
+            for a in block_expr_parts(e) {
+                collect_free_names(a, bound, src, out);
+            }
+        }
         _ => {}
     }
 }
@@ -8003,6 +8057,7 @@ fn expr_references_this(e: &Expr) -> bool {
         }
         Expr::Tuple { elems, .. } => elems.iter().any(expr_references_this),
         Expr::Named { value, .. } => expr_references_this(value),
+        Expr::Block { .. } => block_expr_parts(e).into_iter().any(expr_references_this),
         _ => false,
     }
 }
@@ -14925,6 +14980,14 @@ impl<'a> Lowerer<'a> {
                     self.caps_expr(a, src, bound, seen, caps);
                 }
             }
+            Expr::Block { stmts, value, .. } => {
+                for st in stmts {
+                    self.caps_stmt(st, src, bound, seen, caps);
+                }
+                if let Some(v) = value {
+                    self.caps_expr(v, src, bound, seen, caps);
+                }
+            }
             Expr::Initializer { base, entries, .. } => {
                 self.caps_expr(base, src, bound, seen, caps);
                 for a in entries {
@@ -15081,9 +15144,40 @@ impl<'a> Lowerer<'a> {
         if self.lookup(n.text(src)).is_some() {
             return;
         }
+        let Some(t) = self.callee_param_ty(callee, nargs, i, src) else { return };
+        let slot = self.fb.alloca(t);
+        // The callee writes it (`out`); a scalar starts zeroed.
+        if !matches!(t, IrType::Struct(_)) {
+            self.fb.store(slot.clone(), zero_of(t));
+        }
+        self.bind(n.text(src), slot, t, None);
+    }
+
+    /// The type of parameter `i` of the methods named by `callee` that take
+    /// `nargs` arguments, when they all agree (N26, shared by N30's `..`
+    /// arguments).
+    fn callee_param_ty(&self, callee: &Expr, nargs: usize, i: usize, src: &str) -> Option<IrType> {
+        // N30: `M<T>(…)`: the parameter of M's monomorph.
+        if let Expr::Generic { base, args, .. } = strip_parens(callee) {
+            let name = generic_callee_name(base, src)?;
+            let tys: Vec<IrType> = args.iter().map(|a| lower_ty_env(a, src, self.structs, self.env)).collect();
+            let codes = type_codes(&tys);
+            let mut found: Vec<IrType> = self
+                .structs
+                .gen_method_sigs
+                .iter()
+                .filter(|((_, n, c), _)| n == name && *c == codes)
+                .filter_map(|(_, sig)| {
+                    let lead = usize::from(sig.is_instance);
+                    (sig.params.len() == lead + nargs).then(|| sig.params[lead + i])
+                })
+                .collect();
+            found.dedup();
+            return if found.len() == 1 { Some(found[0]) } else { None };
+        }
         let mname = match strip_parens(callee) {
             Expr::Ident(n) | Expr::Member { name: n, .. } => n.text(src).to_string(),
-            _ => return,
+            _ => return None,
         };
         // A local receiver (`d.TryGetValue(k, out var v)`) narrows
         // the search to its type; a parameter's text resolves under
@@ -15128,15 +15222,9 @@ impl<'a> Lowerer<'a> {
         }
         tys.dedup();
         if tys.len() != 1 || matches!(tys[0], IrType::Void) {
-            return;
+            return None;
         }
-        let t = tys[0];
-        let slot = self.fb.alloca(t);
-        // The callee writes it (`out`); a scalar starts zeroed.
-        if !matches!(t, IrType::Struct(_)) {
-            self.fb.store(slot.clone(), zero_of(t));
-        }
-        self.bind(n.text(src), slot, t, None);
+        Some(tys[0])
     }
 
     /// N25: lower `root` once, run each cascaded call on it (results
@@ -15324,7 +15412,18 @@ impl<'a> Lowerer<'a> {
                     });
                     continue;
                 }
-                let (v, t) = self.expr(a, src);
+                // N30: `M(.. scope .())` constructs the parameter's class.
+                let targeted = match strip_parens(a) {
+                    Expr::Prefix { kw: PrefixKw::New | PrefixKw::Scope, operand, .. } if is_dot_new_operand(operand, src) => {
+                        let k = new_args.len();
+                        self.callee_param_ty(callee, args.len(), k, src).and_then(|pt| self.lower_arg_targeted(pt, a, src))
+                    }
+                    _ => None,
+                };
+                let (v, t) = match targeted {
+                    Some(r) => r,
+                    None => self.expr(a, src),
+                };
                 // `.. 2.3f` is a `float` (a bare literal lowers as `double`).
                 let (v, t) = match strip_parens(a) {
                     Expr::Float(_) => match infer_arg_ty(a, src, self.structs, &[], &|_| None) {
@@ -15543,6 +15642,8 @@ impl<'a> Lowerer<'a> {
                 (fv, IrType::Struct(self.structs.func_struct))
             }
             Expr::Paren { inner, .. } => self.expr(inner, src),
+            // N30: a block expression `{ stmts; value }`.
+            Expr::Block { stmts, value, span } => self.lower_block_expr(stmts, value.as_deref(), *span, src),
             // A tuple literal `(a, b, …)` builds its synthetic value struct. With
             // no target the shape is inferred from the element types; a tuple-typed
             // local/return target-types it (so `(int32,int32) t = (3,4)` coerces the
@@ -15620,6 +15721,29 @@ impl<'a> Lowerer<'a> {
                 op, target, value, ..
             } => self.assign(*op, target, value, src),
             Expr::Call { span, callee, args } => {
+                // N30: `nameof(x)` is the last name of its argument, which is
+                // not evaluated: `nameof(point.x)` is "x", `nameof(List<int>)`
+                // "List", `nameof(T)` "T".
+                if let Expr::Ident(k) = strip_parens(callee)
+                    && k.text(src) == "nameof"
+                    && let [arg] = args.as_slice()
+                {
+                    let mut a = strip_parens(arg);
+                    let name = loop {
+                        match a {
+                            Expr::Ident(n) => break Some(n.text(src)),
+                            Expr::Member { name, .. } => break Some(name.text(src)),
+                            Expr::Generic { base, .. } => a = base,
+                            _ => break None,
+                        }
+                    };
+                    let Some(name) = name else {
+                        self.diag_at(arg.span(), src, "`nameof` needs a name (an identifier, a member, or a type)");
+                        return (undef(IrType::I64), IrType::I64);
+                    };
+                    // A string literal's value, as `"x"` is.
+                    return (Value::str(name.to_string()), IrType::Ptr);
+                }
                 if let Some(r) = self.gen_local_fn_call(callee, args, src) {
                     return r;
                 }
@@ -16749,6 +16873,13 @@ impl<'a> Lowerer<'a> {
             && let Some(res) = self.nullable_binary(op, (l.clone(), lt), (r.clone(), rt), lhs, rhs, src)
         {
             return res;
+        }
+        // N30: two constant strings (`"a" == "a"`, `nameof(x) == "x"`)
+        // compare by their text, as upstream's interned literals do.
+        if matches!(op, AstBin::Eq | AstBin::Ne)
+            && let (Value::Const(Const::Str(a)), Value::Const(Const::Str(b))) = (&l, &r)
+        {
+            return (Value::bool((a == b) == (op == AstBin::Eq)), IrType::Bool);
         }
         // N29: `t == (a: 1, b: 2)` compares tuples element by element.
         if matches!(op, AstBin::Eq | AstBin::Ne)
@@ -19893,6 +20024,15 @@ impl<'a> Lowerer<'a> {
         {
             return Some(id);
         }
+        // N30: `new Object()` makes a plain object of no fields.
+        if let Some(name) = ctor_class_name(operand, src)
+            && matches!(name, "Object" | "System.Object")
+            && let Expr::Call { args, .. } = operand
+            && args.is_empty()
+            && let Some(IrType::Ref(id)) = self.structs.ty_of("__NewBFObject")
+        {
+            return Some(id);
+        }
         // N29: a typealias names the class (`new Own<int>()`,
         // `scope ClassA<float>.AliasA2<int16>()`).
         let path = ctor_type_path(operand, src)?;
@@ -21412,6 +21552,53 @@ impl<'a> Lowerer<'a> {
             return None;
         };
         self.build_tuple(Some(id), elems, src)
+    }
+
+    /// N30: lower a block expression: its statements run in a scope of their
+    /// own (its `scope` allocations and `defer`s end with it), then its value
+    /// is computed before that scope's cleanup. A block that ends in a
+    /// statement has no value (`void`).
+    fn lower_block_expr(&mut self, stmts: &[Stmt], value: Option<&Expr>, span: Span, src: &str) -> (Value, IrType) {
+        self.scopes.push(HashMap::new());
+        self.defers.push(Vec::new());
+        self.scope_allocs.push((self.fb.current_block(), Vec::new()));
+        for st in stmts {
+            self.stmt(st, src);
+            if self.terminated {
+                break;
+            }
+        }
+        let mut r = (Value::Const(Const::Zero(IrType::I64)), IrType::Void);
+        if !self.terminated {
+            if let Some(v) = value {
+                self.fb.set_cur_span(Some(v.span()));
+                let (x, t) = self.expr(v, src);
+                // Keep the value in a slot, so the cleanup's blocks cannot
+                // separate it from its use.
+                if !matches!(t, IrType::Void) {
+                    let slot = self.fb.alloca(t);
+                    self.fb.store(slot.clone(), x);
+                    r = (Value::Const(Const::Zero(IrType::I64)), t);
+                    let defs = self.defers.last().cloned().unwrap_or_default();
+                    let from = self.scope_allocs.len().saturating_sub(1);
+                    self.run_cleanups(defs, from, src);
+                    r.0 = self.fb.load(slot, t);
+                } else {
+                    let defs = self.defers.last().cloned().unwrap_or_default();
+                    let from = self.scope_allocs.len().saturating_sub(1);
+                    self.run_cleanups(defs, from, src);
+                }
+            } else {
+                let defs = self.defers.last().cloned().unwrap_or_default();
+                let from = self.scope_allocs.len().saturating_sub(1);
+                self.run_cleanups(defs, from, src);
+            }
+        }
+        let _ = span;
+        self.scope_allocs.pop();
+        self.defers.pop();
+        self.scopes.pop();
+        r
     }
 
     /// N29: record a tuple shape with no struct yet, for the next lowering
@@ -24506,7 +24693,9 @@ fn var_decl_before(n: Span, src: &str) -> bool {
 
 /// N26: an argument written `.. a` (the parser drops the `..`).
 fn cascade_arg(a: &Expr, src: &str) -> bool {
-    if matches!(a, Expr::Prefix { .. }) {
+    // N30: `.. scope .()` / `.. new T()` are `..` arguments; other prefixes
+    // (`ref`, `out`) are not.
+    if matches!(a, Expr::Prefix { kw, .. } if !matches!(kw, PrefixKw::New | PrefixKw::Scope)) {
         return false;
     }
     let lo = a.span().lo as usize;

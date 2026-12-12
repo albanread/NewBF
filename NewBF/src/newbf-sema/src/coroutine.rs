@@ -347,6 +347,7 @@ impl<'a> Synth<'a> {
             }
             Expr::Initializer { .. } => self.fail("an initializer expression"),
             Expr::Lambda { .. } => self.fail("a lambda"),
+            Expr::Block { .. } => self.fail("a block expression"),
             Expr::Error(_) => self.fail("a malformed expression"),
         }
     }

@@ -148,6 +148,10 @@ mod tests {
             Expr::SizeOf { ty, kw, .. } => format!("({} {})", kw.as_str(), sxt(src, ty)),
             Expr::TypeOf { ty, .. } => format!("(typeof {})", sxt(src, ty)),
             Expr::DotIdent { name, .. } => format!(".{}", name.text(src)),
+            Expr::Block { stmts, value, .. } => match value {
+                Some(v) => format!("(blockexpr {} {})", stmts.len(), sx(src, v)),
+                None => format!("(blockexpr {})", stmts.len()),
+            },
             Expr::Tuple { elems, .. } => {
                 let mut s = String::from("(tuple");
                 for e in elems {

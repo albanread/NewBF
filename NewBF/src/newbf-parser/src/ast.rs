@@ -352,6 +352,15 @@ pub enum Expr {
         span: Span,
         name: Span,
     },
+    /// `{ stmts; value }` — a block expression (N30): its statements run in
+    /// their own scope, then `value` (the last expression, written with no
+    /// `;`) is the block's value. `value` is `None` for a block that ends in
+    /// a statement.
+    Block {
+        span: Span,
+        stmts: Vec<Stmt>,
+        value: Option<Box<Expr>>,
+    },
     /// `(a, b, …)` — tuple literal.
     Tuple {
         span: Span,
@@ -437,6 +446,7 @@ impl Expr {
             | Expr::TypeOf { span, .. }
             | Expr::DotIdent { span, .. }
             | Expr::Tuple { span, .. }
+            | Expr::Block { span, .. }
             | Expr::Initializer { span, .. }
             | Expr::Lambda { span, .. }
             | Expr::Named { span, .. }
