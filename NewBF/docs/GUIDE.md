@@ -304,9 +304,28 @@ formats float and struct holes; `scope $"…"` / `new $"…"` work
 also as `scope String()..Append(s)` (`cascade.bf`). `Span<int32>(arr)`
 constructs, as `.(arr)` does (`generic_struct_by_name.bf`); a `List<T>`
 converts to `Span<T>`. A value converts to `Result<T>` (`return v;`) and a
-`Result<T>` to `T` (`result_implicit.bf`; not yet for `Result<T, E>`). A
+`Result<T>` to `T` (`result_implicit.bf`; `Result<T, E>` too since N26). A
 `scope` object made in an `if` condition is destroyed when the `if` ends
 (`scope_if_lifetime.bf`).
+
+**N26 additions**: `Result<T, E>` converts from and to `T`, and its error
+type may be a struct (`result_te_implicit.bf`). A cascade sets fields:
+`f..mA = 1`, `f..Bump()..mB = 5`, `scope Foo()..mA = 4`; on a struct
+variable it changes the variable, not a copy. `M(.. a, b)` calls M, drops
+its result and yields `a`; with several `..` arguments it yields a tuple. A
+struct's `ReturnValueDiscarded()` runs when a call's result of that type is
+dropped. `var (a, b) = tuple;` binds the elements (`cascade_field_args.bf`).
+`out var x` / `out let x` declares `x`, typed by the callee's parameter
+(`d.TryGetValue(k, out var v)`), and `var f = ref M(.. var e);` declares
+`e`, passes it `out` and makes `f` an alias of it (`out_var_decl.bf`).
+
+**Compile time.** Every compile lowers the whole corlib; before codegen,
+NewBF drops each function and global that `main` does not reach (LLVM's
+GlobalDCE over internalized symbols), so unused corlib types cost almost
+nothing in the object. `NEWBF_TIME=1` prints each phase's time (parse,
+lowering per corlib file, LLVM emission, codegen, link);
+`NEWBF_NO_DCE=1` keeps every function (to compare, or to inspect an
+object).
 
 **Comptime and reflection**: `[Comptime]` evaluation, `EmitTypeBody`
 generators, `typeof`, field and method reflection (`comptime_*`,
