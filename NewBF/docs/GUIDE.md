@@ -688,7 +688,20 @@ interface reach the struct's methods. The box is a copy: changing the
 struct later does not change it. A struct whose method returns a struct
 where the interface returns an interface (`GetEnumerator()` returning a
 struct enumerator for `IEnumerable<T>`) does not box to that interface yet.
-Dictionary's enumerator is an `IEnumerator<KeyValuePair<K, V>>`.
+Dictionary's enumerator is an `IEnumerator<(K key, V value)>` (N36), and
+`Dictionary<K, V>.Enumerator` names it, also as a type argument.
+
+**Types nested in a generic type** (N36, `nested_in_generic.bf`): one that
+uses the outer type's parameters becomes a generic type of its own in a
+source pre-pass (`nested_lift.rs`), so `Outer<int>.Cursor` is one type
+wherever it stands, also as a type argument. Where another generic type has
+the same name and number of parameters it is called `Outer__Cursor`, which
+shows in its type name. A `for` runs over an enumerator that only has
+`GetNext`. `NEWBF_SRC_DUMP=1` prints the program's files as the pre-passes
+left them.
+
+**`f().P`** (N36, `rvalue_base_once.bf`): the object of a property read, a
+property assignment or `++` is evaluated once.
 
 ```beef
 static int Total(IShape s) { return s.Area() + s.Scale(10); }

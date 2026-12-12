@@ -1971,8 +1971,14 @@ impl StructTable {
         let tpls = self.alias_tpls.get(last.name.text(src))?;
         let lower = |a: &AstType| lower_ty_env(a, src, self, env);
         let owner_seg = if segments.len() > 1 { Some(&segments[segments.len() - 2]) } else { None };
+        // N36: a bare name means the alias of the type we are in, not one of
+        // the same name in another generic type; and a type of its name, if
+        // there is one, when we are in no such type.
+        let scope = crate::scope::current().unwrap_or_default();
+        let here = |tp: &AliasTpl| tp.owner.as_deref().is_none_or(|o| scope.split('.').any(|s| s == o));
+        let any_here = tpls.iter().any(here) || !self.by_name.contains_key(last.name.text(src));
         let tpl = tpls.iter().rev().find(|tp| {
-            if tp.gps.len() != last.args.len() {
+            if tp.gps.len() != last.args.len() || (owner_seg.is_none() && !here(tp) && (tpls.iter().any(here) || !any_here)) {
                 return false;
             }
             match owner_seg {
@@ -3550,6 +3556,14 @@ fn use_in_type<'a>(
     if let AstType::Pointer { inner, .. } | AstType::Nullable { inner, .. } = ty {
         use_in_type(inner, src, generics, gmethods, t, seen, monos, env);
     }
+    // N36: a tuple of type parameters (`(K key, V value)` in a generic type's
+    // body): the shape of each instance.
+    if let AstType::Tuple { elems, .. } = ty {
+        for e in elems {
+            use_in_type(e, src, generics, gmethods, t, seen, monos, env);
+        }
+        register_tuple_type_env(ty, src, t, env);
+    }
     // N35: a delegate type's own delegate parameters.
     if let AstType::Function { params, return_ty, .. } = ty {
         for p in params {
@@ -3609,7 +3623,9 @@ fn record_inst<'a>(
     // pass-2 type-mono that trips the `monos2.is_empty()` fixpoint assert. Pinning
     // the tuple here makes the arg lower identically in both passes.
     for a in args {
-        register_tuple_type(a, src, t);
+        if env.is_empty() {
+            register_tuple_type(a, src, t);
+        }
     }
     // Resolve the type args through the *caller's* env, so a nested `List<T>`
     // inside a `Stack<int32>` body resolves `T → int32` (→ `List$i32`), not the
@@ -9970,7 +9986,11 @@ fn rewrite_generators(inputs: &[(&str, &CompUnit)]) -> Vec<(usize, String, CompU
     // for the substring tests that say so.
     // N33: const generic methods, copied per value (const_generic.rs), and
     // N35 the mixins whose text must be computed, also in those copies.
-    let stages: [fn(&[(&str, &CompUnit)]) -> Vec<Vec<(usize, usize, String)>>; 4] = [
+    // N36: before them all, the types nested in generic ones become generic
+    // themselves (nested_lift.rs); twice, for a type nested in such a type.
+    let stages: [fn(&[(&str, &CompUnit)]) -> Vec<Vec<(usize, usize, String)>>; 6] = [
+        crate::nested_lift::lift_edits,
+        crate::nested_lift::lift_edits,
         |inputs| {
             let mut edits = crate::const_type::var_field_edits(inputs);
             for (into, e) in edits.iter_mut().zip(crate::ref_ret::ref_return_edits(inputs)) {
@@ -10214,6 +10234,12 @@ pub fn lower_program(files: &[SourceFile<'_>], _program: &Program) -> Module {
     let t_rg = std::time::Instant::now();
     let gen_rewrites = rewrite_generators(&gen_inputs);
     newbf_ir::phase_time("  lower: source pre-passes", t_rg);
+    // N36: what the pre-passes made of the program's own files.
+    if std::env::var_os("NEWBF_SRC_DUMP").is_some() {
+        for (_, s, _) in gen_rewrites.iter().filter(|(i, _, _)| *i >= prelude_units.len()) {
+            eprintln!("{s}");
+        }
+    }
     // Index → position in `gen_rewrites`, so the `all`-build below can substitute
     // the rewritten unit/source in place of the original.
     let rewrite_at: HashMap<usize, usize> = gen_rewrites
@@ -13333,6 +13359,15 @@ struct Lowerer<'a> {
     /// N25: the pointee of a pointer-valued instruction whose expression has
     /// no name to look up (`obj.Ptr + i`).
     inst_elems: HashMap<newbf_ir::InstId, IrType>,
+    /// N36: the base [`Lowerer::struct_base`] evaluated last, and where the
+    /// function ended then: `f().P` is looked up as a field, then as a
+    /// property, and must call `f` once.
+    last_base: Option<(Span, BlockId, usize, (Value, StructId))>,
+    /// The same for the last place ([`Lowerer::lvalue`]).
+    last_place: Option<(Span, BlockId, usize, (Value, IrType))>,
+    /// Bases held for the rest of an assignment (`f().P = g()` looks for a
+    /// field first, then runs `g`, then the setter).
+    held_bases: Vec<(Span, (Value, StructId))>,
     /// N35: a written cast is being converted ([`Self::coerce_cast`]).
     explicit_conv: bool,
     /// N35: the texts of the `const String` locals, by name with their slot.
@@ -13519,6 +13554,9 @@ impl<'a> Lowerer<'a> {
             ret_arr_elem: None,
             last_addr_elem: None,
             inst_elems: HashMap::new(),
+            last_base: None,
+            last_place: None,
+            held_bases: Vec::new(),
             explicit_conv: false,
             const_texts: HashMap::new(),
             strict_eq: false,
@@ -15726,6 +15764,39 @@ impl<'a> Lowerer<'a> {
                 // claimed by the Count/Get or by-value GetEnumerator branches
                 // above) iterates through its own itable block for that interface
                 // — the object pointer IS a valid interface receiver.
+                // N36: a `GetEnumerator()` whose enumerator has only `GetNext`.
+                let (coll, coll_ty) = match coll_ty {
+                    IrType::Struct(cid) | IrType::Ref(cid)
+                        if !is_interface(self.structs, cid)
+                            && !self.structs.methods[cid.0 as usize].contains_key("GetNext") =>
+                    {
+                        let ge = self.structs.methods[cid.0 as usize]
+                            .get("GetEnumerator")
+                            .and_then(|c| pick_overload(c, &[], true))
+                            .filter(|g| match g.ret {
+                                IrType::Struct(e) | IrType::Ref(e) => {
+                                    !is_interface(self.structs, e)
+                                        && self.structs.methods[e.0 as usize].contains_key("GetNext")
+                                }
+                                _ => false,
+                            })
+                            .cloned();
+                        match ge {
+                            Some(ge) => {
+                                let this = if let IrType::Ref(_) = coll_ty {
+                                    coll
+                                } else {
+                                    let slot = self.fb.alloca(coll_ty);
+                                    self.fb.store(slot.clone(), coll);
+                                    slot
+                                };
+                                self.call_instance_on_ptr(&ge, this, Vec::new())
+                            }
+                            None => (coll, coll_ty),
+                        }
+                    }
+                    _ => (coll, coll_ty),
+                };
                 // N24: a concrete enumerator with only `GetNext() -> Result<T>`
                 // (what `IEnumerator<T>` asks; a constrained `TEnumerator`), driven
                 // in place: `.Ok(v)` binds `v`, `.Err` exits.
@@ -19882,6 +19953,23 @@ impl<'a> Lowerer<'a> {
     /// stack slot, or a struct field address via `fieldaddr`. `None` for
     /// anything not (yet) a storable place — callers degrade.
     fn lvalue(&mut self, e: &Expr, src: &str) -> Option<(Value, IrType)> {
+        // N36: a name's place costs nothing to find again.
+        if matches!(e, Expr::Ident(_) | Expr::This(_)) {
+            return self.lvalue_new(e, src);
+        }
+        let here = |s: &Self| (e.span(), s.fb.current_block(), s.fb.inst_count());
+        if let Some((sp, b, n, r)) = &self.last_place
+            && (*sp, *b, *n) == here(self)
+        {
+            return Some(r.clone());
+        }
+        let r = self.lvalue_new(e, src)?;
+        let (sp, b, n) = here(self);
+        self.last_place = Some((sp, b, n, r.clone()));
+        Some(r)
+    }
+
+    fn lvalue_new(&mut self, e: &Expr, src: &str) -> Option<(Value, IrType)> {
         if self.structs.has_arrow_op
             && let Some(e2) = self.arrow_operator(e, src)
         {
@@ -23299,6 +23387,23 @@ impl<'a> Lowerer<'a> {
     /// A value struct's place *is* its body; a class reference's place holds a
     /// pointer, so load it to reach the heap body.
     fn struct_base(&mut self, base: &Expr, src: &str) -> Option<(Value, StructId)> {
+        // N36: evaluated a moment ago, and nothing since.
+        let here = |s: &Self| (base.span(), s.fb.current_block(), s.fb.inst_count());
+        if let Some((sp, b, n, r)) = &self.last_base
+            && (*sp, *b, *n) == here(self)
+        {
+            return Some(r.clone());
+        }
+        if let Some((_, r)) = self.held_bases.iter().rev().find(|(sp, _)| *sp == base.span()) {
+            return Some(r.clone());
+        }
+        let r = self.struct_base_new(base, src)?;
+        let (sp, b, n) = here(self);
+        self.last_base = Some((sp, b, n, r.clone()));
+        Some(r)
+    }
+
+    fn struct_base_new(&mut self, base: &Expr, src: &str) -> Option<(Value, StructId)> {
         // N11: `base.X` is `this` seen as the parent class, so `base.Prop`
         // calls the parent's accessor directly (not the override).
         if let Expr::Base(_) = base
@@ -27422,6 +27527,13 @@ impl<'a> Lowerer<'a> {
     }
 
     fn assign(&mut self, op: AssignOp, target: &Expr, value: &Expr, src: &str) -> (Value, IrType) {
+        let held = self.held_bases.len();
+        let r = self.assign_new(op, target, value, src);
+        self.held_bases.truncate(held);
+        r
+    }
+
+    fn assign_new(&mut self, op: AssignOp, target: &Expr, value: &Expr, src: &str) -> (Value, IrType) {
         if matches!(op, AssignOp::Assign)
             && let Expr::Tuple { elems, .. } = target
         {
@@ -27504,6 +27616,13 @@ impl<'a> Lowerer<'a> {
             let rhs = self.coerce(rhs, rhs_ty, ty);
             self.fb.store(slot, rhs.clone());
             return (rhs, ty);
+        }
+        if matches!(op, AssignOp::Assign)
+            && let Expr::Member { base, .. } = target
+            && let Some((sp, b, n, r)) = &self.last_base
+            && (*sp, *b, *n) == (base.span(), self.fb.current_block(), self.fb.inst_count())
+        {
+            self.held_bases.push((*sp, r.clone()));
         }
         // N35: `v += .(…)`: the operand's type is the operator's, else `v`'s.
         if let Some(sym) = compound_op(op).and_then(operator_symbol)
@@ -28311,6 +28430,10 @@ impl<'a> Lowerer<'a> {
                         _ if p == from => 100,
                         // `ref Self`: passed where it is.
                         (IrType::Struct(_), IrType::Ptr) if owner == from => 95,
+                        // N36: a literal as the `String` of a `Result<String>`,
+                        // an object as one of its bases.
+                        (IrType::Ptr, IrType::Ref(s)) if self.structs.by_name.raw("String") == Some(&s) => 60,
+                        (IrType::Ref(a), IrType::Ref(b)) if owner == to && self.is_subtype_of(a, b) => 60,
                         // N25: an object is not an array or a raw pointer (a
                         // `List<T>` went through `Span<T>(T[])` and read garbage).
                         (IrType::Ref(_), _) | (_, IrType::Ref(_)) => continue,
@@ -29347,6 +29470,12 @@ fn lower_ty_env(ty: &AstType, src: &str, structs: &StructTable, env: TyEnv) -> I
         // N29: `ClassA<float>.AliasA1`, an alias declared in a generic type.
         AstType::Path { .. } if let Some((target, tsrc, aenv)) = structs.expand_alias(ty, src, env) => {
             lower_ty_env(&target, &tsrc, structs, &aenv)
+        }
+        // N36: `Bag<int>.Plain`, a nested type that uses no parameter of its
+        // generic type, is one type whatever the arguments.
+        AstType::Path { span, segments } if segments.len() > 1 && segments[segments.len() - 1].args.is_empty() => {
+            let bare = segments.iter().map(|g| TypeSeg { name: g.name, args: Vec::new() }).collect();
+            lower_ty_env(&AstType::Path { span: *span, segments: bare }, src, structs, env)
         }
         AstType::Pointer { .. } => IrType::Ptr,
         // N11: a fixed-size array `T[N]` is its synthesized value struct.

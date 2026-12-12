@@ -3,15 +3,17 @@
 // The API follows upstream Beef's System.Collections.Dictionary (BeefLibs,
 // MIT, Copyright (c) 2019 BeefyTech LLC): Add / TryAdd / ContainsKey /
 // TryGetValue / Remove / Clear / Count / the `this[key]` indexer, and
-// `foreach` over the (key, value) pairs in insertion-slot order. Upstream's
-// pair is the named tuple `(TKey key, TValue value)`; here it is the value
-// struct `KeyValuePair<K, V>` with the same `key` / `value` fields, so
-// `kv.key` / `kv.value` read the same. The implementation is our own: linear
+// `foreach` over the (key, value) pairs in insertion-slot order. The pair is
+// upstream's named tuple `(K key, V value)` (N36; `KeyValuePair<K, V>` names
+// the same type). The implementation is our own: linear
 // probing over three parallel buffers (keys, values, slot states), growing at
 // 3/4 load. Hashing (N7): `key.GetHashCode()` — the primitive structs', String's,
 // a user type's own, or Object's default (the reference) — and `==` for
 // equality, as upstream. `Keys` / `Values` are by-value enumerators.
 class Dictionary<K, V> {
+	// N36: upstream's nested name.
+	public typealias Enumerator = DictionaryEnumerator<K, V>;
+
 	K* mKeys;
 	V* mValues;
 	int32* mState;     // 0 = empty, 1 = full, 2 = removed (tombstone)
@@ -176,16 +178,12 @@ class Dictionary<K, V> {
 	}
 }
 
-// Upstream's `(TKey key, TValue value)` pair, as a value struct.
-struct KeyValuePair<K, V> {
-	public K key;
-	public V value;
-}
+typealias KeyValuePair<K, V> = (K key, V value);
 
 // Top-level (nested generic types are not monomorphized), like ListEnumerator.
-// N23: it is an `IEnumerator<KeyValuePair<K, V>>` too (boxed when passed as
+// N23: it is an `IEnumerator<(K key, V value)>` too (boxed when passed as
 // one), through `GetNext`.
-struct DictionaryEnumerator<K, V> : IEnumerator<KeyValuePair<K, V>> {
+struct DictionaryEnumerator<K, V> : IEnumerator<(K key, V value)> {
 	K* mKeys;
 	V* mValues;
 	int32* mState;
@@ -199,15 +197,15 @@ struct DictionaryEnumerator<K, V> : IEnumerator<KeyValuePair<K, V>> {
 		}
 		return this.mIndex < this.mCap;
 	}
-	public KeyValuePair<K, V> Current {
+	public (K key, V value) Current {
 		get {
-			KeyValuePair<K, V> kv = ?;
+			(K key, V value) kv = ?;
 			kv.key = this.mKeys[this.mIndex];
 			kv.value = this.mValues[this.mIndex];
 			return kv;
 		}
 	}
-	public Result<KeyValuePair<K, V>> GetNext() {
+	public Result<(K key, V value)> GetNext() {
 		if (!MoveNext()) { return .Err; }
 		return .Ok(Current);
 	}

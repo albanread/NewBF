@@ -1,0 +1,192 @@
+//! N36: the non-generic types nested in a generic one that use its type
+//! parameters (`class Outer<T> { struct Cursor { T mVal; } }`), in the source
+//! pre-pass: each becomes a generic type of its own, `Cursor<T>`, so that
+//! `Outer<int>.Cursor` is `Cursor<int>` wherever a type can stand, also as a
+//! type argument. (It used to be an untyped pointer.)
+//!
+//! Found on the tokens: `Outer<args>.Cursor` anywhere, and a bare `Cursor`
+//! inside `Outer` (with its own parameters) and inside a type that derives
+//! from `Outer<args>` (with those). A nested type that names no parameter of
+//! the generic type is left alone: it is one type.
+//!
+//! **Decided:** generic types are found by simple name and number of
+//! parameters, so a lifted type whose name and number another one has is
+//! called `Outer__Cursor`.
+
+use std::collections::{HashMap, HashSet};
+
+use newbf_lexer::{FileId, Token, TokenKind, lex};
+use newbf_parser::{CompUnit, Member, Type, TypeDecl, TypeKind};
+
+use crate::const_type::{each_type, generic_args};
+
+type Edits = Vec<(usize, usize, String)>;
+
+struct Lift {
+    outer: String,
+    arity: usize,
+    inner: String,
+    /// The name the generic type gets.
+    name: String,
+}
+
+pub(crate) fn lift_edits(inputs: &[(&str, &CompUnit)]) -> Vec<Edits> {
+    let mut out: Vec<Edits> = vec![Vec::new(); inputs.len()];
+    let mut lifts: Vec<Lift> = Vec::new();
+    for (src, unit) in inputs {
+        each_type(&unit.items, &mut |td| find(td, src, &mut lifts));
+    }
+    if lifts.is_empty() {
+        return out;
+    }
+    // Names taken by another generic type with as many parameters.
+    let mut taken: HashMap<(String, usize), usize> = HashMap::new();
+    for (src, unit) in inputs {
+        each_type(&unit.items, &mut |td| {
+            if !td.generic_params.is_empty() && td.kind != TypeKind::Extension {
+                *taken.entry((td.name.text(src).to_string(), td.generic_params.len())).or_default() += 1;
+            }
+        });
+    }
+    for l in &lifts {
+        *taken.entry((l.inner.clone(), l.arity)).or_default() += 1;
+    }
+    for l in &mut lifts {
+        if taken[&(l.inner.clone(), l.arity)] > 1 {
+            l.name = format!("{}__{}", l.outer, l.inner);
+        }
+    }
+    for (fi, (src, unit)) in inputs.iter().enumerate() {
+        if lifts.iter().any(|l| src.contains(&l.outer)) {
+            file_edits(src, unit, &lifts, &mut out[fi]);
+        }
+    }
+    out
+}
+
+/// The nested types of `td` to lift: those that name a parameter of `td`, or
+/// another type that is lifted.
+fn find(td: &TypeDecl, src: &str, lifts: &mut Vec<Lift>) {
+    if td.generic_params.is_empty() || td.kind == TypeKind::Extension {
+        return;
+    }
+    let nested: Vec<(&TypeDecl, HashSet<&str>)> = td
+        .members
+        .iter()
+        .filter_map(|m| match m {
+            Member::Nested(n) if n.generic_params.is_empty() && n.kind != TypeKind::Extension => Some((n, words(n.span.text(src)))),
+            _ => None,
+        })
+        .collect();
+    let mut on: HashSet<&str> = td.generic_params.iter().map(|g| g.name.text(src)).collect();
+    let mut hit = vec![false; nested.len()];
+    loop {
+        let before = on.len();
+        for (i, (n, ws)) in nested.iter().enumerate() {
+            // A plain enum has no field of a parameter's type to keep.
+            if !hit[i] && ws.iter().any(|w| on.contains(w)) && (n.kind != TypeKind::Enum || n.span.text(src).contains('(')) {
+                hit[i] = true;
+                on.insert(n.name.text(src));
+            }
+        }
+        if on.len() == before {
+            break;
+        }
+    }
+    for ((n, _), _) in nested.iter().zip(&hit).filter(|(_, h)| **h) {
+        let inner = n.name.text(src).to_string();
+        lifts.push(Lift {
+            outer: td.name.text(src).to_string(),
+            arity: td.generic_params.len(),
+            name: inner.clone(),
+            inner,
+        });
+    }
+}
+
+fn words(text: &str) -> HashSet<&str> {
+    lex(text, FileId(0)).iter().filter(|t| t.kind == TokenKind::Ident).map(|t| t.span.text(text)).collect()
+}
+
+fn file_edits(src: &str, unit: &CompUnit, lifts: &[Lift], out: &mut Edits) {
+    let toks: Vec<Token> = lex(src, FileId(0)).into_iter().filter(|t| !t.kind.is_trivia()).collect();
+    let text = |i: usize| toks.get(i).map_or("", |t| t.span.text(src));
+    // Where a bare inner name is short for one of which arguments: (from, to,
+    // outer, arity, arguments, at the declaration).
+    let mut scopes: Vec<(usize, usize, String, usize, String)> = Vec::new();
+    let mut decls: HashSet<usize> = HashSet::new();
+    each_type(&unit.items, &mut |td| {
+        let name = td.name.text(src);
+        let name = name.split('.').next_back().unwrap_or(name);
+        let (lo, hi) = (td.span.lo as usize, td.span.hi as usize);
+        if lifts.iter().any(|l| l.outer == name && l.arity == td.generic_params.len()) {
+            let args: Vec<&str> = td.generic_params.iter().map(|g| g.name.text(src)).collect();
+            scopes.push((lo, hi, name.to_string(), args.len(), args.join(", ")));
+            for m in &td.members {
+                if let Member::Nested(n) = m {
+                    decls.insert(n.name.lo as usize);
+                }
+            }
+        }
+        for b in &td.bases {
+            if let Type::Path { segments, .. } = b
+                && let Some(s) = segments.last()
+                && let (Some(a), Some(z)) = (s.args.first(), s.args.last())
+                && lifts.iter().any(|l| l.outer == s.name.text(src) && l.arity == s.args.len())
+            {
+                let args = src[a.span().lo as usize..z.span().hi as usize].to_string();
+                scopes.push((lo, hi, s.name.text(src).to_string(), s.args.len(), args));
+            }
+        }
+    });
+    for i in 0..toks.len() {
+        if toks[i].kind != TokenKind::Ident {
+            continue;
+        }
+        let (lo, hi) = (toks[i].span.lo as usize, toks[i].span.hi as usize);
+        let word = text(i);
+        // `Outer<args>.Cursor`.
+        if toks[i + 1].kind == TokenKind::Lt
+            && lifts.iter().any(|l| l.outer == word)
+            && let Some((args, end)) = generic_args(&toks, i + 1)
+            && let Some(d) = toks.iter().position(|t| t.span.lo as usize >= end)
+            && toks[d].kind == TokenKind::Dot
+            && let Some(l) = lifts.iter().find(|l| l.outer == word && l.arity == args.len() && l.inner == text(d + 1))
+        {
+            out.push((lo, hi, l.name.clone()));
+            out.push((end, toks[d + 1].span.hi as usize, String::new()));
+            continue;
+        }
+        // A bare `Cursor`, or `Outer.Cursor` inside `Outer`.
+        let dotted = i > 0 && matches!(toks[i - 1].kind, TokenKind::Dot | TokenKind::QuestionDot | TokenKind::DotDot);
+        let Some((scope, l)) = scopes.iter().rev().filter(|s| s.0 <= lo && hi <= s.1).find_map(|s| {
+            let l = lifts.iter().find(|l| l.outer == s.2 && l.arity == s.3 && l.inner == word)?;
+            Some((s, l))
+        }) else {
+            continue;
+        };
+        if decls.contains(&lo) {
+            out.push((lo, hi, format!("{}<{}>", l.name, scope.4)));
+            continue;
+        }
+        if toks[i + 1].kind == TokenKind::Lt && generic_args(&toks, i + 1).is_some() {
+            continue;
+        }
+        // The name of a member or a variable (`Cursor Cursor;`).
+        let named = i > 0
+            && (toks[i - 1].kind == TokenKind::Ident || matches!(toks[i - 1].kind, TokenKind::Gt | TokenKind::Star))
+            && matches!(text(i + 1), ";" | "=" | "{" | "," | ")" | "=>")
+            && !matches!(text(i - 1), "is" | "as" | "case" | "in");
+        if named {
+            continue;
+        }
+        if dotted {
+            if i > 1 && text(i - 2) == l.outer {
+                out.push((toks[i - 2].span.lo as usize, lo, String::new()));
+            } else {
+                continue;
+            }
+        }
+        out.push((lo, hi, format!("{}<{}>", l.name, scope.4)));
+    }
+}

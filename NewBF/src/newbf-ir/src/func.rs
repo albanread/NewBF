@@ -161,6 +161,11 @@ impl FunctionBuilder {
         self.current = block;
     }
 
+    /// N36: how many instructions the function has so far.
+    pub fn inst_count(&self) -> usize {
+        self.insts.len()
+    }
+
     /// N32: the number of blocks created so far.
     pub fn block_count(&self) -> usize {
         self.blocks.len()

@@ -424,7 +424,7 @@ fn balance(text: &str) -> String {
 
 /// The arguments of the `<…>` whose `<` is `toks[at]`, as token ranges, and
 /// the source offset after its `>` (half of a `>>` is one).
-fn generic_args(toks: &[Token], at: usize) -> Option<(Vec<(usize, usize)>, usize)> {
+pub(crate) fn generic_args(toks: &[Token], at: usize) -> Option<(Vec<(usize, usize)>, usize)> {
     let mut args = Vec::new();
     let (mut angle, mut paren) = (1i32, 0i32);
     let mut start = at + 1;

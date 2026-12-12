@@ -690,6 +690,9 @@ fn run(input: &str) {
     newbf_ir::phase_time("total", t_all);
     use std::io::Write;
     let _ = std::io::stdout().flush();
+    if code != 0 && code & 0xff == 0 && cfg!(unix) {
+        eprintln!("run: Main returned {code}, which the shell sees as 0");
+    }
     std::process::exit(code);
 }
 
