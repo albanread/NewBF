@@ -54,7 +54,8 @@ class Program {
 		h.mW = .Hi; h.mT = .N;
 		if (h.mW != .Hi || (int)h.mT != 7) { bad |= 8192; }
 		Pay py = .Two(3, 4);
-		if (sizeof(Pay) != 24) { bad |= 16384; }
+		// N28: the payload (16 bytes), then the int8 discriminant, as upstream (Enums.bf).
+		if (sizeof(Pay) != 17 || strideof(Pay) != 24) { bad |= 16384; }
 		if (py case .Two(let x, let y)) { if (x + y != 7) { bad |= 32768; } } else { bad |= 32768; }
 		if (Enum.GetMaxValue<Wide>() != .Hi) { bad |= 65536; }
 		return bad;

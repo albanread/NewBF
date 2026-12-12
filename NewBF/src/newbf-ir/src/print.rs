@@ -124,7 +124,7 @@ fn format_const(c: &Const) -> String {
     }
 }
 
-fn format_function(out: &mut String, f: &Function) {
+pub fn format_function(out: &mut String, f: &Function) {
     let params: Vec<String> = f
         .params
         .iter()

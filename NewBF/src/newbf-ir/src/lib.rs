@@ -33,7 +33,7 @@ pub use module::{
     StructDef, TypeMeta, VtableDef,
 };
 pub use lint::{UndefUse, undef_uses};
-pub use print::{format_ir, format_reflection};
+pub use print::{format_function, format_ir, format_reflection};
 pub use ty::{IrType, StructId};
 
 #[cfg(test)]

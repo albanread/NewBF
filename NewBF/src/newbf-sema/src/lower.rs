@@ -322,6 +322,9 @@ struct StructTable {
     /// N13: per (payload enum, discriminant), each payload's declared type
     /// name, so a bare `.A` payload argument resolves against its enum.
     case_payload_tys: HashMap<(StructId, i64), Vec<String>>,
+    /// N28: per (payload enum, discriminant), each payload's signature when
+    /// it is a `function`/`delegate`, so a name bound to it is callable.
+    case_payload_fn_sigs: HashMap<(StructId, i64), Vec<Option<(IrType, Vec<IrType>)>>>,
     /// N13: per method symbol, each explicit parameter's declared type text,
     /// so a bare `.A` argument resolves against an int-backed enum parameter.
     param_enum_tys: HashMap<String, Vec<String>>,
@@ -2040,6 +2043,10 @@ fn collect_namespaces(items: &[Item], src: &str, out: &mut HashSet<String>) {
 /// N20: whether `id` is a `[Union]` or a value struct over one: its layout is
 /// placed by [`struct_layout`], not by LLVM.
 fn needs_explicit_layout(t: &StructTable, id: StructId) -> bool {
+    // N28: a payload enum puts its discriminant after the payload.
+    if t.enum_cases.contains_key(&id) {
+        return true;
+    }
     let mut cur = Some(id);
     while let Some(c) = cur {
         if !matches!(t.kinds[c.0 as usize], StructKind::Value) {
@@ -2082,6 +2089,29 @@ fn round_up(n: u64, a: u64) -> u64 {
 /// fields all share one offset.
 fn struct_layout(t: &StructTable, id: StructId) -> newbf_ir::ExplicitLayout {
     let fields = &t.defs[id.0 as usize].fields;
+    // N28: a payload enum, as upstream lays it out: the payload fields
+    // (`$p0..`) from offset 0, then the discriminant (field 0) right after
+    // the payload's size, in its tail padding (`case C(int, int)` + an `int8`
+    // discriminant is 17 bytes; an enum holding that one is 18).
+    if t.enum_cases.contains_key(&id) && !fields.is_empty() {
+        let mut offsets = vec![0u64; fields.len()];
+        let mut off = 0u64;
+        let mut size = 0u64;
+        let mut align = 1u64;
+        for (i, f) in fields.iter().enumerate().skip(1) {
+            let (fs, fa) = ty_layout(t, f.ty);
+            off = round_up(off, fa);
+            offsets[i] = off;
+            size = size.max(off + fs);
+            off += round_up(fs, fa);
+            align = align.max(fa);
+        }
+        let (ds, da) = ty_layout(t, fields[0].ty);
+        offsets[0] = round_up(size, da);
+        let size = offsets[0] + ds;
+        let align = align.max(da);
+        return newbf_ir::ExplicitLayout { offsets, size, align };
+    }
     let base = match t.kinds[id.0 as usize] {
         StructKind::Value => t.bases[id.0 as usize],
         _ => None,
@@ -4492,6 +4522,51 @@ fn enum_has_payload(td: &TypeDecl) -> bool {
 /// → `("None", [])`. `None` if the pattern isn't an enum-case shape. (The parser
 /// keeps the bound name's span in a `let v` binding, so `args` are `Ident`s.)
 fn enum_pattern(pat: &Expr, src: &str) -> Option<(String, Vec<Span>)> {
+    let (case, args) = enum_pattern_args(pat, src)?;
+    let binds = args
+        .into_iter()
+        .filter_map(|a| match a {
+            PatArg::Bind(s) => Some(s),
+            _ => None,
+        })
+        .collect();
+    Some((case, binds))
+}
+
+/// N28: one argument of an enum-case pattern, by position.
+#[derive(Clone, Copy)]
+enum PatArg<'a> {
+    /// `let v` / `var v` / a bare name: binds the payload field.
+    Bind(Span),
+    /// `_`: matches anything, binds nothing.
+    Skip,
+    /// `out a`: the payload field is stored into the place `a`.
+    Out(&'a Expr),
+    /// `ref a`: as `out a`, but a case test that fails leaves `a` alone.
+    Ref(&'a Expr),
+    /// Anything else (`123`, `.Red`, a nested `.C(…)`): the field must equal it.
+    Value(&'a Expr),
+}
+
+/// N28: `(.)default` as a case pattern: the enum's default value.
+fn is_default_pattern(pat: &Expr, src: &str) -> bool {
+    match strip_parens(pat) {
+        Expr::Cast { ty: AstType::Var(_), operand, .. } => is_default_expr(operand, src),
+        e => is_default_expr(e, src),
+    }
+}
+
+/// N28: whether `e` has an enum-case pattern's shape (`.C`, `.C(…)`).
+fn is_case_shape(e: &Expr) -> bool {
+    match e {
+        Expr::DotIdent { .. } => true,
+        Expr::Call { callee, .. } => matches!(&**callee, Expr::DotIdent { .. }),
+        _ => false,
+    }
+}
+
+/// N28: an enum-case pattern's case name and its arguments by position.
+fn enum_pattern_args<'a>(pat: &'a Expr, src: &str) -> Option<(String, Vec<PatArg<'a>>)> {
     match pat {
         Expr::Call { callee, args, .. } => {
             let case = match &**callee {
@@ -4500,14 +4575,17 @@ fn enum_pattern(pat: &Expr, src: &str) -> Option<(String, Vec<Span>)> {
                 }
                 _ => return None,
             };
-            let binds = args
+            let args = args
                 .iter()
-                .filter_map(|a| match a {
-                    Expr::Ident(s) => Some(*s),
-                    _ => None,
+                .map(|a| match a {
+                    Expr::Ident(s) if s.text(src) == "_" => PatArg::Skip,
+                    Expr::Ident(s) if s.text(src) != "default" => PatArg::Bind(*s),
+                    Expr::Prefix { kw: PrefixKw::Out, operand, .. } => PatArg::Out(operand),
+                    Expr::Prefix { kw: PrefixKw::Ref, operand, .. } => PatArg::Ref(operand),
+                    e => PatArg::Value(e),
                 })
                 .collect();
-            Some((case, binds))
+            Some((case, args))
         }
         Expr::DotIdent { name, .. } | Expr::Member { name, .. } => {
             Some((name.text(src).to_string(), Vec::new()))
@@ -4564,6 +4642,20 @@ fn enum_repr_of(td: &TypeDecl, src: &str, cases: &HashMap<String, i64>) -> IrTyp
     }
     if td.attributes.iter().any(|a| a.name.span().text(src).ends_with("CRepr")) {
         return IrType::I32;
+    }
+    // N28: a case value that reads another case's `.Underlying` is computed
+    // while upstream still holds the enum at its provisional `int64`, and the
+    // enum keeps that width (Enums.bf: `EnumK` is 8 bytes).
+    let reads_own_underlying = td.members.iter().any(|m| match m {
+        Member::EnumCase { value: Some(v), .. } => {
+            let t = v.span().text(src);
+            t.contains(".Underlying")
+                && cases.keys().any(|c| t.contains(&format!("{c}.Underlying")))
+        }
+        _ => false,
+    });
+    if reads_own_underlying {
+        return IrType::I64;
     }
     let min = cases.values().copied().min().unwrap_or(0);
     let max = cases.values().copied().max().unwrap_or(0);
@@ -4788,6 +4880,7 @@ fn register_payload_enum_type(td: &TypeDecl, src: &str, t: &mut StructTable) {
         // (mirroring the int-backed path).
         let mut cases: Vec<(String, i64, Vec<IrType>)> = Vec::new();
         let mut decl_tys: Vec<(i64, Vec<String>)> = Vec::new();
+        let mut fn_sigs: Vec<(i64, Vec<Option<(IrType, Vec<IrType>)>>)> = Vec::new();
         let mut next: i64 = 0;
         let _sg = crate::scope::enter_decl(td);
         for m in &td.members {
@@ -4810,12 +4903,16 @@ fn register_payload_enum_type(td: &TypeDecl, src: &str, t: &mut StructTable) {
                         v
                     }
                 };
+                // N28: a `function`/`delegate` payload holds a `$Func` (code,
+                // target), as a local does (it was a bare pointer, so the
+                // stored value was `undef`).
                 let ptys: Vec<IrType> = payload
                     .iter()
-                    .map(|p| lower_ty_env(&p.ty, src, t, &[]))
+                    .map(|p| lower_value_ty(&p.ty, src, t, &[]))
                     .collect();
                 cases.push((name.text(src).to_string(), disc, ptys));
                 decl_tys.push((disc, payload.iter().map(|p| p.ty.span().text(src).to_string()).collect()));
+                fn_sigs.push((disc, payload.iter().map(|p| local_fn_sig_ty(&p.ty, src, t, &[])).collect::<Vec<_>>()));
             }
         }
         // Payload slot layout (`payload_enum_slots`): each position is the agreed
@@ -4864,6 +4961,11 @@ fn register_payload_enum_type(td: &TypeDecl, src: &str, t: &mut StructTable) {
             for (d, tys) in decl_tys {
                 t.case_payload_tys.insert((id, d), tys);
             }
+            for (d, sigs) in fn_sigs {
+                if sigs.iter().any(Option::is_some) {
+                    t.case_payload_fn_sigs.insert((id, d), sigs);
+                }
+            }
         }
     }
     let _sg = crate::scope::enter_decl(td);
@@ -4897,6 +4999,7 @@ fn register_payload_enum_mono(
     }
     // Collect cases (payload types resolved through the mono env).
     let mut cases: Vec<(String, i64, Vec<IrType>)> = Vec::new();
+    let mut fn_sigs: Vec<(i64, Vec<Option<(IrType, Vec<IrType>)>>)> = Vec::new();
     let mut next: i64 = 0;
     let _sg = crate::scope::enter_decl(td);
     for m in &td.members {
@@ -4921,8 +5024,12 @@ fn register_payload_enum_mono(
             };
             let ptys: Vec<IrType> = payload
                 .iter()
-                .map(|p| lower_ty_env(&p.ty, src, t, env))
+                .map(|p| lower_value_ty(&p.ty, src, t, env))
                 .collect();
+            let sigs: Vec<_> = payload.iter().map(|p| local_fn_sig_ty(&p.ty, src, t, env)).collect();
+            if sigs.iter().any(Option::is_some) {
+                fn_sigs.push((disc, sigs));
+            }
             cases.push((name.text(src).to_string(), disc, ptys));
         }
     }
@@ -4949,6 +5056,9 @@ fn register_payload_enum_mono(
     let mangled = mangle_generic(td.name.text(src), &argtys);
     t.payload_enums.insert(mangled, id);
     t.enum_cases.insert(id, cases);
+    for (d, sigs) in fn_sigs {
+        t.case_payload_fn_sigs.insert((id, d), sigs);
+    }
 }
 
 fn fill_struct_fields(items: &[Item], src: &str, t: &mut StructTable) {
@@ -8762,6 +8872,12 @@ fn lint_undefs(all: &[SourceFile], m: &mut Module) {
             continue;
         }
         let first_span = f.insts.iter().find_map(|d| d.span).or_else(|| f.blocks.iter().find_map(|b| b.term_span));
+        // N28: `NEWBF_UNDEF_DUMP=1` prints the offending function's NewBF IR.
+        if std::env::var_os("NEWBF_UNDEF_DUMP").is_some() {
+            let mut out = String::new();
+            newbf_ir::format_function(&mut out, f);
+            eprintln!("{out}");
+        }
         for u in uses {
             let at = u.span.or(first_span).and_then(at_of).unwrap_or_else(|| {
                 format!("<generated code for `{}`, no source span>", f.name)
@@ -10923,6 +11039,11 @@ struct Lowerer<'a> {
     gen_owner_override: Option<StructId>,
     /// N25: the `if` being lowered already has its own `scope` frame.
     if_scope_frame: bool,
+    /// N28: an `if` whose condition is one `x case .C(out a)` test: its
+    /// `out` stores wait in `pending_case_outs` for the then-branch.
+    case_out_defer: bool,
+    /// N28: (place, its type, payload field address) of deferred `out`s.
+    pending_case_outs: Vec<(Value, IrType, Value, IrType)>,
     lf_early: HashSet<String>,
     /// N13: a local function's delegate/`function` return signature, so a
     /// `var` initialized by calling it is callable by name.
@@ -11052,6 +11173,8 @@ impl<'a> Lowerer<'a> {
             want_fn_any: false,
             gen_owner_override: None,
             if_scope_frame: false,
+            case_out_defer: false,
+            pending_case_outs: Vec::new(),
             lf_early: HashSet::new(),
             local_fn_ret_sigs: HashMap::new(),
             scope_allocs: vec![(BlockId(0), Vec::new())],
@@ -12438,7 +12561,14 @@ impl<'a> Lowerer<'a> {
                 cond, then, els, ..
             } => {
                 self.if_scope_frame = false;
+                // N28: `if (x case .B(out v))` assigns `v` only when it
+                // matches (upstream); elsewhere an `out` is always assigned.
+                let whole_case = matches!(strip_parens(cond), Expr::Binary { op: AstBin::Case, .. });
+                let saved_outs = std::mem::take(&mut self.pending_case_outs);
+                self.case_out_defer = whole_case;
                 let (cv, ct) = self.expr(cond, src);
+                self.case_out_defer = false;
+                let outs = std::mem::replace(&mut self.pending_case_outs, saved_outs);
                 let cond_v = self.coerce_bool(cv, ct);
                 let then_b = self.fb.create_block("if.then");
                 let join_b = self.fb.create_block("if.join");
@@ -12451,6 +12581,11 @@ impl<'a> Lowerer<'a> {
                 self.terminated = true;
 
                 self.switch(then_b);
+                for (dst, dt, fa, fty) in outs {
+                    let v = self.fb.load(fa, fty);
+                    let v = self.coerce(v, fty, dt);
+                    self.fb.store(dst, v);
+                }
                 self.stmt(then, src);
                 if !self.terminated {
                     self.fb.br(join_b);
@@ -15338,6 +15473,14 @@ impl<'a> Lowerer<'a> {
                     self.diag_at(*sp, src, "the type of a `(.)` cast cannot be inferred here");
                     return (undef(IrType::I64), IrType::I64);
                 }
+                // N28: `(delegate int()) new () => 9` types the lambda by the
+                // cast and keeps the function value (`$Func`).
+                if let Some(sig) = local_fn_sig_ty(ty, src, self.structs, self.env) {
+                    self.record_inline_lambda_sigs(&[Some(sig)], std::slice::from_ref(&**operand));
+                    let (v, vt) = self.expr(operand, src);
+                    let to = lower_value_ty(ty, src, self.structs, self.env);
+                    return (self.coerce(v, vt, to), to);
+                }
                 let (v, vt) = self.expr(operand, src);
                 let to = lower_ty_env(ty, src, self.structs, self.env);
                 (self.coerce(v, vt, to), to)
@@ -16345,15 +16488,18 @@ impl<'a> Lowerer<'a> {
     ) -> (Value, IrType) {
         let sty = IrType::Struct(id);
         let slot = self.fb.alloca(sty);
-        let disc_addr = self.fb.field_addr(slot.clone(), id, 0);
-        let dty = self.structs.disc_ty(id);
-        self.fb.store(
-            disc_addr,
-            Value::int(disc as i128, dty),
-        );
+        // N28: the payload a case leaves unset reads zero, as upstream (a
+        // `not case .Ok(var v)` binding on an `.Err` is 0, not stack garbage).
+        self.fb.store(slot.clone(), Value::Const(Const::Zero(sty)));
         let hint_cands = std::mem::take(&mut self.payload_hint_cands);
+        let fn_sigs = self.structs.case_payload_fn_sigs.get(&(id, disc)).cloned();
         for (i, a) in args.iter().enumerate() {
             let want = ptys.get(i).copied();
+            // N28: a lambda for a `function`/`delegate` payload takes the
+            // payload's signature (it was built returning `void`).
+            if let Some(sig) = fn_sigs.as_ref().and_then(|v| v.get(i)).cloned().flatten() {
+                self.record_inline_lambda_sigs(&[Some(sig)], std::slice::from_ref(a));
+            }
             // TA-8 (§3.8 #6): back-fill a PENDING payload arg against the case's
             // declared payload type, so `Enum.Case(.(1,2))` / `.Case(.(1,2))` with
             // a value-struct payload constructs the inner `.(…)` against `ptys[i]`
@@ -16390,6 +16536,11 @@ impl<'a> Lowerer<'a> {
             let fa = self.fb.field_addr(slot.clone(), id, (1 + i) as u32);
             self.fb.store(fa, cv);
         }
+        // N28: the discriminant last: it sits in the tail padding of the
+        // payload (`struct_layout`), which a payload struct's store covers.
+        let disc_addr = self.fb.field_addr(slot.clone(), id, 0);
+        let dty = self.structs.disc_ty(id);
+        self.fb.store(disc_addr, Value::int(disc as i128, dty));
         let val = self.fb.load(slot, sty);
         (val, sty)
     }
@@ -17290,31 +17441,33 @@ impl<'a> Lowerer<'a> {
             self.fb.br(default_target);
             self.terminated = true;
         }
+        let _ = (&disc, i32t);
         for (chain_i, &arm_i) in case_idxs.iter().enumerate() {
             let pat = arms[arm_i].pattern.as_ref().unwrap();
-            // The discriminant this arm matches — `None` ⇒ not a known case ⇒ never
-            // matches (branch straight to the next test).
-            let want = enum_pattern(pat, src).and_then(|(case, _)| {
-                self.structs
-                    .enum_cases
-                    .get(&id)
-                    .and_then(|cs| cs.iter().find(|(n, _, _)| *n == case).map(|(_, d, _)| *d))
-            });
             let last = chain_i + 1 == case_idxs.len();
             let next = if last {
                 default_target
             } else {
                 self.fb.create_block("match.test")
             };
-            match want {
-                Some(d) if arms[arm_i].guard.is_some() => {
-                    // Guarded arm: the discriminant must match *and* the `when`
-                    // guard must hold. On a disc match, jump to a guard block that
+            // N28: the arm's condition: the discriminant and any value
+            // arguments (`.B(123)`), or `(.)default`; `case a, b:` matches
+            // either. `None` ⇒ no known case ⇒ never matches.
+            let mut eq: Option<Value> = None;
+            for p in std::iter::once(pat).chain(arms[arm_i].extra.iter()) {
+                if let Some(c) = self.enum_pat_cond(&slot, id, p, src) {
+                    eq = Some(match eq {
+                        None => c,
+                        Some(prev) => self.fb.bin(IrBin::Or, prev, c, IrType::Bool),
+                    });
+                }
+            }
+            match eq {
+                Some(eq) if arms[arm_i].guard.is_some() => {
+                    // Guarded arm: the pattern must match *and* the `when`
+                    // guard must hold. On a match, jump to a guard block that
                     // binds the payload (so the guard can read it), evaluates the
                     // guard, and branches to the body or on to the next test.
-                    let eq = self
-                        .fb
-                        .cmp(CmpPred::Eq, disc.clone(), Value::int(d as i128, i32t));
                     let guard_b = self.fb.create_block("match.guard");
                     self.fb.cond_br(eq, guard_b, next);
                     self.switch(guard_b);
@@ -17326,10 +17479,7 @@ impl<'a> Lowerer<'a> {
                     self.scopes.pop();
                     self.fb.cond_br(gb, body_blocks[arm_i], next);
                 }
-                Some(d) => {
-                    let eq = self
-                        .fb
-                        .cmp(CmpPred::Eq, disc.clone(), Value::int(d as i128, i32t));
+                Some(eq) => {
                     self.fb.cond_br(eq, body_blocks[arm_i], next);
                 }
                 None => self.fb.br(next),
@@ -17347,6 +17497,8 @@ impl<'a> Lowerer<'a> {
             self.scopes.push(HashMap::new());
             if let Some(pat) = arms[i].pattern.as_ref() {
                 self.bind_enum_payload(&slot, id, pat, src);
+                // N28: `case .B(out a):` stores the payload into `a`.
+                self.enum_pat_outs(&slot, id, pat, None, src);
             }
             self.fallthrough.push(body_blocks.get(i + 1).copied());
             for s in &arms[i].body {
@@ -17370,7 +17522,7 @@ impl<'a> Lowerer<'a> {
     /// and `when`-guard evaluation. A pattern that isn't an enum-case shape (or
     /// whose case is unknown) binds nothing.
     fn bind_enum_payload(&mut self, slot: &Value, id: StructId, pat: &Expr, src: &str) {
-        let Some((case, binds)) = enum_pattern(pat, src) else {
+        let Some((case, args)) = enum_pattern_args(pat, src) else {
             return;
         };
         let ptys: Vec<IrType> = self
@@ -17383,11 +17535,150 @@ impl<'a> Lowerer<'a> {
                     .map(|(_, _, p)| p.clone())
             })
             .unwrap_or_default();
-        for (j, bspan) in binds.iter().enumerate() {
-            if let Some(&fty) = ptys.get(j) {
-                let fa = self.fb.field_addr(slot.clone(), id, (1 + j) as u32);
-                self.bind(bspan.text(src), fa, fty, None);
-                self.note_payload_cands(bspan.text(src), self.scrut_cands.clone());
+        // N28: by position (`.C(5, let b)` binds `b` to the second field), and
+        // into a nested pattern (`.EE(.C(let a, _))`).
+        for (j, a) in args.iter().enumerate() {
+            let Some(&fty) = ptys.get(j) else { continue };
+            match a {
+                PatArg::Bind(bspan) => {
+                    let fa = self.fb.field_addr(slot.clone(), id, (1 + j) as u32);
+                    self.bind(bspan.text(src), fa, fty, None);
+                    self.note_payload_cands(bspan.text(src), self.scrut_cands.clone());
+                    self.note_payload_fn_sig(id, &case, j, bspan.text(src));
+                }
+                PatArg::Value(e) if is_case_shape(e) => {
+                    if let IrType::Struct(nid) = fty
+                        && self.structs.enum_cases.contains_key(&nid)
+                    {
+                        let fa = self.fb.field_addr(slot.clone(), id, (1 + j) as u32);
+                        self.bind_enum_payload(&fa, nid, e, src);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// N28: the condition an enum-case pattern holds under at `addr` (an
+    /// `id` enum): its discriminant, then each value argument (`.B(123)`, a
+    /// nested `.EE(.C(1, _))`), each read only where the ones before held
+    /// (`select`). `(.)default` is the default value: discriminant 0 and a
+    /// zero payload. `None`: the case is unknown, so it never matches.
+    fn enum_pat_cond(&mut self, addr: &Value, id: StructId, pat: &Expr, src: &str) -> Option<Value> {
+        let i32t = self.structs.disc_ty(id);
+        let da = self.fb.field_addr(addr.clone(), id, 0);
+        let d = self.fb.load(da, i32t);
+        if is_default_pattern(pat, src) {
+            let mut c = self.fb.cmp(CmpPred::Eq, d, Value::int(0, i32t));
+            let ptys = self
+                .structs
+                .enum_cases
+                .get(&id)
+                .and_then(|cs| cs.iter().find(|(_, dd, _)| *dd == 0).map(|(_, _, p)| p.clone()))
+                .unwrap_or_default();
+            for (j, fty) in ptys.into_iter().enumerate() {
+                if !matches!(fty, IrType::Int { .. } | IrType::Bool | IrType::Float { .. } | IrType::Ptr) {
+                    continue;
+                }
+                let fa = self.fb.field_addr(addr.clone(), id, (1 + j) as u32);
+                let v = self.fb.load(fa, fty);
+                let z = self.fb.cmp(cmp_pred(AstBin::Eq, fty), v, zero_of(fty));
+                c = self.fb.select(c, z, Value::bool(false), IrType::Bool);
+            }
+            return Some(c);
+        }
+        let (case, args) = enum_pattern_args(pat, src)?;
+        let (disc, ptys) = self
+            .structs
+            .enum_cases
+            .get(&id)
+            .and_then(|cs| cs.iter().find(|(n, _, _)| *n == case))
+            .map(|(_, d, p)| (*d, p.clone()))?;
+        let mut c = self.fb.cmp(CmpPred::Eq, d, Value::int(disc as i128, i32t));
+        for (j, a) in args.iter().enumerate() {
+            let PatArg::Value(e) = a else { continue };
+            let Some(&fty) = ptys.get(j) else {
+                self.diag_at(e.span(), src, &format!("the case `.{case}` has no payload field {}", j + 1));
+                continue;
+            };
+            let fa = self.fb.field_addr(addr.clone(), id, (1 + j) as u32);
+            if let IrType::Struct(nid) = fty
+                && self.structs.enum_cases.contains_key(&nid)
+                && is_case_shape(e)
+            {
+                let sub = self.enum_pat_cond(&fa, nid, e, src).unwrap_or(Value::bool(false));
+                c = self.fb.select(c, sub, Value::bool(false), IrType::Bool);
+                continue;
+            }
+            if !matches!(fty, IrType::Int { .. } | IrType::Bool | IrType::Float { .. } | IrType::Ptr) {
+                self.diag_at(e.span(), src, "NewBF compares only number, bool and pointer payloads against a value in a case pattern");
+                continue;
+            }
+            let declared = self
+                .structs
+                .case_payload_tys
+                .get(&(id, disc))
+                .and_then(|v| v.get(j))
+                .filter(|n| self.structs.enums.contains_key(n.as_str()))
+                .cloned();
+            let fv = self.fb.load(fa, fty);
+            let (pv, pt) = self.lower_case_value(e, declared.as_deref(), src);
+            let ct = common_type(fty, pt);
+            let l = self.coerce(fv, fty, ct);
+            let r = self.coerce(pv, pt, ct);
+            let m = self.fb.cmp(cmp_pred(AstBin::Eq, ct), l, r);
+            c = self.fb.select(c, m, Value::bool(false), IrType::Bool);
+        }
+        Some(c)
+    }
+
+    /// N28: store a pattern's `out` arguments (`.C(out a, out b)`, also
+    /// nested) from the payload at `addr`. `matched`: in a case test, the
+    /// match condition; an `out` place then receives the payload on a match
+    /// and zero otherwise (upstream assigns it either way), unless the test
+    /// is a whole `if` condition (`case_out_defer`), where the store waits
+    /// for the then-branch (`pending_case_outs`).
+    fn enum_pat_outs(&mut self, addr: &Value, id: StructId, pat: &Expr, matched: Option<&Value>, src: &str) {
+        let Some((case, args)) = enum_pattern_args(pat, src) else {
+            return;
+        };
+        let ptys: Vec<IrType> = self
+            .structs
+            .enum_cases
+            .get(&id)
+            .and_then(|cs| cs.iter().find(|(n, _, _)| *n == case).map(|(_, _, p)| p.clone()))
+            .unwrap_or_default();
+        for (j, a) in args.iter().enumerate() {
+            let Some(&fty) = ptys.get(j) else { continue };
+            match a {
+                PatArg::Out(place) | PatArg::Ref(place) => {
+                    let by_ref = matches!(a, PatArg::Ref(_));
+                    let fa = self.fb.field_addr(addr.clone(), id, (1 + j) as u32);
+                    let Some((dst, dt)) = self.lvalue(place, src) else {
+                        self.diag_at(place.span(), src, "`out` in a case pattern needs a storable place");
+                        continue;
+                    };
+                    if self.case_out_defer && matched.is_some() {
+                        self.pending_case_outs.push((dst, dt, fa, fty));
+                        continue;
+                    }
+                    let v = self.fb.load(fa, fty);
+                    let mut v = self.coerce(v, fty, dt);
+                    if let Some(m) = matched {
+                        let other = if by_ref { self.fb.load(dst.clone(), dt) } else { zero_of(dt) };
+                        v = self.fb.select(m.clone(), v, other, dt);
+                    }
+                    self.fb.store(dst, v);
+                }
+                PatArg::Value(e) if is_case_shape(e) => {
+                    if let IrType::Struct(nid) = fty
+                        && self.structs.enum_cases.contains_key(&nid)
+                    {
+                        let fa = self.fb.field_addr(addr.clone(), id, (1 + j) as u32);
+                        self.enum_pat_outs(&fa, nid, e, matched, src);
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -17553,6 +17844,21 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// N28: a name bound to a `function`/`delegate` payload is callable.
+    fn note_payload_fn_sig(&mut self, id: StructId, case: &str, j: usize, name: &str) {
+        let Some(disc) = self
+            .structs
+            .enum_cases
+            .get(&id)
+            .and_then(|cs| cs.iter().find(|(n, _, _)| n == case).map(|(_, d, _)| *d))
+        else {
+            return;
+        };
+        if let Some(sig) = self.structs.case_payload_fn_sigs.get(&(id, disc)).and_then(|v| v.get(j)).cloned().flatten() {
+            self.fn_sigs.insert(name.to_string(), sig);
+        }
+    }
+
     fn note_payload_cands(&mut self, name: &str, cands: Vec<String>) {
         if cands.is_empty() {
             self.payload_cands.remove(name);
@@ -17569,7 +17875,15 @@ impl<'a> Lowerer<'a> {
     /// field to its `let`-name. A non-enum scrutinee or an unknown case evaluates
     /// to `false` and binds nothing.
     fn case_test(&mut self, lhs: &Expr, pat: &Expr, src: &str) -> (Value, IrType) {
+        let defer = std::mem::replace(&mut self.case_out_defer, false);
         let (sv, st) = self.expr(lhs, src);
+        self.case_out_defer = defer;
+        let r = self.case_test_inner(lhs, sv, st, pat, src);
+        self.case_out_defer = false;
+        r
+    }
+
+    fn case_test_inner(&mut self, lhs: &Expr, sv: Value, st: IrType, pat: &Expr, src: &str) -> (Value, IrType) {
         // N13: `n case .Ok(let v)` on a `Nullable<E>` matches only a present
         // value.
         if let Some(inner) = nullable_inner(self.structs, st) {
@@ -17597,9 +17911,18 @@ impl<'a> Lowerer<'a> {
         if !self.structs.enum_cases.contains_key(&id) {
             return (Value::bool(false), IrType::Bool);
         }
-        let Some((case, binds)) = enum_pattern(pat, src) else {
+        let Some(eq) = self.enum_pat_cond(&addr, id, pat, src) else {
             return (Value::bool(false), IrType::Bool);
         };
+        self.enum_pat_outs(&addr, id, pat, Some(&eq), src);
+        self.case_test_binds(lhs, &addr, id, pat, src);
+        (eq, IrType::Bool)
+    }
+
+    /// Bind a case test's payload names (by position, also nested) to copies
+    /// in entry-block slots.
+    fn case_test_binds(&mut self, lhs: &Expr, addr: &Value, id: StructId, pat: &Expr, src: &str) {
+        let Some((case, args)) = enum_pattern_args(pat, src) else { return };
         let Some((disc, ptys)) = self
             .structs
             .enum_cases
@@ -17607,48 +17930,54 @@ impl<'a> Lowerer<'a> {
             .and_then(|cs| cs.iter().find(|(n, _, _)| *n == case))
             .map(|(_, d, p)| (*d, p.clone()))
         else {
-            return (Value::bool(false), IrType::Bool);
+            return;
         };
-        let i32t = self.structs.disc_ty(id);
-        let disc_addr = self.fb.field_addr(addr.clone(), id, 0);
-        let cur = self.fb.load(disc_addr, i32t);
-        let eq = self
-            .fb
-            .cmp(CmpPred::Eq, cur, Value::int(disc as i128, i32t));
         // Bind each payload field to its `let`-name. The address is a stable slot,
         // so the binding is valid even when the case doesn't match — reading it is
         // only meaningful in the matched branch (Beef's contract).
         let cands = self.arg_enums_of_expr(lhs, src);
-        for (j, bspan) in binds.iter().enumerate() {
-            if let Some(&fty) = ptys.get(j) {
-                // N14: copied into an entry-block slot, so the binding
-                // dominates its uses also when the test ran on the right
-                // side of a short-circuit `&&`.
-                let fa = self.fb.field_addr(addr.clone(), id, (1 + j) as u32);
-                let fv = self.fb.load(fa, fty);
-                let slot = self.fb.alloca(fty);
-                self.fb.store(slot.clone(), fv);
-                self.bind(bspan.text(src), slot, fty, None);
-                self.note_payload_cands(bspan.text(src), cands.clone());
-                // N13: a payload declared as an int-backed enum keeps it.
-                let declared = self
-                    .structs
-                    .case_payload_tys
-                    .get(&(id, disc))
-                    .and_then(|v| v.get(j))
-                    .filter(|n| self.structs.enums.contains_key(n.as_str()) && !self.structs.payload_enums.contains_key(n.as_str()))
-                    .cloned();
-                match declared {
-                    Some(e) => {
-                        self.enum_locals.insert(bspan.text(src).to_string(), e);
+        for (j, a) in args.iter().enumerate() {
+            let Some(&fty) = ptys.get(j) else { continue };
+            let bspan = match a {
+                PatArg::Bind(b) => *b,
+                PatArg::Value(e) if is_case_shape(e) => {
+                    if let IrType::Struct(nid) = fty
+                        && self.structs.enum_cases.contains_key(&nid)
+                    {
+                        let fa = self.fb.field_addr(addr.clone(), id, (1 + j) as u32);
+                        self.case_test_binds(lhs, &fa, nid, e, src);
                     }
-                    None => {
-                        self.enum_locals.remove(bspan.text(src));
-                    }
+                    continue;
+                }
+                _ => continue,
+            };
+            // N14: copied into an entry-block slot, so the binding
+            // dominates its uses also when the test ran on the right
+            // side of a short-circuit `&&`.
+            let fa = self.fb.field_addr(addr.clone(), id, (1 + j) as u32);
+            let fv = self.fb.load(fa, fty);
+            let slot = self.fb.alloca(fty);
+            self.fb.store(slot.clone(), fv);
+            self.bind(bspan.text(src), slot, fty, None);
+            self.note_payload_cands(bspan.text(src), cands.clone());
+            self.note_payload_fn_sig(id, &case, j, bspan.text(src));
+            // N13: a payload declared as an int-backed enum keeps it.
+            let declared = self
+                .structs
+                .case_payload_tys
+                .get(&(id, disc))
+                .and_then(|v| v.get(j))
+                .filter(|n| self.structs.enums.contains_key(n.as_str()) && !self.structs.payload_enums.contains_key(n.as_str()))
+                .cloned();
+            match declared {
+                Some(e) => {
+                    self.enum_locals.insert(bspan.text(src).to_string(), e);
+                }
+                None => {
+                    self.enum_locals.remove(bspan.text(src));
                 }
             }
         }
-        (eq, IrType::Bool)
     }
 
     /// `Type.StaticMethod` used as a *value* (not called) → a function pointer:
