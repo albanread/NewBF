@@ -3913,9 +3913,14 @@ impl<'a> Parser<'a> {
     /// `.this` explicit-indexer form (ending in a keyword) is excluded; it's
     /// handled by the `.Ident`/`.this` walk in `member`.
     fn looks_like_explicit_iface(&self) -> bool {
+        self.after_qualifier() == Some(TokenKind::Ident)
+    }
+
+    /// The token after `IFace<Args>.`, when that is what comes next.
+    fn after_qualifier(&self) -> Option<TokenKind> {
         let mut i = self.pos;
         if self.toks.get(i).map(|t| t.kind) != Some(TokenKind::Ident) {
-            return false;
+            return None;
         }
         i += 1;
         if self.toks.get(i).map(|t| t.kind) == Some(TokenKind::Lt) {
@@ -3926,7 +3931,7 @@ impl<'a> Parser<'a> {
                     Some(TokenKind::Shl) => depth += 2,
                     Some(TokenKind::Gt) => depth -= 1,
                     Some(TokenKind::Shr) => depth -= 2,
-                    Some(TokenKind::Eof) | None => return false,
+                    Some(TokenKind::Eof) | None => return None,
                     _ => {}
                 }
                 i += 1;
@@ -3935,8 +3940,10 @@ impl<'a> Parser<'a> {
                 }
             }
         }
-        self.toks.get(i).map(|t| t.kind) == Some(TokenKind::Dot)
-            && self.toks.get(i + 1).map(|t| t.kind) == Some(TokenKind::Ident)
+        if self.toks.get(i).map(|t| t.kind) != Some(TokenKind::Dot) {
+            return None;
+        }
+        self.toks.get(i + 1).map(|t| t.kind)
     }
 
     fn member(&mut self, kind: TypeKind) -> Member {
@@ -4265,6 +4272,11 @@ impl<'a> Parser<'a> {
                     return Member::Error(self.finish(lo));
                 }
             }
+        } else if self.at(TokenKind::Ident) && self.after_qualifier() == Some(TokenKind::Keyword(Keyword::This)) {
+            // `V IList<V>.this[int i]`.
+            explicit_iface = Some(self.ty());
+            self.bump(); // .
+            self.bump().span // this
         } else if self.at(TokenKind::Ident) {
             self.bump().span
         } else if let Some(s) = self.keyword_as_name(
@@ -4341,9 +4353,9 @@ impl<'a> Parser<'a> {
                 name,
                 accessors,
                 index_params,
-                explicit_iface: None,
-                    init: None,
-                    dtor: None,
+                explicit_iface,
+                init: None,
+                dtor: None,
             };
         }
 

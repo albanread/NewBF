@@ -2671,6 +2671,26 @@ fn register_tuple_type_env(ty: &AstType, src: &str, t: &mut StructTable, env: Ty
 /// the base's fields (right after its own `$header`), the matching field-element
 /// types, and any base methods/destructor it doesn't itself declare. Recursive +
 /// memoized, so a chain (`Cat : Dog : Animal`) composes base-first.
+/// The name a property's accessors go by: its own, unless it is an interface's
+/// (`int IFace.V { … }`) beside another `V` of the type, which is reached only
+/// as that interface's.
+fn prop_nm(td: &TypeDecl, m: &Member, src: &str) -> String {
+    let Member::Property { name, explicit_iface, index_params, .. } = m else { return String::new() };
+    let nm = name.text(src);
+    let Some(iface) = explicit_iface else { return nm.to_string() };
+    let another = |o: &Member| match o {
+        Member::Property { name, index_params: ip, .. } => {
+            !std::ptr::eq(o, m) && name.text(src) == nm && indexer_suffix(ip, src) == indexer_suffix(index_params, src)
+        }
+        _ => false,
+    };
+    if !td.members.iter().any(another) {
+        return nm.to_string();
+    }
+    let of: String = iface.span().text(src).chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
+    format!("{nm}$explicit${of}")
+}
+
 /// N20: the symbol suffix of an indexer's accessors, so overloaded
 /// indexers (`this[int]`, `this[Range]`, `this[params int[]]`) get distinct
 /// symbols. A single non-`params` integer index keeps the bare name.
@@ -6847,7 +6867,7 @@ fn fill_fields_at(
                 name: if is_ref_auto_prop(modifiers, accessors) {
                     name.text(src).to_string()
                 } else {
-                    format!("{}$prop", name.text(src))
+                    format!("{}$prop", prop_nm(td, m, src))
                 },
                 ty: pty,
             });
@@ -7254,6 +7274,7 @@ fn fill_members_at(
                 accessors,
                 modifiers,
                 index_params,
+                explicit_iface,
                 ..
             } => {
                 // A `get` accessor registers as a `get_{Name}` instance method;
@@ -7265,7 +7286,13 @@ fn fill_members_at(
                 if is_ref_auto_prop(modifiers, accessors) {
                     continue;
                 }
-                let nm = name.text(src).to_string();
+                let nm = prop_nm(td, m, src);
+                // (What the interface's slot takes: `explicit_impls`.)
+                let of_iface = explicit_iface.as_ref().and_then(|i| match lower_ty_env(i, src, t, env) {
+                    IrType::Ref(i) if is_interface(t, i) => Some(i),
+                    _ => None,
+                });
+                let slot = name.text(src);
                 let is_instance = !modifiers
                     .iter()
                     .any(|(mo, _)| matches!(mo, Modifier::Static));
@@ -7330,6 +7357,9 @@ fn fill_members_at(
                             param_fn_sigs: Vec::new(),
                             defaults: Vec::new(), ins: Vec::new(), elems: Vec::new(),
                         };
+                        if let Some(i) = of_iface {
+                            t.explicit_impls.insert((id, i, format!("get_{slot}{mt}")), sig.clone());
+                        }
                         let bucket = t.methods[id.0 as usize]
                             .entry(format!("get_{nm}{mt}"))
                             .or_default();
@@ -7356,6 +7386,9 @@ fn fill_members_at(
                             param_fn_sigs: Vec::new(),
                             defaults: Vec::new(), ins: Vec::new(), elems: Vec::new(),
                         };
+                        if let Some(i) = of_iface {
+                            t.explicit_impls.insert((id, i, format!("set_{slot}{mt}")), sig.clone());
+                        }
                         let bucket = t.methods[id.0 as usize]
                             .entry(format!("set_{nm}{mt}"))
                             .or_default();
@@ -7744,7 +7777,7 @@ fn append_extension_fields(
                 name: if is_ref_auto_prop(modifiers, accessors) {
                     name.text(src).to_string()
                 } else {
-                    format!("{}$prop", name.text(src))
+                    format!("{}$prop", prop_nm(td, m, src))
                 },
                 ty: pty,
             });
@@ -14479,7 +14512,6 @@ fn lower_type_at(
             }
             Member::Property {
                 ty,
-                name,
                 accessors,
                 modifiers,
                 index_params,
@@ -14493,7 +14525,7 @@ fn lower_type_at(
                 // trivial read/write of the backing field `{Name}$prop`. An
                 // indexer's bracket params (`this[i]`) are the accessor's explicit
                 // params — bound in the body just like a method's.
-                let nm = name.text(src);
+                let nm = prop_nm(td, member, src);
                 let is_static = modifiers
                     .iter()
                     .any(|(mo, _)| matches!(mo, Modifier::Static));

@@ -28,7 +28,7 @@
 | Floats.bf | yes | 16 / 16 |  |
 | FuncRefs.bf | yes | 5 / 5 |  |
 | Functions.bf | yes | 7 / 7 |  |
-| Generics.bf | no | 0 / 0 | Generics.bf:482: error: cannot infer the type arguments of generic method 'MethodA' from these arguments; write them explicitly ('MethodA<…>(…)') (in 'Generics. |
+| Generics.bf | no | 0 / 0 | Generics.bf:527: error: cannot convert 'bool' to 'String' |
 | Generics2.bf | no | 0 / 0 | Generics2.bf:123: error: no method 'GetNext' matching these arguments on 'e0' (in 'Generics2.SequenceEquals$R138S142i32') |
 | Globals.bf | yes | 6 / 6 |  |
 | Helper.bf | yes | 0 / 0 |  |

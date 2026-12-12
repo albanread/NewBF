@@ -142,7 +142,7 @@ impl<'a> Checker<'a, '_> {
     }
 
     /// What the method and the types around ask of their type parameter `p`.
-    fn asked_of(&self, p: &str) -> Vec<(&'a Type, usize)> {
+    pub fn asked_of(&self, p: &str) -> Vec<(&'a Type, usize)> {
         let file = self.place.file;
         let mut out: Vec<(&'a Type, usize)> = Vec::new();
         let mut add = |ws: &'a [newbf_parser::WhereClause], file: usize| {
@@ -157,6 +157,23 @@ impl<'a> Checker<'a, '_> {
             self.ix.decls[i].parts.iter().for_each(|q| add(&q.td.constraints, q.file));
         }
         out
+    }
+
+    /// The members `n` that the `where` clauses give a type parameter.
+    pub fn asked_members(&self, p: &str, n: &str) -> Vec<super::ty::Mem<'a>> {
+        for (a, file) in self.asked_of(p) {
+            let at = super::ty::Place { file, ..self.place.clone() };
+            let t = self.ix.ty(a, &at);
+            if matches!(t, Ty::Named(..)) {
+                let (one, _) = self.ix.members(&t, n);
+                let all = self.ix.methods(&t, n);
+                let m = if all.len() > one.len() { all } else { one };
+                if !m.is_empty() {
+                    return m;
+                }
+            }
+        }
+        Vec::new()
     }
 
     /// Whether every `p` there can be here meets `k`.

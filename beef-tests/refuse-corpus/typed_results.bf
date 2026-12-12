@@ -1,0 +1,27 @@
+using System;
+using System.Collections;
+
+// N40: what a mixin, a local function, a method of a type parameter's
+// interface, a comparison, an indexer and a character's property
+// give has a type, so putting it into another is said.
+class Program {
+	static mixin Twice(int x) { x * 2 }
+	static mixin Bump(int x) { x++; }
+	interface IV { int V(); }
+	static void G<T>(T t) where T : IV { String s = t.V(); } // refuse: cannot convert `int` to `String`
+	public static int Main() {
+		int x = 5;
+		char8 c = 'a';
+		String a = Twice!(x); // refuse: cannot convert `int` to `String`
+		int b = Bump!(x); // refuse: cannot convert `void` to `int`
+		int e = c.IsDigit; // refuse: cannot convert `bool` to `int`
+		int g(int n) => n + 1;
+		String h = g(4); // refuse: cannot convert `int` to `String`
+		String i = x == 5; // refuse: cannot convert `bool` to `String`
+		let l = scope List<int32>();
+		int32 k = 0;
+		String j = l[k]; // refuse: cannot convert `int32` to `String`
+		String m = int32.Parse("4"); // refuse: cannot convert `Result<int32, ParseError>` to `String`
+		return 0;
+	}
+}
