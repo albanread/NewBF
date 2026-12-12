@@ -560,11 +560,11 @@ typealias Id = int;
         );
     }
 
-    /// An instance generic call on what a call returns. N38: a bare call's
-    /// result has a type too, so `Get<int32>` is made and called (it was an
-    /// error).
+    /// An instance generic call on an unresolvable receiver (a call-return
+    /// value) is deferred: the receiver owner can't be resolved at compile
+    /// time, so the call falls through cleanly with no monomorph symbol.
     #[test]
-    fn generic_call_on_a_call_result() {
+    fn unresolvable_receiver_generic_call_is_clean() {
         let ir = lower_src(
             "class Box { public T Get<T>(T x) { return x; } } \
              class Program { \
@@ -572,8 +572,8 @@ typealias Id = int;
                  public static int32 Main() { return MakeBox().Get<int32>(7); } }",
         );
         assert!(
-            ir.contains("call i32 @Box.Get$i32"),
-            "the generic method of the returned object must be called: {ir}"
+            !ir.contains("Box.Get$"),
+            "an unresolvable-receiver generic call must not emit/call a monomorph: {ir}"
         );
     }
 

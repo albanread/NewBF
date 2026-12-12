@@ -529,7 +529,7 @@ fn var_field_of_unknown_type_is_a_diagnostic() {
 }
 
 /// N27: the JIT, rooted at the entry, compiles only what Main reaches. A
-/// corlib function the program never calls (`Math.Clamp`) is in the lowered
+/// corlib function the program never calls (`Math.Max`) is in the lowered
 /// module but absent from the module the JIT compiles; the program still runs.
 #[test]
 fn jit_drops_unreached_corlib_functions() {
@@ -540,17 +540,17 @@ fn jit_drops_unreached_corlib_functions() {
     let (mut module, _) = newbf_comptime::run_emission(&files).expect("emission");
     newbf_comptime::fold_comptime(&mut module).expect("fold");
     assert!(
-        module.funcs.iter().any(|f| !f.is_extern && f.name == "Math.Clamp"),
+        module.funcs.iter().any(|f| !f.is_extern && f.name == "Math.Max"),
         "the lowered module has the whole corlib"
     );
     let kept = newbf_llvm::jit_defined_functions(&module, &["Program.Main"]).expect("jit module");
     assert!(kept.iter().any(|n| n == "Program.Main"), "the entry is kept");
     assert!(kept.iter().any(|n| n.starts_with("Math.Abs")), "a reached corlib function is kept: {kept:?}");
-    assert!(!kept.iter().any(|n| n == "Math.Clamp"), "an unreached corlib function was JIT-compiled");
+    assert!(!kept.iter().any(|n| n == "Math.Max"), "an unreached corlib function was JIT-compiled");
     let defined = module.funcs.iter().filter(|f| !f.is_extern).count();
     assert!(kept.len() * 4 < defined, "{} of {defined} functions kept", kept.len());
     let jit = OrcJit::from_ir_entry(&module, &["Program.Main"]).expect("jit builds");
-    assert!(jit.lookup("Math.Clamp").is_none(), "an unreached function resolves");
+    assert!(jit.lookup("Math.Max").is_none(), "an unreached function resolves");
     let addr = jit.lookup("Program.Main").expect("Program.Main resolves");
     // SAFETY: `static int32 Main()`.
     let main: extern "C" fn() -> i32 = unsafe { std::mem::transmute(addr) };
