@@ -81,6 +81,8 @@ struct Parser<'a> {
     /// N12: parsing a field initializer, whose `new T() ~ …` is the
     /// FIELD's destructor, not an allocation destructor.
     in_field_init: bool,
+    /// N39: reading the type after `is` or `as`.
+    after_is: bool,
     /// N12: a trailing `mut` was seen after the last method's signature.
     saw_trailing_mut: Option<Span>,
 }
@@ -127,6 +129,7 @@ impl<'a> Parser<'a> {
             generic_stack: Vec::new(),
             primary_params: None,
             in_field_init: false,
+            after_is: false,
             saw_trailing_mut: None,
             trivia,
         }
@@ -331,7 +334,20 @@ impl<'a> Parser<'a> {
                     let ty = self.ty();
                     Expr::TypeOf { span: self.finish(from), ty }
                 } else {
-                    self.unary()
+                    let was = std::mem::replace(&mut self.after_is, op != BinOp::Case);
+                    let r = self.unary();
+                    self.after_is = was;
+                    // N39: `x case 0...5`
+                    match self.kind() {
+                        TokenKind::DotDotDot | TokenKind::DotDotLess if op == BinOp::Case => {
+                            let op = if self.at(TokenKind::DotDotLess) { BinOp::Range } else { BinOp::ClosedRange };
+                            let from = r.span().lo;
+                            self.bump();
+                            let to = self.unary();
+                            Expr::Binary { span: self.finish(from), op, lhs: Box::new(r), rhs: Box::new(to) }
+                        }
+                        _ => r,
+                    }
                 };
                 // Nullable type suffix on the `is`/`as` right-hand type:
                 // `x as ClosedRange?` — consume the `?` when it terminates a
@@ -442,7 +458,7 @@ impl<'a> Parser<'a> {
                 };
                 return Expr::Binary { span: self.finish(lo), op, lhs: Box::new(lhs), rhs: Box::new(rhs) };
             }
-            if Self::can_start_unary(self.kind()) {
+            if Self::can_start_unary(self.kind()) || self.at(TokenKind::Dot) {
                 return self.unary();
             }
             let hi = self.toks[self.pos - 1].span.hi;
@@ -476,7 +492,16 @@ impl<'a> Parser<'a> {
         }
         if let Some(op) = self.peek_unary_op() {
             self.bump();
-            let operand = self.unary();
+            let olo = self.start();
+            let mut operand = self.unary();
+            // N39: `!x is T` is `!(x is T)`: `is` holds tighter than `!`.
+            if op == UnOp::Not && self.at_kw(Keyword::Is) && !matches!(self.nth_kind(1), TokenKind::Keyword(Keyword::Delegate | Keyword::Function)) {
+                self.bump();
+                let was = std::mem::replace(&mut self.after_is, true);
+                let rhs = self.unary();
+                self.after_is = was;
+                operand = Expr::Binary { span: self.finish(olo), op: BinOp::Is, lhs: Box::new(operand), rhs: Box::new(rhs) };
+            }
             return Expr::Unary {
                 span: self.finish(lo),
                 op,
@@ -782,7 +807,9 @@ impl<'a> Parser<'a> {
     fn try_generic(&mut self, base: &Expr, lo: u32) -> Option<Expr> {
         let save = self.save();
         let args = self.type_args();
-        if self.diagnostics.len() > save.diag_len || !Self::is_generic_follow(self.kind()) {
+        // N39: `o is List<int> && ready`
+        let more = self.after_is && matches!(self.kind(), TokenKind::AmpAmp | TokenKind::PipePipe | TokenKind::QuestionQuestion);
+        if self.diagnostics.len() > save.diag_len || !(more || Self::is_generic_follow(self.kind())) {
             self.restore(save);
             return None;
         }
@@ -2157,7 +2184,25 @@ impl<'a> Parser<'a> {
         let lo = self.start();
         self.bump(); // for
         self.expect(TokenKind::LParen, "`(` after `for`");
+        // N39: `for (var ref x in list)`, `for (ref int x in list)`: as
+        // `for (var x in ref list)`.
+        let from = self.pos;
+        let _ = self.eat_kw(Keyword::Var) || self.eat_kw(Keyword::Let);
+        if self.eat_kw(Keyword::Ref) {
+            let mut each = self.for_rest(lo);
+            if let Stmt::ForEach { iter, .. } = &mut each
+                && !matches!(iter, Expr::Prefix { kw: PrefixKw::Ref, .. })
+            {
+                let list = std::mem::replace(iter, Expr::Ident(Span::new(self.file, 0, 0)));
+                *iter = Expr::Prefix { span: list.span(), kw: PrefixKw::Ref, qualifier: None, operand: Box::new(list) };
+            }
+            return each;
+        }
+        self.pos = from;
+        self.for_rest(lo)
+    }
 
+    fn for_rest(&mut self, lo: u32) -> Stmt {
         // for-each: `(var? IDENT in EXPR)`
         let checkpoint = self.pos;
         let _ = self.eat_kw(Keyword::Var) || self.eat_kw(Keyword::Let);
@@ -2391,10 +2436,17 @@ impl<'a> Parser<'a> {
         }
         let lo = self.start();
         let e = self.expr();
-        Stmt::Expr {
+        let first = Stmt::Expr {
             span: self.finish(lo),
             expr: e,
+        };
+        // N39: `for (i = 0, j = 0; …)`.
+        while self.eat(TokenKind::Comma) {
+            let lo = self.start();
+            let expr = self.expr();
+            extra.push(Stmt::Expr { span: self.finish(lo), expr });
         }
+        first
     }
 
     /// Parse trailing `, name = expr` declarators after a typed/`var` for-init,
@@ -2566,16 +2618,21 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-        if consume_semi {
-            self.expect(TokenKind::Semicolon, "`;` after local variable");
+        let first = Stmt::Local { span: self.finish(lo), is_let, ty: None, name, init };
+        if !consume_semi {
+            return first;
         }
-        Stmt::Local {
-            span: self.finish(lo),
-            is_let,
-            ty: None,
-            name,
-            init,
+        // N39: `var a, b = 2;`
+        let mut decls = vec![first];
+        while self.at(TokenKind::Comma) && self.nth_kind(1) == TokenKind::Ident {
+            self.bump();
+            let lo = self.start();
+            let name = self.bump().span;
+            let init = if self.eat(TokenKind::Assign) { Some(self.expr()) } else { None };
+            decls.push(Stmt::Local { span: self.finish(lo), is_let, ty: None, name, init });
         }
+        self.expect(TokenKind::Semicolon, "`;` after local variable");
+        if decls.len() == 1 { decls.remove(0) } else { Stmt::Locals { span: self.finish(lo), decls } }
     }
 
     fn expr_stmt(&mut self) -> Stmt {
@@ -3398,6 +3455,10 @@ impl<'a> Parser<'a> {
 
     fn where_clauses(&mut self) -> Vec<WhereClause> {
         let mut clauses = Vec::new();
+        // N39: `void F<T>(T a) mut where T : struct`
+        if self.at_kw(Keyword::Mut) && self.nth_kind(1) == TokenKind::Keyword(Keyword::Where) {
+            self.saw_trailing_mut = Some(self.bump().span);
+        }
         while self.at_kw(Keyword::Where) {
             let lo = self.start();
             self.bump(); // where
@@ -3540,7 +3601,49 @@ impl<'a> Parser<'a> {
             if let (Some(sp), Member::Method { modifiers, .. }) = (self.saw_trailing_mut.take(), &mut mem) {
                 modifiers.push((Modifier::Mut, sp));
             }
+            // N39: `int P { get; set; } = 8;`: it is set where `this { P = 8; }`
+            // would set it (a static one's value is its field's).
+            let of = match &mut mem {
+                Member::Property { name, modifiers, dtor, .. } if matches!(self.kind(), TokenKind::Assign | TokenKind::Tilde) => {
+                    if self.at(TokenKind::Tilde) {
+                        *dtor = self.field_dtor();
+                        self.expect(TokenKind::Semicolon, "`;` after the property's destructor");
+                    }
+                    self.at(TokenKind::Assign).then(|| (*name, modifiers.iter().any(|(m, _)| *m == Modifier::Static)))
+                }
+                _ => None,
+            };
             out.push(mem);
+            if let Some((name, is_static)) = of {
+                let lo = self.start();
+                self.bump(); // =
+                let was = std::mem::replace(&mut self.in_field_init, true);
+                let value = self.expr();
+                self.in_field_init = was;
+                let span = self.finish(lo);
+                if let Some(Member::Property { dtor, .. }) = out.last_mut() {
+                    *dtor = self.field_dtor();
+                }
+                self.expect(TokenKind::Semicolon, "`;` after the property's value");
+                if is_static {
+                    if let Some(Member::Property { init, .. }) = out.last_mut() {
+                        *init = Some(Box::new(value));
+                    }
+                } else {
+                    let at = value.span();
+                    let expr = Expr::Assign { span: at, op: AssignOp::Assign, target: Box::new(Expr::Ident(name)), value: Box::new(value) };
+                    out.push(Member::Constructor {
+                        span,
+                        attributes: Vec::new(),
+                        modifiers: Vec::new(),
+                        generic_params: Vec::new(),
+                        params: Vec::new(),
+                        constraints: Vec::new(),
+                        chain: None,
+                        body: MethodBody::Block(Stmt::Block { span: at, stmts: vec![Stmt::Expr { span: at, expr }] }),
+                    });
+                }
+            }
             out.append(&mut self.extra_members);
             if self.pos == before {
                 // N8: never skip a token of a type body silently.
@@ -3549,6 +3652,29 @@ impl<'a> Parser<'a> {
             }
         }
         out
+    }
+
+    /// `~ stmt` after a field (or a property; N39).
+    fn field_dtor(&mut self) -> Option<Box<Stmt>> {
+        if self.at(TokenKind::Tilde) {
+            let tlo = self.start();
+            self.bump();
+            if self.at(TokenKind::LBrace) {
+                Some(Box::new(self.block()))
+            } else if self.eat_kw(Keyword::If) {
+                self.expect(TokenKind::LParen, "`(` after `if`");
+                let cond = self.expr();
+                self.expect(TokenKind::RParen, "`)` after if-condition");
+                let e = self.expr();
+                let then = Box::new(Stmt::Expr { span: e.span(), expr: e });
+                Some(Box::new(Stmt::If { span: self.finish(tlo), cond, then, els: None }))
+            } else {
+                let e = self.expr();
+                Some(Box::new(Stmt::Expr { span: e.span(), expr: e }))
+            }
+        } else {
+            None
+        }
     }
 
     /// Read-only lookahead: does the upcoming sequence look like the
@@ -3865,6 +3991,8 @@ impl<'a> Parser<'a> {
                 accessors,
                 index_params,
                 explicit_iface: None,
+                    init: None,
+                    dtor: None,
             };
         }
         // The qualifying interface of an explicit interface implementation,
@@ -3982,6 +4110,8 @@ impl<'a> Parser<'a> {
                 accessors,
                 index_params,
                 explicit_iface: None,
+                    init: None,
+                    dtor: None,
             };
         }
 
@@ -4023,6 +4153,8 @@ impl<'a> Parser<'a> {
                     accessors,
                     index_params: Vec::new(),
                     explicit_iface,
+                    init: None,
+                    dtor: None,
                 }
             }
             // Expression-bodied property: `Type Name => expr;`
@@ -4046,6 +4178,8 @@ impl<'a> Parser<'a> {
                     }],
                     index_params: Vec::new(),
                     explicit_iface,
+                    init: None,
+                    dtor: None,
                 }
             }
             _ => {
@@ -4062,25 +4196,7 @@ impl<'a> Parser<'a> {
                 // reclaimed. It may be a block (`~ { … }`), carry a guard
                 // (`~ if (onHeap) delete _;`), or be a bare expression. N12:
                 // kept as a statement, leaving the field's `;` in place.
-                let dtor = if self.at(TokenKind::Tilde) {
-                    let tlo = self.start();
-                    self.bump();
-                    if self.at(TokenKind::LBrace) {
-                        Some(Box::new(self.block()))
-                    } else if self.eat_kw(Keyword::If) {
-                        self.expect(TokenKind::LParen, "`(` after `if`");
-                        let cond = self.expr();
-                        self.expect(TokenKind::RParen, "`)` after if-condition");
-                        let e = self.expr();
-                        let then = Box::new(Stmt::Expr { span: e.span(), expr: e });
-                        Some(Box::new(Stmt::If { span: self.finish(tlo), cond, then, els: None }))
-                    } else {
-                        let e = self.expr();
-                        Some(Box::new(Stmt::Expr { span: e.span(), expr: e }))
-                    }
-                } else {
-                    None
-                };
+                let dtor = self.field_dtor();
                 // Multiple declarators: `int a, b = 2, c;` — every name is a
                 // field of the same type/modifiers (N6); the extras are queued
                 // for the member loop.
@@ -4101,7 +4217,7 @@ impl<'a> Parser<'a> {
                         init: einit,
                         is_using,
                         is_event: false,
-                        dtor: None,
+                    dtor: None,
                     });
                 }
                 self.extra_members.extend(extras);
@@ -4528,6 +4644,7 @@ impl<'a> Parser<'a> {
             generic_stack: Vec::new(),
             primary_params: None,
             in_field_init: false,
+            after_is: false,
             saw_trailing_mut: None,
             trivia: Vec::new(),
         };

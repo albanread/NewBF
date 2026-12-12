@@ -969,6 +969,11 @@ pub enum Member {
         /// `Some` for an explicit interface implementation
         /// (`Ret IFace<Args>.Name { … }`): the qualifying interface type.
         explicit_iface: Option<Type>,
+        /// N39: a static one's value, `{ get; } = …` (that of an instance is
+        /// assigned in an initializer block beside it).
+        init: Option<Box<Expr>>,
+        /// `{ get; } = … ~ delete _;`
+        dtor: Option<Box<Stmt>>,
     },
     /// An enum payload-bearing case: `case Foo(int x) [= value];`.
     EnumCase {
