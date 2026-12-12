@@ -366,6 +366,21 @@ a `delete:alloc` with no `Free(void*)` is an error: NewBF never falls back
 to the default heap. Not yet: mixin allocators (`new:ScopedAlloc! T()`, an
 error) and `[Align]`.
 
+Since N24 the corlib has `Span<T>` (a pointer and a length; built from
+`.(ptr, n)` or a `T[]`), and `foreach` runs over a fixed-size array or a
+span in place: `for (var x in ref a)` binds each element itself and `@x` is
+the index (`foreach_sized_array.bf`, `foreach_span_params.bf`). `params
+Span<T>` packs the call's arguments into a span. A value that is itself an
+enumerator (a constrained `TEnumerator`) iterates in place
+(`foreach_constrained_enum.bf`). Pointer arithmetic steps by elements:
+`p + 1` on an `int32*` moves 4 bytes and `p - q` counts elements
+(`ptr_arith_elems.bf`; it used to move bytes). A delegate-typed field
+(`Action mAct;`) is called as `mAct()`, takes a lambda that captures
+`this`, and is deleted with its closure (`delegate_field.bf`). Not yet: an
+event passed as a delegate (`DoIt(=> mEvt)`), a field typed by a delegate
+type parameter (`F mAction` with `where F : delegate void()`), and a
+generic extension method called on its receiver.
+
 `typeof(A) == typeof(B)` is decided at compile time (`decltype(e)` is the
 type of `e`; `typeof_compare.bf`). Only classes have run-time `Type`
 metadata yet, so comparing a `Type` value with `typeof` of a non-class type
