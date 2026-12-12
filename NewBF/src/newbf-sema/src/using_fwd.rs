@@ -71,6 +71,10 @@ pub(crate) struct TInfo {
     /// N31: the type's attributes: simple name, positional argument texts,
     /// named `(member, value)` texts.
     pub(crate) attrs: Vec<AttrText>,
+    /// N33: every method declared in the type, in order (name, explicit
+    /// parameter count, static), for comptime `GetMethod`/`GetMethods`
+    /// (method_fold.rs).
+    pub(crate) methods: Vec<(String, usize, bool)>,
 }
 
 #[derive(Clone, Debug)]
@@ -182,6 +186,7 @@ impl UsingIndex {
         }
         e.own.extend(info.own);
         e.attrs.extend(info.attrs);
+        e.methods.extend(info.methods);
         e.names.extend(info.names);
         e.usings.extend(info.usings);
     }
@@ -254,6 +259,9 @@ impl UsingIndex {
                 let anon = self.anon_types(return_ty, src, fi, path);
                 let mname = name.text(src).to_string();
                 info.names.insert(mname.clone());
+                if src.get(name.lo as usize..name.hi as usize) != Some("operator") {
+                    info.methods.push((mname.clone(), params.len(), has_mod(modifiers, Modifier::Static)));
+                }
                 if !generic_params.is_empty()
                     || explicit_iface.is_some()
                     || !is_visible(modifiers)

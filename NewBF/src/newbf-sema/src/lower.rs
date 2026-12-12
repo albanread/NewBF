@@ -9411,6 +9411,7 @@ fn rewrite_generators(inputs: &[(&str, &CompUnit)]) -> Vec<(usize, String, CompU
         let mut edits: Vec<SrcEdit> = Vec::new();
         edits.extend(using_rw.edits(&unit.items, src, i).into_iter().map(|(lo, hi, text)| SrcEdit { lo, hi, text }));
         edits.extend(crate::attr_fold::attr_edits(&unit.items, src, i, &using_ix).into_iter().map(|(lo, hi, text)| SrcEdit { lo, hi, text }));
+        edits.extend(crate::method_fold::method_edits(&unit.items, src, i, &using_ix).into_iter().map(|(lo, hi, text)| SrcEdit { lo, hi, text }));
         let mut bf: Vec<(usize, String)> = Vec::new();
         crate::bitfield::bitfield_edits(&unit.items, src, &enum_ranges, &mut bf);
         edits.extend(bf.into_iter().map(|(at, text)| SrcEdit { lo: at, hi: at, text }));
