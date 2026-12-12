@@ -1,8 +1,8 @@
-**Totals: 31/78 files compiled; 48/48 `[Test]` methods passed** (the total counts only files that compiled).
+**Totals: 32/78 files compiled; 50/50 `[Test]` methods passed** (the total counts only files that compiled).
 
 | file | compiled? | passed / total | first diagnostic |
 |---|---|---|---|
-| Aliases.bf | no | 0 / 0 | Aliases.bf:124: error: cannot assign to 'item.Member': not a storable place (in 'Aliases.TestBasics') |
+| Aliases.bf | yes | 2 / 2 |  |
 | Anonymous.bf | no | 0 / 0 | Anonymous.bf:19: error: no enum has a case named '.Right' (in 'Anonymous.StructA.GetDirection') |
 | Append.bf | no | 0 / 0 | Append.bf:92: error: the name 'Self' does not exist in the current context (in 'Append.ClassG.get_sValue') |
 | AppendDebugInfo.bf | no | 0 / 0 | AppendDebugInfo.bf:77: error: 'new:alloc': 'alloc' is not an allocator (its type has no 'AllocObject', 'AllocTyped', 'Alloc' or 'Free' method) (in 'AppendDebugI |

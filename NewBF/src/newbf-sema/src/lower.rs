@@ -161,11 +161,28 @@ struct EnumMethod {
     params: Vec<IrType>,
 }
 
+/// N29: a typealias template: its own and its owners' type parameters, the
+/// target as written, and the declaring file (an index into `srcs`).
+#[derive(Clone)]
+struct AliasTpl {
+    /// The simple name of the declaring type (`None` at namespace level).
+    owner: Option<String>,
+    /// The declaring types' type parameters, outermost first.
+    owner_gps: Vec<String>,
+    gps: Vec<String>,
+    target: AstType,
+    src: usize,
+}
+
 #[derive(Default)]
 struct StructTable {
     /// N27: non-generic `typealias Name = T;` (namespace-level or a member
     /// of a non-generic type), by simple name, resolved to T's IR type.
     aliases: HashMap<String, IrType>,
+    /// N29: generic typealiases (`typealias Ptr<T> = T;`) and every alias
+    /// declared in a generic type (`ClassA<T>.AliasA1 = List<T>`), by simple
+    /// name: templates expanded where they are used (`expand_alias`).
+    alias_tpls: HashMap<String, Vec<AliasTpl>>,
     /// N23: per value struct, the interfaces it lists (transitively
     /// flattened); filled with the classes' `iface_bases`.
     struct_ifaces: HashMap<StructId, Vec<StructId>>,
@@ -394,6 +411,10 @@ struct StructTable {
     /// N7: the type whose method body holds each `$lambdaN`, so the lambda's
     /// body resolves that type's bare statics (`(v) => { sSeen += v; }`).
     lambda_owner: HashMap<String, String>,
+    /// N29: the inline lambdas written in a generic method's body: one no
+    /// monomorph reached is not emitted (its body may name the method's local
+    /// functions, which exist only in a monomorph).
+    template_lambdas: HashSet<String>,
     /// FV-T6b: resolved inner signature `(ret, ptys)` for each INLINE-arg lambda
     /// symbol (`$lambdaN`). An inline lambda (`xs.Map<int32>(x => x*10)`) has no
     /// declared `function`-typed local to supply its param types; they come from
@@ -454,7 +475,7 @@ struct StructTable {
     /// Owning the strings keeps the StructTable's no-lifetime invariant. Populated
     /// in [`StructTable::build`] (one copy per file, in file-slice order); READ by
     /// MX-T3 (which slices the body's spans against `srcs[def.src_file]`).
-    srcs: Vec<String>,
+    srcs: Vec<std::sync::Arc<str>>,
     /// RF-T3: the per-id reflection **strip policy**, parallel to `defs`. Computed
     /// from each type's `[Reflect(flags)]` / `[AlwaysInclude]` attributes (the
     /// module default for an un-annotated type) by [`reflect_policy`] at the
@@ -655,7 +676,7 @@ impl StructTable {
         // as this same index, so `srcs[def.src_file]` resolves the body's source
         // at splice time (MX-T3). Done once up front; the index is stable for the
         // collection pass below.
-        t.srcs = files.iter().map(|f| f.src.to_string()).collect();
+        t.srcs = files.iter().map(|f| std::sync::Arc::from(f.src)).collect();
         // N15: index every type's full nested name (the scoped resolver).
         crate::scope::build(files.iter().map(|f| (&f.unit.items[..], f.src)));
         // 1. Register every non-generic type's name/id, and int-backed enums.
@@ -665,8 +686,8 @@ impl StructTable {
         }
         // N27: type aliases (`typealias c_int = int32;`), once the type names
         // are known; again after the monomorphs and tuples (step 3b).
-        for f in files {
-            register_aliases(&f.unit.items, f.src, &mut t);
+        for (fi, f) in files.iter().enumerate() {
+            register_aliases(&f.unit.items, f.src, fi, &mut t);
         }
         // N8: which member names have an int-backed enum type (methods'
         // return types, fields, properties) — so a bare `.Case` compared with
@@ -752,8 +773,8 @@ impl StructTable {
         for f in files {
             register_tuples(&f.unit.items, f.src, &mut t);
         }
-        for f in files {
-            register_aliases(&f.unit.items, f.src, &mut t);
+        for (fi, f) in files.iter().enumerate() {
+            register_aliases(&f.unit.items, f.src, fi, &mut t);
         }
         // 3c. N4/DE-T1: named concrete delegate signatures, before any member
         //     signature or `event` field is filled.
@@ -1576,7 +1597,9 @@ fn register_mono(t: &mut StructTable, mangled: &str, kind: StructKind) -> Struct
 /// (not `comptype(…)`), at namespace level or in a non-generic type, by its
 /// simple name. A later declaration of a name wins (user code follows the
 /// corlib). A name that is also a real type keeps the type (`ty_of`).
-fn register_aliases(items: &[Item], src: &str, t: &mut StructTable) {
+/// N29: a generic alias, or any alias in a generic type, is recorded as a
+/// template (`alias_tpls`) instead, expanded at each use by `expand_alias`.
+fn register_aliases(items: &[Item], src: &str, fi: usize, t: &mut StructTable) {
     fn plain(ty: &AstType) -> bool {
         match ty {
             AstType::Computed { .. } | AstType::Anonymous(_) => false,
@@ -1584,33 +1607,94 @@ fn register_aliases(items: &[Item], src: &str, t: &mut StructTable) {
             _ => true,
         }
     }
-    fn alias(name: &Span, gps: &[GenericParam], target: &AstType, src: &str, t: &mut StructTable) {
-        if !gps.is_empty() || !plain(target) {
+    fn alias(name: &Span, gps: &[GenericParam], target: &AstType, src: &str, fi: usize, owner: Option<&TypeDecl>, owner_gps: &[String], t: &mut StructTable) {
+        if !plain(target) {
             return;
         }
-        let ty = lower_ty_env(target, src, t, &[]);
-        t.aliases.insert(name.text(src).to_string(), ty);
+        if gps.is_empty() && owner_gps.is_empty() {
+            let ty = lower_ty_env(target, src, t, &[]);
+            t.aliases.insert(name.text(src).to_string(), ty);
+            return;
+        }
+        let tpl = AliasTpl {
+            owner: owner.map(|o| o.name.text(src).to_string()),
+            owner_gps: owner_gps.to_vec(),
+            gps: gps.iter().map(|g| g.name.text(src).to_string()).collect(),
+            target: target.clone(),
+            src: fi,
+        };
+        let v = t.alias_tpls.entry(name.text(src).to_string()).or_default();
+        // Registration runs twice (before and after the monomorphs).
+        if !v.iter().any(|o| o.src == fi && o.target.span() == tpl.target.span()) {
+            v.push(tpl);
+        }
     }
-    fn in_type(td: &TypeDecl, src: &str, t: &mut StructTable) {
-        if !td.generic_params.is_empty() {
-            return;
-        }
+    fn in_type(td: &TypeDecl, src: &str, fi: usize, outer_gps: &[String], t: &mut StructTable) {
+        let mut gps = outer_gps.to_vec();
+        gps.extend(td.generic_params.iter().map(|g| g.name.text(src).to_string()));
         let _sg = crate::scope::enter_decl(td);
         for m in &td.members {
             match m {
-                Member::TypeAlias { name, generic_params, target, .. } => alias(name, generic_params, target, src, t),
-                Member::Nested(inner) => in_type(inner, src, t),
+                Member::TypeAlias { name, generic_params, target, .. } => {
+                    alias(name, generic_params, target, src, fi, Some(td), &gps, t)
+                }
+                Member::Nested(inner) => in_type(inner, src, fi, &gps, t),
                 _ => {}
             }
         }
     }
     for item in items {
         match item {
-            Item::Namespace { body: Some(body), .. } => register_aliases(body, src, t),
-            Item::TypeAlias { name, generic_params, target, .. } => alias(name, generic_params, target, src, t),
-            Item::Type(td) => in_type(td, src, t),
+            Item::Namespace { body: Some(body), .. } => register_aliases(body, src, fi, t),
+            Item::TypeAlias { name, generic_params, target, .. } => alias(name, generic_params, target, src, fi, None, &[], t),
+            Item::Type(td) => in_type(td, src, fi, &[], t),
             _ => {}
         }
+    }
+}
+
+impl StructTable {
+    /// N29: if `ty` names an alias template, its target, the target's source
+    /// and the environment that binds the template's parameters: the alias's
+    /// own from the last segment's arguments, its owners' from the owner
+    /// segment's (`ClassA<float>.AliasA1`) or, for a bare name used inside
+    /// the generic type, from `env`. `None` when `ty` is no alias use.
+    fn expand_alias(&self, ty: &AstType, src: &str, env: TyEnv) -> Option<(AstType, std::sync::Arc<str>, Vec<(String, IrType)>)> {
+        let AstType::Path { segments, .. } = ty else { return None };
+        let last = segments.last()?;
+        let tpls = self.alias_tpls.get(last.name.text(src))?;
+        let lower = |a: &AstType| lower_ty_env(a, src, self, env);
+        let owner_seg = if segments.len() > 1 { Some(&segments[segments.len() - 2]) } else { None };
+        let tpl = tpls.iter().rev().find(|tp| {
+            if tp.gps.len() != last.args.len() {
+                return false;
+            }
+            match owner_seg {
+                Some(os) => {
+                    tp.owner.as_deref() == Some(os.name.text(src))
+                        && (os.args.len() == tp.owner_gps.len() || os.args.is_empty())
+                }
+                None => tp.owner_gps.iter().all(|g| env.iter().any(|(n, _)| n == g)),
+            }
+        })?;
+        let mut new_env: Vec<(String, IrType)> =
+            tpl.gps.iter().cloned().zip(last.args.iter().map(lower)).collect();
+        match owner_seg {
+            Some(os) if !os.args.is_empty() => {
+                new_env.extend(tpl.owner_gps.iter().cloned().zip(os.args.iter().map(lower)));
+            }
+            _ => {
+                for g in &tpl.owner_gps {
+                    if let Some(b) = env.iter().find(|(n, _)| n == g) {
+                        new_env.push(b.clone());
+                    }
+                }
+            }
+        }
+        if new_env.len() != tpl.gps.len() + tpl.owner_gps.len() {
+            return None;
+        }
+        Some((tpl.target.clone(), self.srcs[tpl.src].clone(), new_env))
     }
 }
 
@@ -1888,12 +1972,18 @@ fn register_tuple_shape(etys: &[IrType], t: &mut StructTable) {
 }
 
 fn register_tuple_type(ty: &AstType, src: &str, t: &mut StructTable) {
+    register_tuple_type_env(ty, src, t, &[])
+}
+
+/// [`register_tuple_type`] under a monomorph's (or an alias's) bindings; an
+/// alias use registers its target's shapes (N29).
+fn register_tuple_type_env(ty: &AstType, src: &str, t: &mut StructTable, env: TyEnv) {
     match ty {
         AstType::Tuple { elems, .. } => {
             for e in elems {
-                register_tuple_type(e, src, t);
+                register_tuple_type_env(e, src, t, env);
             }
-            let etys: Vec<IrType> = elems.iter().map(|e| lower_ty_env(e, src, t, &[])).collect();
+            let etys: Vec<IrType> = elems.iter().map(|e| lower_ty_env(e, src, t, env)).collect();
             let key = type_codes(&etys);
             if t.tuples.contains_key(&key) {
                 return;
@@ -1910,8 +2000,8 @@ fn register_tuple_type(ty: &AstType, src: &str, t: &mut StructTable) {
         }
         AstType::Sized { .. } => {
             let Some((base, dims)) = sized_shape(ty, src) else { return };
-            register_tuple_type(base, src, t);
-            let mut ety = lower_ty_env(base, src, t, &[]);
+            register_tuple_type_env(base, src, t, env);
+            let mut ety = lower_ty_env(base, src, t, env);
             if matches!(ety, IrType::Void) {
                 return;
             }
@@ -1935,14 +2025,17 @@ fn register_tuple_type(ty: &AstType, src: &str, t: &mut StructTable) {
         }
         AstType::Pointer { inner, .. }
         | AstType::Nullable { inner, .. }
-        | AstType::Array { inner, .. } => register_tuple_type(inner, src, t),
+        | AstType::Array { inner, .. } => register_tuple_type_env(inner, src, t, env),
         // MX-T5: recurse into a path's generic args so a tuple nested in a generic
         // arg (`Result<(StringView, int64)>`, `List<(int, int)>`) is registered,
         // not just a tuple in a bare/composite position.
         AstType::Path { segments, .. } => {
+            if let Some((target, tsrc, aenv)) = t.expand_alias(ty, src, env) {
+                register_tuple_type_env(&target, &tsrc, t, &aenv);
+            }
             for seg in segments {
                 for a in &seg.args {
-                    register_tuple_type(a, src, t);
+                    register_tuple_type_env(a, src, t, env);
                 }
             }
         }
@@ -2975,7 +3068,7 @@ type GenericDecls<'a> = HashMap<(String, usize), (&'a TypeDecl, &'a str)>;
 #[allow(clippy::too_many_arguments)] // recursive collector: threaded visitor state
 fn use_in_type<'a>(
     ty: &AstType,
-    src: &'a str,
+    src: &str,
     generics: &GenericDecls<'a>,
     gmethods: &GenMethodDecls<'a>,
     t: &mut StructTable,
@@ -2983,6 +3076,23 @@ fn use_in_type<'a>(
     monos: &mut MonoList<'a>,
     env: &[(String, IrType)],
 ) {
+    // N29: an alias use demands what its target does, under the alias's
+    // bindings (`Own<int>` = `List<T>` demands `List<int>`).
+    if let AstType::Path { segments, .. } = ty
+        && let Some(last) = segments.last()
+        && t.alias_tpls.contains_key(last.name.text(src))
+    {
+        for seg in segments {
+            for a in &seg.args {
+                use_in_type(a, src, generics, gmethods, t, seen, monos, env);
+            }
+        }
+        if let Some((target, tsrc, aenv)) = t.expand_alias(ty, src, env) {
+            register_tuple_type_env(&target, &tsrc, t, &aenv);
+            use_in_type(&target, &tsrc, generics, gmethods, t, seen, monos, &aenv);
+            return;
+        }
+    }
     if let AstType::Path { segments, .. } = ty
         && segments.len() == 1
         && !segments[0].args.is_empty()
@@ -3019,7 +3129,7 @@ fn use_in_type<'a>(
 fn record_inst<'a>(
     name: &str,
     args: &[AstType],
-    src: &'a str,
+    src: &str,
     generics: &GenericDecls<'a>,
     gmethods: &GenMethodDecls<'a>,
     t: &mut StructTable,
@@ -3772,6 +3882,15 @@ fn collect_insts_expr<'a>(
     cur_owner: Option<StructId>,
     locals: &mut Vec<(String, IrType)>,
 ) {
+    // N29: `new Own<int>()` / `scope A<float>.Map<int16>()` of a typealias
+    // demands its target's monomorph.
+    if let Expr::Prefix { kw: PrefixKw::New | PrefixKw::Scope, operand, .. } = e
+        && let Some(path) = ctor_type_path(operand, src)
+        && let AstType::Path { segments, .. } = &path
+        && segments.last().is_some_and(|l| t.alias_tpls.contains_key(l.name.text(src)))
+    {
+        use_in_type(&path, src, generics, gmethods, t, seen, monos, env);
+    }
     match e {
         Expr::Generic { base, args, .. } => {
             collect_insts_gen_call(
@@ -4214,6 +4333,13 @@ fn register_member_fn_types(td: &TypeDecl, src: &str, t: &mut StructTable) {
 /// N6: or of a generic delegate instantiation (`Func<T, bool>`, its args
 /// resolved through `env`).
 fn delegate_sig_of(ty: &AstType, src: &str, structs: &StructTable, env: TyEnv) -> Option<(IrType, Vec<IrType>)> {
+    // N29: an alias of a function type (`typealias Getter = delegate T();`).
+    if let AstType::Path { segments, .. } = ty
+        && segments.last().is_some_and(|l| structs.alias_tpls.contains_key(l.name.text(src)))
+        && let Some((target, tsrc, aenv)) = structs.expand_alias(ty, src, env)
+    {
+        return local_fn_sig_ty(&target, &tsrc, structs, &aenv);
+    }
     match ty {
         AstType::Path { segments, .. } if segments.len() == 1 && segments[0].args.is_empty() => {
             structs.delegate_sigs.get(segments[0].name.text(src)).cloned()
@@ -5978,7 +6104,13 @@ fn collect_lambdas_type<'a>(
             _ => None,
         };
         if let Some(s) = body {
+            let before = inline.len();
             collect_lambdas_stmt(s, src, structs, emits, inline);
+            if matches!(m, Member::Method { generic_params, .. } if !generic_params.is_empty()) {
+                for e in &inline[before..] {
+                    structs.template_lambdas.insert(e.0.clone());
+                }
+            }
         }
     }
     let owner = crate::scope::reg_name(td, src);
@@ -8593,6 +8725,9 @@ pub fn lower_program(files: &[SourceFile<'_>], _program: &Program) -> Module {
         if lam_done.contains(name) || !(final_pass || structs.lambda_captures.borrow().contains_key(name)) {
             continue;
         }
+        if structs.template_lambdas.contains(name) && !structs.lambda_captures.borrow().contains_key(name) {
+            continue;
+        }
         lam_done.insert(name.clone());
         progress = true;
         let mb = match *body {
@@ -8625,6 +8760,9 @@ pub fn lower_program(files: &[SourceFile<'_>], _program: &Program) -> Module {
     // emits paramless (a degenerate but well-typed body; it is never called).
     for (name, pspans, body, lsrc) in &inline_lambda_emits {
         if lam_done.contains(name) || !(final_pass || structs.lambda_captures.borrow().contains_key(name)) {
+            continue;
+        }
+        if structs.template_lambdas.contains(name) && !structs.lambda_captures.borrow().contains_key(name) {
             continue;
         }
         lam_done.insert(name.clone());
@@ -16932,7 +17070,7 @@ impl<'a> Lowerer<'a> {
         //    matching owned copy in `structs.srcs` by content (the prelude +
         //    user files are few; this runs only at a mixin call site). A miss
         //    (shouldn't happen) declines.
-        let caller_src_file = self.structs.srcs.iter().position(|s| s == src)?;
+        let caller_src_file = self.structs.srcs.iter().position(|s| &**s == src)?;
 
         // 3. Build the call-site facts and run the strict gate. `has_this` is
         //    whether the live caller has a `this` slot (an instance context).
@@ -16957,7 +17095,7 @@ impl<'a> Lowerer<'a> {
         // borrowed source has the Lowerer's `'a` lifetime (NOT a borrow of `self`)
         // — it must stay valid across the `&mut self` body-lowering calls below.
         let structs: &'a StructTable = self.structs;
-        let body_src: &'a str = structs.srcs[def.src_file].as_str();
+        let body_src: &'a str = structs.srcs[def.src_file].as_ref();
         match mixin_expandable(&def, &site, body_src) {
             Ok(()) => {}
             // WIDEN the gate (mixins.md §3.4, MX-T2.5's deferred relaxation): a
@@ -19092,9 +19230,22 @@ impl<'a> Lowerer<'a> {
         if let Some(IrType::Ref(id)) = ctor_class_path_ty(operand, src, self.structs) {
             return Some(id);
         }
-        let name = ctor_class_name(operand, src)?;
-        match self.structs.ty_of(name) {
-            Some(IrType::Ref(id)) => Some(id),
+        if let Some(name) = ctor_class_name(operand, src)
+            && let Some(IrType::Ref(id)) = self.structs.ty_of(name)
+        {
+            return Some(id);
+        }
+        // N29: a typealias names the class (`new Own<int>()`,
+        // `scope ClassA<float>.AliasA2<int16>()`).
+        let path = ctor_type_path(operand, src)?;
+        let AstType::Path { segments, .. } = &path else { return None };
+        if !self.structs.alias_tpls.contains_key(segments.last()?.name.text(src))
+            && !(segments.len() == 1 && self.structs.aliases.contains_key(segments[0].name.text(src)))
+        {
+            return None;
+        }
+        match lower_ty_env(&path, src, self.structs, self.env) {
+            IrType::Ref(id) => Some(id),
             _ => None,
         }
     }
@@ -23199,6 +23350,45 @@ fn is_dot_new_operand(e: &Expr, src: &str) -> bool {
     }
 }
 
+/// N29: a `new`/`scope` operand's callee as a type path (`A<int>.B<float>`).
+fn ctor_type_path(e: &Expr, src: &str) -> Option<AstType> {
+    fn segs(e: &Expr, out: &mut Vec<TypeSeg>) -> bool {
+        match e {
+            Expr::Ident(s) => {
+                out.push(TypeSeg { name: *s, args: Vec::new() });
+                true
+            }
+            Expr::Generic { base, args, .. } => {
+                segs(base, out) && {
+                    let last = out.last_mut().expect("segs pushed a segment");
+                    last.args.is_empty() && {
+                        last.args = args.clone();
+                        true
+                    }
+                }
+            }
+            Expr::Member { base, name, conditional: false, .. } => {
+                segs(base, out) && {
+                    out.push(TypeSeg { name: *name, args: Vec::new() });
+                    true
+                }
+            }
+            _ => false,
+        }
+    }
+    let _ = src;
+    let callee = match e {
+        Expr::Paren { inner, .. } => return ctor_type_path(inner, src),
+        Expr::Call { callee, .. } => &**callee,
+        other => other,
+    };
+    let mut out = Vec::new();
+    if !segs(callee, &mut out) {
+        return None;
+    }
+    Some(AstType::Path { span: callee.span(), segments: out })
+}
+
 /// N17: the type a dotted `new`/`scope` operand names (`Outer.C()`,
 /// `Outer.Inner.S(1)`), resolved from the current scope like a dotted type.
 fn ctor_class_path_ty(e: &Expr, src: &str, t: &StructTable) -> Option<IrType> {
@@ -23748,7 +23938,13 @@ fn lower_ty_env(ty: &AstType, src: &str, structs: &StructTable, env: TyEnv) -> I
             if structs.enums.contains_key(name) {
                 return structs.enum_ty(name);
             }
-            structs.ty_of(name).unwrap_or_else(|| primitive(name))
+            if let Some(t) = structs.ty_of(name) {
+                return t;
+            }
+            if let Some((target, tsrc, aenv)) = structs.expand_alias(ty, src, env) {
+                return lower_ty_env(&target, &tsrc, structs, &aenv);
+            }
+            primitive(name)
         }
         // A generic instantiation `Name<Args>` → its monomorphized type.
         AstType::Path { segments, .. } if segments.len() == 1 && !segments[0].args.is_empty() => {
@@ -23761,6 +23957,9 @@ fn lower_ty_env(ty: &AstType, src: &str, structs: &StructTable, env: TyEnv) -> I
             let mangled = mangle_generic(name, &args);
             if let Some(t) = structs.ty_of(&mangled) {
                 return t;
+            }
+            if let Some((target, tsrc, aenv)) = structs.expand_alias(ty, src, env) {
+                return lower_ty_env(&target, &tsrc, structs, &aenv);
             }
             if event_inner_ty(ty, src).is_some()
                 && let Some(&mid) = structs.by_name.raw("Multicast")
@@ -23788,8 +23987,15 @@ fn lower_ty_env(ty: &AstType, src: &str, structs: &StructTable, env: TyEnv) -> I
                     };
                 }
             }
+            if let Some((target, tsrc, aenv)) = structs.expand_alias(ty, src, env) {
+                return lower_ty_env(&target, &tsrc, structs, &aenv);
+            }
             let last = AstType::Path { span: *span, segments: vec![segments[segments.len() - 1].clone()] };
             lower_ty_env(&last, src, structs, env)
+        }
+        // N29: `ClassA<float>.AliasA1`, an alias declared in a generic type.
+        AstType::Path { .. } if let Some((target, tsrc, aenv)) = structs.expand_alias(ty, src, env) => {
+            lower_ty_env(&target, &tsrc, structs, &aenv)
         }
         AstType::Pointer { .. } => IrType::Ptr,
         // N11: a fixed-size array `T[N]` is its synthesized value struct.
@@ -25438,7 +25644,7 @@ mod tests {
             cascade: false,
             place_args: 0,
         };
-        let body_src = |d: &MixinDef| t.srcs[d.src_file].as_str();
+        let body_src = |d: &MixinDef| t.srcs[d.src_file].as_ref();
         let classify = |name: &str, arity: usize| -> Result<(), MixinDecline> {
             let d = first(name);
             mixin_expandable(d, &site(arity), body_src(d))
@@ -25591,7 +25797,7 @@ mod tests {
         let dt = StructTable::build(&dfiles);
         let dbl = &dt.mixins.get("Double").expect("Double collected")[0];
         assert_eq!(
-            mixin_expandable(dbl, &site(1), dt.srcs[dbl.src_file].as_str()),
+            mixin_expandable(dbl, &site(1), dt.srcs[dbl.src_file].as_ref()),
             Ok(()),
             "a simple `Double(int x) => x*2` mixin is expandable"
         );
@@ -25599,7 +25805,7 @@ mod tests {
         // --- Arity mismatch is defensively declined (MX-T3's resolver matches by
         //     arity first, but the predicate re-checks).
         assert_eq!(
-            mixin_expandable(dbl, &site(2), dt.srcs[dbl.src_file].as_str()),
+            mixin_expandable(dbl, &site(2), dt.srcs[dbl.src_file].as_ref()),
             Err(MixinDecline::UnsupportedParamKind),
             "arity mismatch → DECLINE"
         );
