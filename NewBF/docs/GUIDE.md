@@ -719,9 +719,20 @@ deletes, `scope box v` one that goes with the scope. `o.ToString(s)` and
 `o.GetHashCode()` call the method of the object's class or of the value's
 type; an enum gives its case's name.
 
+**`ref` parameters of a lambda** (N36, `lambda_ref_params.bf`) come from the
+delegate type it is given to. Where a lambda is put straight into a field or
+returned, and two function types differ only in what is behind a pointer
+(`ref int`, `ref float`, `char8*`), NewBF reports an error: give the lambda
+to a local of the type first.
+
 **Delegates** (N36, `delegate_equal_method_scope.bf`): two closures of one
 lambda are equal when they captured equal values. `scope::` in an inner
 block or a loop lives until the method returns, each round's object of it.
+
+**`in` parameters** (N36, `in_params_by_ref.bf`) are the caller's variable,
+not a copy: the method sees, through `&p`, the same address. A struct of more
+than three fields or with a fixed-size array goes the same way where the
+method takes its address, unless the method has a `[CallingConvention]`.
 
 **Events** (N23, `event_add_invoker.bf`): `e.Add(f)` and `e.Remove(f)` are
 `e += f` and `e -= f`. `=> obj`, with `obj` an object whose class has an
@@ -795,6 +806,8 @@ a fixed-size array with `for (int i < a.Count)`.
   error). A `char8` is boxed as a `uint8`. In a generic, a `T` bound to an
   enum is its number: it is boxed as one, and `o is T` there is an error when
   the program boxes such an enum. `Variant` is not there.
+- **`in` parameters** (N36): a call through a vtable, an interface, a
+  `function` or a delegate passes a copy; a `function` or a delegate does so of a large struct too.
 - **`[Bitfield]`**: positions `Auto`, `Bits`, `BitsAt`, `ValueRange`
   and their `…Rev`/`…At` forms work; `BitRange` and `ValueRangeAt` do not
   (the property is left out, so a use is a "no member" error). The setter

@@ -378,6 +378,14 @@ struct StructTable {
     case_payload_fn_sigs: HashMap<(StructId, i64), Vec<Option<(IrType, Vec<IrType>)>>>,
     /// N13: per method symbol, each explicit parameter's declared type text,
     /// so a bare `.A` argument resolves against an int-backed enum parameter.
+    /// N36: by a function type's signature, the type behind each `ref`
+    /// parameter; `None` when two function types with one signature differ in
+    /// it (`delegate void(ref int)`, `delegate void(char8*)`).
+    sig_refs: RefCell<HashMap<String, Option<Vec<Option<IrType>>>>>,
+    /// The same of a delegate, by its name.
+    delegate_refs: HashMap<String, Vec<Option<IrType>>>,
+    /// The same of a generic delegate, in its type parameters' stand-ins.
+    gen_delegate_refs: HashMap<(String, usize), Vec<Option<IrType>>>,
     /// N36: of a method's `delegate R(ref T)` / `function` parameters, the
     /// type behind each `ref` (empty for any other parameter), by symbol.
     param_fn_refs: HashMap<String, Vec<Vec<Option<IrType>>>>,
@@ -5102,7 +5110,10 @@ fn register_delegates(items: &[Item], src: &str, t: &mut StructTable) {
                     .map(|(i, g)| (g.name.text(src).to_string(), delegate_tparam(i)))
                     .collect();
                 let ret = lower_value_ty(return_ty, src, t, &env);
-                let ptys = params.iter().map(|p| lower_value_ty(&p.ty, src, t, &env)).collect();
+                let ptys = params.iter().map(|p| fn_param_ty(&p.ty, src, t, &env)).collect();
+                let refs: Vec<Option<IrType>> =
+                    params.iter().map(|p| ref_behind(&p.ty, src, t, &env)).collect();
+                t.gen_delegate_refs.insert((name.text(src).to_string(), generic_params.len()), refs);
                 t.gen_delegate_sigs.insert((name.text(src).to_string(), generic_params.len()), (ret, ptys));
             }
             Item::Delegate {
@@ -5117,10 +5128,8 @@ fn register_delegates(items: &[Item], src: &str, t: &mut StructTable) {
                 for p in params {
                     mint_targ_ty(&p.ty, src, t, env);
                 }
-                let ptys = params
-                    .iter()
-                    .map(|p| fn_param_ty(&p.ty, src, t, env))
-                    .collect();
+                let ptys = fn_param_tys(ret, params.iter().map(|p| &p.ty), src, t, env);
+                t.delegate_refs.insert(name.text(src).to_string(), params.iter().map(|p| ref_behind(&p.ty, src, t, env)).collect());
                 t.delegate_sigs.insert(name.text(src).to_string(), (ret, ptys));
             }
             Item::Type(td) => register_member_fn_types(td, src, t),
@@ -5153,13 +5162,14 @@ fn register_member_fn_types(td: &TypeDecl, src: &str, t: &mut StructTable) {
             {
                 let env: TyEnv = &[];
                 let ret = lower_value_ty(return_ty, src, t, env);
-                let ptys = params.iter().map(|p| fn_param_ty(&p.ty, src, t, env)).collect();
+                let ptys = fn_param_tys(ret, params.iter().map(|p| &p.ty), src, t, env);
                 let n = name.text(src).to_string();
                 if *is_delegate {
                     t.fn_typedefs.remove(&n);
                 } else {
                     t.fn_typedefs.insert(n.clone());
                 }
+                t.delegate_refs.insert(n.clone(), params.iter().map(|p| ref_behind(&p.ty, src, t, env)).collect());
                 t.delegate_sigs.insert(n, (ret, ptys));
             }
             _ => {}
@@ -5207,7 +5217,12 @@ fn delegate_sig_of(ty: &AstType, src: &str, structs: &StructTable, env: TyEnv) -
             }
             let (ret, ptys) = structs.gen_delegate_sigs.get(&(seg.name.text(src).to_string(), all.len()))?;
             let args: Vec<IrType> = all.iter().map(|a| lower_value_ty(a, src, structs, env)).collect();
-            Some(subst_dlg_sig(ret, ptys, &args))
+            let sig = subst_dlg_sig(ret, ptys, &args);
+            if let Some(refs) = structs.gen_delegate_refs.get(&(seg.name.text(src).to_string(), all.len())) {
+                let refs = refs.iter().map(|r| r.map(|t| subst_dlg_sig(&t, &[], &args).0)).collect();
+                note_sig_refs(structs, sig.0, &sig.1, refs);
+            }
+            Some(sig)
         }
         // N35: `Event<delegate void(int)>`.
         AstType::Function { is_delegate: true, .. } => local_fn_sig_ty(ty, src, structs, env),
@@ -10637,6 +10652,7 @@ const VALUE_TYPE_ID_BASE: u32 = 0x4000_0000;
 fn lower_all(all: &[SourceFile<'_>]) -> Module {
     let mut m = Module::new("program");
     VALUE_TYPES.with(|v| v.borrow_mut().clear());
+    crate::by_addr::clear();
     MIXIN_JOBS.with(|v| v.borrow_mut().clear());
     let t_ph = std::time::Instant::now();
     let mut structs = StructTable::build(all);
@@ -10930,6 +10946,24 @@ fn lower_all(all: &[SourceFile<'_>]) -> Module {
         if structs.method_ref_lambdas.borrow().contains(name.as_str()) {
             continue;
         }
+        // N36: which of them are `ref`, where the place the lambda was given
+        // to did not say: as every function type of this signature has it.
+        if ptys.contains(&IrType::Ptr) && !structs.lambda_ref_params.borrow().contains_key(name) {
+            let refs = structs.sig_refs.borrow().get(&sig_key(ret, &ptys)).cloned();
+            match refs {
+                Some(Some(refs)) => {
+                    structs.lambda_ref_params.borrow_mut().insert(name.clone(), refs);
+                }
+                Some(None) => LOWER_DIAGS.with(|d| {
+                    let at = pspans.first().map_or(0, |s| s.lo as usize);
+                    let line = lsrc.get(..at).map_or(0, |p| p.matches('\n').count() + 1);
+                    d.borrow_mut().push(format!(
+                        "line {line}: error: NewBF cannot tell whether a parameter of this lambda is `ref` or a pointer: give it to a local of the delegate type first"
+                    ));
+                }),
+                None => {}
+            }
+        }
         if let Some(func) = emit_closure(
             name,
             ret,
@@ -11133,6 +11167,7 @@ fn lower_all(all: &[SourceFile<'_>]) -> Module {
     emit_box_thunks(&structs, &mut m);
     emit_object_dispatch(&structs, &mut m);
     note_box_types(&structs, &mut m);
+    crate::by_addr::rewrite(&mut m);
     // N4: move the lowering diagnostics (unresolved bare names) into the module.
     m.diagnostics = LOWER_DIAGS.with(|d| std::mem::take(&mut *d.borrow_mut()));
     m.diagnostics.dedup();
@@ -11243,16 +11278,67 @@ fn is_ref_fn_param(t: &AstType, src: &str) -> bool {
         && !b[..b.len() - 3].ends_with(|c: char| c.is_alphanumeric() || c == '_')
 }
 
+/// N36: a function type has the signature `ret(ptys)` and these `ref`s.
+fn note_sig_refs(structs: &StructTable, ret: IrType, ptys: &[IrType], refs: Vec<Option<IrType>>) {
+    if !ptys.contains(&IrType::Ptr) {
+        return;
+    }
+    let mut all = structs.sig_refs.borrow_mut();
+    let was = all.entry(sig_key(ret, ptys)).or_insert_with(|| Some(refs.clone()));
+    if was.as_ref() != Some(&refs) {
+        *was = None;
+    }
+}
+
+/// The type behind a `ref` / `out` parameter of a function type.
+fn ref_behind(p: &AstType, src: &str, structs: &StructTable, env: TyEnv) -> Option<IrType> {
+    is_ref_fn_param(p, src).then(|| lower_value_ty(p, src, structs, env))
+}
+
+/// The `ref`s of the parameters of the function type `ty`, if it is one.
+fn fn_ty_refs(ty: &AstType, src: &str, structs: &StructTable, env: TyEnv) -> Option<Vec<Option<IrType>>> {
+    match ty {
+        AstType::Function { params, .. } => Some(params.iter().map(|p| ref_behind(p, src, structs, env)).collect()),
+        AstType::Path { segments, .. } => {
+            let name = segments.last()?.name.text(src);
+            let args: Vec<&AstType> = segments.iter().flat_map(|s| s.args.iter()).collect();
+            if args.is_empty() {
+                return structs.delegate_refs.get(name).cloned();
+            }
+            let refs = structs.gen_delegate_refs.get(&(name.to_string(), args.len()))?;
+            let args: Vec<IrType> = args.iter().map(|a| lower_value_ty(a, src, structs, env)).collect();
+            Some(refs.iter().map(|r| r.map(|t| subst_dlg_sig(&t, &[], &args).0)).collect())
+        }
+        _ => None,
+    }
+}
+
+fn sig_key(ret: IrType, ptys: &[IrType]) -> String {
+    format!("{}({})", type_codes(&[ret]), type_codes(ptys))
+}
+
+/// The parameter types of a `function` / `delegate` type that returns `ret`.
+fn fn_param_tys<'t>(
+    ret: IrType,
+    params: impl IntoIterator<Item = &'t AstType>,
+    src: &str,
+    structs: &StructTable,
+    env: TyEnv,
+) -> Vec<IrType> {
+    let (mut ptys, mut refs) = (Vec::new(), Vec::new());
+    for p in params {
+        ptys.push(fn_param_ty(p, src, structs, env));
+        refs.push(ref_behind(p, src, structs, env));
+    }
+    note_sig_refs(structs, ret, &ptys, refs);
+    ptys
+}
+
 /// N36: fill `param_fn_refs` for the method `sym`.
 fn note_fn_refs(t: &mut StructTable, sym: &str, params: &[AstParam], src: &str, env: TyEnv) {
     let refs: Vec<Vec<Option<IrType>>> = params
         .iter()
-        .map(|p| match &p.ty {
-            AstType::Function { params: ps, .. } if ps.iter().any(|q| is_ref_fn_param(q, src)) => {
-                ps.iter().map(|q| is_ref_fn_param(q, src).then(|| lower_value_ty(q, src, t, env))).collect()
-            }
-            _ => Vec::new(),
-        })
+        .map(|p| fn_ty_refs(&p.ty, src, t, env).unwrap_or_default())
         .collect();
     if refs.iter().any(|r| !r.is_empty()) {
         t.param_fn_refs.insert(sym.to_string(), refs);
@@ -13278,6 +13364,15 @@ fn lower_method(
         ty: *t,
     }));
 
+    // N36: `in` parameters, and large structs whose address is taken.
+    let first = ir_params.len() - extra.len() - params.len();
+    let by_addr: Vec<usize> = (0..params.len()).filter(|&i| takes_by_addr(&params[i], ir_params[first + i].ty, body, src, structs)).collect();
+    let (full_name, ir_params) = if by_addr.is_empty() {
+        (full_name, ir_params)
+    } else {
+        crate::by_addr::note(full_name, ir_params, ret, by_addr.iter().map(|i| first + i).collect())
+    };
+
     let fb = FunctionBuilder::new(full_name, ir_params, ret);
     let mut lw = Lowerer::new(
         fb,
@@ -13400,8 +13495,13 @@ fn lower_method(
             // slot would be an ABI mismatch).
             let ty = param_ir_ty(p, src, structs, env);
             let elem = pointer_elem_env(&p.ty, src, structs, env);
-            let slot = lw.fb.alloca(ty);
-            lw.fb.store(slot.clone(), Value::Param((i + base) as u32));
+            let slot = if by_addr.contains(&i) {
+                Value::Param((i + base) as u32)
+            } else {
+                let slot = lw.fb.alloca(ty);
+                lw.fb.store(slot.clone(), Value::Param((i + base) as u32));
+                slot
+            };
             lw.bind(nm.text(src), slot, ty, elem);
             lw.note_enum_local(nm.text(src), &p.ty, src);
             // A `T[]` parameter is an array: mark it so `a.Count`/`foreach`/`delete`
@@ -15420,14 +15520,10 @@ impl<'a> Lowerer<'a> {
                 }) = ty
                 {
                     let ret = lower_value_ty(return_ty, src, self.structs, self.env);
-                    let ptys: Vec<IrType> = params
-                        .iter()
-                        .map(|p| fn_param_ty(p, src, self.structs, self.env))
-                        .collect();
+                    let ptys = fn_param_tys(ret, params, src, self.structs, self.env);
                     self.fn_sigs.insert(name.text(src).to_string(), (ret, ptys));
                     // N13: a lambda behind it binds its `ref` params by address.
-                    if params.iter().any(|p| is_ref_fn_param(p, src))
-                        && let Some(Expr::Lambda { span, .. }) = init.as_ref().map(lambda_core)
+                    if let Some(Expr::Lambda { span, .. }) = init.as_ref().map(lambda_core)
                         && let Some(sym) = self.structs.lambda_names.get(span)
                     {
                         let elems: Vec<Option<IrType>> = params
@@ -15439,6 +15535,12 @@ impl<'a> Lowerer<'a> {
                 } else if let Some(sig) = ty.as_ref().and_then(|t| delegate_sig_of(t, src, self.structs, self.env)) {
                     // N4/DE-T1: a named-delegate local is callable like `function`.
                     self.fn_sigs.insert(name.text(src).to_string(), sig);
+                    if let Some(Expr::Lambda { span, .. }) = init.as_ref().map(lambda_core)
+                        && let Some(sym) = self.structs.lambda_names.get(span)
+                        && let Some(refs) = ty.as_ref().and_then(|t| fn_ty_refs(t, src, self.structs, self.env))
+                    {
+                        self.structs.lambda_ref_params.borrow_mut().insert(sym.clone(), refs);
+                    }
                 } else if ty.is_none()
                     && let Some(Expr::Cast { ty: to, .. }) = init.as_ref().map(strip_parens)
                     && let Some(sig) = local_fn_sig_ty(to, src, self.structs, self.env)
@@ -29921,6 +30023,57 @@ fn is_by_ref(p: &AstParam) -> bool {
     )
 }
 
+/// N36: whether a parameter that holds a value arrives as the address of the
+/// caller's: an `in` one, and, as upstream, a struct too large to go in
+/// registers (more than three words of fields, or a fixed-size array) where
+/// the method does not ask for the C convention. The second is seen only
+/// when the method takes the address, so only then is it done.
+fn takes_by_addr(p: &AstParam, ty: IrType, body: &MethodBody, src: &str, structs: &StructTable) -> bool {
+    match p.modifier {
+        Some((ParamModifier::In, _)) => return ty != IrType::Void,
+        None => {}
+        _ => return false,
+    }
+    let (IrType::Struct(id), Some(name)) = (ty, &p.name) else { return false };
+    if structs.is_func(id) || !large_struct(structs, id, &mut 0) {
+        return false;
+    }
+    let span = match body {
+        MethodBody::Block(s) => s.span(),
+        MethodBody::Expr(e) => e.span(),
+        MethodBody::None => return false,
+    };
+    let text = span.text(src);
+    let name = name.text(src);
+    let taken = text.match_indices(name).any(|(i, _)| {
+        text[..i].trim_end().ends_with('&')
+            && !text[i + name.len()..].starts_with(|c: char| c.is_alphanumeric() || c == '_')
+    });
+    let head = &src[..p.ty.span().lo as usize];
+    let decl = &head[head.rfind([';', '{', '}']).map_or(0, |i| i + 1)..];
+    taken && !decl.contains("CallingConvention")
+}
+
+/// Whether a struct has more than three fields, counted through its structs,
+/// or a fixed-size array.
+fn large_struct(structs: &StructTable, id: StructId, n: &mut usize) -> bool {
+    if structs.sized_info.contains_key(&id) {
+        return true;
+    }
+    for f in &structs.defs[id.0 as usize].fields {
+        match f.ty {
+            IrType::Struct(inner) => {
+                if large_struct(structs, inner, n) {
+                    return true;
+                }
+            }
+            IrType::Void => {}
+            _ => *n += 1,
+        }
+    }
+    *n > 3
+}
+
 /// A parameter's IR type in ABI order: a by-ref (`ref`/`out`) parameter is a
 /// raw pointer to the caller's storage; any other is its value type. Used at
 /// every signature-building site so the mangled symbol and the call's coercions
@@ -29966,10 +30119,10 @@ fn stmt_label(src: &str, lo: usize) -> Option<String> {
 /// delegate) type's `(ret, param types)`, as the body lowerer records them.
 fn local_fn_sig_ty(ty: &AstType, src: &str, structs: &StructTable, env: TyEnv) -> Option<(IrType, Vec<IrType>)> {
     match ty {
-        AstType::Function { return_ty, params: fps, .. } => Some((
-            lower_value_ty(return_ty, src, structs, env),
-            fps.iter().map(|t| fn_param_ty(t, src, structs, env)).collect(),
-        )),
+        AstType::Function { return_ty, params: fps, .. } => {
+            let ret = lower_value_ty(return_ty, src, structs, env);
+            Some((ret, fn_param_tys(ret, fps, src, structs, env)))
+        }
         _ => delegate_sig_of(ty, src, structs, env),
     }
 }
@@ -30037,10 +30190,7 @@ fn param_fn_sig(
             ..
         } => {
             let ret = lower_value_ty(return_ty, src, structs, env);
-            let ptys: Vec<IrType> = fps
-                .iter()
-                .map(|t| fn_param_ty(t, src, structs, env))
-                .collect();
+            let ptys = fn_param_tys(ret, fps, src, structs, env);
             Some((ret, ptys))
         }
         // N4/DE-T1: a named concrete delegate param target-types a lambda arg.
@@ -30066,10 +30216,7 @@ fn ret_fn_sig_of_ty(ty: &AstType, src: &str, structs: &StructTable, env: TyEnv) 
             ..
         } => {
             let ret = lower_value_ty(return_ty, src, structs, env);
-            let ptys: Vec<IrType> = fps
-                .iter()
-                .map(|t| fn_param_ty(t, src, structs, env))
-                .collect();
+            let ptys = fn_param_tys(ret, fps, src, structs, env);
             Some((ret, ptys))
         }
         // N4/DE-T1: a named concrete delegate return type.

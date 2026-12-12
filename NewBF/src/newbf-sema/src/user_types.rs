@@ -544,15 +544,17 @@ mod tests {
         assert!(m.structs.iter().any(|s| s.name == "Pool"), "the corlib's own Pool is still there");
     }
 
-    /// N36: what cannot be boxed, or tested in an `Object`, is an error.
+    /// N36: what cannot be boxed, or tested in an `Object`, is an error; so
+    /// is a lambda whose `ref` parameters are not known.
     #[test]
-    fn what_an_object_cannot_hold_is_an_error() {
+    fn what_is_not_known_is_an_error() {
         for (body, want) in [
             ("static Object F(int i) => i; public static int32 Main() { return F(1) == null ? 1 : 0; }", "boxed on the stack"),
             ("static Object F(int i) { return i; } public static int32 Main() { return F(1) == null ? 1 : 0; }", "boxed on the stack"),
             ("public static int32 Main() { int i = 1; int* p = &i; Object o = p; return o == null ? 1 : 0; }", "cannot box a pointer"),
             ("public static int32 Main() { Object o = 1; return o is int[] ? 1 : 0; }", "cannot test an `Object`"),
             ("enum E { A } static bool Is<T>(Object o) => o is T; public static int32 Main() { return Is<E>(E.A) ? 1 : 0; }", "cannot tell a boxed `E`"),
+            ("class H { public delegate void(ref int a) mA ~ delete _; public delegate void(ref float a) mB ~ delete _; } public static int32 Main() { let h = scope H(); h.mA = new (x) => { x += 1; }; return 0; }", "cannot tell whether a parameter of this lambda"),
         ] {
             let src = format!("using System; class Program {{ {body} }}");
             let (unit, _) = parse_file(&src, FileId(0));
