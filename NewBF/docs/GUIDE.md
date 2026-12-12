@@ -624,6 +624,7 @@ the ROSLIN table.
 - `malloc`, `free`, `memset`, `memcpy`, `memmove`, `memcmp` — C library memory (Internal.bf)
 - `sqrt`, `sqrtf`, `pow`, `powf`, `fma`, `fmaf`, `floor`, `floorf`, `ceil`, `ceilf`, `round`, `roundf` — libm (Math.bf)
 - `sin`, `sinf`, `cos`, `cosf`, `tan`, `tanf`, `atan2`, `atan2f`, `exp`, `expf`, `log`, `logf` — libm (Math.bf)
+- `acos`, `acosf`, `asin`, `asinf`, `atan`, `atanf`, `cbrt`, `cbrtf`, `cosh`, `coshf`, `sinh`, `sinhf`, `tanh`, `tanhf`, `log10`, `log10f`, `trunc`, `truncf` — libm (MathMore.bf)
 - `newbf_console_write`, `newbf_console_write_error`, `newbf_console_read_byte` — runtime console (Console.bf)
 - `newbf_f64_format`, `newbf_f64_parse`, `newbf_f32_parse` — runtime number formatting (Format.bf)
 - `newbf_file_open`, `newbf_file_read`, `newbf_file_write`, `newbf_file_close` — runtime files (IO.bf)

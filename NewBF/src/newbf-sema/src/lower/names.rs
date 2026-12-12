@@ -716,6 +716,12 @@ impl Lowerer<'_> {
         }
     }
 
+    /// N40: the loop variable is declared with the type `ty`.
+    pub(super) fn note_loop_type(&mut self, name: Span, ty: &AstType, src: &str) {
+        self.loop_names.clear();
+        self.loop_names.push((name.text(src).to_string(), self.ty_name(ty, src), self.ty_targs(ty, src)));
+    }
+
     /// Keep what is known of the locals for the body of the lambda or local
     /// function `sym`, which is lowered on its own.
     pub(super) fn keep_cap_names(&self, sym: &str) {

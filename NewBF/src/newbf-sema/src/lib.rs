@@ -542,8 +542,8 @@ typealias Id = int;
     }
 
     /// An inherited generic instance method (declared on a base, called on a
-    /// derived receiver) is deferred: owner = derived → key miss → clean
-    /// fallthrough, never a dangling call to a base-owner symbol.
+    /// derived receiver) is the base's: N40 calls its monomorph, and the
+    /// module has the body of what it calls, so the call never dangles.
     #[test]
     fn inherited_generic_instance_call_has_no_dangling_call() {
         let ir = lower_src(
@@ -552,10 +552,9 @@ typealias Id = int;
              class Program { public static int32 Main() { \
                  Derived d = new Derived(); return d.Wrap<int32>(7); } }",
         );
-        // No call may target a Wrap monomorph (the only Wrap$ allowed is the
-        // *definition* emitted for Base, which is fine — but no `call` to it).
+        assert!(ir.contains("call i32 @Base.Wrap$i32("), "the base's method is called: {ir}");
         assert!(
-            !ir.contains("call i32 @Base.Wrap$"),
+            ir.contains("func @Base.Wrap$i32("),
             "inherited generic instance call must not emit a dangling call: {ir}"
         );
     }

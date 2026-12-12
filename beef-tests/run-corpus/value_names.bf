@@ -102,7 +102,7 @@ class Program {
 		(int a, Col c) t = (1, .Blue);
 		Is(scope $"{t} {t.c}", "(1, Blue) Blue");
 		s.AppendF("{}", (1, 2.5f, "a", 'c', true));
-		Is(s, "(1, 2.5, a, c, true)");
+		Is(s, "(1, 2.5, a, c, True)");
 		return sBad;
 	}
 }

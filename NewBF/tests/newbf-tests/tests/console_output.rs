@@ -166,5 +166,5 @@ class Program {
 }
 "#,
     );
-    assert_eq!(bools, "true\nfalse\n", "bool stdout mismatch");
+    assert_eq!(bools, "True\nFalse\n", "bool stdout mismatch");
 }

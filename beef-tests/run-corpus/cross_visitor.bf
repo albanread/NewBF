@@ -34,7 +34,7 @@ class Program {
 		int? a = null, b = 3; T("lift", (a + b) == null && (b * 2) == 6 && !(a > b) && a != b);
 		int d = a ?? b ?? 7; T("co", d == 3);
 		T("try", Q(8).Value == 2 && (Q(6) case .Err) && (Half(3) case .Err));
-		String s = scope .(); Fmt(s, "x"); Fmt(s, Pt(1, 2)); Fmt(s, Col.Blue); T(s, s == "sxo(1 2)oBlue"); s.Clear(); s.AppendF("{} {} {} {} {}", Col.Green, (Col)9, 'c', true, Pt(0, -1)); T(s, s == "Green 9 c true (0 -1)"); s.Clear(); s.AppendF("{0:X2}{1:x}|{2:0.00}|{3,6:0.0}|{4,-3}|", (uint8)10, 255, 1.005f, -2.25, 'z'); T(s, s == "0Aff|1.01|  -2.3|z  |" || s == "0Aff|1.00|  -2.3|z  |");
+		String s = scope .(); Fmt(s, "x"); Fmt(s, Pt(1, 2)); Fmt(s, Col.Blue); T(s, s == "sxo(1 2)oBlue"); s.Clear(); s.AppendF("{} {} {} {} {}", Col.Green, (Col)9, 'c', true, Pt(0, -1)); T(s, s == "Green 9 c True (0 -1)"); s.Clear(); s.AppendF("{0:X2}{1:x}|{2:0.00}|{3,6:0.0}|{4,-3}|", (uint8)10, 255, 1.005f, -2.25, 'z'); T(s, s == "0Aff|1.01|  -2.3|z  |" || s == "0Aff|1.00|  -2.3|z  |");
 		T("acc", Acc(scope (x, y) => x * 10 + y, scope int[](1, 2, 3), 0) == 123);
 		int[3] ar = .(Nx(), Nx(), Nx()); T("ord", ar[0] == 1 && ar[2] == 3);
 		ar[Nx() - 4] = Nx(); T("ord2", ar[0] == 5 || ar[1] == 4);

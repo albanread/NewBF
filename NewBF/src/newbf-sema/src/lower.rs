@@ -921,6 +921,14 @@ impl StructTable {
         let mut generics: GenericDecls = HashMap::default();
         for f in files {
             index_generic_decls(&f.unit.items, f.src, &mut generics);
+            let mut exts = GenericExts::default();
+            index_generic_exts(&f.unit.items, f.src, &mut exts);
+            for ((name, arity), list) in exts {
+                for e in list {
+                    let i = (0..).find(|i| !generics.contains_key(&(format!("+{i}{name}"), arity))).unwrap_or(0);
+                    generics.insert((format!("+{i}{name}"), arity), e);
+                }
+            }
         }
         let mut gmethods: GenMethodDecls = HashMap::default();
         for f in files {
@@ -1226,7 +1234,7 @@ impl StructTable {
     }
 
     fn enum_ty(&self, name: &str) -> IrType {
-        self.enum_reprs.raw(name).or_else(|| self.enum_reprs.get(name)).copied().unwrap_or(IrType::I32)
+        self.enum_reprs.get(name).or_else(|| self.enum_reprs.raw(name)).copied().unwrap_or(IrType::I32)
     }
 
     fn ty_of(&self, name: &str) -> Option<IrType> {
@@ -1643,7 +1651,12 @@ fn infer_arg_ty(
         // N25: `scope Dictionary<int32, int32>()` / `new List<T>()` is the
         // class it allocates (`let d = scope …` typed nothing).
         Expr::Prefix { kw: PrefixKw::New | PrefixKw::Scope, operand, .. } => {
-            let Expr::Call { callee, .. } = strip_parens(operand) else { return None };
+            // (`scope Pt() { mX = 1 }` is a `Pt`.)
+            let mut made = strip_parens(operand);
+            if let Expr::Initializer { base, .. } = made {
+                made = strip_parens(base);
+            }
+            let Expr::Call { callee, .. } = made else { return None };
             let ty = match strip_parens(callee) {
                 Expr::Generic { base, args, .. } => {
                     let Expr::Ident(n) = strip_parens(base) else { return None };
@@ -2557,7 +2570,7 @@ fn register_tuple_type_env(ty: &AstType, src: &str, t: &mut StructTable, env: Ty
         AstType::Sized { .. } => {
             let Some((base, dims)) = sized_shape(ty, src) else { return };
             register_tuple_type_env(base, src, t, env);
-            let mut ety = lower_ty_env(base, src, t, env);
+            let mut ety = tuple_elem_ty(base, src, t, env);
             if matches!(ety, IrType::Void) {
                 return;
             }
@@ -4218,8 +4231,31 @@ fn record_inst_tys<'a>(
         collect_insts_type(
             decl, decl_src, generics, gmethods, t, seen, monos, &inst_env, None,
         );
+        // N40: and those its extensions need (filed beside it under `+0Name`,
+        // `+1Name`, …). A type that grows without end stops there.
+        for i in 0.. {
+            let Some(&(ext, ext_src)) = generics.get(&(format!("+{i}{name}"), argtys.len())) else { break };
+            if mangled.len() > 200 {
+                break;
+            }
+            let env = generic_ext_env(ext, ext_src, &inst_env);
+            collect_insts_type(ext, ext_src, generics, gmethods, t, seen, monos, &env, None);
+        }
         monos.push((id, decl, decl_src, inst_env));
     }
+}
+
+/// N40: the generic method `name` called on a value of the class `owner` is
+/// that of the nearest base that has one.
+fn inherited_gen_owner(owner: Option<StructId>, name: &str, gmethods: &GenMethodDecls, t: &StructTable) -> Option<StructId> {
+    let mut at = owner;
+    while let Some(id) = at {
+        if gmethods.contains_key(&(at, name.to_string())) {
+            return at;
+        }
+        at = t.bases.get(id.0 as usize).copied().flatten();
+    }
+    owner
 }
 
 /// Record the monomorph a generic-method call `Name<Args>(...)` demands under a
@@ -4240,6 +4276,7 @@ fn record_method_inst<'a>(
     env: &[(String, IrType)],
     owner: Option<StructId>,
 ) {
+    let owner = inherited_gen_owner(owner, name, gmethods, t);
     // Look up the `(owner, name)` bucket and pick the overload whose type-param
     // arity matches the call's type-args (mirrors `pick_overload`'s arity
     // discrimination; a single owner can carry same-named overloads).
@@ -4298,6 +4335,7 @@ fn record_method_inst_tys<'a>(
     owner: Option<StructId>,
 ) {
     let nargs = t.gen_nargs.take();
+    let owner = inherited_gen_owner(owner, name, gmethods, t);
     let mut sole = false;
     let Some((decl, &(member, mdecl_src))) = gmethods.get(&(owner, name.to_string())).and_then(|v| {
         let of_count: Vec<(usize, &(&Member, &str))> = v
@@ -5379,9 +5417,11 @@ fn instance_recv_owner(
 /// N14: the value of an enum case's `= expr`: integer and char literals,
 /// earlier cases of the same enum by name, parentheses, casts, unary `- + ~`
 /// and the integer binary operators. `None` for anything else.
-fn enum_case_const(e: &Expr, src: &str, cases: Option<&HashMap<String, i64>>) -> Option<i64> {
-    let ev = |x: &Expr| enum_case_const(x, src, cases);
+/// `_` is the case before, `last`.
+fn enum_case_const(e: &Expr, src: &str, cases: Option<&HashMap<String, i64>>, last: Option<i64>) -> Option<i64> {
+    let ev = |x: &Expr| enum_case_const(x, src, cases, last);
     Some(match e {
+        Expr::Ident(s) if s.text(src) == "_" => last?,
         Expr::Int(s) => parse_int(s.text(src)) as i64,
         Expr::Char(s) => decode_char_literal(s.text(src)) as i64,
         Expr::Paren { inner, .. } => ev(inner)?,
@@ -6117,6 +6157,7 @@ fn register_enum_type(td: &TypeDecl, src: &str, t: &mut StructTable) {
     if td.kind == TypeKind::Enum {
         let enum_name = crate::scope::reg_name(td, src);
         let mut next: i64 = 0;
+        let mut last = None;
         let _sg = crate::scope::enter_decl(td);
         for m in &td.members {
             if let Member::EnumCase { name, value, .. } = m {
@@ -6142,7 +6183,7 @@ fn register_enum_type(td: &TypeDecl, src: &str, t: &mut StructTable) {
                     }
                     // N14: `-2`, `1 << 3`, `A | B`: a constant expression
                     // over literals and the cases declared before it.
-                    Some(e) if let Some(v) = enum_case_const(e, src, t.enums.get(&enum_name)) => {
+                    Some(e) if let Some(v) = enum_case_const(e, src, t.enums.get(&enum_name), last) => {
                         next = v.wrapping_add(1);
                         v
                     }
@@ -6152,6 +6193,7 @@ fn register_enum_type(td: &TypeDecl, src: &str, t: &mut StructTable) {
                         v
                     }
                 };
+                last = Some(val);
                 t.enums
                     .entry(enum_name.clone())
                     .or_default()
@@ -9014,6 +9056,15 @@ fn expr_assigns_name(e: &Expr, name: &str, src: &str) -> bool {
     match e {
         Expr::Assign { target, value, .. } => {
             assign_target_root_is(target, name, src) || expr_assigns_name(value, name, src)
+        }
+        // N40: `v++`, `ref v`, `out v` change it too.
+        Expr::PostInc { operand, .. }
+        | Expr::PostDec { operand, .. }
+        | Expr::Unary { op: UnOp::PreInc | UnOp::PreDec, operand, .. }
+        | Expr::Prefix { kw: PrefixKw::Ref | PrefixKw::Out | PrefixKw::Mut, operand, .. }
+            if assign_target_root_is(operand, name, src) =>
+        {
+            true
         }
         Expr::Paren { inner, .. } | Expr::Member { base: inner, .. } => {
             expr_assigns_name(inner, name, src)
@@ -13022,6 +13073,9 @@ fn elem_codes(elems: &[ParamElem]) -> String {
 }
 
 thread_local! {
+    /// N40: the argument last read was written `params x`: a method that has
+    /// a `params` there is meant.
+    static PARAMS_GIVEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The types of the arguments of the call being resolved, and what those
     /// that are addresses point at (`Lowerer::note_arg_elems`).
     static ARG_ELEMS: RefCell<(Vec<IrType>, Vec<ParamElem>)> = const { RefCell::new((Vec::new(), Vec::new())) };
@@ -13386,8 +13440,10 @@ fn pick_overload_shapes<'s>(
     allow_defaults: bool,
 ) -> Option<&'s MethodSig> {
     let mut best: Option<(&MethodSig, i32)> = None;
+    let fits_params = |c: &MethodSig| c.variadic.is_some() && c.params.len() - usize::from(c.is_instance) == arg_shapes.len();
+    let only_params = !arg_shapes.is_empty() && PARAMS_GIVEN.with(|g| g.get()) && cands.iter().any(fits_params);
     'cand: for c in cands {
-        if c.is_instance && !members {
+        if c.is_instance && !members || only_params && !fits_params(c) {
             continue;
         }
         let formal: &[IrType] = if c.is_instance {
@@ -14657,6 +14713,7 @@ fn lower_method(
             // N10: an expression body is target-typed by the return type, as
             // a `return` is (`=> (.)x`, `=> .Ok(v)`).
             let ret_ty = lw.ret_ty;
+            lw.record_return_lambda_sig(expr);
             let (v, t) = if ret_ty == IrType::Void {
                 Some(lw.expr_discarded(expr, src))
             } else {
@@ -14819,6 +14876,7 @@ fn emit_closure(
             // N10: an expression body is target-typed by the return type, as
             // a `return` is (`=> (.)x`, `=> .Ok(v)`).
             let ret_ty = lw.ret_ty;
+            lw.record_return_lambda_sig(expr);
             let (v, t) = if ret_ty == IrType::Void {
                 Some(lw.expr_discarded(expr, src))
             } else {
@@ -15619,6 +15677,12 @@ impl<'a> Lowerer<'a> {
                     Some(b.text(src).to_string())
                 }
                 _ if let Some(en) = self.enum_by_path(base, src) => Some(en),
+                Expr::Ident(b)
+                    if self.lookup(b.text(src)).is_none()
+                        && let Some(en) = self.member_enum_in(Some(b.text(src).to_string()), &format!("get_{}", name.text(src))) =>
+                {
+                    Some(en)
+                }
                 _ => self.structs.member_enums.get(name.text(src)).cloned().flatten(),
             },
             _ => None,
@@ -17147,6 +17211,9 @@ impl<'a> Lowerer<'a> {
                     return self.stmt_inner(&Stmt::Block { span: s.span(), stmts: vec![local, each] }, src);
                 }
                 self.note_loop_names(*name, iter, src);
+                if let Some(t) = var_ty.as_ref().filter(|t| !matches!(t, AstType::Var(_))) {
+                    self.note_loop_type(*name, t, src);
+                }
                 // N37: the variable has the type it is declared with (it had
                 // the element's, or the bound's).
                 let var_ty = match var_ty {
@@ -19292,6 +19359,22 @@ impl<'a> Lowerer<'a> {
         if self.lookup(n.text(src)).is_some() {
             return;
         }
+        // N40: its type as the checks found it, of overloads that differ in it.
+        let noted = src[..n.lo as usize].strip_suffix("*/").and_then(|b| Some(&b[b.rfind("/*:")? + 3..]));
+        let noted = noted.map(|text| (newbf_parser::parse_type(text, FileId(0)).0, text));
+        if let Some((ty, text)) = &noted {
+            let t = lower_ty_env(ty, text, self.structs, self.env);
+            let elem = pointer_elem_env(ty, text, self.structs, self.env);
+            let slot = self.fb.alloca(t);
+            self.fb.store(slot.clone(), zero_of(t));
+            self.bind(n.text(src), slot, t, elem);
+            if matches!(ty, AstType::Array { .. }) {
+                self.array_locals.insert(n.text(src).to_string());
+            } else {
+                self.array_locals.remove(n.text(src));
+            }
+            return;
+        }
         let Some(t) = self.callee_param_ty(callee, nargs, i, src) else { return };
         let slot = self.fb.alloca(t);
         // The callee writes it (`out`); a scalar starts zeroed.
@@ -19975,7 +20058,15 @@ impl<'a> Lowerer<'a> {
                 let fv = self.build_func_value(code, tagged);
                 (fv, IrType::Struct(self.structs.func_struct))
             }
-            Expr::Paren { inner, .. } => self.expr(inner, src),
+            Expr::Paren { inner, .. } => {
+                // N40: a lambda's type, where it is one of several in a list.
+                if matches!(lambda_core(inner), Expr::Lambda { .. })
+                    && let Some(sig) = noted_ty(e, src).and_then(|t| local_fn_sig_ty(&t, src, self.structs, self.env))
+                {
+                    self.record_inline_lambda_sigs("", &[Some(sig)], std::slice::from_ref(&**inner));
+                }
+                self.expr(inner, src)
+            }
             // N30: a block expression `{ stmts; value }`.
             Expr::Block { stmts, value, span } if ignore_errors_block(*span, src) => {
                 self.lower_ignore_errors_block(stmts, value.as_deref(), *span, src)
@@ -20393,9 +20484,11 @@ impl<'a> Lowerer<'a> {
                 // N25: `Span<int32>(arr)` — a generic value struct called by
                 // name constructs it, as `Pt(1, 2)` does (it lowered to undef).
                 if let Expr::Generic { base, .. } = &**callee
-                    && let Expr::Ident(n) = strip_parens(base)
-                    && self.lookup(n.text(src)).is_none()
-                    && !self.methods.contains_key(n.text(src))
+                    && match strip_parens(base) {
+                        Expr::Ident(n) => self.lookup(n.text(src)).is_none() && !self.methods.contains_key(n.text(src)),
+                        Expr::Member { .. } => true,
+                        _ => false,
+                    }
                     && let Some(id) = self.generic_type_base(callee, src)
                     && matches!(self.structs.kinds[id.0 as usize], StructKind::Value)
                 {
@@ -29123,8 +29216,10 @@ impl<'a> Lowerer<'a> {
                 None => (v.clone(), t),
             };
             self.params_fwd = Some((given.0.clone(), (v, t), *at, src.to_string(), of));
+            PARAMS_GIVEN.with(|g| g.set(true));
             return given;
         }
+        PARAMS_GIVEN.with(|g| g.set(false));
         if let Expr::Prefix {
             kw: PrefixKw::Ref | PrefixKw::Out,
             operand,
@@ -29579,7 +29674,7 @@ impl<'a> Lowerer<'a> {
     fn check_box_test(&self, lhs: &Expr, rhs: &Expr, ot: IrType, src: &str) {
         if matches!(ot, IrType::Ref(id) if Some(id) == self.structs.object)
             && self.type_id_of(rhs, src).is_none()
-            && !matches!(strip_parens(rhs), Expr::Generic { .. })
+            && !matches!(strip_parens(rhs), Expr::Generic { .. } | Expr::Ident(_) | Expr::Member { .. })
         {
             self.diag_at(lhs.span(), src, "NewBF cannot test an `Object` for this type: pointers and arrays are not boxed");
         }
@@ -30028,7 +30123,14 @@ impl<'a> Lowerer<'a> {
                             self.structs,
                         )?
                     };
-                    let sig = lookup_sig(self.structs, Some(owner))?;
+                    // N40: an inherited one is recorded for the base it is of.
+                    let mut of = owner;
+                    let sig = loop {
+                        if let Some(s) = lookup_sig(self.structs, Some(of)) {
+                            break s;
+                        }
+                        of = self.structs.bases[of.0 as usize]?;
+                    };
                     if !sig.is_instance {
                         return None;
                     }
@@ -30272,8 +30374,17 @@ impl<'a> Lowerer<'a> {
         let Expr::Generic { base: gb, args, .. } = base else {
             return None;
         };
-        let Expr::Ident(n) = &**gb else {
-            return None;
+        let n = match &**gb {
+            Expr::Ident(n) => n,
+            // N40: `Reg.Walk<T>`: a nested one has its own name.
+            Expr::Member { name, conditional: false, .. }
+                if crate::scope::expr_path(gb, src).is_some_and(|p| {
+                    self.lookup(&p[0]).is_none() && crate::scope::rn_path(&p[..p.len() - 1]).is_some()
+                }) =>
+            {
+                name
+            }
+            _ => return None,
         };
         let argtys: Vec<IrType> = args.iter().map(|a| targ_ty(a, src, self.structs, self.env)).collect();
         match self.structs.ty_of(&mangle_generic(n.text(src), &argtys))? {
@@ -33162,6 +33273,8 @@ fn out_var_name(a: &Expr, src: &str) -> Option<Span> {
 fn var_decl_before(n: Span, src: &str) -> bool {
     let Some(before) = src.get(..n.lo as usize) else { return false };
     let b = before.trim_end();
+    // (The checks may have put its type there: `let /*:int32*/r`.)
+    let b = b.strip_suffix("*/").and_then(|c| c.rfind("/*:")).map_or(b, |at| b[..at].trim_end());
     (b.ends_with("var") || b.ends_with("let"))
         && !b[..b.len() - 3].ends_with(|c: char| c.is_alphanumeric() || c == '_')
 }
@@ -33660,7 +33773,7 @@ fn lower_ty_env(ty: &AstType, src: &str, structs: &StructTable, env: TyEnv) -> I
         // N11: a fixed-size array `T[N]` is its synthesized value struct.
         AstType::Sized { .. } => {
             let Some((base, dims)) = sized_shape(ty, src) else { return IrType::Ptr };
-            let mut ety = lower_ty_env(base, src, structs, env);
+            let mut ety = tuple_elem_ty(base, src, structs, env);
             for &n in dims.iter().rev() {
                 match structs.sized.get(&(type_codes(&[ety]), n)) {
                     Some(&id) => ety = IrType::Struct(id),

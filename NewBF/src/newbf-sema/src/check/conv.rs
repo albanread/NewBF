@@ -272,7 +272,7 @@ impl<'a> Index<'a> {
                 let chars = d.name == "StringView" || args.first().is_none_or(|a| a.is_unknown() || *a == Ty::Prim(Prim::C8));
                 return if chars { Yes } else { No };
             }
-            if matches!(from, Ty::Array(..) | Ty::Sized(..)) {
+            if matches!(from, Ty::Array(..) | Ty::Sized(..)) && d.name != "StringView" {
                 return Maybe;
             }
         }

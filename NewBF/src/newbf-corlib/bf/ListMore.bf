@@ -1,0 +1,96 @@
+// NewBF corlib: the parts of List and Span that few programs use. A program
+// that names none of them is compiled without this file.
+extension List<T> {
+	public int Capacity {
+		get { return this.mCap; }
+		set { this.Reserve(value); }
+	}
+	public T* EnsureCapacity(int min, bool autoFree) { this.Reserve(min); return this.mItems; }
+	public void AddFront(T item) { this.Insert(0, item); }
+	public int FindIndex(delegate bool(T item) match) {
+		for (int i = 0; i < this.mCount; i++) {
+			if (match(this.mItems[i])) { return i; }
+		}
+		return -1;
+	}
+	public int LastIndexOf(T item) {
+		for (int i = this.mCount - 1; i >= 0; i--) {
+			if (this.mItems[i] == item) { return i; }
+		}
+		return -1;
+	}
+	/// The items that `match` are taken out; how many there were.
+	public int RemoveAll(delegate bool(T item) match) {
+		int kept = 0;
+		for (int i = 0; i < this.mCount; i++) {
+			T item = this.mItems[i];
+			if (!match(item)) { this.mItems[kept] = item; kept++; }
+		}
+		int gone = this.mCount - kept;
+		this.mCount = kept;
+		return gone;
+	}
+	public Result<T> GetAndRemove(T item) {
+		for (int i = 0; i < this.mCount; i++) {
+			if (this.mItems[i] == item) {
+				T was = this.mItems[i];
+				this.RemoveAt(i);
+				return .Ok(was);
+			}
+		}
+		return .Err;
+	}
+	public Span<T> GetRange(int offset) { return Span<T>(this.mItems + offset, this.mCount - offset); }
+	public Span<T> GetRange(int offset, int count) {
+		Runtime.Assert(offset >= 0 && count >= 0 && offset + count <= this.mCount, "List: the range is not in it");
+		return Span<T>(this.mItems + offset, count);
+	}
+	public void Resize(int size) { this.Resize(size, default); }
+	public void Resize(int size, T fill) {
+		this.Reserve(size);
+		for (int i = this.mCount; i < size; i++) { this.mItems[i] = fill; }
+		this.mCount = size;
+	}
+	public void CopyTo(T[] array) { this.CopyTo(0, array, 0, this.mCount); }
+	public void CopyTo(T[] array, int arrayIndex) { this.CopyTo(0, array, arrayIndex, this.mCount); }
+	public void CopyTo(int index, T[] array, int arrayIndex, int count) {
+		Runtime.Assert(index >= 0 && index + count <= this.mCount && arrayIndex >= 0 && arrayIndex + count <= array.Count, "List.CopyTo: no room");
+		for (int i = 0; i < count; i++) { array[arrayIndex + i] = this.mItems[index + i]; }
+	}
+	public void CopyTo(List<T> other) {
+		for (int i = 0; i < this.mCount; i++) { other.Add(this.mItems[i]); }
+	}
+	public void SetAll(T value) {
+		for (int i = 0; i < this.mCount; i++) { this.mItems[i] = value; }
+	}
+	/// The place of `item` in a list in order; where it is not there, `~` of
+	/// the place it would have.
+	public int BinarySearch(T item, delegate int(T a, T b) compare) {
+		int lo = 0;
+		int hi = this.mCount - 1;
+		while (lo <= hi) {
+			int mid = (lo + hi) / 2;
+			int c = compare(this.mItems[mid], item);
+			if (c == 0) { return mid; }
+			if (c < 0) { lo = mid + 1; } else { hi = mid - 1; }
+		}
+		return ~lo;
+	}
+	public int BinarySearch(T item) {
+		int lo = 0;
+		int hi = this.mCount - 1;
+		while (lo <= hi) {
+			int mid = (lo + hi) / 2;
+			if (this.mItems[mid] == item) { return mid; }
+			if (this.mItems[mid] < item) { lo = mid + 1; } else { hi = mid - 1; }
+		}
+		return ~lo;
+	}
+}
+
+extension List<T> where T : delete {
+	public void ClearAndDeleteItems() {
+		for (int i = 0; i < this.mCount; i++) { delete this.mItems[i]; }
+		this.mCount = 0;
+	}
+}

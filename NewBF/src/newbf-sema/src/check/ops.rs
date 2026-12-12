@@ -150,7 +150,8 @@ impl<'a> Index<'a> {
 
     /// The same of one operand, or of two.
     pub fn symbol_gives(&self, sym: &str, of: &[&Ty]) -> Option<Ty> {
-        let mut got: Option<Ty> = None;
+        // Those of the operands' own types before any that they convert to.
+        let mut got: [Option<Ty>; 2] = [None, None];
         for t in of {
             let mut at = (*t).clone();
             for _ in 0..20 {
@@ -163,14 +164,26 @@ impl<'a> Index<'a> {
                         if name.text(src).strip_prefix("operator").map(str::trim) != Some(sym) || params.len() != of.len() {
                             continue;
                         }
-                        let ty = match self.resolve(return_ty, &self.place_in(*i, *p)) {
+                        let here = self.place_in(*i, *p);
+                        let mut exact = generic_params.is_empty();
+                        let mut fits = true;
+                        for (p, t) in params.iter().zip(of).filter(|_| generic_params.is_empty()) {
+                            let to = self.ty(&p.ty, &here).subst(&map);
+                            exact &= to == **t;
+                            fits &= self.converts(&Val::of((*t).clone()), &to, None) != Tri::No;
+                        }
+                        if !fits {
+                            continue;
+                        }
+                        let ty = match self.resolve(return_ty, &here) {
                             Found::Ty(t) if generic_params.is_empty() => t.subst(&map),
                             _ => Ty::Unknown,
                         };
-                        match &got {
-                            None => got = Some(ty),
+                        let got = &mut got[usize::from(!exact)];
+                        match got {
+                            None => *got = Some(ty),
                             Some(g) if *g == ty => {}
-                            _ => got = Some(Ty::Unknown),
+                            _ => *got = Some(Ty::Unknown),
                         }
                     }
                 }
@@ -180,7 +193,8 @@ impl<'a> Index<'a> {
                 }
             }
         }
-        got
+        let [exact, loose] = got;
+        exact.or(loose)
     }
 }
 

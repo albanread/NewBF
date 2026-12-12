@@ -926,6 +926,32 @@ impl<'a> Index<'a> {
         None
     }
 
+    pub fn is_case(&self, decl: usize, n: &str) -> bool {
+        self.own(decl, &[], n).iter().any(|m| matches!(m.m, Member::EnumCase { .. }))
+    }
+
+    /// The number of the case `n` of the enum `decl`.
+    pub fn case_number(&self, decl: Option<usize>, n: &str, depth: u32) -> Option<i128> {
+        let d = decl?;
+        let mut last = None;
+        for p in &self.decls[d].parts {
+            let src = self.src(p.file);
+            for m in &p.td.members {
+                let Member::EnumCase { name, value, .. } = m else { continue };
+                let here = |t: &str| (t == "_").then_some(last);
+                let v = match value {
+                    Some(e) => self.const_int(e, &self.place_in(d, *p), &here, depth + 1),
+                    None => Some(last.map_or(0, |l| l + 1)),
+                };
+                if name.text(src) == n {
+                    return v;
+                }
+                last = Some(v?);
+            }
+        }
+        None
+    }
+
     /// The whole number a constant expression is, written at `place`;
     /// `local`: whether a name is a local there, and its number.
     pub fn const_int(&self, e: &'a Expr, place: &Place<'a>, local: &dyn Fn(&str) -> Option<Option<i128>>, depth: u32) -> Option<i128> {
@@ -938,20 +964,31 @@ impl<'a> Index<'a> {
             Member::Field { modifiers, init: Some(i), .. } if has(modifiers, Modifier::Const) => {
                 self.const_int(i, &self.place_in(m.owner, m.part), &|_| None, depth + 1)
             }
+            Member::EnumCase { name, .. } => self.case_number(Some(m.owner), name.text(self.src(m.part.file)), depth + 1),
             _ => None,
         };
         match e {
             Expr::Int(s) => Some(crate::lower::parse_int(text(*s))),
             Expr::Paren { inner, .. } => of(inner),
+            Expr::Char(s) => Some(crate::lower::decode_char_literal(text(*s)) as i128),
             Expr::Cast { ty, operand, .. } => match self.ty(ty, place) {
                 Ty::Prim(p) if p.is_int() => of(operand).filter(|n| p.holds(*n)),
+                _ if matches!(ty, Type::Var { .. }) => of(operand),
+                Ty::Named(i, _) if self.is_typed_prim(i) => of(operand),
                 _ => None,
             },
-            Expr::SizeOf { ty, .. } => match self.ty(ty, place) {
+            Expr::SizeOf { ty, kw, .. } => match self.ty(ty, place) {
+                Ty::Named(..) if *kw != newbf_parser::PrefixKw::Sizeof => None,
                 Ty::Prim(p) => Some(p.size() as i128),
                 _ => None,
             },
             Expr::Unary { op: newbf_parser::UnOp::Neg, operand, .. } => of(operand)?.checked_neg(),
+            Expr::Unary { op: newbf_parser::UnOp::BitNot, operand, .. } => Some(!of(operand)?),
+            // `case Both = .One | .Two;`
+            Expr::DotIdent { name, .. } => match local(text(*name)) {
+                Some(k) => k,
+                None => self.case_number(place.decl, text(*name), depth + 1),
+            },
             Expr::Binary { op, lhs, rhs, .. } => {
                 let (a, b) = (of(lhs)?, of(rhs)?);
                 use newbf_parser::BinOp;
@@ -975,6 +1012,7 @@ impl<'a> Index<'a> {
                 }
                 field(self.members_at(text(*s), place)?.0.first()?)
             }
+            Expr::Member { base, name, .. } if text(*name) == "Underlying" => of(base),
             Expr::Member { base, name, .. } => {
                 let mut path = vec![];
                 let mut b = &**base;

@@ -166,16 +166,9 @@ class String {
 		return true;
 	}
 
-	// A new String of `len` chars starting at `start`. Assumes valid arguments
-	// (caller-checked); builds the result through the same Append path as Grow.
-	public String Substring(int start, int len) {
-		Runtime.Assert(start >= 0 && len >= 0 && start + len <= this.mLength, "Substring: the range is not in the text");
-		String r = new String();
-		for (int i = 0; i < len; i++) {
-			r.Append(this.mPtr[start + i]);
-		}
-		return r;
-	}
+	// N40: as upstream, a view of part of the text (it was a copy).
+	public StringView Substring(int start) { return StringView(this).Substring(start); }
+	public StringView Substring(int start, int len) { return StringView(this).Substring(start, len); }
 
 	// Index of the first occurrence of `needle` (byte-for-byte), or -1. The empty
 	// needle matches at 0. Naive O(n*m) scan — fine for the corlib slice.
@@ -227,37 +220,22 @@ class String {
 		while (this.mLength > 0 && String.IsWs(this.mPtr[this.mLength - 1])) { this.mLength = this.mLength - 1; }
 	}
 
-	// Split into substrings on each occurrence of `sep`. Always returns
-	// (separator count + 1) parts; adjacent separators yield empty parts. The
-	// caller owns the returned `String[]` and each `String` in it. Builds the
-	// result through `Substring`, so each part is its own owned buffer.
-	public String[] Split(char8 sep) {
-		int32 count = 1;
-		for (int32 i = 0; i < this.mLength; i++) {
-			if (this.mPtr[i] == sep) { count = count + 1; }
-		}
-		String[] parts = new String[count];
-		int32 idx = 0;
-		int32 start = 0;
-		for (int32 i = 0; i <= this.mLength; i++) {
-			if (i == this.mLength || this.mPtr[i] == sep) {
-				parts[idx] = this.Substring(start, i - start);
-				idx = idx + 1;
-				start = i + 1;
-			}
-		}
-		return parts;
-	}
+	// N40: as upstream, the parts one after another, none of them copied (it
+	// was an array of new strings).
+	public StringSplitEnumerator Split(char8 separator) { return StringSplitEnumerator(this, separator); }
+	public StringSplitEnumerator Split(char8 separator, int count) { return StringSplitEnumerator(this, separator, count, StringSplitOptions.None); }
+	public StringSplitEnumerator Split(char8 separator, StringSplitOptions options) { return StringSplitEnumerator(this, separator, 0x7FFFFFFF, options); }
+	public StringSplitEnumerator Split(char8 separator, int count, StringSplitOptions options) { return StringSplitEnumerator(this, separator, count, options); }
+	public StringSplitEnumerator Split(StringView separator) { return StringSplitEnumerator(this, separator, 0x7FFFFFFF, StringSplitOptions.None); }
+	public StringSplitEnumerator Split(StringView separator, int count) { return StringSplitEnumerator(this, separator, count, StringSplitOptions.None); }
+	public StringSplitEnumerator Split(StringView separator, StringSplitOptions options) { return StringSplitEnumerator(this, separator, 0x7FFFFFFF, options); }
+	public StringSplitEnumerator Split(params char8[] separators) { return StringSplitEnumerator(this, separators); }
 
-	// A new String with every `from` replaced by `to`; length is unchanged.
-	public String Replace(char8 from, char8 to) {
-		String r = new String();
-		for (int32 i = 0; i < this.mLength; i++) {
-			char8 c = this.mPtr[i];
-			if (c == from) { c = to; }
-			r.Append(c);
+	// N40: in place, as upstream (it gave a new String).
+	public void Replace(char8 from, char8 to) {
+		for (int i = 0; i < this.mLength; i++) {
+			if (this.mPtr[i] == from) { this.mPtr[i] = to; }
 		}
-		return r;
 	}
 	// The number of times `c` occurs in the string.
 	public int32 Count(char8 c) {
@@ -394,11 +372,12 @@ class String {
 	// useful for interpolation holes (`$"ok={flag}"`).
 	public void Append(double v) { NumberFormat.AppendFloat(this, v, -1); }
 	public void Append(float v) { NumberFormat.AppendFloat(this, v, -2); }
+	// N40: `True` and `False`, as upstream's `Boolean.ToString`.
 	public void Append(bool b) {
 		if (b) {
-			this.Append('t'); this.Append('r'); this.Append('u'); this.Append('e');
+			this.Append('T'); this.Append('r'); this.Append('u'); this.Append('e');
 		} else {
-			this.Append('f'); this.Append('a'); this.Append('l');
+			this.Append('F'); this.Append('a'); this.Append('l');
 			this.Append('s'); this.Append('e');
 		}
 	}

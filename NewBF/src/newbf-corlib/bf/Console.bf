@@ -72,10 +72,10 @@ class Console {
 		WriteLine(scope $"{d}");
 	}
 
-	// Print a bool as `true`/`false` with a trailing newline. Selected over the
+	// Print a bool as `True`/`False` with a trailing newline. Selected over the
 	// int/String overloads by the argument's type.
 	public static void WriteLine(bool b) {
-		Console.WriteLine(b ? (String)"true" : (String)"false");
+		Console.WriteLine(b ? (String)"True" : (String)"False");
 	}
 
 	// N37: `Write(x)` / `WriteLine(x)` of a value whose type has a text of its

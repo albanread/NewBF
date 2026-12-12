@@ -25,7 +25,7 @@ class Program {
 		s.Clear();
 		os.ToString(s);
 		ot.ToString(s);
-		if (s != "Sq(2, b)(1, true)") { Console.WriteLine(s); bad |= 32; }
+		if (s != "Sq(2, b)(1, True)") { Console.WriteLine(s); bad |= 32; }
 		return bad;
 	}
 }

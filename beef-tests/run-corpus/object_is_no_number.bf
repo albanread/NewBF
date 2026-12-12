@@ -42,7 +42,7 @@ class Program
 		if (s != "field:FF:2.5:null") return 2;
 		s.Clear();
 		SaySpan(s, "{1}/{0}", (int32)7, true);
-		if (s != "true/7") return 3;
+		if (s != "True/7") return 3;
 
 		if (Which(scope box (int32)3) != 1 || Which(scope box 1.5f) != 2) return 4;
 		if (Which(scope box true) != 3 || Which(scope box StringView("a")) != 4) return 5;

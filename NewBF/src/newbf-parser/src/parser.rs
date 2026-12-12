@@ -1617,7 +1617,7 @@ impl<'a> Parser<'a> {
                 if self.eat(TokenKind::LParen) {
                     let ty = self.ty();
                     self.expect(TokenKind::RParen, "`)` after type argument");
-                    Expr::SizeOf { span, ty, kw: PrefixKw::Sizeof }
+                    Expr::SizeOf { span: self.finish(span.lo), ty, kw: PrefixKw::Sizeof }
                 } else {
                     Expr::Ident(span)
                 }
@@ -1651,7 +1651,7 @@ impl<'a> Parser<'a> {
                 if self.eat(TokenKind::LParen) {
                     let ty = self.ty();
                     self.expect(TokenKind::RParen, "`)` after type argument");
-                    Expr::SizeOf { span, ty, kw }
+                    Expr::SizeOf { span: self.finish(span.lo), ty, kw }
                 } else {
                     Expr::Ident(span)
                 }
@@ -2281,8 +2281,8 @@ impl<'a> Parser<'a> {
             self.bump(); // var / let
             let name = self.bump().span;
             self.bump(); // =
-            let init = Box::new(self.expr());
-            return Expr::CondDecl { span: self.finish(lo), ty: None, name, init };
+            let init = self.expr();
+            return self.cond_decl(lo, None, name, init);
         }
         if self.at(TokenKind::Ident) {
             let ty = self.ty();
@@ -2292,12 +2292,29 @@ impl<'a> Parser<'a> {
             {
                 let name = self.bump().span; // name
                 self.bump(); // =
-                let init = Box::new(self.expr());
-                return Expr::CondDecl { span: self.finish(lo), ty: Some(ty), name, init };
+                let init = self.expr();
+                return self.cond_decl(lo, Some(ty), name, init);
             }
             self.restore(save);
         }
         self.expr()
+    }
+
+    /// N40: `let d = o as Dog && d.mAge > 3` is `(let d = o as Dog) && …`.
+    fn cond_decl(&self, lo: u32, ty: Option<Type>, name: Span, init: Expr) -> Expr {
+        fn begins_as(e: &Expr) -> bool {
+            match e {
+                Expr::Binary { op: BinOp::And, lhs, .. } => begins_as(lhs) || matches!(**lhs, Expr::Binary { op: BinOp::As, .. }),
+                _ => false,
+            }
+        }
+        match init {
+            Expr::Binary { op: BinOp::And, lhs, rhs, span } if matches!(*lhs, Expr::Binary { op: BinOp::As, .. }) || begins_as(&lhs) => {
+                let lhs = Box::new(self.cond_decl(lo, ty, name, *lhs));
+                Expr::Binary { op: BinOp::And, lhs, rhs, span: Span { lo, ..span } }
+            }
+            init => Expr::CondDecl { span: Span { lo, ..init.span() }, ty, name, init: Box::new(init) },
+        }
     }
 
     fn if_stmt(&mut self) -> Stmt {
@@ -2336,15 +2353,26 @@ impl<'a> Parser<'a> {
 
     fn do_while_stmt(&mut self) -> Stmt {
         let lo = self.start();
+        let repeat = self.at_kw(Keyword::Repeat);
         self.bump(); // do / repeat
         let body = Box::new(self.stmt());
         // A Beef `do { … }` may be a plain breakable block with no trailing
         // `while`; only consume the condition when `while` is present.
-        let cond = if self.eat_kw(Keyword::While) {
+        // N40: upstream's `do` never takes one (`repeat … while` does): a
+        // `while` with a body after `do { … }` is the next statement.
+        let from = self.pos;
+        let mut cond = None;
+        if self.eat_kw(Keyword::While) {
             self.expect(TokenKind::LParen, "`(` after `while`");
             let c = self.expr();
             self.expect(TokenKind::RParen, "`)` after while-condition");
-            self.eat(TokenKind::Semicolon);
+            if self.eat(TokenKind::Semicolon) || repeat {
+                cond = Some(c);
+            } else {
+                self.pos = from;
+            }
+        }
+        let cond = if let Some(c) = cond {
             c
         } else {
             Expr::Ident(Span::new(self.file, lo, lo))

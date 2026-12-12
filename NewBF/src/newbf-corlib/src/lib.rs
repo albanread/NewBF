@@ -20,6 +20,9 @@ pub fn prelude() -> &'static [(&'static str, &'static str)] {
         ("String.bf", include_str!("../bf/String.bf")),
         // N27: System.StringView, a pointer and length (after String).
         ("StringView.bf", include_str!("../bf/StringView.bf")),
+        // N40: the parts of them, of List, of Dictionary and of Math that few
+        // programs name.
+        ("TextMore.bf", include_str!("../bf/TextMore.bf")),
         ("Primitives.bf", include_str!("../bf/Primitives.bf")),
         // N27: System.Interop's C type aliases (c_int, c_long, …).
         ("Interop.bf", include_str!("../bf/Interop.bf")),
@@ -70,8 +73,10 @@ pub fn prelude() -> &'static [(&'static str, &'static str)] {
         // resolves by name regardless of prelude order.
         ("IEnumerator.bf", include_str!("../bf/IEnumerator.bf")),
         ("List.bf", include_str!("../bf/List.bf")),
+        ("ListMore.bf", include_str!("../bf/ListMore.bf")),
         // N6: Dictionary<K, V> (upstream's API, open addressing).
         ("Dictionary.bf", include_str!("../bf/Dictionary.bf")),
+        ("DictionaryMore.bf", include_str!("../bf/DictionaryMore.bf")),
         ("HashSet.bf", include_str!("../bf/HashSet.bf")),
         // N40: Queue<T> (upstream's API).
         ("Queue.bf", include_str!("../bf/Queue.bf")),
@@ -94,6 +99,7 @@ pub fn prelude() -> &'static [(&'static str, &'static str)] {
         // `Try!` builds on this type.
         ("Result.bf", include_str!("../bf/Result.bf")),
         ("Math.bf", include_str!("../bf/Math.bf")),
+        ("MathMore.bf", include_str!("../bf/MathMore.bf")),
         // N24: System.Span<T> (upstream port). Before it, `Span<T>` named
         // nothing and lowered to a bare pointer.
         ("Span.bf", include_str!("../bf/Span.bf")),
@@ -140,6 +146,19 @@ pub fn left_out_unless(file: &str) -> Option<&'static [&'static str]> {
         "Queue.bf" => &["Queue"],
         "Probe.bf" => &["Probe"],
         "Option.bf" => &["Option"],
+        "TextMore.bf" => &[
+            "PadLeft", "PadRight", ".Join(", "IsWhiteSpace", "IsNullOrWhiteSpace", "IndexOfAny", "DecodedChars", "Quote",
+            "UTF8Enumerator", "char32", "RemoveFrom", "RemoveToEnd", ".Adjust(", "EndPtr", ".IsNull",
+        ],
+        "ListMore.bf" => &[
+            "Capacity", "AddFront", "FindIndex", "LastIndexOf", "RemoveAll", "GetAndRemove", "GetRange", "Resize", "CopyTo",
+            "SetAll", "BinarySearch", "ClearAndDeleteItems",
+        ],
+        "DictionaryMore.bf" => &["GetValue", "ContainsValue", "GetAndRemove", "TryGet("],
+        "MathMore.bf" => &[
+            "PI_", "E_d", "E_f", "Acos", "Asin", "Atan", "Cosh", "Sinh", "Tanh", "Cbrt", "Log10", "Truncate", "ToDegrees",
+            "ToRadians", "Math.Distance", "Lerp", "SmoothStep", "DivRem", "Math.Align", "WithinEpsilon",
+        ],
         _ => return None,
     })
 }
@@ -156,9 +175,9 @@ pub const UNUSED_METHODS: &[&str] = &[
     "GetParamCount", "GetParamName", "GetProcessId", "GetSize", "GetStrArg", "GetSymbol", "GetTempPath",
     "GetTimestamp", "GetTotalAllocSize", "GetTypeId", "IgnoreError", "IsControl", "IsFinite", "IsInfinity",
     "IsLetterOrDigit", "IsLower", "IsNaN", "IsNegative", "IsNullOrEmpty", "IsNumber", "IsUpper",
-    "IsWhiteSpace", "Last", "Load", "MoveMask", "Parse", "PopBack", "PopFront", "RSqrt", "ReadLine",
+    "Last", "Load", "MoveMask", "Parse", "PopBack", "PopFront", "RSqrt", "ReadLine",
     "ReadToEnd", "RemoveAtFast", "RemoveFast", "RemoveRange", "Reset", "Restart", "Reverse", "Select", "Sign",
-    "Sleep", "Sort", "StartNew", "Stop", "Store", "StrEq", "ToArray", "Trim",
+    "Sleep", "Sort", "Split", "StartNew", "Stop", "Store", "StrEq", "ToArray", "Trim",
 ];
 
 #[cfg(test)]

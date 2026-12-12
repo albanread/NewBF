@@ -19,7 +19,7 @@ class Program {
 		int n = 300;
 		double d = 2.0 / 3;
 		if (scope $"{n:X}|{n:X6}|{d:F2}|{n,6}|{n,-6}|{d,8:F3}|{(n > 2 ? 1 : 0)}" != "12C|00012C|0.67|   300|300   |   0.667|1") { return 1; }
-		if (scope $"{"ab",4}|{'c',-3}|{true,5}" != "  ab|c  | true") { return 2; }
+		if (scope $"{"ab",4}|{'c',-3}|{true,5}" != "  ab|c  | True") { return 2; }
 		String s = scope .();
 		s.AppendF($"{n + 1:X}{n:x}");
 		if (s != "12D12c") { return 3; }

@@ -22,7 +22,7 @@ class Program {
 		if (!Is<E>(E.B) || !IsT<E>(E.A) || IsT<int16>(E.A)) return 1;
 		Show(f, s); Show((int16)3, s); Show<F>(F.X, s); Outer(e, s); if (s != "Y Y 3 3 X X B B B B ") { Console.WriteLine(s); return 2; }
 		s.Clear();
-		let p = scope Pair<E, char8>(.B, 'z'); p.Say(s); s.AppendF($"{p.mK}{p.Val}"); Object o = p.Box(); s.AppendF("{}", o is E); delete o; if (s != "B=z;Bztrue") { Console.WriteLine(s); return 3; }
+		let p = scope Pair<E, char8>(.B, 'z'); p.Say(s); s.AppendF($"{p.mK}{p.Val}"); Object o = p.Box(); s.AppendF("{}", o is E); delete o; if (s != "B=z;BzTrue") { Console.WriteLine(s); return 3; }
 		s.Clear();
 		let d = scope Deep<E>(.B); d.Say(s); if (s != "<B>B=1;") { Console.WriteLine(s); return 4; }
 		s.Clear();

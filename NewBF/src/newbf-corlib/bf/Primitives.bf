@@ -313,6 +313,8 @@ struct Double {
 	public static bool Equals(double self, double other) { return self == other; }
 }
 struct Boolean {
+	public const String TrueString = "True";
+	public const String FalseString = "False";
 	public static void ToString(bool self, String outStr) { outStr.Append(self); }
 	public static Result<bool, ParseError> Parse(StringView s) {
 		if (s.Equals("true", true)) { return .Ok(true); }

@@ -23,7 +23,7 @@ class Program {
 		s.Clear();
 		int32 neg = -1;
 		s.AppendF("{0:X}/{1:D3}/{2}/{3}", neg, 7, true, 'c');
-		Check(s, "FFFFFFFF/007/true/c");
+		Check(s, "FFFFFFFF/007/True/c");
 		s.Clear();
 		s.AppendF("{0} {1} {2:F2} {3} {1}", 1.5, 0.1f, 3.14159, 100.0);
 		Check(s, "1.5 0.1 3.14 100 0.1");
@@ -63,10 +63,9 @@ class Program {
 		String up = new String(tr);
 		up.ToUpper();
 		Check(up, "HELLO, BEEF");
-		String[] parts = tr.Split(',');
-		Check(parts[1], " Beef");
-		for (let p in parts) { delete p; }
-		delete parts;
+		int n = 0;
+		for (let p in tr.Split(',')) { if (n++ == 1) { Check(scope String(p), " Beef"); } }
+		if (n != 2) { sBad += 1; }
 		delete up;
 		delete tr;
 		return sBad;

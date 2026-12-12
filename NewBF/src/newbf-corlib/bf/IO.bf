@@ -476,7 +476,7 @@ class Path {
 		String from = scope String(relTo);
 		if (IsPathRooted(rel)) { outPath.Append(rel); return; }
 		String r = scope String(from);
-		for (let part in StringView(rel).Split('/')) {
+		for (let part in StringSplitEnumerator(rel, '/')) {
 			if (part == "." || part.IsEmpty) { continue; }
 			if (part == "..") {
 				while (r.Length > 0 && IsSep(r[r.Length - 1])) { r.RemoveToEnd(r.Length - 1); }
