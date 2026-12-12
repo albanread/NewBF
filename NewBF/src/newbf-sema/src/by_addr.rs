@@ -1,102 +1,187 @@
-//! N36: parameters passed by address: every `in` parameter, and a large
-//! struct whose address the method takes, as upstream passes them.
+//! Parameters passed by address: every `in` parameter, and a large struct, as
+//! upstream passes them.
 //!
-//! Lowering gives such a method `F` a body named `F$ref` that takes the
-//! addresses ([`note`]). When the module is complete, [`rewrite`] turns each
-//! direct call of `F` into one of `F$ref` with the place the argument was
-//! read from (a value that has none gets one on the stack), and makes `F`
-//! itself, which takes the values, for the callers that have only its
-//! address: a vtable, an interface, a `function`, a delegate.
+//! Lowering makes a body that takes the address of such a parameter ([`note`]
+//! keeps which ones are `in`; a large struct is known by its type), and calls
+//! that pass values. When the module is complete, [`rewrite`] gives each call
+//! the place the argument was read from, or a place on the stack for a value
+//! that has none. That holds for calls by name and for those through a vtable,
+//! an interface, a `function` or a delegate, so there is one form of each
+//! method.
 
-use std::cell::RefCell;
 use crate::fxmap::HashMap;
+use std::cell::RefCell;
 
-use newbf_ir::{Function, FunctionBuilder, InstData, InstId, InstKind, IrType, Module, Param, Value};
-
-struct ByAddr {
-    params: Vec<Param>,
-    ret: IrType,
-    which: Vec<usize>,
-}
+use newbf_ir::{Const, Function, InstData, InstId, InstKind, IrType, Module, Value};
 
 thread_local! {
-    static NOTED: RefCell<HashMap<String, ByAddr>> = RefCell::new(HashMap::default());
+    /// The `in` parameters of each method, as indices of IR parameters.
+    static NOTED: RefCell<HashMap<String, Vec<usize>>> = RefCell::new(HashMap::default());
+    /// The calls through a pointer of each function that pass `in` arguments.
+    /// Functions made from values whose `in` parameters are still to become
+    /// addresses.
+    static THUNKS: RefCell<HashMap<String, Vec<usize>>> = RefCell::new(HashMap::default());
+    static CALLS: RefCell<HashMap<String, Vec<(u32, Vec<usize>)>>> = RefCell::new(HashMap::default());
 }
 
 pub(crate) fn clear() {
     NOTED.with(|n| n.borrow_mut().clear());
+    CALLS.with(|n| n.borrow_mut().clear());
+    THUNKS.with(|n| n.borrow_mut().clear());
 }
 
-/// The method `name` with `params` takes those at `which` by address: the
-/// name and the parameters of its body.
-pub(crate) fn note(name: String, params: Vec<Param>, ret: IrType, which: Vec<usize>) -> (String, Vec<Param>) {
-    let mut by = params.clone();
-    for &i in &which {
-        by[i].ty = IrType::Ptr;
+/// The method `name` takes its parameters at `which` by address.
+pub(crate) fn note(name: &str, which: Vec<usize>) {
+    if !which.is_empty() {
+        NOTED.with(|n| n.borrow_mut().insert(name.to_string(), which));
     }
-    let body = format!("{name}$ref");
-    NOTED.with(|n| n.borrow_mut().insert(name, ByAddr { params, ret, which }));
-    (body, by)
 }
 
-pub(crate) fn rewrite(m: &mut Module) {
+/// The call `call` (through a pointer) in `func` passes the arguments at
+/// `which` by address.
+pub(crate) fn note_call(func: &str, call: &Value, which: Vec<usize>) {
+    if let (Value::Inst(id), false) = (call, which.is_empty()) {
+        CALLS.with(|n| n.borrow_mut().entry(func.to_string()).or_default().push((id.0, which)));
+    }
+}
+
+/// Every call through a pointer in `f` passes the arguments at `which` so.
+pub(crate) fn note_calls(f: &Function, which: Vec<usize>) {
+    for (i, d) in f.insts.iter().enumerate() {
+        if matches!(d.kind, InstKind::CallIndirect { .. }) {
+            note_call(&f.name, &Value::Inst(InstId(i as u32)), which.clone());
+        }
+    }
+}
+
+/// `name`, a function made from values, has `in` parameters at `which`.
+pub(crate) fn note_thunk(name: &str, which: Vec<usize>) {
+    if !which.is_empty() {
+        note(name, which.clone());
+        THUNKS.with(|n| n.borrow_mut().insert(name.to_string(), which));
+    }
+}
+
+/// `large[id]`: the struct `id` goes by address.
+pub(crate) fn rewrite(m: &mut Module, large: &[bool]) {
     let noted = NOTED.with(|n| std::mem::take(&mut *n.borrow_mut()));
-    if noted.is_empty() {
-        return;
-    }
-    let mut names: Vec<&String> = noted.keys().filter(|n| m.funcs.iter().any(|f| f.name == format!("{n}$ref"))).collect();
-    names.sort();
-    for name in &names {
-        let b = &noted[*name];
-        let mut fb = FunctionBuilder::new((*name).clone(), b.params.clone(), b.ret);
-        let args = (0..b.params.len()).map(|i| Value::Param(i as u32)).collect();
-        let r = fb.call((*name).clone(), args, b.ret);
-        fb.ret((b.ret != IrType::Void).then_some(r));
-        m.add_function(fb.finish());
-    }
+    let calls = CALLS.with(|n| std::mem::take(&mut *n.borrow_mut()));
+    let thunks = THUNKS.with(|n| std::mem::take(&mut *n.borrow_mut()));
+    let is_large = |t: IrType| matches!(t, IrType::Struct(id) if large.get(id.0 as usize) == Some(&true));
+    let externs: crate::fxmap::HashSet<String> =
+        m.funcs.iter().filter(|f| f.is_extern && f.params.iter().any(|p| is_large(p.ty))).map(|f| f.name.clone()).collect();
     for f in &mut m.funcs {
-        calls_by_addr(f, &noted, &names);
-    }
-}
-
-fn calls_by_addr(f: &mut Function, noted: &HashMap<String, ByAddr>, names: &[&String]) {
-    for at in 0..f.insts.len() {
-        let InstKind::Call { callee, args } = &f.insts[at].kind else { continue };
-        let Some(b) = noted.get(&callee.name) else { continue };
-        if args.len() != b.params.len() || !names.contains(&&callee.name) {
+        if f.is_extern {
             continue;
         }
-        let (mut callee, mut args) = (callee.clone(), args.clone());
-        let mut stores = Vec::new();
-        for &i in &b.which {
-            let ty = b.params[i].ty;
-            let place = match &args[i] {
-                Value::Inst(id) => match &f.insts[id.0 as usize] {
-                    InstData { kind: InstKind::Load { ptr }, ty: t, .. } if *t == ty => Some(ptr.clone()),
-                    _ => None,
-                },
-                _ => None,
+        // A body made from values (a thunk): read them from their address.
+        let which = if thunks.is_empty() { None } else { thunks.get(&f.name) };
+        for i in 0..f.params.len() {
+            if is_large(f.params[i].ty) || which.is_some_and(|w| w.contains(&i)) {
+                load_param(f, i as u32);
+            }
+        }
+        let own = if calls.is_empty() { None } else { calls.get(&f.name) };
+        for at in 0..f.insts.len() {
+            let (args, which) = match &f.insts[at].kind {
+                InstKind::Call { args, .. } if args.is_empty() => continue,
+                InstKind::Call { callee, args } => {
+                    let ins = if noted.is_empty() { None } else { noted.get(&callee.name) };
+                    let which: Vec<usize> = (0..args.len())
+                        .filter(|i| ins.is_some_and(|w| w.contains(i)) || value_ty(f, &args[*i]).is_some_and(is_large))
+                        .collect();
+                    if which.is_empty() || externs.contains(&callee.name) {
+                        continue;
+                    }
+                    (args.clone(), which)
+                }
+                InstKind::CallIndirect { args, .. } => {
+                    let ins = own.and_then(|c| c.iter().find(|c| c.0 as usize == at)).map(|c| &c.1);
+                    let which: Vec<usize> = (0..args.len())
+                        .filter(|i| ins.is_some_and(|w| w.contains(i)) || value_ty(f, &args[*i]).is_some_and(is_large))
+                        .collect();
+                    if which.is_empty() {
+                        continue;
+                    }
+                    (args.clone(), which)
+                }
+                _ => continue,
             };
-            args[i] = place.unwrap_or_else(|| {
-                let slot = InstId(f.insts.len() as u32);
-                f.insts.push(InstData { kind: InstKind::Alloca { elem: ty }, ty: IrType::Ptr, span: None });
-                f.blocks[0].insts.insert(0, slot);
+            let args = pass_places(f, at, args, &which);
+            match &mut f.insts[at].kind {
+                InstKind::Call { args: a, .. } | InstKind::CallIndirect { args: a, .. } => *a = args,
+                _ => unreachable!(),
+            }
+        }
+    }
+}
+
+fn value_ty(f: &Function, v: &Value) -> Option<IrType> {
+    match v {
+        Value::Inst(id) => Some(f.insts[id.0 as usize].ty),
+        Value::Param(i) => f.params.get(*i as usize).map(|p| p.ty),
+        Value::Const(Const::Zero(t) | Const::Undef(t) | Const::Int(_, t) | Const::Float(_, t)) => Some(*t),
+        Value::Const(Const::Bool(_)) => Some(IrType::Bool),
+        Value::Const(_) => Some(IrType::Ptr),
+    }
+}
+
+/// The parameter `i` of `f` becomes an address; what used it uses a load.
+fn load_param(f: &mut Function, i: u32) {
+    let ty = f.params[i as usize].ty;
+    let was = Value::Param(i);
+    let load = InstId(f.insts.len() as u32);
+    for d in &mut f.insts {
+        d.kind.for_each_value_mut(|v| {
+            if *v == was {
+                *v = Value::Inst(load);
+            }
+        });
+    }
+    for b in &mut f.blocks {
+        b.term.for_each_value_mut(|v| {
+            if *v == was {
+                *v = Value::Inst(load);
+            }
+        });
+    }
+    f.insts.push(InstData { kind: InstKind::Load { ptr: was }, ty, span: None });
+    f.blocks[0].insts.insert(0, load);
+    f.params[i as usize].ty = IrType::Ptr;
+}
+
+fn pass_places(f: &mut Function, at: usize, mut args: Vec<Value>, which: &[usize]) -> Vec<Value> {
+    let mut stores = Vec::new();
+    for &i in which {
+        let Some(ty) = value_ty(f, &args[i]) else { continue };
+        let place = match &args[i] {
+            Value::Inst(id) => match &f.insts[id.0 as usize].kind {
+                InstKind::Load { ptr } => Some(ptr.clone()),
+                _ => None,
+            },
+            _ => None,
+        };
+        args[i] = place.unwrap_or_else(|| {
+            let slot = InstId(f.insts.len() as u32);
+            f.insts.push(InstData { kind: InstKind::Alloca { elem: ty }, ty: IrType::Ptr, span: None });
+            f.blocks[0].insts.insert(0, slot);
+            // A value nobody gave (`S s = ?;` read whole) leaves the slot as it is.
+            if !matches!(args[i], Value::Const(Const::Undef(_))) {
                 let st = InstId(f.insts.len() as u32);
                 let kind = InstKind::Store { ptr: Value::Inst(slot), val: args[i].clone() };
                 f.insts.push(InstData { kind, ty: IrType::Void, span: f.insts[at].span });
                 stores.push(st);
-                Value::Inst(slot)
-            });
-        }
-        callee.name.push_str("$ref");
-        f.insts[at].kind = InstKind::Call { callee, args };
-        if !stores.is_empty() {
-            for b in &mut f.blocks {
-                if let Some(p) = b.insts.iter().position(|i| i.0 as usize == at) {
-                    b.insts.splice(p..p, stores);
-                    break;
-                }
+            }
+            Value::Inst(slot)
+        });
+    }
+    if !stores.is_empty() {
+        for b in &mut f.blocks {
+            if let Some(p) = b.insts.iter().position(|i| i.0 as usize == at) {
+                b.insts.splice(p..p, stores);
+                break;
             }
         }
     }
+    args
 }

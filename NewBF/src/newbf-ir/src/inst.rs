@@ -350,3 +350,51 @@ pub enum Terminator {
     },
     Unreachable,
 }
+
+impl InstKind {
+    /// Calls `f` on every operand.
+    pub fn for_each_value_mut(&mut self, mut f: impl FnMut(&mut Value)) {
+        match self {
+            InstKind::Bin { lhs, rhs, .. } | InstKind::Cmp { lhs, rhs, .. } => {
+                f(lhs);
+                f(rhs);
+            }
+            InstKind::Cast { val, .. } => f(val),
+            InstKind::Load { ptr } => f(ptr),
+            InstKind::Store { ptr, val } => {
+                f(ptr);
+                f(val);
+            }
+            InstKind::FieldAddr { base, .. } => f(base),
+            InstKind::ElemAddr { base, index, .. } => {
+                f(base);
+                f(index);
+            }
+            InstKind::Call { args, .. } => args.iter_mut().for_each(f),
+            InstKind::CallIndirect { callee, args } => {
+                f(callee);
+                args.iter_mut().for_each(f);
+            }
+            InstKind::Phi { incomings } => incomings.iter_mut().for_each(|(_, v)| f(v)),
+            InstKind::Select { cond, a, b } => {
+                f(cond);
+                f(a);
+                f(b);
+            }
+            InstKind::LoadTypeId { obj } | InstKind::LoadDestroy { obj } => f(obj),
+            InstKind::VtableBase { hdr } => f(hdr),
+            InstKind::Alloca { .. } | InstKind::SizeOf { .. } | InstKind::GlobalAddr { .. } | InstKind::Trap { .. } => {}
+        }
+    }
+}
+
+impl Terminator {
+    /// Calls `f` on its operand, if it has one.
+    pub fn for_each_value_mut(&mut self, mut f: impl FnMut(&mut Value)) {
+        match self {
+            Terminator::Ret(Some(v)) => f(v),
+            Terminator::CondBr { cond, .. } => f(cond),
+            Terminator::Ret(None) | Terminator::Br(_) | Terminator::Unreachable => {}
+        }
+    }
+}

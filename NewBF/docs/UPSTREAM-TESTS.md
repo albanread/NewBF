@@ -1,4 +1,4 @@
-**Totals: 55/78 files compiled; 139/140 `[Test]` methods passed** (the total counts only files that compiled).
+**Totals: 55/78 files compiled; 140/140 `[Test]` methods passed** (the total counts only files that compiled).
 
 | file | compiled? | passed / total | first diagnostic |
 |---|---|---|---|
@@ -44,7 +44,7 @@
 | Loops.bf | yes | 1 / 1 |  |
 | MathIntrinsics.bf | yes | 3 / 3 |  |
 | MemoryIntrinsics.bf | yes | 1 / 1 |  |
-| MethodCalls.bf | yes | 0 / 1 |  |
+| MethodCalls.bf | yes | 1 / 1 |  |
 | MethodSelection.bf | no | 0 / 0 | MethodSelection.bf:117: error: cannot resolve 'LibA.LibA0.GetOverload0<int8>()': NewBF found no member, method or value for it (in 'MethodSelection.TestBasics') |
 | Mixins.bf | no | 0 / 0 | Mixins.bf:178: error: the name 'ExtendSpan' does not exist in the current context (an outside symbol needs an 'extern' with '[LinkName]') (in 'Mixins.TestBasics |
 | NullConditional.bf | yes | 3 / 3 |  |

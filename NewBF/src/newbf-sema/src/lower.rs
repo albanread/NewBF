@@ -400,10 +400,17 @@ struct StructTable {
     delegate_refs: HashMap<String, Vec<Option<IrType>>>,
     /// The same of a generic delegate, in its type parameters' stand-ins.
     gen_delegate_refs: HashMap<(String, usize), Vec<Option<IrType>>>,
+    /// N38: the `in` parameters of a generic delegate.
+    gen_delegate_ins: HashMap<(String, usize), Vec<usize>>,
     /// N36: of a method's `delegate R(ref T)` / `function` parameters, the
     /// type behind each `ref` (empty for any other parameter), by symbol.
     param_fn_refs: HashMap<String, Vec<Vec<Option<IrType>>>>,
     param_enum_tys: HashMap<String, Vec<String>>,
+    /// N38: the program writes a `function` or delegate type with an `in`
+    /// parameter: `in_sigs` then has, by signature, those of each function
+    /// type (`None`: two types that differ only in it).
+    fn_ins: bool,
+    in_sigs: RefCell<HashMap<String, Option<Vec<usize>>>>,
     /// N35: per method and constructor symbol its parameters' names, kept
     /// only for a program that names an argument (`F(b: 2)`).
     param_names: HashMap<String, Vec<String>>,
@@ -716,6 +723,8 @@ struct MethodRefThunk {
     /// value (`function R(S this, …)`): spill it and pass its address as the
     /// method's `this`.
     spill_this: bool,
+    /// N38: the method's `in` parameters.
+    ins: Vec<usize>,
 }
 
 /// Composite resolution key for a generic-method monomorph:
@@ -835,6 +844,7 @@ impl StructTable {
         //    (`StructId(t.defs.len())`) or `by_name`/loop indices — nothing
         //    hardcodes a numeric id.
         t.func_struct = register_func_struct(&mut t);
+        t.fn_ins = files.iter().any(|f| f.file.0 < PRELUDE_FILE_BASE && writes_fn_in(f.src));
         t.names_args = files.iter().any(|f| f.file.0 < PRELUDE_FILE_BASE && may_name_args(f.src));
         for f in files {
             // N21: a `using static` applies in its own file only.
@@ -3289,7 +3299,7 @@ fn iface_own_slots(
                 // Interface slot methods are non-generic and dispatched via
                 // the vtable, not target-typed for inline-lambda args.
                 param_fn_sigs: Vec::new(),
-                defaults: param_default_texts(params, src),
+                defaults: param_default_texts(params, src), ins: in_params(params),
             };
             slots.push((nm, sig, default_sym));
         }
@@ -3315,7 +3325,7 @@ fn iface_own_slots(
                 }
                 let full_name = format!("{}{nm}{}", t.prefixes[id.0 as usize], indexer_suffix(index_params, src));
                 let default_sym = (!matches!(acc.body, MethodBody::None)).then(|| full_name.clone());
-                let sig = MethodSig { full_name, ret, params: ps, is_instance: true, variadic: None, param_fn_sigs: Vec::new(), defaults: Vec::new() };
+                let sig = MethodSig { full_name, ret, params: ps, is_instance: true, variadic: None, param_fn_sigs: Vec::new(), defaults: Vec::new(), ins: Vec::new() };
                 slots.push((nm, sig, default_sym));
             }
         }
@@ -3753,7 +3763,9 @@ fn emit_box_thunks(structs: &StructTable, m: &mut Module) {
                 args.extend((1..sig.params.len()).map(|i| Value::Param(i as u32)));
                 let r = fb.call(orig.to_string(), args, sig.ret);
                 fb.ret(if sig.ret == IrType::Void { None } else { Some(r) });
-                m.add_function(fb.finish());
+                let f = fb.finish();
+                crate::by_addr::note_thunk(&f.name, sig.ins.iter().map(|i| i + 1).collect());
+                m.add_function(f);
             }
         }
     }
@@ -4361,7 +4373,7 @@ fn record_method_inst_tys<'a>(
             is_instance,
             variadic,
             param_fn_sigs: fn_param_sigs,
-            defaults: param_default_texts(params, mdecl_src),
+            defaults: param_default_texts(params, mdecl_src), ins: in_params(params),
         },
     );
     t.gen_method_monos.push(GenMethodMono {
@@ -5301,6 +5313,10 @@ fn register_delegates(items: &[Item], src: &str, t: &mut StructTable) {
                 let refs: Vec<Option<IrType>> =
                     params.iter().map(|p| ref_behind(&p.ty, src, t, &env)).collect();
                 t.gen_delegate_refs.insert((name.text(src).to_string(), generic_params.len()), refs);
+                if t.fn_ins {
+                    let ins = fn_type_ins(params.iter().map(|p| &p.ty), src);
+                    t.gen_delegate_ins.insert((name.text(src).to_string(), generic_params.len()), ins);
+                }
                 t.gen_delegate_sigs.insert((name.text(src).to_string(), generic_params.len()), (ret, ptys));
             }
             Item::Delegate {
@@ -5408,6 +5424,9 @@ fn delegate_sig_of(ty: &AstType, src: &str, structs: &StructTable, env: TyEnv) -
             if let Some(refs) = structs.gen_delegate_refs.get(&(seg.name.text(src).to_string(), all.len())) {
                 let refs = refs.iter().map(|r| r.map(|t| subst_dlg_sig(&t, &[], &args).0)).collect();
                 note_sig_refs(structs, sig.0, &sig.1, refs);
+            }
+            if let Some(ins) = structs.gen_delegate_ins.get(&(seg.name.text(src).to_string(), all.len())) {
+                note_sig_ins(structs, sig.0, &sig.1, ins.clone());
             }
             Some(sig)
         }
@@ -6599,7 +6618,7 @@ fn fill_members_at(
                         is_instance: true,
                         variadic: None,
                         param_fn_sigs: fn_sigs,
-                        defaults: param_default_texts(params, src),
+                        defaults: param_default_texts(params, src), ins: in_params(params),
                     });
                 }
             }
@@ -6751,7 +6770,7 @@ fn fill_members_at(
                     is_instance,
                     variadic,
                     param_fn_sigs: fn_param_sigs,
-                    defaults: param_default_texts(params, src),
+                    defaults: param_default_texts(params, src), ins: in_params(params),
                 };
                 if let Some(rs) = local_fn_sig_ty(return_ty, src, t, env) {
                     t.ret_dlg_sigs.insert(sig.full_name.clone(), rs);
@@ -6912,7 +6931,7 @@ fn fill_members_at(
                             is_instance,
                             variadic: idx_variadic,
                             param_fn_sigs: Vec::new(),
-                            defaults: Vec::new(),
+                            defaults: Vec::new(), ins: Vec::new(),
                         };
                         let bucket = t.methods[id.0 as usize]
                             .entry(format!("get_{nm}{mt}"))
@@ -6938,7 +6957,7 @@ fn fill_members_at(
                             is_instance,
                             variadic: idx_variadic,
                             param_fn_sigs: Vec::new(),
-                            defaults: Vec::new(),
+                            defaults: Vec::new(), ins: Vec::new(),
                         };
                         let bucket = t.methods[id.0 as usize]
                             .entry(format!("set_{nm}{mt}"))
@@ -11457,7 +11476,18 @@ fn lower_all(all: &[SourceFile<'_>]) -> Module {
         .cloned()
         .collect();
     for thunk in &thunks {
-        m.add_function(emit_method_ref_thunk(thunk));
+        let f = emit_method_ref_thunk(thunk);
+        // Its function type says which of its parameters are `in`, the method
+        // which it hands on so.
+        if !thunk.ins.is_empty() {
+            crate::by_addr::note_calls(&f, thunk.ins.iter().map(|i| i + 1).collect());
+        }
+        if structs.fn_ins
+            && let Some(Some(ins)) = structs.in_sigs.borrow().get(&sig_key(thunk.ret, &thunk.params))
+        {
+            crate::by_addr::note_thunk(&f.name, ins.iter().map(|i| i + 1).collect());
+        }
+        m.add_function(f);
     }
     // N35: `=> ev`, an event as a delegate: `$self` is the event's place.
     for (sym, (ret, ptys)) in structs.event_thunks.borrow().iter() {
@@ -11468,7 +11498,13 @@ fn lower_all(all: &[SourceFile<'_>]) -> Module {
         let argv: Vec<Value> = (1..=ptys.len() as u32).map(Value::Param).collect();
         emit_event_loop(&mut fb, &structs, &Value::Param(0), &argv, *ret);
         fb.ret((*ret != IrType::Void).then(|| zero_of(*ret)));
-        m.add_function(fb.finish());
+        let f = fb.finish();
+        if let Some(Some(ins)) = structs.in_sigs.borrow().get(&sig_key(*ret, ptys)).filter(|_| structs.fn_ins) {
+            let ins: Vec<usize> = ins.iter().map(|i| i + 1).collect();
+            crate::by_addr::note_calls(&f, ins.clone());
+            crate::by_addr::note_thunk(&f.name, ins);
+        }
+        m.add_function(f);
     }
     // N4: one `{prefix}$destroy` thunk per class with a destructor anywhere in
     // its chain; the backend stores it in the class's ClassVData `mDestroy`.
@@ -11481,7 +11517,7 @@ fn lower_all(all: &[SourceFile<'_>]) -> Module {
     emit_box_thunks(&structs, &mut m);
     emit_object_dispatch(&structs, &mut m);
     note_box_types(&structs, &mut m);
-    crate::by_addr::rewrite(&mut m);
+    crate::by_addr::rewrite(&mut m, &large_structs(&structs));
     // N4: move the lowering diagnostics (unresolved bare names) into the module.
     m.diagnostics = LOWER_DIAGS.with(|d| std::mem::take(&mut *d.borrow_mut()));
     m.diagnostics.dedup();
@@ -11585,6 +11621,34 @@ fn dtor_exit_calls(structs: &StructTable, id: StructId, fdtors: &[String]) -> Ve
 
 /// N13: whether a parameter type of a `function`/`delegate` type was written
 /// `ref T` / `out T`. The parser keeps only the type, so read the source.
+/// Whether `src` may write a function type with an `in` parameter.
+fn writes_fn_in(src: &str) -> bool {
+    (src.contains("delegate") || src.contains("function")) && (src.contains("(in ") || src.contains(", in "))
+}
+
+/// N38: a function type has the signature `ret(ptys)` and `in` parameters at
+/// `ins`.
+fn note_sig_ins(structs: &StructTable, ret: IrType, ptys: &[IrType], ins: Vec<usize>) {
+    let mut all = structs.in_sigs.borrow_mut();
+    let was = all.entry(sig_key(ret, ptys)).or_insert_with(|| Some(ins.clone()));
+    if was.as_ref() != Some(&ins) {
+        *was = None;
+    }
+}
+
+/// The `in` ones of the parameter types of a function type.
+fn fn_type_ins<'t>(params: impl Iterator<Item = &'t AstType>, src: &str) -> Vec<usize> {
+    params
+        .enumerate()
+        .filter(|(_, p)| {
+            src.get(..p.span().lo as usize)
+                .and_then(|b| b.trim_end().strip_suffix("in"))
+                .is_some_and(|b| b.ends_with(|c: char| c == '(' || c == ',' || c.is_whitespace()))
+        })
+        .map(|(i, _)| i)
+        .collect()
+}
+
 fn is_ref_fn_param(t: &AstType, src: &str) -> bool {
     let Some(before) = src.get(..t.span().lo as usize) else { return false };
     let b = before.trim_end();
@@ -11639,13 +11703,25 @@ fn fn_param_tys<'t>(
     structs: &StructTable,
     env: TyEnv,
 ) -> Vec<IrType> {
-    let (mut ptys, mut refs) = (Vec::new(), Vec::new());
+    let (mut ptys, mut refs, mut given) = (Vec::new(), Vec::new(), Vec::new());
     for p in params {
         ptys.push(fn_param_ty(p, src, structs, env));
         refs.push(ref_behind(p, src, structs, env));
+        given.push(p);
+    }
+    if structs.fn_ins {
+        note_sig_ins(structs, ret, &ptys, fn_type_ins(given.into_iter(), src));
     }
     note_sig_refs(structs, ret, &ptys, refs);
     ptys
+}
+
+/// N38: the `in` ones of a method's parameters.
+fn in_params(params: &[AstParam]) -> Vec<usize> {
+    if !params.iter().any(|p| p.modifier.is_some()) {
+        return Vec::new();
+    }
+    (0..params.len()).filter(|&i| matches!(params[i].modifier, Some((ParamModifier::In, _)))).collect()
 }
 
 /// N36: fill `param_fn_refs` for the method `sym`.
@@ -12013,8 +12089,8 @@ fn emit_destroy_thunks(structs: &StructTable, m: &mut Module) {
 
 /// N4/DE-T3a: call every subscriber of the event at `slot`, in order, with the
 /// arguments already made its parameters.
-fn emit_event_loop(fb: &mut FunctionBuilder, structs: &StructTable, slot: &Value, argv: &[Value], ret: IrType) {
-    let Some((mid, [fi, fc, _])) = multicast_layout(structs) else { return };
+fn emit_event_loop(fb: &mut FunctionBuilder, structs: &StructTable, slot: &Value, argv: &[Value], ret: IrType) -> Value {
+    let Some((mid, [fi, fc, _])) = multicast_layout(structs) else { return Value::Const(Const::Null) };
     let fid = structs.func_struct;
     let func = IrType::Struct(fid);
     let i_slot = fb.alloca(IrType::I64);
@@ -12039,11 +12115,12 @@ fn emit_event_loop(fb: &mut FunctionBuilder, structs: &StructTable, slot: &Value
     let target = fb.load(ta, IrType::Ptr);
     let mut call_args = vec![target];
     call_args.extend(argv.iter().cloned());
-    fb.call_indirect(code, call_args, ret);
+    let call = fb.call_indirect(code, call_args, ret);
     let inext = fb.bin(IrBin::Add, iv, Value::int(1, IrType::I64), IrType::I64);
     fb.store(i_slot, inext);
     fb.br(head);
     fb.switch_to(exit);
+    call
 }
 
 /// N4/DE-T0: `Multicast`'s id and its `(mItems, mCount, mCap)` field indices.
@@ -12385,6 +12462,8 @@ struct MethodSig {
     /// (`int b = 5` → `Some("5")`). A call may omit a trailing run of
     /// defaulted params; `finish_args` lowers the omitted defaults.
     defaults: Vec<Option<String>>,
+    /// N38: which explicit parameters are `in`: they go by address.
+    ins: Vec<usize>,
 }
 
 /// N35: `*(.)x`: a read through the pointer `x` of whatever type is wanted.
@@ -13744,14 +13823,16 @@ fn lower_method(
         ty: *t,
     }));
 
-    // N36: `in` parameters, and large structs whose address is taken.
+    // N36: `in` parameters and large structs.
     let first = ir_params.len() - extra.len() - params.len();
-    let by_addr: Vec<usize> = (0..params.len()).filter(|&i| takes_by_addr(&params[i], ir_params[first + i].ty, body, src, structs)).collect();
-    let (full_name, ir_params) = if by_addr.is_empty() {
-        (full_name, ir_params)
-    } else {
-        crate::by_addr::note(full_name, ir_params, ret, by_addr.iter().map(|i| first + i).collect())
-    };
+    let by_addr: Vec<usize> = (0..params.len()).filter(|&i| takes_by_addr(&params[i], ir_params[first + i].ty, src, structs)).collect();
+    if !by_addr.is_empty() {
+        let ins = by_addr.iter().filter(|&&i| params[i].modifier.is_some()).map(|i| first + i).collect();
+        crate::by_addr::note(&full_name, ins);
+        for &i in &by_addr {
+            ir_params[first + i].ty = IrType::Ptr;
+        }
+    }
 
     let fb = FunctionBuilder::new(full_name, ir_params, ret);
     let mut lw = Lowerer::new(
@@ -13997,9 +14078,20 @@ fn emit_closure(
         name: Some("$self".to_string()),
         ty: IrType::Ptr,
     }];
-    ir_params.extend(params.iter().map(|(n, t)| IrParam {
+    // N38: what its type says is `in`, and a large struct, is an address.
+    let ins = if structs.fn_ins {
+        let ptys: Vec<IrType> = params.iter().map(|(_, t)| *t).collect();
+        structs.in_sigs.borrow().get(&sig_key(ret, &ptys)).cloned().flatten().unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    ir_params.extend(params.iter().enumerate().map(|(i, (n, t))| IrParam {
         name: Some(n.clone()),
-        ty: *t,
+        ty: match t {
+            _ if ins.contains(&i) => IrType::Ptr,
+            IrType::Struct(id) if !structs.is_func(*id) && large_struct(structs, *id, &mut 0) => IrType::Ptr,
+            t => *t,
+        },
     }));
     let fb = FunctionBuilder::new(name.to_string(), ir_params, ret);
     let empty: HashMap<String, Vec<MethodSig>> = HashMap::default();
@@ -14069,6 +14161,10 @@ fn emit_closure(
         // N13: a `ref` param is the caller's address: bind it as the slot.
         if let Some(Some(et)) = ref_elems.get(i) {
             lw.bind(n, Value::Param((i + 1) as u32), *et, None);
+            continue;
+        }
+        if ins.contains(&i) || matches!(t, IrType::Struct(id) if !structs.is_func(*id) && large_struct(structs, *id, &mut 0)) {
+            lw.bind(n, Value::Param((i + 1) as u32), *t, None);
             continue;
         }
         let slot = lw.fb.alloca(*t);
@@ -15329,7 +15425,8 @@ impl<'a> Lowerer<'a> {
             return Some((zero_of(ret), ret));
         };
         let (slot, _) = self.lvalue(place, src)?;
-        emit_event_loop(&mut self.fb, self.structs, &slot, &argv, ret);
+        let call = emit_event_loop(&mut self.fb, self.structs, &slot, &argv, ret);
+        self.note_fn_ins(&call, ret, &ptys, place.span(), src);
         if ret == IrType::Void {
             Some((Value::Const(Const::Undef(IrType::Void)), IrType::Void))
         } else {
@@ -17707,6 +17804,7 @@ impl<'a> Lowerer<'a> {
                             vslot,
                             self_offset: 0,
                             spill_this,
+                            ins: sig.ins.clone(),
                         });
                     return Some((self.fb.global_addr(thunk_sym), IrType::Ptr));
                 }
@@ -17907,6 +18005,7 @@ impl<'a> Lowerer<'a> {
             dynamic: picked.is_some(),
             self_offset: 0,
             spill_this,
+            ins: sig.ins.clone(),
         });
         let code = self.fb.global_addr(thunk_sym);
         let target = match picked {
@@ -19462,7 +19561,7 @@ impl<'a> Lowerer<'a> {
                         let (v, t) = self.lower_arg_targeted(p, a, src).unwrap_or_else(|| self.arg_value(a, src));
                         call_args.push(self.coerce(v, t, p));
                     }
-                    let r = self.fb.call_indirect(fp, call_args, ret);
+                    let r = self.call_fn_value(fp, call_args, ret, &ptys, callee.span(), src);
                     return (r, ret);
                 }
                 // N13: `uint8(x)` — a primitive type called like a function is
@@ -19637,7 +19736,7 @@ impl<'a> Lowerer<'a> {
                     let target = self.fb.load(ta, IrType::Ptr);
                     let mut call_args: Vec<Value> = vec![target];
                     call_args.extend(rest);
-                    return (self.fb.call_indirect(code, call_args, ret), ret);
+                    return (self.call_fn_value(code, call_args, ret, &ptys, *s, src), ret);
                 }
                 if let Expr::Ident(s) = &**callee
                     && let Some(c) = self.methods.get(s.text(src))
@@ -19705,7 +19804,7 @@ impl<'a> Lowerer<'a> {
                         };
                         let mut call_args: Vec<Value> = vec![target];
                         call_args.extend(rest);
-                        return (self.fb.call_indirect(code, call_args, ret), ret);
+                        return (self.call_fn_value(code, call_args, ret, &ptys, *s, src), ret);
                     }
                     // Sibling interface dispatch inside a DEFAULT interface-method
                     // body (IT-T6, itables.md §5 T6 / §7). When the enclosing
@@ -23944,6 +24043,7 @@ impl<'a> Lowerer<'a> {
                         vslot: None,
                         self_offset: 0,
                         spill_this: em.is_mut,
+                        ins: Vec::new(),
                     });
                 return Some((self.fb.global_addr(thunk_sym), IrType::Ptr));
             }
@@ -24108,6 +24208,7 @@ impl<'a> Lowerer<'a> {
             vslot: None,
             self_offset: 0,
             spill_this: false,
+            ins: sig.ins.clone(),
         });
         self.fb.global_addr(thunk_sym)
     }
@@ -24173,6 +24274,7 @@ impl<'a> Lowerer<'a> {
                 vslot,
                 self_offset: if by_copy { 7 } else { 0 },
                 spill_this: false,
+                ins: sig.ins.clone(),
             });
         let code = self.fb.global_addr(thunk_sym);
         let target = if by_copy {
@@ -24248,7 +24350,7 @@ impl<'a> Lowerer<'a> {
             let vtbl = self.load_vtable_base(args[0].clone());
             let slotp = self.fb.elem_addr(vtbl, IrType::Ptr, Value::int(slot as i128, IrType::I64));
             let fnptr = self.fb.load(slotp, IrType::Ptr);
-            return self.fb.call_indirect(fnptr, args, sig.ret);
+            return self.call_slot(fnptr, args, &sig);
         }
         if sig.is_instance
             && !matches!(strip_parens(base), Expr::Base(_))
@@ -24260,7 +24362,7 @@ impl<'a> Lowerer<'a> {
             let vtbl = self.load_vtable_base(args[0].clone());
             let slotp = self.fb.elem_addr(vtbl, IrType::Ptr, Value::int(slot as i128, IrType::I64));
             let fnptr = self.fb.load(slotp, IrType::Ptr);
-            return self.fb.call_indirect(fnptr, args, sig.ret);
+            return self.call_slot(fnptr, args, &sig);
         }
         self.fb.call(sig.full_name, args, sig.ret)
     }
@@ -28601,7 +28703,7 @@ impl<'a> Lowerer<'a> {
             }
             self.append_defaults(&sig, given, &mut call_args);
         }
-        let r = self.fb.call_indirect(fnptr, call_args, sig.ret);
+        let r = self.call_slot(fnptr, call_args, &sig);
         Some((r, sig.ret))
     }
 
@@ -28876,7 +28978,7 @@ impl<'a> Lowerer<'a> {
                     self.fb
                         .elem_addr(vtbl, IrType::Ptr, Value::int(slot as i128, IrType::I64));
                 let fnptr = self.fb.load(slotp, IrType::Ptr);
-                let r = self.fb.call_indirect(fnptr, call_args, sig.ret);
+                let r = self.call_slot(fnptr, call_args, &sig);
                 return (r, sig.ret);
             }
             let r = self.fb.call(sig.full_name, call_args, sig.ret);
@@ -28908,7 +29010,7 @@ impl<'a> Lowerer<'a> {
             for ((v, t), &p) in arg_vals.into_iter().zip(&ptys) {
                 call_args.push(self.coerce(v, t, p));
             }
-            let r = self.fb.call_indirect(fp, call_args, ret);
+            let r = self.call_fn_value(fp, call_args, ret, &ptys, base.span(), src);
             return (r, ret);
         }
         // Unresolved — arguments were already evaluated for their effects.
@@ -29257,7 +29359,7 @@ impl<'a> Lowerer<'a> {
                         Value::int(vslot as i128, IrType::I64),
                     );
                     let fnptr = self.fb.load(slotp, IrType::Ptr);
-                    let r = self.fb.call_indirect(fnptr, call_args, sig.ret);
+                    let r = self.call_slot(fnptr, call_args, &sig);
                     return (r, sig.ret);
                 }
                 let r = self.fb.call(sig.full_name, call_args, sig.ret);
@@ -29279,7 +29381,7 @@ impl<'a> Lowerer<'a> {
             let (fp, _) = self.expr(&member, src);
             let mut call_args = vec![Value::Const(Const::Null)];
             call_args.extend(self.finish_args(&ptys, None, partial, args, src, &[]));
-            return (self.fb.call_indirect(fp, call_args, ret), ret);
+            return (self.call_fn_value(fp, call_args, ret, &ptys, base.span(), src), ret);
         }
         // Unresolved — concrete args were already evaluated for their effects in
         // Phase 1 (matching the eager path's "args already evaluated" behavior).
@@ -29342,7 +29444,7 @@ impl<'a> Lowerer<'a> {
             let (fp, _) = self.expr(c, src);
             let mut call_args = vec![Value::Const(Const::Null)];
             call_args.extend(self.finish_args(&ptys, None, partial, args, src, &[]));
-            return (self.fb.call_indirect(fp, call_args, ret), ret);
+            return (self.call_fn_value(fp, call_args, ret, &ptys, c.span(), src), ret);
         }
         // A local (nested) function in scope → a direct call to its emitted
         // `$localfn{N}` symbol; pending args back-fill against its known `ptys`.
@@ -29378,7 +29480,7 @@ impl<'a> Lowerer<'a> {
                 return (zero_of(ret), ret);
             }
             call_args.extend(self.finish_args(&ptys, variadic, partial, args, src, &[]));
-            return (self.fb.call_indirect(code, call_args, ret), ret);
+            return (self.call_fn_value(code, call_args, ret, &ptys, at, src), ret);
         }
 
         // Same-type overload (statics / free fns — `this`-less candidates). Resolve
@@ -29516,7 +29618,32 @@ impl<'a> Lowerer<'a> {
         let target = self.fb.load(ta, IrType::Ptr);
         let mut call_args = vec![target];
         call_args.extend(self.fn_targeted_args(&ptys, args, callee.span(), src)?);
-        Some((self.fb.call_indirect(code, call_args, ret), ret))
+        Some((self.call_fn_value(code, call_args, ret, &ptys, callee.span(), src), ret))
+    }
+
+    /// N38: a call through a vtable slot of the method `sig`.
+    fn call_slot(&mut self, code: Value, args: Vec<Value>, sig: &MethodSig) -> Value {
+        let r = self.fb.call_indirect(code, args, sig.ret);
+        crate::by_addr::note_call(self.fb.name(), &r, sig.ins.iter().map(|i| i + 1).collect());
+        r
+    }
+
+    /// N38: a call of a function value, its target first in `args`.
+    fn call_fn_value(&mut self, code: Value, args: Vec<Value>, ret: IrType, ptys: &[IrType], at: Span, src: &str) -> Value {
+        let r = self.fb.call_indirect(code, args, ret);
+        self.note_fn_ins(&r, ret, ptys, at, src);
+        r
+    }
+
+    fn note_fn_ins(&mut self, call: &Value, ret: IrType, ptys: &[IrType], at: Span, src: &str) {
+        if !self.structs.fn_ins {
+            return;
+        }
+        match self.structs.in_sigs.borrow().get(&sig_key(ret, ptys)) {
+            Some(Some(ins)) => crate::by_addr::note_call(self.fb.name(), call, ins.iter().map(|i| i + 1).collect()),
+            Some(None) => self.diag_at(at, "this program has two function types that differ only in an `in` parameter, and NewBF cannot tell which this is: give both the same parameters", src),
+            None => {}
+        }
     }
 
     /// N35: the element type of a delegate type's `params Span<T>`.
@@ -29632,7 +29759,7 @@ impl<'a> Lowerer<'a> {
         };
         let mut call_args = vec![target];
         call_args.extend(rest);
-        Some((self.fb.call_indirect(code, call_args, ret), ret))
+        Some((self.call_fn_value(code, call_args, ret, &ptys, callee.span(), src), ret))
     }
 
     fn assign(&mut self, op: AssignOp, target: &Expr, value: &Expr, src: &str) -> (Value, IrType) {
@@ -31401,32 +31528,33 @@ fn is_by_ref(p: &AstParam) -> bool {
 /// N36: whether a parameter that holds a value arrives as the address of the
 /// caller's: an `in` one, and, as upstream, a struct too large to go in
 /// registers (more than three words of fields, or a fixed-size array) where
-/// the method does not ask for the C convention. The second is seen only
-/// when the method takes the address, so only then is it done.
-fn takes_by_addr(p: &AstParam, ty: IrType, body: &MethodBody, src: &str, structs: &StructTable) -> bool {
+/// the method does not ask for the C convention (such a method gets the
+/// address too, and copies: `by_addr.rs`).
+fn takes_by_addr(p: &AstParam, ty: IrType, src: &str, structs: &StructTable) -> bool {
     match p.modifier {
         Some((ParamModifier::In, _)) => return ty != IrType::Void,
         None => {}
         _ => return false,
     }
-    let (IrType::Struct(id), Some(name)) = (ty, &p.name) else { return false };
-    if structs.is_func(id) || !large_struct(structs, id, &mut 0) {
+    let IrType::Struct(id) = ty else { return false };
+    if p.name.is_none() || structs.is_func(id) || !large_struct(structs, id, &mut 0) {
         return false;
     }
-    let span = match body {
-        MethodBody::Block(s) => s.span(),
-        MethodBody::Expr(e) => e.span(),
-        MethodBody::None => return false,
-    };
-    let text = span.text(src);
-    let name = name.text(src);
-    let taken = text.match_indices(name).any(|(i, _)| {
-        text[..i].trim_end().ends_with('&')
-            && !text[i + name.len()..].starts_with(|c: char| c.is_alphanumeric() || c == '_')
-    });
     let head = &src[..p.ty.span().lo as usize];
     let decl = &head[head.rfind([';', '{', '}']).map_or(0, |i| i + 1)..];
-    taken && !decl.contains("CallingConvention")
+    !decl.contains("CallingConvention")
+}
+
+/// By struct id: the structs passed by address.
+fn large_structs(structs: &StructTable) -> Vec<bool> {
+    (0..structs.defs.len())
+        .map(|i| {
+            let id = StructId(i as u32);
+            !matches!(structs.kinds[i], StructKind::Ref | StructKind::Interface)
+                && !structs.is_func(id)
+                && large_struct(structs, id, &mut 0)
+        })
+        .collect()
 }
 
 /// Whether a struct has more than three fields, counted through its structs,
@@ -33022,7 +33150,7 @@ mod tests {
             is_instance: false,
             variadic: None,
             param_fn_sigs: Vec::new(),
-            defaults: Vec::new(),
+            defaults: Vec::new(), ins: Vec::new(),
         }
     }
 
