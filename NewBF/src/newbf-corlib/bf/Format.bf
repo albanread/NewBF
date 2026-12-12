@@ -268,6 +268,13 @@ class NumberFormat {
 		}
 	}
 
+	/// N35: `AppendF(fmt, params args)` with the caller's own `Span<Object>` or
+	/// `Object[]`. An `Object` here does not know its type, so only an empty
+	/// one can be formatted.
+	public static void CheckObjectArgs(int n) {
+		if (n != 0) { Runtime.FatalError("formatting a span of Object is not supported"); }
+	}
+
 	// Upstream's AppendF grammar over `args`; frees the owned renderings.
 	public static void AppendFormat(String outStr, String fmt, FormatArg[] args) {
 		int i = 0;

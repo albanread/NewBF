@@ -37,6 +37,18 @@ class List<T> : IEnumerable<T> {
 	/// N25: a list converts to a span over its items (upstream's operator).
 	public static implicit operator Span<T>(List<T> list) { return Span<T>(list.mItems, list.mCount); }
 	public T Get(int i) { return this.mItems[i]; }
+	/// N35: upstream's `Front` / `Back` (there a `ref T`; here by value, with
+	/// a setter).
+	public T Front
+	{
+		get { Runtime.Assert(this.mCount != 0); return this.mItems[0]; }
+		set { Runtime.Assert(this.mCount != 0); this.mItems[0] = value; }
+	}
+	public T Back
+	{
+		get { Runtime.Assert(this.mCount != 0); return this.mItems[this.mCount - 1]; }
+		set { Runtime.Assert(this.mCount != 0); this.mItems[this.mCount - 1] = value; }
+	}
 
 	// A by-value cursor over this list's buffer: GetEnumerator copies the buffer
 	// pointer + count into a `ListEnumerator<T>` value (declared top-level below,

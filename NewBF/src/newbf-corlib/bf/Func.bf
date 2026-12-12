@@ -14,6 +14,17 @@ namespace System
 	delegate void EventHandler(Object sender, EventArgs e);
 	class EventArgs
 	{
+		static EventArgs sEmpty;
+		/// N35: the arguments of an event that has none (made on first use,
+		/// so that a program that raises no event pays nothing).
+		public static EventArgs Empty
+		{
+			get
+			{
+				if (sEmpty == null) { sEmpty = new EventArgs(); }
+				return sEmpty;
+			}
+		}
 	}
 	delegate void Action<T>(T arg);
 	delegate void Action<T1, T2>(T1 arg1, T2 arg2);

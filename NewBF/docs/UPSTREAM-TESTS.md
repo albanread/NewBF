@@ -1,4 +1,4 @@
-**Totals: 47/78 files compiled; 102/102 `[Test]` methods passed** (the total counts only files that compiled).
+**Totals: 48/78 files compiled; 107/107 `[Test]` methods passed** (the total counts only files that compiled).
 
 | file | compiled? | passed / total | first diagnostic |
 |---|---|---|---|
@@ -10,11 +10,11 @@
 | Bitfields.bf | yes | 1 / 1 |  |
 | Boxing.bf | no | 0 / 0 | Boxing.bf:75: error: no method 'GetBoxed' matching these arguments on 'saVariant' (in 'Boxing.TestBasics') |
 | Cascades.bf | yes | 1 / 1 |  |
-| Comptime.bf | no | 0 / 0 | Comptime.bf:572: error: the name 'value' does not exist in the current context (in 'Comptime.ClassC.Init') |
+| Comptime.bf | no | 0 / 0 | Comptime.bf:572: error: cannot resolve 'typeof(ClassB).GetField("mA").Value.GetValue<int>(null, var': NewBF found no member, method or value for it (in 'Comptim |
 | ConstEval.bf | no | 0 / 0 | ConstEval.bf:87: error: cannot iterate over 'numList.Split(',')': NewBF knows no enumerator for its type (in 'ConstEval.GetSorted') |
-| ConstExprs.bf | no | 0 / 0 | ConstExprs.bf:120: error: no enum has a case named '.CONST' (in 'ConstExprs.TestBasics') |
+| ConstExprs.bf | no | 0 / 0 | ConstExprs.bf:144: error: no method 'GetGenericArg' matching these arguments on '(type as SpecializedGenericType)' (in 'ConstExprs.GetConstArg') |
 | ConstraintReification.bf | no | 0 / 0 | ConstraintReification.bf:39: error: undefined value reaches code: cmp sge is undef:i64 (in 'ConstraintReification.GetRuntimeType') |
-| Constraints.bf | no | 0 / 0 | Constraints.bf:35: error: cannot iterate over 'param1': NewBF knows no enumerator for its type (in 'Constraints.Method2$pS123') |
+| Constraints.bf | no | 0 / 0 | Constraints.bf:46: error: cannot infer the type arguments of generic method 'Method1' from these arguments; write them explicitly ('Method1<…>(…)') (in 'Constra |
 | CrashCatcher.bf | yes | 0 / 0 |  |
 | CustomObjectAlloc.bf | yes | 1 / 1 |  |
 | Defaults.bf | yes | 1 / 1 |  |
@@ -26,10 +26,10 @@
 | Extensions.bf | no | 0 / 0 | Extensions.bf:383: error: the name 'LibA0' does not exist in the current context (in 'Extensions.TestDictionary') |
 | FileHandles.bf | yes | 0 / 0 |  |
 | Floats.bf | yes | 16 / 16 |  |
-| FuncRefs.bf | no | 0 / 0 | FuncRefs.bf:165: error: no method 'Add' matching these arguments on 'sEvent' (in 'FuncRefs.TestBasics') |
+| FuncRefs.bf | yes | 5 / 5 |  |
 | Functions.bf | no | 0 / 0 | Functions.bf:441: error: cannot resolve 'func0 = => ClassA.GetB': NewBF found no member, method or value for it (in 'Functions.TestBasics') |
 | Generics.bf | no | 0 / 0 | Generics.bf:466: error: the name 'LibA0' does not exist in the current context (in 'Generics.TestBasics') |
-| Generics2.bf | no | 0 / 0 | Generics2.bf:73: error: the name 'mComparer' does not exist in the current context (an outside symbol needs an 'extern' with '[LinkName]') (in 'TestFunc$R5S0.Ch |
+| Generics2.bf | no | 0 / 0 | Generics2.bf:78: error: the name 'mComparer' does not exist in the current context (an outside symbol needs an 'extern' with '[LinkName]') (in 'TestFunc$R5S109. |
 | Globals.bf | no | 0 / 0 | Globals.bf:124: error: the name 'LibSpace' does not exist in the current context (in 'Globals.TestBasics') |
 | Helper.bf | yes | 0 / 0 |  |
 | Indexers.bf | yes | 1 / 1 |  |
@@ -44,15 +44,15 @@
 | Loops.bf | yes | 1 / 1 |  |
 | MathIntrinsics.bf | yes | 3 / 3 |  |
 | MemoryIntrinsics.bf | yes | 1 / 1 |  |
-| MethodCalls.bf | no | 0 / 0 | MethodCalls.bf:333: error: cannot infer the type arguments of generic method 'ParamsTest2' from these arguments; write them explicitly ('ParamsTest2<…>(…)') (in |
+| MethodCalls.bf | no | 0 / 0 | MethodCalls.bf:336: error: the type of a '(.)' cast cannot be inferred here (in 'MethodCalls.TestBasics') |
 | MethodSelection.bf | no | 0 / 0 | MethodSelection.bf:135: error: the name 'Handler' does not exist in the current context (in 'MethodSelection.TestBasics') |
-| Mixins.bf | no | 0 / 0 | Mixins.bf:182: error: no method 'MixA' matching these arguments on 'mc' (in 'Mixins.TestBasics') |
+| Mixins.bf | no | 0 / 0 | Mixins.bf:178: error: the name 'ExtendSpan' does not exist in the current context (an outside symbol needs an 'extern' with '[LinkName]') (in 'Mixins.TestBasics |
 | NullConditional.bf | yes | 3 / 3 |  |
 | Nullable.bf | yes | 3 / 3 |  |
 | Numerics.bf | no | 0 / 0 | Numerics.bf:18: error: the name 'bool4' does not exist in the current context (in 'Numerics.TestNativeVectors') |
 | Objects.bf | yes | 2 / 2 |  |
 | Opaques.bf | yes | 1 / 1 |  |
-| Operators.bf | no | 0 / 0 | Operators.bf:735: error: the name 'EventProp' does not exist in the current context (in 'Operators.TestBasics') |
+| Operators.bf | no | 0 / 0 | Operators.bf:735: error: this compound assignment has no operator for the property's type (in 'Operators.TestBasics') |
 | Params.bf | no | 0 / 0 | Params.bf:20: error: no method 'GetGenericArgType' matching these arguments on 'methodInfo' (in 'Params.StringFormatAttribute.OnMethodInit') |
 | Precedence.bf | yes | 1 / 1 |  |
 | Program.bf | yes | 0 / 0 |  |

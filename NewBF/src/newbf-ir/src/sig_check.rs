@@ -320,6 +320,14 @@ pub fn mismatched_indirect_calls(m: &Module) -> Vec<String> {
             break;
         }
     }
+    // Every delegate type has `$Func`'s layout (N35: a delegate type argument
+    // has a struct of its own, so that its elements keep their signature).
+    let shape = |t: IrType| match shape(t) {
+        IrType::Struct(id) if m.structs.get(id.0 as usize).is_some_and(|s| s.name.starts_with("$Func")) => {
+            IrType::Struct(crate::ty::StructId(0))
+        }
+        t => t,
+    };
     let mut out = Vec::new();
     for fi in 0..m.funcs.len() {
         let f = &m.funcs[fi];

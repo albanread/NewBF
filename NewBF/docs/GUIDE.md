@@ -513,12 +513,26 @@ all without copying (`string_view_parts.bf`). A delegate can be called from
 another lambda that captures it, from a tuple (`pair.1()`), a field of a
 type parameter, an `out` parameter or a method's result held by `let`; a bare
 lambda argument (no `scope`) assigns the caller's own locals
-(`delegate_capture_call.bf`). A delegate is a type argument too, but a call
-through an element (`List<Action> l; l[0]()`) is not done. A call of a generic
+(`delegate_capture_call.bf`). A call of a generic
 method may leave out parameters with defaults (`generic_default_args.bf`).
 A comptime
 generator that uses a member another generator emits waits for the round
 that has it.
+
+N35: a delegate type is a type argument with its signature: `List<Action> l;
+l.Add(scope () => …); l[0]()`, `for (let f in l) f();`, `d["k"](3)` of a
+`Dictionary<String, Func<int, int>>`, `new Action[n]` (`delegate_type_args.bf`);
+also kept in a generic struct's `T` (`generic_delegate_holder.bf`). Static
+`Event<…>`, `event` and delegate fields work, and `.Empty` for an `EventArgs`
+parameter (`static_events.bf`). `=> obj` of an object with an `Invoke`, and
+`=> ev` of an event, are delegates (`arrow_objects.bf`). `params xs` passes an
+array, a span or a list as the whole `params Span<T>` argument, also through a
+delegate type with a `params Span<T>` tail (`params_forward.bf`); an `Object`
+does not know its type here, so `AppendF(fmt, params objects)` of a
+`Span<Object>` that is not empty stops the program with an error. Generic
+methods may differ only in their number of arguments (`generic_by_arity.bf`). A
+static property is read and assigned by its bare name inside its type
+(`static_property_bare.bf`).
 
 **Comptime and reflection**: `[Comptime]` evaluation, `EmitTypeBody`
 generators, `typeof`, field and method reflection (`comptime_*`,
