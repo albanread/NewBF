@@ -544,6 +544,16 @@ mod tests {
         assert!(m.structs.iter().any(|s| s.name == "Pool"), "the corlib's own Pool is still there");
     }
 
+    /// N40: a generic used with an enum and with its number is two functions.
+    #[test]
+    fn an_enum_and_its_number_are_two_type_arguments() {
+        let src = "using System; enum E { A } class Program { static bool Is<T>(Object o) => o is T; public static int32 Main() { return Is<E>(E.A) && !Is<int8>(E.A) ? 0 : 1; } }";
+        let (unit, _) = parse_file(src, FileId(0));
+        let files = [SourceFile { file: FileId(0), src, unit: &unit, name: "a.bf" }];
+        let m = lower_program(&files, &analyze(&files));
+        assert!(m.diagnostics.is_empty(), "{:?}", m.diagnostics);
+    }
+
     /// N36: what cannot be boxed, or tested in an `Object`, is an error; so
     /// is a lambda whose `ref` parameters are not known.
     #[test]
@@ -553,7 +563,6 @@ mod tests {
             ("static Object F(int i) { return i; } public static int32 Main() { return F(1) == null ? 1 : 0; }", "boxed for this method only"),
             ("public static int32 Main() { int i = 1; int* p = &i; Object o = p; return o == null ? 1 : 0; }", "cannot box a pointer"),
             ("public static int32 Main() { Object o = 1; return o is int[] ? 1 : 0; }", "cannot test an `Object`"),
-            ("enum E { A } static bool Is<T>(Object o) => o is T; public static int32 Main() { return Is<E>(E.A) || Is<int8>(E.A) ? 1 : 0; }", "cannot tell which to show or box"),
             ("struct P { public int x; } class C { public P Pos { get; set; } } public static int32 Main() { let c = scope C(); c.Pos.x = 4; return 0; }", "returned by value"),
             ("class C { } public static int32 Main() { C c = scope C(); String s = c; return s == null ? 1 : 0; }", "cannot convert `Program.C` to `String`"),
             ("public static int32 Main() { String s = 4; return s == null ? 1 : 0; }", "cannot convert `int` to `String`"),

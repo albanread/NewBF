@@ -1140,7 +1140,8 @@ impl StructTable {
         collect_iface_bases(files, &monos, &mut t);
         mint_struct_boxes(&mut t);
         t.names_object = files.iter().any(|f| {
-            f.src.contains("Object") && !newbf_corlib::prelude().iter().any(|p| p.1 == f.src)
+            // (N40: the corlib's that take one.)
+            ["Object", ".Invoke(", ".SetValue("].iter().any(|w| f.src.contains(w)) && !newbf_corlib::prelude().iter().any(|p| p.1 == f.src)
         });
         // 5. Compose single inheritance once every type's own layout is filled,
         //    then lay out vtables (which inherit/override across that hierarchy).
@@ -1271,7 +1272,7 @@ impl StructTable {
                 // a class so coercion/ABI treat it uniformly as `ptr`.
                 StructKind::Ref | StructKind::Interface => IrType::Ref(id),
             })
-            .or_else(|| self.aliases.get(name).copied())
+            .or_else(|| self.aliases.get(name).map(|t| t.plain()))
     }
 
     /// The constructor of `id` taking `arity` explicit args (its `params`
@@ -2133,7 +2134,7 @@ fn register_aliases(items: &[Item], src: &str, fi: usize, t: &mut StructTable) {
             return;
         }
         if gps.is_empty() && owner_gps.is_empty() {
-            let ty = lower_ty_env(target, src, t, &[]);
+            let ty = names::named_targ(target, src, t, &[], lower_ty_env(target, src, t, &[]));
             t.aliases.insert(name.text(src).to_string(), ty);
             return;
         }
@@ -2184,7 +2185,7 @@ impl StructTable {
         let AstType::Path { segments, .. } = ty else { return None };
         let last = segments.last()?;
         let tpls = self.alias_tpls.get(last.name.text(src))?;
-        let lower = |a: &AstType| lower_ty_env(a, src, self, env);
+        let lower = |a: &AstType| names::named_targ(a, src, self, env, lower_ty_env(a, src, self, env));
         let owner_seg = if segments.len() > 1 { Some(&segments[segments.len() - 2]) } else { None };
         // N36: a bare name means the alias of the type we are in, not one of
         // the same name in another generic type; and a type of its name, if
@@ -2501,6 +2502,14 @@ fn register_literal_tuples(e: &Expr, src: &str, t: &mut StructTable) {
                 register_literal_tuples(a, src, t);
             }
         }
+        // N40: `F<(int, String)>(…)`
+        Expr::Generic { base, args, .. } => {
+            register_literal_tuples(base, src, t);
+            for a in args {
+                register_tuple_type(a, src, t);
+            }
+        }
+        Expr::Member { base, .. } => register_literal_tuples(base, src, t),
         Expr::Paren { inner, .. } => register_literal_tuples(inner, src, t),
         Expr::Unary { operand, .. } => register_literal_tuples(operand, src, t),
         Expr::Binary { lhs, rhs, .. } => {
@@ -3719,6 +3728,19 @@ fn value_type_spec(structs: &StructTable, t: IrType) -> Option<ValueTypeSpec> {
     Some((format!("{n}$vtype"), n.to_string(), None, sz, 2))
 }
 
+/// N40: `int64` and `uint64` are types of their own beside `int` and `uint`,
+/// as the characters are beside the unsigned numbers; the IR has one for both.
+fn named_type_spec(n: &str) -> Option<ValueTypeSpec> {
+    let size = match n {
+        "int64" | "uint64" => 8,
+        "char8" => 1,
+        "char16" => 2,
+        "char32" => 4,
+        _ => return None,
+    };
+    Some((format!("{n}$vtype"), n.to_string(), None, size, 2))
+}
+
 /// The `Type` of the int-backed enum `n`.
 fn enum_type_spec(structs: &StructTable, n: &str) -> ValueTypeSpec {
     let size = match structs.enum_ty(n) {
@@ -3760,6 +3782,8 @@ fn note_box_types(structs: &StructTable, m: &mut Module) {
     for (bid, (key, ty)) in boxes {
         let spec = if structs.enums.contains_key(key.as_str()) {
             enum_type_spec(structs, key)
+        } else if let Some(spec) = named_type_spec(key) {
+            spec
         } else {
             value_type_spec(structs, *ty).unwrap_or_else(|| (format!("{key}$vtype"), "delegate".to_string(), None, 16, 0))
         };
@@ -4278,6 +4302,7 @@ fn record_inst_tys<'a>(
     seen: &mut Vec<String>,
     monos: &mut MonoList<'a>,
 ) {
+    let argtys = &*targs_for(name, argtys);
     let mangled = mangle_generic(name, argtys);
     if !seen.iter().any(|s| s == &mangled) {
         seen.push(mangled.clone());
@@ -4571,6 +4596,7 @@ fn record_method_inst_tys<'a>(
     if !fn_param_sigs.is_empty() {
         note_fn_refs(t, &mangled, params, mdecl_src, &env);
     }
+    t.param_enum_tys.insert(mangled.clone(), params.iter().map(|p| p.ty.span().text(mdecl_src).to_string()).collect());
     t.gen_method_sigs.insert(
         key,
         MethodSig {
@@ -4898,7 +4924,7 @@ fn collect_insts_stmt<'a>(
                 // diagnosed shape, never silently mis-owned (doc §3.4).
                 locals.push((name.text(src).to_string(), lower_value_ty(ty, src, t, env)));
                 if let AstType::Array { inner, .. } = ty {
-                    locals.push((format!("{}\u{0}e", name.text(src)), targ_ty(inner, src, t, env)));
+                    locals.push((format!("{}\u{0}e", name.text(src)), targ_ty(inner, src, t, env).plain()));
                 }
                 // N22: a delegate/function local's parameter types, keyed
                 // `name\0k`, for `delegate void(T v)` inference.
@@ -5671,7 +5697,7 @@ fn env_param(ty: &AstType, src: &str, env: TyEnv) -> Option<IrType> {
         return None;
     }
     let name = seg.name.text(src);
-    env.iter().find(|(n, _)| n.as_str() == name).map(|(_, t)| *t)
+    env.iter().find(|(n, _)| n.as_str() == name).map(|(_, t)| t.plain())
 }
 
 /// N4/DE-T1: the signature of a named concrete delegate type, if `ty` is one;
@@ -5737,7 +5763,7 @@ fn delegate_sig_of(ty: &AstType, src: &str, structs: &StructTable, env: TyEnv) -
 /// N6: a generic delegate's signature with its type arguments in place.
 fn subst_dlg_sig(ret: &IrType, ptys: &[IrType], args: &[IrType]) -> (IrType, Vec<IrType>) {
     let subst = |t: &IrType| match t {
-        IrType::Int { bits, signed: false } if *bits >= 0xF000 => args[(*bits - 0xF000) as usize],
+        IrType::Int { bits, signed: false } if *bits >= 0xF000 => args[(*bits - 0xF000) as usize].plain(),
         other => *other,
     };
     (subst(ret), ptys.iter().map(subst).collect())
@@ -6767,6 +6793,7 @@ fn fill_fields_at(
             // can be applied at construction (after inheritance reindexes fields).
             if let Some(e) = init
                 && let Some(c) = const_field_init(e, fty, src)
+                && !read_before(td, name.text(src), src)
             {
                 t.field_inits
                     .entry(id)
@@ -7443,6 +7470,7 @@ fn method_is_absent(td: &TypeDecl, m: &Member, src: &str, env: TyEnv, t: &Struct
 /// bounds; anything else counts as met.
 fn where_is_met(w: &newbf_parser::WhereClause, src: &str, env: TyEnv, t: &StructTable) -> bool {
     let Some(&(_, arg)) = env.iter().find(|(n, _)| n == w.name.text(src)) else { return true };
+    let arg = arg.plain();
     w.constraints.iter().all(|c| {
         if let AstType::Function { .. } = c {
             return match (t.dlg_sig(arg), delegate_sig_of(c, src, t, env)) {
@@ -7473,7 +7501,7 @@ fn generic_bounds_met(m: &Member, src: &str, tys: &[IrType], t: &StructTable) ->
         w.constraints.iter().all(|c| match c.span().text(src).trim() {
             "class" => matches!(arg, IrType::Ref(_)),
             "struct" => !matches!(arg, IrType::Ref(_)),
-            _ => iface_bound_is_met(c, src, &env, *arg, t),
+            _ => iface_bound_is_met(c, src, &env, arg.plain(), t),
         })
     })
 }
@@ -7485,7 +7513,7 @@ fn generic_ext_applies(ext: &TypeDecl, src: &str, env: TyEnv, t: &StructTable) -
         w.constraints.iter().all(|b| match b.span().text(src).trim() {
             "class" => matches!(arg, IrType::Ref(_)),
             "struct" => !matches!(arg, IrType::Ref(_)),
-            _ => iface_bound_is_met(b, src, env, *arg, t),
+            _ => iface_bound_is_met(b, src, env, arg.plain(), t),
         })
     })
 }
@@ -7676,6 +7704,16 @@ fn append_extension_fields(
                     None => list.push((suffix, vec![name.text(src).to_string()])),
                 }
             }
+        }
+    }
+    // N40: and an extension's `this { … }`, and what its properties start as.
+    if td.kind == TypeKind::Extension
+        && td.members.iter().any(|m| matches!(m, Member::Constructor { span, .. } if is_init_block(*span, src)))
+    {
+        let suffix = ext_finit_suffix(td);
+        let list = t.field_init_ext.entry(id).or_default();
+        if !list.iter().any(|(s, _)| *s == suffix) {
+            list.push((suffix, Vec::new()));
         }
     }
     // Auto-property (a body-less accessor) backing field `{Name}$prop`, same rule
@@ -9651,7 +9689,10 @@ fn shown_name(t: &StructTable, i: usize) -> String {
         match ty {
             IrType::Ref(id) | IrType::Struct(id) => shown_name(t, id.0 as usize),
             IrType::Ptr => "void*".into(),
-            ty => value_type_spec(t, ty).map_or_else(|| "void".into(), |s| s.1),
+            ty => match names::name_of_targ(ty) {
+                Some(n) => newbf_ir::user_name(&n).into_owned(),
+                None => value_type_spec(t, ty).map_or_else(|| "void".into(), |s| s.1),
+            },
         }
     }
     let id = StructId(i as u32);
@@ -9677,7 +9718,17 @@ fn shown_name(t: &StructTable, i: usize) -> String {
             'v' => IrType::Void,
             'b' => IrType::Bool,
             'p' => IrType::Ptr,
-            'i' | 'u' if n > 0 => IrType::Int { bits: k as _, signed: c == 'i' },
+            'i' | 'u' if n > 0 => {
+                let ty = IrType::Int { bits: k as _, signed: c == 'i' };
+                match rest.strip_prefix('n') {
+                    Some(r) => {
+                        let n = r.find(|c: char| !c.is_ascii_digit()).unwrap_or(r.len());
+                        rest = &r[n..];
+                        ty.named(r[..n].parse().unwrap_or(0))
+                    }
+                    None => ty,
+                }
+            }
             'f' if n > 0 => IrType::Float { bits: k as _ },
             'R' if (k as usize) < t.defs.len() => IrType::Ref(StructId(k)),
             'S' if (k as usize) < t.defs.len() => IrType::Struct(StructId(k)),
@@ -10911,6 +10962,24 @@ fn is_literal_init(e: &Expr) -> bool {
     }
 }
 
+/// N40: whether an initializer above the field `name` of `td` has its name in
+/// it. (What it reads there is not yet set: the fields are set in order.)
+fn read_before(td: &TypeDecl, name: &str, src: &str) -> bool {
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    for m in &td.members {
+        let e = match m {
+            Member::Field { name: n, .. } if n.text(src) == name => return false,
+            Member::Field { init: Some(e), modifiers, .. }
+                if !modifiers.iter().any(|(m, _)| matches!(m, Modifier::Static | Modifier::Const)) => e,
+            _ => continue,
+        };
+        if e.span().text(src).split(|c| !word(c)).any(|w| w == name) {
+            return true;
+        }
+    }
+    false
+}
+
 /// N37: a built-in number, bool or character type: a literal is its constant.
 /// Any other (`static int? n = 4;`) converts the literal when it runs.
 fn is_number_ty(ty: &AstType, src: &str) -> bool {
@@ -11534,7 +11603,10 @@ fn with_refusals(mut m: Module, refused: Vec<crate::check::Refusal>) -> Module {
     }
     let lines: HashSet<String> = refused.iter().map(|r| format!("{}:{}:", r.file, r.line)).collect();
     let place = |d: &str| d.splitn(3, ':').take(2).map(|p| format!("{p}:")).collect::<String>();
-    m.diagnostics.retain(|d| !lines.contains(&place(d)));
+    // (And what it says of one use of a generic method: the refusals say what
+    // is wrong with the call.)
+    let in_mono = |d: &str| d.rsplit_once("(in `").is_some_and(|(_, f)| f.contains('$'));
+    m.diagnostics.retain(|d| !lines.contains(&place(d)) && !in_mono(d));
     let rest = std::mem::take(&mut m.diagnostics);
     m.diagnostics = refused.iter().map(crate::check::Refusal::text).chain(rest).collect();
     m
@@ -12538,7 +12610,7 @@ fn targ_ty(e: &AstType, src: &str, t: &StructTable, env: TyEnv) -> IrType {
             let id = dlg_key_of(e, src, t, env).and_then(|k| t.dlg_ids.get(&k).copied());
             IrType::Struct(id.unwrap_or(t.func_struct))
         }
-        ty => ty,
+        ty => names::named_targ(e, src, t, env, ty),
     }
 }
 
@@ -13806,7 +13878,12 @@ fn type_codes(tys: &[IrType]) -> String {
             IrType::Bool => s.push('b'),
             IrType::Int { bits, signed } => {
                 s.push(if *signed { 'i' } else { 'u' });
-                s.push_str(&bits.to_string());
+                let name = t.name_no();
+                if name > 0 {
+                    s.push_str(&format!("{}n{name}", bits & 0x7f));
+                } else {
+                    s.push_str(&bits.to_string());
+                }
             }
             IrType::Float { bits } => {
                 s.push('f');
@@ -13949,16 +14026,23 @@ fn lower_type_at(
                         },
                     })
                 }
+                // N40: `int A { get; set; } = 3;`, which the parser keeps as one.
+                Member::Constructor { span, body: MethodBody::Block(b), .. }
+                    if is_init_block(*span, src) && span.text(src).starts_with('=') =>
+                {
+                    Some(b.clone())
+                }
                 _ => None,
             })
             .collect();
         // N12: then the initializer blocks `this { … }`, in order.
         let mut stmts = stmts;
-        if td.kind != TypeKind::Extension {
+        {
             let _sg = crate::scope::enter_decl(td);
             for m in &td.members {
                 if let Member::Constructor { span, body: MethodBody::Block(b), .. } = m
                     && is_init_block(*span, src)
+                    && !span.text(src).starts_with('=')
                 {
                     stmts.push(b.clone());
                 }
@@ -15778,7 +15862,7 @@ impl<'a> Lowerer<'a> {
             && seg.args.is_empty()
             && self.structs.enums.contains_key(seg.name.text(src))
         {
-            return Some(seg.name.text(src).to_string());
+            return Some(crate::scope::rn(seg.name.text(src)).into_owned());
         }
         None
     }
@@ -15827,7 +15911,7 @@ impl<'a> Lowerer<'a> {
                         .get(b.text(src))
                         .is_some_and(|c| c.contains_key(name.text(src))) =>
                 {
-                    Some(b.text(src).to_string())
+                    Some(crate::scope::rn(b.text(src)).into_owned())
                 }
                 _ if let Some(en) = self.enum_by_path(base, src) => Some(en),
                 Expr::Ident(b)
@@ -16028,7 +16112,7 @@ impl<'a> Lowerer<'a> {
     /// to (`T.MinValue` with `T = int32` is `Int32.MinValue`).
     fn env_prim_struct(&self, n: &str) -> Option<&'static str> {
         let (_, t) = self.env.iter().find(|(g, _)| g == n)?;
-        Some(match *t {
+        Some(match t.plain() {
             IrType::Int { bits: 8, signed: true } => "Int8",
             IrType::Int { bits: 8, signed: false } => "UInt8",
             IrType::Int { bits: 16, signed: true } => "Int16",
@@ -21877,7 +21961,9 @@ impl<'a> Lowerer<'a> {
         // N32: an int-backed enum has its own Type (compared at run time).
         if let AstType::Path { segments, .. } = ty
             && let Some(last) = segments.last()
-            && self.structs.enums.contains_key(last.name.text(src))
+            && (self.structs.enums.contains_key(last.name.text(src))
+                || named_type_spec(last.name.text(src)).is_some()
+                || self.lookup_generic_param(last.name.text(src)).is_some_and(|t| t.is_int()))
         {
             return None;
         }
@@ -25210,7 +25296,7 @@ impl<'a> Lowerer<'a> {
             .then(|| self.expr_struct_id(inner, src))
             .flatten()
             .and_then(|id| self.structs.monos.iter().find(|(m, b, _)| *m == id && b == "List"))
-            .and_then(|(m, _, env)| Some((*m, env.first()?.1)));
+            .and_then(|(m, _, env)| Some((*m, env.first()?.1.plain())));
         // A `T*` local names its pointee in `expr_struct_id`; iterating a
         // pointer is not iterating the array it points at.
         if array.is_none()
@@ -27071,8 +27157,28 @@ impl<'a> Lowerer<'a> {
             && self.structs.enums.contains_key(last.name.text(src))
             && self.lookup_generic_param(last.name.text(src)).is_none()
         {
-            let g = note_value_type(enum_type_spec(self.structs, last.name.text(src)));
+            let g = note_value_type(enum_type_spec(self.structs, &self.enum_name_of_ty(ty, src).unwrap_or_default()));
             return (self.fb.global_addr(g), result_ty);
+        }
+        // N40: what the IR does not tell from another: the type written, or
+        // what a generic's `T` is called where it is used.
+        if resolved.is_int()
+            && let AstType::Path { segments, .. } = ty
+            && let [seg] = segments.as_slice()
+            && seg.args.is_empty()
+        {
+            let n = seg.name.text(src);
+            let said = match self.lookup_generic_param(n) {
+                Some(_) => self.told(Some(format!("'{n}")), None),
+                None => Some(n.to_string()),
+            };
+            let spec = said.and_then(|n| {
+                if self.structs.enums.contains_key(n.as_str()) { Some(enum_type_spec(self.structs, &n)) } else { named_type_spec(&n) }
+            });
+            if let Some(spec) = spec {
+                let g = note_value_type(spec);
+                return (self.fb.global_addr(g), result_ty);
+            }
         }
         if let Some(r) = self.value_type_of(resolved, result_ty) {
             return r;
@@ -27096,7 +27202,7 @@ impl<'a> Lowerer<'a> {
     }
 
     fn lookup_generic_param(&self, name: &str) -> Option<IrType> {
-        self.env.iter().find(|(n, _)| n.as_str() == name).map(|(_, t)| *t)
+        self.env.iter().find(|(n, _)| n.as_str() == name).map(|(_, t)| t.plain())
     }
 
     /// N32: the `Type` of a primitive or a value struct.
@@ -27130,7 +27236,7 @@ impl<'a> Lowerer<'a> {
             Expr::Ident(s) => {
                 let name = s.text(src);
                 if let Some((_, t)) = self.env.iter().find(|(n, _)| n.as_str() == name) {
-                    return Some(*t);
+                    return Some(t.plain());
                 }
                 // N35: `new Action[n]`.
                 let reg = crate::scope::rn(name);
@@ -27141,7 +27247,12 @@ impl<'a> Lowerer<'a> {
                     let id = self.structs.dlg_ids.get(&DlgKey::Named(reg.to_string()));
                     return Some(IrType::Struct(id.copied().unwrap_or(self.structs.func_struct)));
                 }
-                Some(self.structs.ty_of(name).unwrap_or_else(|| primitive(name)))
+                // N40: `new E[](.A, .B)`, or of a name of several types.
+                let path = AstType::Path { span: *s, segments: vec![TypeSeg { name: *s, args: Vec::new() }] };
+                match lower_ty_env(&path, src, self.structs, self.env) {
+                    IrType::Ptr => Some(self.structs.ty_of(name).unwrap_or_else(|| primitive(name))),
+                    t => Some(t),
+                }
             }
             // N40: `new char8*[n]` (see the parser's `try_elem_type`).
             Expr::TypeOf { ty, .. } => Some(lower_ty_env(ty, src, self.structs, self.env)),
@@ -29809,7 +29920,7 @@ impl<'a> Lowerer<'a> {
             IrType::Struct(id) => Some(self.structs.defs[id.0 as usize].name.clone()),
             _ if t.is_int() || t.is_float() => match named {
                 Some(n) if self.structs.enums.contains_key(n) => (self.structs.enum_ty(n) == t).then(|| n.to_string()),
-                Some(n) if matches!((n, t), ("uint8" | "char8", IrType::U8) | ("char16", IrType::Int { bits: 16, signed: false }) | ("char32", IrType::U32)) => {
+                Some(n) if matches!((n, t), ("uint8" | "char8", IrType::U8) | ("char16", IrType::Int { bits: 16, signed: false }) | ("char32", IrType::U32) | ("int64", IrType::I64) | ("uint64", IrType::U64)) => {
                     Some(n.to_string())
                 }
                 _ => value_type_spec(self.structs, t).map(|s| s.1),
@@ -29834,6 +29945,12 @@ impl<'a> Lowerer<'a> {
         {
             let said = self.told(Some(format!("'{n}")), Some((ty.span(), src)));
             return Some((self.box_key(t, said.as_deref())?, t));
+        }
+        // (Of several enums of one name.)
+        if t.is_int()
+            && let Some(n) = self.enum_name_of_ty(ty, src)
+        {
+            return Some((self.box_key(t, Some(&n))?, t));
         }
         Some((self.box_key(t, named.filter(|n| self.lookup_generic_param(n).is_none()))?, t))
     }
@@ -33647,10 +33764,10 @@ fn cascade_dots(base: &Expr, name: Span, src: &str) -> Option<Span> {
 
 fn pointer_elem_env(ty: &AstType, src: &str, structs: &StructTable, env: TyEnv) -> Option<IrType> {
     match ty {
-        AstType::Pointer { inner, .. } => Some(targ_ty(inner, src, structs, env)),
+        AstType::Pointer { inner, .. } => Some(targ_ty(inner, src, structs, env).plain()),
         // A heap array `T[]` records its element type so `a[i]` indexes through
         // the same typed-pointer path (the value is a pointer to the elements).
-        AstType::Array { inner, .. } => Some(targ_ty(inner, src, structs, env)),
+        AstType::Array { inner, .. } => Some(targ_ty(inner, src, structs, env).plain()),
         AstType::Nullable { inner, .. } => pointer_elem_env(inner, src, structs, env),
         _ => None,
     }
@@ -33876,7 +33993,16 @@ fn ret_fn_sig_of_ty(ty: &AstType, src: &str, structs: &StructTable, env: TyEnv) 
 /// The monomorphized symbol name of a generic instantiation: `Box<int>` →
 /// `Box$i64`, `Pair<int32>` → `Pair$i32` (reusing the overload type codes).
 fn mangle_generic(name: &str, args: &[IrType]) -> String {
-    format!("{name}${}", type_codes(args))
+    format!("{name}${}", type_codes(&targs_for(name, args)))
+}
+
+/// N40: the type arguments of the generic type `name`. A `T?` and a `Span` are
+/// made from values, whose types have no name ([`IrType::plain`]).
+fn targs_for<'t>(name: &str, args: &'t [IrType]) -> std::borrow::Cow<'t, [IrType]> {
+    if matches!(name, "Nullable" | "Span") && args.iter().any(|t| t.name_no() > 0) {
+        return args.iter().map(|t| t.plain()).collect();
+    }
+    args.into()
 }
 
 /// The owner-qualified symbol of a generic-*method* monomorph.
@@ -33996,7 +34122,7 @@ fn lower_ty_env(ty: &AstType, src: &str, structs: &StructTable, env: TyEnv) -> I
             let name = segments[0].name.text(src);
             // A bare type-parameter resolves through the monomorphization env.
             if let Some((_, t)) = env.iter().find(|(n, _)| n.as_str() == name) {
-                return *t;
+                return t.plain();
             }
             // N35: `Self` in a generic type is the monomorph at hand: the
             // type's parameters stand together in `env`, before or after a

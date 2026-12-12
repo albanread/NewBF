@@ -22,8 +22,10 @@ class FormatObjects {
 		if (o == null) { return a; }
 		if (o is String) { a.mStr = (String)o; return a; }
 		if (o is int32) { return Number(0, 32, (int32)o); }
+		if (o is int) { return Number(0, 64, (int)o); }
 		if (o is int64) { return Number(0, 64, (int64)o); }
 		if (o is uint32) { return Number(1, 32, (uint32)o); }
+		if (o is uint) { return Number(1, 64, (int64)(uint)o); }
 		if (o is uint64) { return Number(1, 64, (int64)(uint64)o); }
 		if (o is int16) { return Number(0, 16, (int16)o); }
 		if (o is float) { a.mKind = 2; a.mBits = 32; a.mFloat = (float)o; return a; }

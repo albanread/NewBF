@@ -1,6 +1,7 @@
 //! What a type must have: the types it names, the methods its interfaces and
 //! its abstract bases ask for.
 
+use super::conv::Tri;
 use newbf_lexer::Span;
 use newbf_parser::{Expr, Member, MethodBody, Modifier, Param, Type, TypeKind};
 
@@ -51,6 +52,11 @@ impl<'a> Checker<'a, '_> {
                 {
                     self.no_type(*span, s.name);
                 }
+                if segments.iter().any(|s| !s.args.is_empty())
+                    && let Ty::Named(id, args) = self.ix.ty(t, &self.place)
+                {
+                    self.met_by(id, &args, *span);
+                }
                 for s in segments {
                     for a in &s.args {
                         // (An argument may be a constant's name.)
@@ -84,6 +90,109 @@ impl<'a> Checker<'a, '_> {
             }
             _ => {}
         }
+    }
+
+    /// Whether the arguments of the type `id` are what its `where` clauses ask.
+    pub fn met_by(&mut self, id: usize, args: &[Ty], at: Span) {
+        let d = &self.ix.decls[id];
+        if !self.ix.files[d.file].user || args.len() != d.gps.len() {
+            return;
+        }
+        let map: Vec<(&'a str, Ty)> = d.gps.iter().copied().zip(args.iter().cloned()).collect();
+        if let Some(td) = d.td() {
+            let part = Part { td, file: d.file };
+            let place = self.ix.place_in(id, part);
+            self.unmet(&td.constraints, d.file, &place, &map, d.name, at);
+        }
+    }
+
+    /// Say which of the `where` clauses `map` does not meet, where it is sure.
+    pub fn unmet(
+        &mut self,
+        wheres: &'a [newbf_parser::WhereClause],
+        file: usize,
+        place: &super::ty::Place<'a>,
+        map: &[(&'a str, Ty)],
+        name: &str,
+        at: Span,
+    ) {
+        if self.quiet > 0 {
+            return;
+        }
+        let src = self.ix.src(file);
+        for w in wheres {
+            let Some((n, t)) = map.iter().find(|(n, _)| *n == w.name.text(src)) else { continue };
+            let Some(k) = w.constraints.iter().find(|k| {
+                let met = match t {
+                    Ty::Param(p) => self.param_meets(p, k, place, map, src),
+                    _ => self.meets_one(t, k, src, place, map),
+                };
+                met == Tri::No
+            }) else { continue };
+            let k = k.span().text(src).trim();
+            let have = self.ix.show(t);
+            return self.refuse(
+                at,
+                match t {
+                    Ty::Param(_) => format!("`{name}` wants `{n} : {k}`, which `{have}` need not be here; write `where {have} : {k}`"),
+                    _ => format!("`{name}` wants `{n} : {k}`, which `{have}` is not"),
+                },
+            );
+        }
+    }
+
+    /// What the method and the types around ask of their type parameter `p`.
+    fn asked_of(&self, p: &str) -> Vec<(&'a Type, usize)> {
+        let file = self.place.file;
+        let mut out: Vec<(&'a Type, usize)> = Vec::new();
+        let mut add = |ws: &'a [newbf_parser::WhereClause], file: usize| {
+            for w in ws.iter().filter(|w| w.name.text(self.ix.src(file)) == p) {
+                out.extend(w.constraints.iter().map(|k| (k, file)));
+            }
+        };
+        if let Some(Member::Method { constraints, .. }) = self.of {
+            add(constraints, file);
+        }
+        for i in self.ix.chain(self.place.decl) {
+            self.ix.decls[i].parts.iter().for_each(|q| add(&q.td.constraints, q.file));
+        }
+        out
+    }
+
+    /// Whether every `p` there can be here meets `k`.
+    fn param_meets(&self, p: &str, k: &'a Type, at: &super::ty::Place<'a>, map: &[(&'a str, Ty)], src: &str) -> Tri {
+        let b = match self.ix.ty(k, at).subst(map) {
+            Ty::Named(b, _) if self.ix.files[self.ix.decls[b].file].user => Some(b),
+            _ => None,
+        };
+        let here = self.place.gps.iter().any(|g| *g == p)
+            || self.ix.chain(self.place.decl).any(|i| self.ix.decls[i].gps.contains(&p));
+        if !here || self.method.nested {
+            return Tri::Maybe;
+        }
+        let text = k.span().text(src).trim();
+        if text == "var" {
+            return Tri::Yes;
+        }
+        let asked = self.asked_of(p);
+        if asked.is_empty() {
+            return if b.is_some() || matches!(text, "class" | "struct" | "enum" | "interface" | "new" | "delete") { Tri::No } else { Tri::Maybe };
+        }
+        let Some(b) = b else { return Tri::Maybe };
+        let mut all = Tri::No;
+        for (a, file) in asked {
+            let at = super::ty::Place { file, ..self.place.clone() };
+            match (a.span().text(self.ix.src(file)).trim(), self.ix.ty(a, &at)) {
+                ("class" | "struct" | "new" | "delete", _) => {}
+                (_, Ty::Named(i, _)) => match self.ix.derives(i, b) {
+                    Tri::Yes => return Tri::Yes,
+                    Tri::Maybe => all = Tri::Maybe,
+                    Tri::No => {}
+                },
+                _ => all = Tri::Maybe,
+            }
+        }
+        all
     }
 
     /// A type around has a base outside the program, whose own types the

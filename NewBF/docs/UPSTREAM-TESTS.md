@@ -1,4 +1,4 @@
-**Totals: 58/79 files compiled; 148/153 `[Test]` methods passed** (the total counts only files that compiled).
+**Totals: 59/79 files compiled; 154/159 `[Test]` methods passed** (the total counts only files that compiled).
 
 | file | compiled? | passed / total | first diagnostic |
 |---|---|---|---|
@@ -10,8 +10,8 @@
 | Bitfields.bf | yes | 1 / 1 |  |
 | Boxing.bf | no | 0 / 0 | Boxing.bf:74: error: cannot resolve '.Create(valA)': NewBF found no member, method or value for it (in 'Boxing.TestBasics') |
 | Cascades.bf | yes | 1 / 1 |  |
-| Comptime.bf | no | 0 / 0 | Comptime.bf:572: error: cannot resolve 'typeof(ClassB).GetField("mA").Value.GetValue<int>(null, var': NewBF found no member, method or value for it (in 'Comptim |
-| ConstEval.bf | no | 0 / 0 | ConstEval.bf:18: error: cannot resolve '.C("InnerTest")': NewBF found no member, method or value for it (in 'ConstEval.EnumA.Inner.__newbf_sinit_00048_00001') |
+| Comptime.bf | no | 0 / 0 | Comptime.bf:587: error: cannot iterate over 'Type.TypeDeclarations': NewBF knows no enumerator for its type (in 'Comptime.DeclWalks.CountDecls') |
+| ConstEval.bf | no | 0 / 0 | ConstEval.bf:18: error: cannot resolve '.C("InnerTest")': NewBF found no member, method or value for it (in 'ConstEval.EnumA.Inner.__newbf_sinit_00055_00001') |
 | ConstExprs.bf | no | 0 / 0 | ConstExprs.bf:156: error: no method 'GetGenericArg' matching these arguments on '(type as SpecializedGenericType)' (in 'ConstExprs.GetConstArg') |
 | ConstraintReification.bf | no | 0 / 0 | ConstraintReification.bf:41: error: cannot resolve 'Type.[Friend]GetType((.)typeId)': NewBF found no member, method or value for it (in 'ConstraintReification.G |
 | Constraints.bf | yes | 2 / 2 |  |
@@ -29,12 +29,12 @@
 | FuncRefs.bf | yes | 5 / 5 |  |
 | Functions.bf | yes | 7 / 7 |  |
 | Generics.bf | no | 0 / 0 | Generics.bf:482: error: cannot infer the type arguments of generic method 'MethodA' from these arguments; write them explicitly ('MethodA<…>(…)') (in 'Generics. |
-| Generics2.bf | no | 0 / 0 | Generics2.bf:123: error: no method 'GetNext' matching these arguments on 'e0' (in 'Generics2.SequenceEquals$R135S139i32') |
-| Globals.bf | no | 0 / 0 | Globals.bf:102: error: undefined value reaches code: ptrtoint is undef:ptr (in 'Globals.TestBasics') |
+| Generics2.bf | no | 0 / 0 | Generics2.bf:123: error: no method 'GetNext' matching these arguments on 'e0' (in 'Generics2.SequenceEquals$R138S142i32') |
+| Globals.bf | yes | 6 / 6 |  |
 | Helper.bf | yes | 0 / 0 |  |
 | Indexers.bf | yes | 1 / 1 |  |
 | Initializers.bf | yes | 1 / 1 |  |
-| Interfaces.bf | no | 0 / 0 | Interfaces.bf:188: error: no method 'GetType' matching these arguments on 'ifa' (in 'Interfaces.TestBasics') |
+| Interfaces.bf | no | 0 / 0 | Interfaces.bf:199: error: cannot resolve '.()': NewBF found no member, method or value for it (in 'Interfaces.TestBasics') |
 | Interop.bf | no | 0 / 0 | Interop.bf:458: error: no method 'MethodA2' matching these arguments on 'sa0' (in 'Interop.TestBasics') |
 | Ints.bf | yes | 10 / 10 |  |
 | LambdaCaptureMarking.bf | yes | 4 / 4 |  |
@@ -45,7 +45,7 @@
 | MathIntrinsics.bf | yes | 3 / 3 |  |
 | MemoryIntrinsics.bf | yes | 1 / 1 |  |
 | MethodCalls.bf | yes | 1 / 1 |  |
-| MethodSelection.bf | no | 0 / 0 | MethodSelection.bf:142: error: the value 1000000 does not fit in 'int8' (in 'MethodSelection.TestBasics') |
+| MethodSelection.bf | no | 0 / 0 | MethodSelection.bf:149: error: cannot infer the type arguments of generic method 'MethodD' from these arguments; write them explicitly ('MethodD<…>(…)') (in 'Me |
 | Mixins.bf | no | 0 / 0 | Mixins.bf:178: error: the name 'ExtendSpan' does not exist in the current context (an outside symbol needs an 'extern' with '[LinkName]') (in 'Mixins.TestBasics |
 | NullConditional.bf | yes | 3 / 3 |  |
 | Nullable.bf | yes | 3 / 3 |  |
@@ -67,7 +67,7 @@
 | Spaceship.bf | yes | 1 / 1 |  |
 | Strings.bf | yes | 1 / 1 |  |
 | StructInit.bf | yes | 0 / 0 |  |
-| Structs.bf | no | 0 / 0 | Structs.bf:353: error: cannot infer the type arguments of generic method 'Test' from these arguments; write them explicitly ('Test<…>(…)') (in 'Structs.TestStri |
+| Structs.bf | no | 0 / 0 | Structs.bf:383: error: NewBF's corlib has no 'SplitList' yet |
 | Switches.bf | yes | 2 / 2 |  |
 | Threads.bf | no | 0 / 0 | Threads.bf:12: error: no constructor of the type takes these arguments (in 'Threads.TestJoinAfterJoined') |
 | TrackedAlloc.bf | yes | 0 / 0 |  |

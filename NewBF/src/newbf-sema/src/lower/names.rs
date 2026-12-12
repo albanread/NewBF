@@ -54,10 +54,53 @@ pub(super) fn targs_of_mono(m: Option<(&str, usize)>) {
 
 thread_local! {
     static TARG_NAMES: RefCell<TargNames> = RefCell::default();
+    /// N40: the names of type arguments, by [`IrType::name_no`] less one.
+    static NAMED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
 }
 
 pub(super) fn targ_names_start() {
     TARG_NAMES.with(|t| *t.borrow_mut() = TargNames::default());
+    NAMED.with(|n| n.borrow_mut().clear());
+}
+
+/// The type argument `e`, which lowers to the number `ty`, with its name.
+pub(super) fn named_targ(e: &AstType, src: &str, t: &StructTable, env: &[(String, IrType)], ty: IrType) -> IrType {
+    if !ty.is_int() {
+        return ty;
+    }
+    if let AstType::Path { segments, .. } = e
+        && let [seg] = segments.as_slice()
+        && seg.args.is_empty()
+        && let Some((_, bound)) = env.iter().find(|(n, _)| n == seg.name.text(src))
+    {
+        return *bound;
+    }
+    match name_of_ty(e, src, t) {
+        Some(n) if n != "uint8" => ty.named(NAMED.with(|all| {
+            let mut all = all.borrow_mut();
+            let at = all.iter().position(|x| *x == n).unwrap_or_else(|| {
+                all.push(n);
+                all.len() - 1
+            });
+            u16::try_from(at + 1).unwrap_or(0)
+        })),
+        Some(_) => ty,
+        None => match t.expand_alias(e, src, env) {
+            Some((target, tsrc, aenv)) => named_targ(&target, &tsrc, t, &aenv, ty),
+            None => match e {
+                AstType::Path { segments, .. } => {
+                    segments.last().and_then(|s| t.aliases.get(s.name.text(src))).copied().filter(|a| a.plain() == ty).unwrap_or(ty)
+                }
+                _ => ty,
+            },
+        },
+    }
+}
+
+/// The name of the type argument `ty`.
+pub(super) fn name_of_targ(ty: IrType) -> Option<String> {
+    let at = usize::from(ty.name_no()).checked_sub(1)?;
+    NAMED.with(|n| n.borrow().get(at).cloned())
 }
 
 /// The end of a lowering round: whether another one is needed.
@@ -114,6 +157,11 @@ pub(super) fn param_enum(t: &StructTable, full_name: &str, k: usize) -> Option<S
         return None;
     }
     let own = t.gen_method_monos.iter().find(|m| m.sym == full_name);
+    if let Some(m) = own
+        && let Some(told) = m.env.iter().rfind(|(p, _)| p == n).and_then(|(_, ty)| name_of_targ(*ty))
+    {
+        return t.enums.contains_key(told.as_str()).then_some(told);
+    }
     let of_method = own.and_then(|m| {
         let outer = m.owner.and_then(|o| t.monos.iter().find(|(id, _, _)| *id == o)).map_or(0, |m| m.2.len());
         let i = m.env.iter().rposition(|(p, t)| p == n && t.is_int())?.checked_sub(outer)?;
@@ -123,8 +171,14 @@ pub(super) fn param_enum(t: &StructTable, full_name: &str, k: usize) -> Option<S
         let owner = full_name.rsplit_once('.')?.0;
         let (_, _, env) = t.monos.iter().find(|(id, _, _)| t.prefixes[id.0 as usize].trim_end_matches('.') == owner)?;
         let i = env.iter().position(|(p, t)| p == n && t.is_int())?;
+        if let Some(n) = name_of_targ(env[i].1) {
+            return Some(format!("={n}"));
+        }
         Some(format!("{}/{i}", owner.rsplit('.').next().unwrap_or(owner)))
     })?;
+    if let Some(n) = key.strip_prefix('=') {
+        return t.enums.contains_key(n).then(|| n.to_string());
+    }
     targ_of_key(t, key)
 }
 
@@ -140,8 +194,18 @@ pub(super) fn member_enum(structs: &StructTable, id: StructId, name: &str) -> Op
     }
 }
 
+/// [`param_enum`], or the name of a number that has a `Type` of its own.
+pub(super) fn param_named(t: &StructTable, full_name: &str, k: usize) -> Option<String> {
+    let told = || t.param_enum_tys.get(full_name)?.get(k).filter(|n| named_type_spec(n).is_some()).cloned();
+    param_enum(t, full_name, k).or_else(told)
+}
+
 /// The enum the type argument `i` of the generic instance `mono` is.
 pub(super) fn targ_name(t: &StructTable, mono: &str, i: usize) -> Option<String> {
+    let of = t.by_name.raw(mono).and_then(|&id| t.monos.iter().find(|m| m.0 == id));
+    if let Some(n) = of.and_then(|m| m.2.get(i)).and_then(|(_, ty)| name_of_targ(*ty)) {
+        return t.enums.contains_key(n.as_str()).then_some(n);
+    }
     targ_of_key(t, format!("{}/{i}", mono.rsplit('.').next().unwrap_or(mono)))
 }
 
@@ -197,7 +261,7 @@ pub(super) fn name_of_ty(ty: &AstType, src: &str, t: &StructTable) -> Option<Str
 }
 
 fn name_told(n: &str, t: &StructTable) -> bool {
-    matches!(n, "uint8" | "char8" | "char16" | "char32") || (t.enums.contains_key(n) && !t.payload_enums.contains_key(n))
+    matches!(n, "uint8" | "char8" | "char16" | "char32" | "int64" | "uint64") || (t.enums.contains_key(n) && !t.payload_enums.contains_key(n))
 }
 
 /// The names of the type arguments of `ty`, by `name`; of the element of an
@@ -322,6 +386,9 @@ impl Lowerer<'_> {
     pub(super) fn told(&self, name: Option<String>, at: Option<(Span, &str)>) -> Option<String> {
         let name = name?;
         let Some(p) = name.strip_prefix('\'') else { return Some(name) };
+        if let Some(n) = self.env.iter().find(|(n, _)| n == p).and_then(|(_, t)| name_of_targ(*t)) {
+            return Some(n);
+        }
         let key = self.targ_key(p)?;
         let names = TARG_NAMES.with(|t| {
             let t = &mut *t.borrow_mut();
@@ -329,6 +396,10 @@ impl Lowerer<'_> {
             t.asked.insert(key);
             names
         });
+        // (`int64` and `int` look the same: where both are meant, `int`.)
+        if names.iter().all(|n| matches!(n.as_str(), "" | "int64")) || names.iter().all(|n| matches!(n.as_str(), "" | "uint64")) {
+            return (names.len() == 1).then(|| names.first().cloned()).flatten().filter(|n| !n.is_empty());
+        }
         let mut it = names.iter();
         let first = it.next()?;
         if let (Some(second), Some((at, src))) = (it.next(), at) {
@@ -558,7 +629,7 @@ impl Lowerer<'_> {
                     && self.lookup(b.text(src)).is_none()
                     && self.structs.enums.get(b.text(src)).is_some_and(|c| c.contains_key(name.text(src)))
                 {
-                    return Some(b.text(src).to_string());
+                    return Some(crate::scope::rn(b.text(src)).into_owned());
                 }
                 match self.member_owner(base, src) {
                     Some(id) => self.member_name_of(id, name.text(src), Some(base), src),

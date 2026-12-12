@@ -26,6 +26,7 @@ fn type_global(structs: &StructTable, ty: IrType, named: Option<String>) -> Opti
         _ => {
             let spec = match named {
                 Some(n) if ty.is_int() && structs.enums.contains_key(n.as_str()) => enum_type_spec(structs, &n),
+                Some(n) if ty.is_int() && named_type_spec(&n).is_some() => named_type_spec(&n)?,
                 _ => value_type_spec(structs, ty)?,
             };
             Some(note_value_type(spec))
@@ -144,7 +145,7 @@ fn methods_of(structs: &StructTable, m: &mut Module, id: StructId, owner: &str) 
                 Some(Some((0, at))) => *at,
                 _ => ty,
             };
-            match type_global(structs, ty, names::param_enum(structs, &sig.full_name, k)) {
+            match type_global(structs, ty, names::param_named(structs, &sig.full_name, k)) {
                 Some(g) => answers.push((PARAM + k as i128, g)),
                 None => known = false,
             }

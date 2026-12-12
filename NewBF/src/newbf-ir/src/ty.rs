@@ -35,7 +35,41 @@ pub enum IrType {
     Ref(StructId),
 }
 
+/// N40: a type argument that is an enum, a character or an `int64` is a
+/// number with the name of its type beside the width, so `Show<Colour>` and
+/// `Show<Shape>` are two functions. Only the bindings of type parameters have
+/// one: a value's type never does ([`IrType::plain`]).
+const NAME_SHIFT: u32 = 7;
+/// (Widths of 0xF000 and more stand for a delegate type's own parameters.)
+const NAMES_END: u16 = 0xF000 >> NAME_SHIFT;
+
 impl IrType {
+    /// This number type under the name numbered `name`.
+    pub fn named(self, name: u16) -> IrType {
+        match self {
+            IrType::Int { bits, signed } if name > 0 && name < NAMES_END => {
+                IrType::Int { bits: (bits & ((1 << NAME_SHIFT) - 1)) | (name << NAME_SHIFT), signed }
+            }
+            t => t,
+        }
+    }
+
+    /// The number of its name; 0 for none.
+    pub fn name_no(self) -> u16 {
+        match self {
+            IrType::Int { bits, .. } if bits >> NAME_SHIFT < NAMES_END => bits >> NAME_SHIFT,
+            _ => 0,
+        }
+    }
+
+    /// The type without its name: what a value of it has.
+    pub fn plain(self) -> IrType {
+        match self {
+            IrType::Int { bits, signed } if self.name_no() > 0 => IrType::Int { bits: bits & ((1 << NAME_SHIFT) - 1), signed },
+            t => t,
+        }
+    }
+
     /// Common width helpers (Beef: `int`/`uint` are pointer-width = 64).
     pub const I1: IrType = IrType::Bool;
     pub const I8: IrType = IrType::Int {

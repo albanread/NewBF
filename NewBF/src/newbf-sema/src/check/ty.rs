@@ -4,7 +4,7 @@ use std::rc::Rc;
 
 use newbf_lexer::Span;
 use newbf_parser::{
-    Attribute, CompUnit, Expr, GenericParam, Item, Member, Modifier, Param, Type, TypeDecl, TypeKind,
+    Attribute, CompUnit, Expr, GenericParam, Item, Member, Modifier, Param, ParamModifier, Type, TypeDecl, TypeKind,
 };
 
 use crate::fxmap::HashMap;
@@ -296,6 +296,12 @@ pub(super) struct Index<'a> {
     pub no_return: crate::fxmap::HashSet<&'a str>,
     /// The mixins that end with a `return` of the caller's.
     pub leaving_mixins: crate::fxmap::HashSet<&'a str>,
+    /// Methods of the program that lowering could not tell apart: some type has
+    /// several of the name whose parameters differ, and are the same numbers
+    /// there (`F(int)` beside `F(int64)`, or two enums). By the name and
+    /// [`Index::shape`], what the parameters of each are.
+    pub same: HashMap<(&'a str, String), Vec<String>>,
+    pub same_names: crate::fxmap::HashSet<&'a str>,
     /// Member positions by name, for each type met.
     members: std::cell::RefCell<HashMap<usize, Rc<HashMap<&'a str, Vec<(usize, usize)>>>>>,
 }
@@ -496,6 +502,154 @@ impl<'a> Index<'a> {
                 self.decls[i].parts.push(part);
             }
         }
+        self.find_same();
+    }
+
+    fn find_same(&mut self) {
+        // (What the corlib calls by its name keeps it.)
+        let mut kept: crate::fxmap::HashSet<&'a str> = Default::default();
+        let mut found: HashMap<(usize, &'a str, String), Vec<String>> = HashMap::default();
+        for (i, d) in self.decls.iter().enumerate() {
+            for p in &d.parts {
+                let (src, user) = (self.files[p.file].src, self.files[p.file].user);
+                for m in &p.td.members {
+                    let Member::Method { name, params, attributes, explicit_iface, modifiers, .. } = m else { continue };
+                    let n = name.text(src);
+                    if !user {
+                        if p.td.kind == TypeKind::Interface || has(modifiers, Modifier::Virtual) {
+                            kept.insert(n);
+                        }
+                        continue;
+                    }
+                    if !attributes.is_empty() || explicit_iface.is_some() {
+                        kept.insert(n);
+                    } else if !params.is_empty()
+                        && let Some(told) = self.shape(m, i, *p, false)
+                        && let Some(shape) = self.shape(m, i, *p, true)
+                    {
+                        let all = found.entry((i, n, shape)).or_default();
+                        if !all.contains(&told) {
+                            all.push(told);
+                        }
+                    }
+                }
+            }
+        }
+        for ((_, n, shape), all) in &found {
+            if all.len() > 1 && !kept.contains(n) {
+                self.same.insert((n, shape.clone()), Vec::new());
+                self.same_names.insert(n);
+            }
+        }
+        for ((_, n, shape), all) in found {
+            if let Some(to) = self.same.get_mut(&(n, shape)) {
+                to.extend(all);
+            }
+        }
+        for all in self.same.values_mut() {
+            all.sort();
+            all.dedup();
+        }
+    }
+
+    /// The parameters of a method of `owner` that is not generic, as the source
+    /// has them or (`lowered`) as lowering does. `None`: not known.
+    pub fn shape(&self, m: &'a Member, owner: usize, part: Part<'a>, lowered: bool) -> Option<String> {
+        let src = self.files[part.file].src;
+        let params = match m {
+            Member::Method { generic_params, params, name, .. } => {
+                if !generic_params.is_empty() || !name.text(src).starts_with(|c: char| c.is_alphabetic() || c == '_') {
+                    return None;
+                }
+                params
+            }
+            Member::Constructor { generic_params, params, .. } if generic_params.is_empty() => params,
+            _ => return None,
+        };
+        let at = self.place_in(owner, part);
+        let mut out = String::new();
+        for p in params {
+            match p.modifier {
+                Some((ParamModifier::This | ParamModifier::ThisRef | ParamModifier::Params, _)) => return None,
+                Some((k, _)) => out.push_str(&format!("{k:?} ")),
+                None => {}
+            }
+            self.shape_of(&self.ty(&p.ty, &at), lowered, &mut out)?;
+            out.push(',');
+        }
+        Some(out)
+    }
+
+    fn shape_of(&self, t: &Ty, lowered: bool, out: &mut String) -> Option<()> {
+        match t {
+            Ty::Prim(p) => out.push_str(match p {
+                Prim::I64 if lowered => "int",
+                Prim::U64 if lowered => "uint",
+                Prim::C8 if lowered => "uint8",
+                Prim::C16 if lowered => "uint16",
+                Prim::C32 if lowered => "uint32",
+                p => p.name(),
+            }),
+            Ty::Named(i, _) if lowered && self.decls[*i].is(TypeKind::Enum) && !self.has_payload(*i) => {
+                match self.bases(*i).into_iter().flatten().find(|b| matches!(b, Ty::Prim(_))) {
+                    Some(b) => self.shape_of(&b, true, out)?,
+                    None => out.push_str(self.enum_width(*i)),
+                }
+            }
+            Ty::Named(i, args) => {
+                // (Those two are made of values: see `targs_for` in lower.rs.)
+                let inside = lowered && (self.is_corlib(t, "Span") || self.is_corlib(t, "Nullable"));
+                out.push_str(&format!("{i}<"));
+                for a in args.iter() {
+                    self.shape_of(a, inside, out)?;
+                    out.push(',');
+                }
+                out.push('>');
+            }
+            Ty::Ptr(t) => {
+                self.shape_of(t, lowered, out)?;
+                out.push('*');
+            }
+            Ty::Array(t, n) => {
+                self.shape_of(t, lowered, out)?;
+                out.push_str(&format!("[{n}]"));
+            }
+            Ty::Sized(t, Some(n)) => {
+                self.shape_of(t, lowered, out)?;
+                out.push_str(&format!("[:{n}]"));
+            }
+            Ty::Nullable(t) => {
+                self.shape_of(t, lowered, out)?;
+                out.push('?');
+            }
+            Ty::Tuple(e) => {
+                out.push('(');
+                for (_, t) in e.iter() {
+                    self.shape_of(t, lowered, out)?;
+                    out.push(',');
+                }
+                out.push(')');
+            }
+            // (Lowering knows a delegate by its signature.)
+            Ty::Fn { .. } => out.push_str(&self.show(t)),
+            Ty::Param(n) => out.push_str(n),
+            _ => return None,
+        }
+        Some(())
+    }
+
+    /// The number type of an enum that names none: the smallest for its cases.
+    fn enum_width(&self, id: usize) -> &'static str {
+        let names = self.decls[id].parts.iter().flat_map(|p| {
+            let src = self.src(p.file);
+            p.td.members.iter().filter_map(move |m| match m {
+                Member::EnumCase { name, .. } => Some(name.text(src)),
+                _ => None,
+            })
+        });
+        let all: Vec<i128> = names.filter_map(|n| self.case_number(Some(id), n, 0)).collect();
+        let (lo, hi) = (all.iter().copied().min().unwrap_or(0), all.iter().copied().max().unwrap_or(0));
+        [Prim::I8, Prim::I16, Prim::I32].into_iter().find(|p| p.holds(lo) && p.holds(hi)).map_or("int", |p| p.name())
     }
 
     pub fn src(&self, file: usize) -> &'a str {
