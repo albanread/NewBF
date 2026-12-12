@@ -92,6 +92,9 @@ pub fn prelude() -> &'static [(&'static str, &'static str)] {
         // N24: System.Span<T> (upstream port). Before it, `Span<T>` named
         // nothing and lowered to a bare pointer.
         ("Span.bf", include_str!("../bf/Span.bf")),
+        // N31: System.Range / ClosedRange (upstream port): `a..<b` and
+        // `a...b` as values (fields, parameters, `.Contains`).
+        ("Range.bf", include_str!("../bf/Range.bf")),
     ]
 }
 

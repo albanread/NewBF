@@ -418,10 +418,33 @@ compile time on each field it is on; its `FieldInfo` has `Name` and
 and an `IComptimeTypeApply` attribute on a generic type run for each
 instance and emit into the generic type; instances that emit different
 text are an error (`comptime_generic_owner.bf`). `s.AppendF($"…")` keeps
-`{{ }}` escapes. Still missing: `using` fields (`using public Coords
-mCoords;` forwarding `mX`), anonymous subclasses whose base takes
-constructor arguments, `GetCustomAttribute<T>()`, per-instance comptime
-text.
+`{{ }}` escapes. Still missing: anonymous subclasses whose base takes
+constructor arguments, per-instance comptime text.
+
+**N31 additions**: `using` fields and properties forward their type's
+public members: `cd.mC0 = 123` through `public using ClassC mC;`, methods
+(`cd.MethodC0()`), statics through the type (`ClassD.sA0`), chained
+(members forwarded into a type forward on), a name-less `public using
+Coords;`, and an enum's properties, `Underlying` and `UnderlyingRef`
+(`using_field.bf`). The owner's own members win; among `using` members the
+first declared wins. An anonymous type in member position (`[Union] struct
+{ … } mVals;`, `enum { Left, Right } GetDirection()`, a name-less
+`public struct { … };` forwarding its fields) is a nested type
+(`anon_member_types.bf`). A plain enum's properties read on its values.
+`typeof(T).GetCustomAttribute<A>()` (also `typeof(Self)` and a local
+holding a `typeof`) builds the attribute written on `T`, named members
+included, as `Result<A>.Ok`, or `.Err`; `HasCustomAttribute<A>()` is a
+constant; `if (var a = result)` binds a `Result`'s `Ok` payload; corlib
+types report `System.`/`System.Collections.` in `GetFullName`; a `Type`
+formats as its name (`reflect_attr_fold.bf`). `a..<b` and `a...b` outside
+a `for` are corlib `Range`/`ClosedRange` values with `Contains`, `Length`,
+`Start`, `End`, `Reversed` and `ToString` (`range_values.bf`; a program's
+own `Range` type shadows corlib's). `s == .(1, 2)` builds the struct as
+the other side's type. `f.Invoke(args)` on a function local, `&list[i]`,
+`for (x in sizedArray.GetEnumerator())` (`misc_n31.bf`). Still missing:
+run-time attribute data for value types, `Type.GetMethods`/`Invoke`,
+`GetGenericArgType`, `^n` indices and slices (`list[1...]`), const generic
+parameters (`params float[C]`).
 
 **Comptime and reflection**: `[Comptime]` evaluation, `EmitTypeBody`
 generators, `typeof`, field and method reflection (`comptime_*`,

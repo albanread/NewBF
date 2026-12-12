@@ -9400,10 +9400,24 @@ pub fn lower_program(files: &[SourceFile<'_>], _program: &Program) -> Module {
     // owned here for the duration of lowering.
     let t_lp = std::time::Instant::now();
     let prelude = newbf_corlib::prelude();
+    // N31: corlib's `Range`/`ClosedRange` give way to a program's own type
+    // of either name (NewBF keys types by simple name; upstream's are in
+    // `System`, which a program's namespace shadows).
+    fn declares(items: &[Item], src: &str, names: &[&str]) -> bool {
+        items.iter().any(|it| match it {
+            Item::Namespace { body: Some(b), .. } => declares(b, src, names),
+            Item::Type(td) => names.contains(&td.name.text(src)),
+            _ => false,
+        })
+    }
+    let user_range = files.iter().any(|f| declares(&f.unit.items, f.src, &["Range", "ClosedRange"]));
     let prelude_units: Vec<CompUnit> = prelude
         .iter()
         .enumerate()
-        .map(|(i, ns)| parse_file(ns.1, FileId(10_000u32 + i as u32)).0)
+        .map(|(i, ns)| {
+            let text = if user_range && ns.0 == "Range.bf" { "" } else { ns.1 };
+            parse_file(text, FileId(10_000u32 + i as u32)).0
+        })
         .collect();
 
     // IT-T3: rewrite every yield-bearing `List<E>`-returning generator into an
@@ -13995,6 +14009,19 @@ impl<'a> Lowerer<'a> {
             Stmt::ForEach {
                 name, iter, body, ..
             } => {
+                // N31: `for (x in a.GetEnumerator())` over a fixed-size array
+                // iterates the array.
+                let iter: &Expr = match iter {
+                    Expr::Call { callee, args, .. }
+                        if args.is_empty()
+                            && let Expr::Member { base, name: m, conditional: false, .. } = &**callee
+                            && m.text(src) == "GetEnumerator"
+                            && self.expr_struct_id(base, src).is_some_and(|id| self.structs.sized_info.contains_key(&id)) =>
+                    {
+                        base
+                    }
+                    other => other,
+                };
                 // Two iterable shapes lower to counting loops (both with
                 // `break`/`continue` wired to the loop stack): a numeric range
                 // `lo..<hi` / `lo...hi`, or a List-like receiver with
@@ -16200,6 +16227,17 @@ impl<'a> Lowerer<'a> {
                 op, target, value, ..
             } => self.assign(*op, target, value, src),
             Expr::Call { span, callee, args } => {
+                // N31: `f.Invoke(args)` on a `function`/`delegate` local or
+                // parameter is `f(args)`.
+                if let Expr::Member { base, name, conditional: false, .. } = &**callee
+                    && name.text(src) == "Invoke"
+                    && let Expr::Ident(n) = strip_parens(base)
+                    && self.fn_sigs.contains_key(n.text(src))
+                    && self.lookup(n.text(src)).is_some()
+                {
+                    let call = Expr::Call { span: *span, callee: Box::new(Expr::Ident(*n)), args: args.clone() };
+                    return self.expr(&call, src);
+                }
                 // N30: `nameof(x)` is the last name of its argument, which is
                 // not evaluated: `nameof(point.x)` is "x", `nameof(List<int>)`
                 // "List", `nameof(T)` "T".
@@ -16998,6 +17036,26 @@ impl<'a> Lowerer<'a> {
                     self.last_addr_elem = Some(elem);
                     return (addr, IrType::Ptr);
                 }
+                // N31: `&list[i]` on a class with a `T* Ptr` property and an
+                // indexer: the element's address, `list.Ptr + i`.
+                if let Expr::Index { base, args, .. } = strip_parens(operand)
+                    && let [ix] = args.as_slice()
+                    && let Some(IrType::Ref(id)) = self.expr_struct_id(base, src).map(IrType::Ref)
+                    && matches!(self.structs.kinds[id.0 as usize], StructKind::Ref)
+                    && let Some(gp) = self.structs.methods[id.0 as usize].get("get_Ptr").and_then(|c| pick_overload(c, &[], true)).cloned()
+                    && let Some(gt) = self.structs.methods[id.0 as usize].get("get_this").and_then(|c| c.iter().find(|m| m.params.len() == 2)).cloned()
+                {
+                    let (bv, _) = self.expr(base, src);
+                    let (p, _) = self.call_instance_on_ptr(&gp, bv, Vec::new());
+                    let (iv, it) = self.expr(ix, src);
+                    let elem = gt.ret;
+                    let v = self.ptr_offset(p, elem, iv, it, false);
+                    if let Value::Inst(i) = &v {
+                        self.inst_elems.insert(*i, elem);
+                    }
+                    self.last_addr_elem = Some(elem);
+                    return (v, IrType::Ptr);
+                }
                 self.diag_at(operand.span(), src, "cannot take the address of this expression");
                 return (undef(IrType::Ptr), IrType::Ptr);
             }
@@ -17425,6 +17483,29 @@ impl<'a> Lowerer<'a> {
             self.fb.br(join_b);
             self.fb.switch_to(join_b);
             return (self.fb.load(slot, IrType::Bool), IrType::Bool);
+        }
+        // N31: `a..<b` / `a...b` outside a `for` is a corlib `Range` /
+        // `ClosedRange` value.
+        if matches!(op, AstBin::Range | AstBin::ClosedRange)
+            && let Some(id) = self.structs.by_name.get(if op == AstBin::Range { "Range" } else { "ClosedRange" }).copied()
+            && let Some(fs) = field_pos(self.structs, id, "mStart")
+            && let Some(fe) = field_pos(self.structs, id, "mEnd")
+        {
+            let (l, lt) = self.expr(lhs, src);
+            let (r, rt) = self.expr(rhs, src);
+            if lt.is_int() && rt.is_int() {
+                let sty = IrType::Struct(id);
+                let slot = self.fb.alloca(sty);
+                let l = self.coerce(l, lt, IrType::I64);
+                let r = self.coerce(r, rt, IrType::I64);
+                let a = self.fb.field_addr(slot.clone(), id, fs as u32);
+                self.fb.store(a, l);
+                let a = self.fb.field_addr(slot.clone(), id, fe as u32);
+                self.fb.store(a, r);
+                return (self.fb.load(slot, sty), sty);
+            }
+            self.diag_at(lhs.span(), src, &format!("operator `{}` needs integer operands", op.as_str()));
+            return (undef(IrType::I64), IrType::I64);
         }
         // N8: a bare `.Case` operand resolves against the other operand's
         // int-backed enum (`e == .NotFound`), before the unique-name search.
