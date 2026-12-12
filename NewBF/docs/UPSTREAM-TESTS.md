@@ -9,12 +9,12 @@
 | Arrays.bf | yes | 1 / 1 |  |
 | Bitfields.bf | yes | 1 / 1 |  |
 | Boxing.bf | no | 0 / 0 | Boxing.bf:75: error: no method 'GetBoxed' matching these arguments on 'saVariant' (in 'Boxing.TestBasics') |
-| Cascades.bf | no | 0 / 0 | Cascades.bf:53: error: the name 'b' does not exist in the current context (in 'Cascades.TestBasics') |
+| Cascades.bf | no | 0 / 0 | Cascades.bf:60: error: the name 'e' does not exist in the current context (in 'Cascades.TestBasics') |
 | Comptime.bf | no | 0 / 0 | Comptime.bf:48: error: no method 'EmitTypeBody' matching these arguments on 'Compiler' (in 'Comptime.IFaceAAttribute.ApplyToType') |
 | ConstEval.bf | no | 0 / 0 | ConstEval.bf:87: error: cannot iterate over 'numList.Split(',')': NewBF knows no enumerator for its type (in 'ConstEval.GetSorted') |
 | ConstExprs.bf | no | 0 / 0 | ConstExprs.bf:120: error: no enum has a case named '.CONST' (in 'ConstExprs.TestBasics') |
 | ConstraintReification.bf | no | 0 / 0 | ConstraintReification.bf:39: error: undefined value reaches code: cmp sge is undef:i64 (in 'ConstraintReification.GetRuntimeType') |
-| Constraints.bf | no | 0 / 0 | Constraints.bf:35: error: cannot iterate over 'param1': NewBF knows no enumerator for its type (in 'Constraints.Method2$pS90') |
+| Constraints.bf | no | 0 / 0 | Constraints.bf:35: error: cannot iterate over 'param1': NewBF knows no enumerator for its type (in 'Constraints.Method2$pS83') |
 | CrashCatcher.bf | yes | 0 / 0 |  |
 | CustomObjectAlloc.bf | yes | 1 / 1 |  |
 | Defaults.bf | no | 0 / 0 | Defaults.bf:43: error: undefined value reaches code: sitofp is undef:i64 (in 'Defaults.CheckBasics') |
@@ -29,7 +29,7 @@
 | FuncRefs.bf | no | 0 / 0 | FuncRefs.bf:101: error: cannot infer the type arguments of generic method 'DoIt' from these arguments; write them explicitly ('DoIt<…>(…)') (in 'FuncRefs.TestA. |
 | Functions.bf | no | 0 / 0 | Functions.bf:216: error: no method 'Invoke' matching these arguments on 'func' (in 'Functions.Zoop.TestDefer') |
 | Generics.bf | no | 0 / 0 | Generics.bf:460: error: no 'Add' method takes this initializer entry (in 'Generics.TestBasics') |
-| Generics2.bf | no | 0 / 0 | Generics2.bf:73: error: the name 'mComparer' does not exist in the current context (an outside symbol needs an 'extern' with '[LinkName]') (in 'TestFunc$pp.Chec |
+| Generics2.bf | no | 0 / 0 | Generics2.bf:73: error: the name 'mComparer' does not exist in the current context (an outside symbol needs an 'extern' with '[LinkName]') (in 'TestFunc$R2p.Che |
 | Globals.bf | no | 0 / 0 | Globals.bf:19: error: no method 'EmitTypeBody' matching these arguments on 'Compiler' (in 'OtherEmit.{.Generate') |
 | Helper.bf | yes | 0 / 0 |  |
 | Indexers.bf | yes | 1 / 1 |  |
