@@ -19,6 +19,12 @@ class Program {
 		case 7: List<int> l = scope .(); l.Add(1); l[sIndex] += 4; return 0;
 		case 8: Span<int> s = .(sArr); return s[1...sIndex].Length;
 		case 9: return sArr[^(sIndex - 3)];
+		case 10: int[,] m = scope int[2, 3]; m[0, sIndex] = 9; return m[1, 0];
+		case 11: int[,] m = scope int[2, 3]; return m[sIndex, 0];
+		case 12: List<int> l = scope .() { 1, 2 }; l.RemoveAt(sIndex); return l.Count;
+		case 13: List<int> l = scope .(); return l.PopBack();
+		case 14: StringView v = "hello"; return v.Substring(2, 37 + sIndex).Length;
+		case 15: String s = scope .("abc"); s.Remove(2, sIndex); return s.Length;
 		default: return 0;
 		}
 	}

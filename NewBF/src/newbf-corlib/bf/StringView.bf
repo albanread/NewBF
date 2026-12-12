@@ -91,9 +91,11 @@ struct StringView {
 
 	// N34: views of a part, and searches. None of them copies.
 	public StringView Substring(int pos) {
+		Runtime.Assert((uint)pos <= (uint)this.mLength, "Substring: the position is past the end");
 		return StringView(this.mPtr + pos, this.mLength - pos);
 	}
 	public StringView Substring(int pos, int length) {
+		Runtime.Assert(pos >= 0 && length >= 0 && pos + length <= this.mLength, "Substring: the range is not in the text");
 		return StringView(this.mPtr + pos, length);
 	}
 	public int IndexOf(char8 c) { return this.IndexOf(c, 0); }

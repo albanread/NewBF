@@ -89,4 +89,15 @@ class Program {
         delete p;        // balanced → silent
         return 0;
     }
+
+    // N40: freed by what it is given to, kept by a list, or the allocator's.
+    static void Free(Node n) { delete n; }
+    static int32 GivenAway(Arena arena, NodeList list) {
+        let p = new Node();
+        Free(p);
+        let q = new Node();
+        list.Add(q);
+        let r = new:arena Node();
+        return r.value;
+    }
 }

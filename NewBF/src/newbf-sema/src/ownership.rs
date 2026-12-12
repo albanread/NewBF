@@ -115,9 +115,10 @@ pub(crate) fn check_delete_flow(
     interner: &Interner,
 ) -> Vec<Diagnostic> {
     let classes = class_name_set(graph, interner);
+    let keeps = keepers(files);
     let mut diags = Vec::new();
     for f in files {
-        walk_items(&f.unit.items, f.src, &classes, &mut diags);
+        walk_items(&f.unit.items, f.src, &classes, &keeps, &mut diags);
     }
     diags
 }
@@ -139,18 +140,89 @@ fn class_name_set(graph: &DefGraph, interner: &Interner) -> crate::fxmap::HashSe
     set
 }
 
+/// N40: by method name, whether a call by it leaves the caller the owner of what it
+/// passes. A method may free its argument (or the object it is called on), or
+/// put it in a field or a list whose owner frees it later. The program's own
+/// methods of a name are looked at, all of them: one only reads a parameter
+/// when each place that names it is `p.member`, `p[i]` or a comparison. The
+/// corlib's printing keeps nothing; any other call may.
+fn keepers(files: &[SourceFile<'_>]) -> HashMap<String, bool> {
+    fn only_read(text: &str, name: &str) -> bool {
+        let word = |c: char| c.is_alphanumeric() || c == '_';
+        text.match_indices(name).all(|(at, _)| {
+            let (before, after) = (&text[..at], &text[at + name.len()..]);
+            if before.ends_with(word) || after.starts_with(word) {
+                return true;
+            }
+            let after = after.trim_start();
+            !before.trim_end().ends_with('&')
+                && (["==", "!=", "is ", "?.", "["].iter().any(|t| after.starts_with(t))
+                    || after.starts_with('.') && !after.starts_with(".."))
+        })
+    }
+    fn look(members: &[Member], owner: &str, src: &str, good: &mut HashMap<String, bool>) {
+        for m in members {
+            let (name, params, body) = match m {
+                Member::Method { name, params, body, .. } => (name.text(src), params, body),
+                Member::Constructor { params, body, .. } => (owner, params, body),
+                Member::Nested(n) => {
+                    look(&n.members, n.name.text(src), src, good);
+                    continue;
+                }
+                _ => continue,
+            };
+            let span = match body {
+                MethodBody::Block(s) => s.span(),
+                MethodBody::Expr(e) => e.span(),
+                MethodBody::None => continue,
+            };
+            let text = span.text(src);
+            let ok = only_read(text, "this") && params.iter().filter_map(|p| p.name).all(|p| only_read(text, p.text(src)));
+            *good.entry(name.to_string()).or_insert(true) &= ok;
+        }
+    }
+    fn items(its: &[Item], src: &str, good: &mut HashMap<String, bool>) {
+        for it in its {
+            match it {
+                Item::Namespace { body: Some(b), .. } => items(b, src, good),
+                Item::Type(td) => look(&td.members, td.name.text(src), src, good),
+                _ => {}
+            }
+        }
+    }
+    let mut good: HashMap<String, bool> = HashMap::default();
+    for n in ["Write", "WriteLine"] {
+        good.insert(n.into(), true);
+    }
+    for f in files {
+        items(&f.unit.items, f.src, &mut good);
+    }
+    good
+}
+
+/// The last name of what is called.
+fn callee_name<'s>(e: &Expr, src: &'s str) -> Option<&'s str> {
+    match strip_paren(e) {
+        Expr::Ident(s) => Some(s.text(src)),
+        Expr::Member { name, .. } => Some(name.text(src)),
+        Expr::Generic { base, .. } => callee_name(base, src),
+        _ => None,
+    }
+}
+
 // ── item / member traversal ──────────────────────────────────────────────────
 
 fn walk_items(
     items: &[Item],
     src: &str,
     classes: &crate::fxmap::HashSet<String>,
+    keeps: &HashMap<String, bool>,
     diags: &mut Vec<Diagnostic>,
 ) {
     for it in items {
         match it {
-            Item::Namespace { body: Some(b), .. } => walk_items(b, src, classes, diags),
-            Item::Type(td) => walk_type(td, src, classes, diags),
+            Item::Namespace { body: Some(b), .. } => walk_items(b, src, classes, keeps, diags),
+            Item::Type(td) => walk_type(td, src, classes, keeps, diags),
             _ => {}
         }
     }
@@ -160,19 +232,20 @@ fn walk_type(
     td: &TypeDecl,
     src: &str,
     classes: &crate::fxmap::HashSet<String>,
+    keeps: &HashMap<String, bool>,
     diags: &mut Vec<Diagnostic>,
 ) {
     for m in &td.members {
         match m {
             Member::Method { body, .. }
             | Member::Constructor { body, .. }
-            | Member::Destructor { body, .. } => walk_body(body, src, classes, diags),
+            | Member::Destructor { body, .. } => walk_body(body, src, classes, keeps, diags),
             Member::Property { accessors, .. } => {
                 for a in accessors {
-                    walk_body(&a.body, src, classes, diags);
+                    walk_body(&a.body, src, classes, keeps, diags);
                 }
             }
-            Member::Nested(n) => walk_type(n, src, classes, diags),
+            Member::Nested(n) => walk_type(n, src, classes, keeps, diags),
             _ => {}
         }
     }
@@ -182,6 +255,7 @@ fn walk_body(
     body: &MethodBody,
     src: &str,
     classes: &crate::fxmap::HashSet<String>,
+    keeps: &HashMap<String, bool>,
     diags: &mut Vec<Diagnostic>,
 ) {
     // Only block bodies can contain `let p = …; delete p;` sequences. An
@@ -191,6 +265,7 @@ fn walk_body(
         let mut cx = Cx {
             src,
             classes,
+            keeps,
             diags,
             locals: crate::fxmap::HashSet::default(),
         };
@@ -222,6 +297,8 @@ struct Tracked {
 struct Cx<'a> {
     src: &'a str,
     classes: &'a crate::fxmap::HashSet<String>,
+    /// See [`keepers`].
+    keeps: &'a HashMap<String, bool>,
     diags: &'a mut Vec<Diagnostic>,
     /// Names declared as **locals** in the current body (via `Stmt::Local`).
     /// Used to distinguish `local = new T()` (a trackable re-own) from
@@ -688,14 +765,22 @@ impl Cx<'_> {
             // non-bare args for nested drops.
             Expr::Call { callee, args, .. } => {
                 self.flow_use(callee, env);
+                let keeps = callee_name(callee, self.src).and_then(|n| self.keeps.get(n)).copied();
+                if keeps == Some(false) && let Expr::Member { base, .. } = strip_paren(callee) {
+                    self.give(base, env);
+                }
                 for a in args {
                     self.flow_arg(a, env);
+                    if keeps != Some(true) {
+                        self.give(a, env);
+                    }
                 }
             }
             Expr::MixinCall { callee, args, .. } => {
                 self.flow_use(callee, env);
                 for a in args {
                     self.flow_arg(a, env);
+                    self.give(a, env);
                 }
             }
             Expr::Index { base, args, .. } => {
@@ -765,6 +850,16 @@ impl Cx<'_> {
                 // Owning states (Owned/OwnedScope) are kept — borrow, not move.
             }
             other => self.flow_use(other, env),
+        }
+    }
+
+    /// `e` goes to a call that may free it or keep it: who owns it then is not
+    /// known. (A `scope` one is still freed by its scope.)
+    fn give(&mut self, e: &Expr, env: &mut Env) {
+        if let Expr::Ident(s) = strip_paren(e)
+            && env.get(s.text(self.src)).is_some_and(|t| t.state == State::Owned)
+        {
+            env.remove(s.text(self.src));
         }
     }
 
@@ -910,6 +1005,11 @@ impl Cx<'_> {
                 // counts. `ctor_class_name` returns the simple type name for the
                 // construction shapes and `None` for array shapes.
                 if is_array_new(operand) {
+                    return AllocClass::Other;
+                }
+                // N40: `new:bump C()`: the allocator frees it.
+                let at = e.span().text(self.src).trim_start_matches(|c: char| c.is_alphabetic() || c == '(');
+                if *kw == PrefixKw::New && at.starts_with(':') {
                     return AllocClass::Other;
                 }
                 let base = ctor_class_name(operand, self.src);

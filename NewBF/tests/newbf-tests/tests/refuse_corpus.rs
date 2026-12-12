@@ -16,10 +16,16 @@ fn corpus_dir() -> PathBuf {
 /// The errors of a program, by line.
 fn errors(src: &str, name: &str) -> BTreeMap<u32, Vec<String>> {
     let (unit, pdiags) = parse_file(src, FileId(0));
-    assert!(pdiags.is_empty(), "{name}: parse diagnostics: {pdiags:?}");
+    let mut out: BTreeMap<u32, Vec<String>> = BTreeMap::new();
+    if !pdiags.is_empty() {
+        for d in &pdiags {
+            let line = src[..d.span.lo as usize].matches('\n').count() as u32 + 1;
+            out.entry(line).or_default().push(d.message.clone());
+        }
+        return out;
+    }
     let files = [SourceFile { file: FileId(0), src, unit: &unit, name }];
     let (_, emit) = newbf_comptime::run_emission(&files).expect("comptime emission succeeds");
-    let mut out: BTreeMap<u32, Vec<String>> = BTreeMap::new();
     for d in &emit.diagnostics {
         let (line, message) = d
             .strip_prefix(&format!("{name}:"))

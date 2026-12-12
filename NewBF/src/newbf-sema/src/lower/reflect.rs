@@ -165,8 +165,9 @@ fn type_query(structs: &StructTable, m: &mut Module, id: StructId) -> Option<Str
     Some(name)
 }
 
-/// Whether the program itself calls, at run time, one of `Type`'s methods
-/// `names` of Reflect.bf (a `[Comptime]` generator's are folded before).
+/// Whether the program itself calls one of `Type`'s methods `names` of
+/// Reflect.bf: at run time, or (N40) in a `[Comptime]` method, where it was not
+/// folded before.
 fn calls(structs: &StructTable, m: &Module, names: &[&str]) -> bool {
     let Some(ty) = structs.by_name.get("Type") else { return false };
     let methods = &structs.methods[ty.0 as usize];
@@ -179,7 +180,7 @@ fn calls(structs: &StructTable, m: &Module, names: &[&str]) -> bool {
         .map(|s| s.full_name.as_str())
         .collect();
     let own = |f: &str| ["Type.", "FieldInfo.", "MethodInfo.", "ReflectCalls."].iter().any(|p| f.starts_with(p));
-    m.funcs.iter().filter(|f| !own(&f.name) && !m.comptime.contains(&f.name)).any(|f| {
+    m.funcs.iter().filter(|f| !own(&f.name)).any(|f| {
         f.insts.iter().any(|i| matches!(&i.kind, newbf_ir::InstKind::Call { callee, .. } if asked.contains(callee.name.as_str())))
     })
 }

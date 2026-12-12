@@ -55,6 +55,14 @@ impl Lowerer<'_> {
         self.check_call(i.clone(), n, at, src);
     }
 
+    /// N40: one index of `a[i, j]`, whose dimension's length is at `len`.
+    pub(super) fn check_dim(&mut self, len: &Value, i: &Value, at: Span, src: &str) {
+        if self.checks(at) {
+            let n = self.fb.load(len.clone(), IrType::I64);
+            self.check_call(i.clone(), n, at, src);
+        }
+    }
+
     /// The index `i` into a fixed-size array of `n`.
     pub(super) fn check_sized(&mut self, i: &Value, n: u64, at: Span, src: &str) {
         if let Value::Const(Const::Int(v, _)) = i

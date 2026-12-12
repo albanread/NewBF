@@ -122,6 +122,7 @@ class List<T> : IEnumerable<T> {
 	// Remove the element at `index`, shifting later elements down one slot and
 	// decrementing the count. Assumes a valid index (caller-checked).
 	public void RemoveAt(int index) {
+		Runtime.Assert((uint)index < (uint)this.mCount, "List.RemoveAt: no such index");
 		for (int i = index; i < this.mCount - 1; i++) {
 			this.mItems[i] = this.mItems[i + 1];
 		}
@@ -130,11 +131,13 @@ class List<T> : IEnumerable<T> {
 	// Drop all elements (count to 0) while keeping the buffer for reuse.
 	// N38: take the last or the first element out, and give it.
 	public T PopBack() {
+		Runtime.Assert(this.mCount != 0, "List: taken from an empty list");
 		T v = this.mItems[this.mCount - 1];
 		this.mCount = this.mCount - 1;
 		return v;
 	}
 	public T PopFront() {
+		Runtime.Assert(this.mCount != 0, "List: taken from an empty list");
 		T v = this.mItems[0];
 		this.RemoveAt(0);
 		return v;
@@ -147,10 +150,12 @@ class List<T> : IEnumerable<T> {
 		return false;
 	}
 	public void RemoveRange(int index, int count) {
+		Runtime.Assert(index >= 0 && count >= 0 && index + count <= this.mCount, "List: the range removed is not in it");
 		for (int i = index; i + count < this.mCount; i++) { this.mItems[i] = this.mItems[i + count]; }
 		this.mCount = this.mCount - count;
 	}
 	public void RemoveAtFast(int index) {
+		Runtime.Assert((uint)index < (uint)this.mCount, "List.RemoveAt: no such index");
 		this.mCount = this.mCount - 1;
 		this.mItems[index] = this.mItems[this.mCount];
 	}
@@ -177,6 +182,7 @@ class List<T> : IEnumerable<T> {
 	// Insert `value` at `index`, shifting elements [index..] up one slot.
 	// Assumes 0 <= index <= count (caller-checked).
 	public void Insert(int index, T value) {
+		Runtime.Assert((uint)index <= (uint)this.mCount, "List.Insert: no such index");
 		if (this.mCount >= this.mCap) { this.Grow(); }
 		for (int i = this.mCount; i > index; i--) {
 			this.mItems[i] = this.mItems[i - 1];

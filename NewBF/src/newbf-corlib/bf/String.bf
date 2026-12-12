@@ -169,6 +169,7 @@ class String {
 	// A new String of `len` chars starting at `start`. Assumes valid arguments
 	// (caller-checked); builds the result through the same Append path as Grow.
 	public String Substring(int start, int len) {
+		Runtime.Assert(start >= 0 && len >= 0 && start + len <= this.mLength, "Substring: the range is not in the text");
 		String r = new String();
 		for (int i = 0; i < len; i++) {
 			r.Append(this.mPtr[start + i]);
@@ -328,6 +329,7 @@ class String {
 	public void Append(char8* p, int length) { this.Append(StringView(p, length)); }
 	public void Append(char8 c, int count) { for (int i = 0; i < count; i++) { this.Append(c); } }
 	public void Remove(int start, int length) {
+		Runtime.Assert(start >= 0 && length >= 0 && start + length <= this.mLength, "String.Remove: the range is not in the text");
 		if (this.mCapacity == 0) { this.Grow(); }
 		Internal.MemMove(this.mPtr + start, this.mPtr + start + length, this.mLength - start - length);
 		this.mLength = this.mLength - length;

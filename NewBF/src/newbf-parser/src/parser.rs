@@ -364,6 +364,7 @@ impl<'a> Parser<'a> {
                     Expr::TypeOf { span: self.finish(from), ty }
                 } else {
                     let was = std::mem::replace(&mut self.after_is, op != BinOp::Case);
+                    let binds = matches!(self.kind(), TokenKind::Keyword(Keyword::Let | Keyword::Var));
                     let r = self.unary();
                     self.after_is = was;
                     // N39: `x case 0...5`
@@ -374,6 +375,14 @@ impl<'a> Parser<'a> {
                             self.bump();
                             let to = self.unary();
                             Expr::Binary { span: self.finish(from), op, lhs: Box::new(r), rhs: Box::new(to) }
+                        }
+                        // N40: `o case let i as int` would test for `let i`
+                        // and then cast the answer.
+                        TokenKind::Keyword(Keyword::As)
+                            if op == BinOp::Case && binds =>
+                        {
+                            self.pattern_as();
+                            r
                         }
                         _ => r,
                     }
@@ -642,11 +651,64 @@ impl<'a> Parser<'a> {
             ty = if star { Type::Pointer { span, inner } } else { Type::Nullable { span, inner } };
             suffixed = true;
         }
-        if self.diagnostics.len() > save.diag_len || plain && !suffixed || !self.at(TokenKind::LBracket) {
+        let more = if self.at(TokenKind::LBracket) { self.array_ranks_after_first() } else { Vec::new() };
+        if self.diagnostics.len() > save.diag_len || plain && !suffixed && more.is_empty() || !self.at(TokenKind::LBracket) {
             self.restore(save);
             return None;
         }
-        Some(Expr::TypeOf { span: self.finish(lo), ty })
+        if more.is_empty() {
+            return Some(Expr::TypeOf { span: self.finish(lo), ty });
+        }
+        // `new int[2][]`, `new int[][](a, b)`: an array of `int[]`.
+        let elem = self.finish(lo);
+        for &rank in &more {
+            ty = Type::Array { span: elem, inner: Box::new(ty), rank };
+        }
+        self.bump(); // [
+        let args = self.arg_list(TokenKind::RBracket);
+        self.expect(TokenKind::RBracket, "`]` to close the array's size");
+        for rank in more {
+            for _ in 0..rank + 1 {
+                self.bump();
+            }
+        }
+        Some(Expr::Index { span: self.finish(lo), base: Box::new(Expr::TypeOf { span: elem, ty }), args })
+    }
+
+    /// At the `as` of `case let i as int`, which is not Beef.
+    fn pattern_as(&mut self) {
+        self.error("a pattern has no `as`: write `if (let i = o as int?)`, or `if (let s = o as String)` for a class");
+        self.bump();
+        let _ = self.ty();
+        self.eat(TokenKind::Question);
+    }
+
+    /// At the `[` of `[n][][,]`: the ranks of the brackets after the first,
+    /// where they are all empty.
+    fn array_ranks_after_first(&self) -> Vec<u32> {
+        let (mut i, mut depth) = (0, 0);
+        loop {
+            match self.nth_kind(i) {
+                TokenKind::LBracket => depth += 1,
+                TokenKind::RBracket => depth -= 1,
+                TokenKind::Eof => return Vec::new(),
+                _ => {}
+            }
+            i += 1;
+            if depth == 0 {
+                break;
+            }
+        }
+        let mut ranks = Vec::new();
+        while self.nth_kind(i) == TokenKind::LBracket {
+            let commas = (1..).take_while(|k| self.nth_kind(i + k) == TokenKind::Comma).count();
+            if self.nth_kind(i + 1 + commas) != TokenKind::RBracket {
+                return Vec::new();
+            }
+            ranks.push(commas as u32 + 1);
+            i += commas + 2;
+        }
+        ranks
     }
 
     fn postfix(&mut self, mut e: Expr) -> Expr {
@@ -2122,7 +2184,15 @@ impl<'a> Parser<'a> {
             let mut guard = None;
             let mut extra = Vec::new();
             let pattern = if self.eat_kw(Keyword::Case) {
-                let first = self.expr();
+                let cast = (self.at_kw(Keyword::Let) || self.at_kw(Keyword::Var))
+                    && self.nth_kind(2) == TokenKind::Keyword(Keyword::As);
+                let first = if cast {
+                    let e = self.unary();
+                    self.pattern_as();
+                    e
+                } else {
+                    self.expr()
+                };
                 // Multiple values per case: `case a, b, c:` — the arm matches any.
                 while self.eat(TokenKind::Comma) {
                     if self.at(TokenKind::Colon) {

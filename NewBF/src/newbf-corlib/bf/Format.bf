@@ -486,3 +486,21 @@ class NumberFormat {
 		}
 	}
 }
+
+// N40: a pointer that is printed, as upstream's System.Pointer (Pointer.bf)
+// shows it: `(int*)0x1'0460A2B4`, and a `void*` without its type. The checks
+// put it around the pointer.
+struct __NewBFPointer {
+	void* mVal;
+	char8* mType;
+	public this(void* val, char8* type) { mVal = val; mType = type; }
+
+	public override void ToString(String strBuffer) {
+		if (mType != null) { strBuffer.Append("("); strBuffer.Append(StringView(mType)); strBuffer.Append(")"); }
+		uint64 v = (uint64)(int)mVal;
+		strBuffer.Append("0x");
+		NumberFormat.AppendHex(strBuffer, v >> 32, 1, true);
+		strBuffer.Append("'");
+		NumberFormat.AppendHex(strBuffer, v & 0xFFFFFFFF, 8, true);
+	}
+}

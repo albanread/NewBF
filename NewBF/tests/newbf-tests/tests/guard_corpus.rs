@@ -262,7 +262,7 @@ fn a_cast_to_the_wrong_class_stops_the_program_and_names_its_line() {
 fn an_index_out_of_range_stops_the_program_and_names_its_line() {
     let src = std::fs::read_to_string(guard_corpus_dir().join("index_out_of_range.bf")).expect("program");
     let dir = std::env::temp_dir();
-    for (which, want) in [(3, 3), (3, 3), (3, 3), (1, 1), (-1, 1), (3, 3), (3, 3), (3, 1), (4, 3), (3, 3)].iter().enumerate() {
+    for (which, want) in [(3, 3), (3, 3), (3, 3), (1, 1), (-1, 1), (3, 3), (3, 3), (3, 1), (4, 3), (3, 3), (3, 3), (3, 2)].iter().enumerate() {
         let path = dir.join(format!("newbf_index_{}_{which}.bf", std::process::id()));
         std::fs::write(&path, src.replace("Test(0);", &format!("Test({which});"))).expect("write");
         let out = Command::new(env!("CARGO_BIN_EXE_guard_runner")).arg("run").arg(&path).output().expect("runs");
@@ -272,5 +272,19 @@ fn an_index_out_of_range_stops_the_program_and_names_its_line() {
         let text = String::from_utf8_lossy(&out.stdout);
         assert!(text.contains(&msg), "case {which}: wanted `{msg}`, got:\n{text}");
         assert!(!out.status.success(), "case {which} must stop");
+    }
+    // N40: the corlib's own, with or without the checks.
+    for (which, msg) in [
+        (12, "List.RemoveAt: no such index"),
+        (13, "List: taken from an empty list"),
+        (14, "Substring: the range is not in the text"),
+        (15, "String.Remove: the range is not in the text"),
+    ] {
+        let path = dir.join(format!("newbf_index_{}_{which}.bf", std::process::id()));
+        std::fs::write(&path, src.replace("Test(0);", &format!("Test({which});"))).expect("write");
+        let out = Command::new(env!("CARGO_BIN_EXE_guard_runner")).arg("run").arg(&path).output().expect("runs");
+        let _ = std::fs::remove_file(&path);
+        let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(text.contains(msg) && !out.status.success(), "case {which}: wanted `{msg}`, got:\n{text}");
     }
 }

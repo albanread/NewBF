@@ -528,19 +528,16 @@ typealias Id = int;
         );
     }
 
-    /// A `[Comptime]` generic method instantiated by a call must NOT emit a
-    /// plain (un-folded) runtime monomorph — the gen-method path can't register
-    /// it for comptime folding, so emitting it would silently run at runtime.
+    /// N40: a call of a `[Comptime]` generic method makes its monomorph, which
+    /// is marked for the fold like an ordinary `[Comptime]` method's symbol.
     #[test]
-    fn comptime_generic_call_emits_no_monomorph() {
-        let ir = lower_src(
-            "class Program { [Comptime] public static T Id<T>(T x) { return x; } \
-             public static int32 Main() { return Id<int32>(7); } }",
-        );
-        assert!(
-            !ir.contains("Id$"),
-            "no [Comptime] generic monomorph may be emitted or called: {ir}"
-        );
+    fn comptime_generic_call_is_marked_for_the_fold() {
+        let src = "class Program { [Comptime] public static T Id<T>(T x) { return x; } \
+             public static int32 Main() { return Id<int32>(7); } }";
+        let (unit, _) = newbf_parser::parse_file(src, FileId(0));
+        let files = [SourceFile { file: FileId(0), src, unit: &unit, name: "" }];
+        let module = lower_program(&files, &analyze(&files));
+        assert!(module.comptime.iter().any(|s| s == "Program.Id$i32"), "{:?}", module.comptime);
     }
 
     /// An inherited generic instance method (declared on a base, called on a

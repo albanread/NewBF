@@ -231,6 +231,12 @@ impl<'a, 'x> Checker<'a, 'x> {
             }
     }
 
+    /// A pointer about to be printed shows its type and its address.
+    fn show_ptr(&mut self, e: &'a Expr, to: &Ty) {
+        let of = if *to == Ty::Void { "null".into() } else { format!("\"{}*\"", self.ix.show(to)) };
+        self.wrap(e.span(), "__NewBFPointer((void*)(".into(), &format!("), {of})"));
+    }
+
     /// Say which enum, or which kind of character, `e` is, where it is about
     /// to be printed or boxed: lowering knows the number only.
     fn name_it(&mut self, e: &'a Expr, t: &Ty) {
@@ -983,7 +989,10 @@ impl<'a, 'x> Checker<'a, 'x> {
                 for p in parts {
                     if let InterpPart::Hole(h) = p {
                         let v = self.expr(h, &Ty::Unknown);
-                        self.name_it(h, &v.ty);
+                        match &v.ty {
+                            Ty::Ptr(of) => self.show_ptr(h, &of.clone()),
+                            t => self.name_it(h, t),
+                        }
                     }
                 }
                 Val::of(self.ix.corlib_ty("String"))
@@ -2047,7 +2056,15 @@ impl<'a, 'x> Checker<'a, 'x> {
             }
             Expr::Member { base, name, conditional, .. } => {
                 let b = self.expr(base, &Ty::Unknown);
-                self.note(base, &b.ty);
+                if let Ty::Ptr(of) = &b.ty
+                    && self.text(*name) == "ToString"
+                    && args.len() == 1
+                    && !matches!(&**of, Ty::Named(..) | Ty::Prim(Prim::C8))
+                {
+                    self.show_ptr(base, &of.clone());
+                } else {
+                    self.note(base, &b.ty);
+                }
                 let n = self.text(*name);
                 known = !conditional;
                 let t = match &b.ty {
@@ -2596,6 +2613,8 @@ impl<'a, 'x> Checker<'a, 'x> {
     fn is_printed(&self, t: &Ty) -> bool {
         match t {
             Ty::Array(..) | Ty::Tuple(_) => true,
+            // (A `char8*` is text.)
+            Ty::Ptr(of) => **of != Ty::Prim(Prim::C8),
             Ty::Named(i, _) => {
                 let d = &self.ix.decls[*i];
                 let text = self.ix.corlib_ty("StringView");
@@ -2614,7 +2633,10 @@ impl<'a, 'x> Checker<'a, 'x> {
             // `WriteLine(x)` of an object or a struct is `WriteLine("{}", x)`.
             if prints && args.len() == 1 && k == 0 && self.is_printed(t) {
                 let console = cands.iter().all(|c| self.ix.decls[c.mem.owner].name == "Console");
-                self.name_it(a, &vals[k].ty);
+                match t {
+                    Ty::Ptr(of) => self.show_ptr(a, of),
+                    t => self.name_it(a, t),
+                }
                 if !console && name == "Append" {
                     self.edit(at.hi, "F".into());
                 }
@@ -2623,7 +2645,7 @@ impl<'a, 'x> Checker<'a, 'x> {
                 }
                 continue;
             }
-            if !matches!(t, Ty::Named(..) | Ty::Prim(_) | Ty::Array(..)) {
+            if !matches!(t, Ty::Named(..) | Ty::Prim(_) | Ty::Array(..) | Ty::Ptr(_)) {
                 continue;
             }
             let boxes = |c: &Cand<'a>| {
@@ -2640,8 +2662,12 @@ impl<'a, 'x> Checker<'a, 'x> {
                 Some(i) => boxes(&cands[i]),
                 None => cands.iter().any(|c| self.takes(c, args) && boxes(c)),
             };
-            if named || prints {
-                self.name_it(a, &vals[k].ty);
+            match t {
+                // (What is boxed otherwise may be taken out again.)
+                Ty::Ptr(of) if named && (prints || matches!(name, "AppendF" | "Format")) => self.show_ptr(a, of),
+                Ty::Ptr(_) => {}
+                t if named || prints => self.name_it(a, t),
+                _ => {}
             }
         }
     }

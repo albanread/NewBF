@@ -4221,35 +4221,27 @@ fn record_method_inst<'a>(
     // Look up the `(owner, name)` bucket and pick the overload whose type-param
     // arity matches the call's type-args (mirrors `pick_overload`'s arity
     // discrimination; a single owner can carry same-named overloads).
-    let Some(&(member, mdecl_src)) = gmethods.get(&(owner, name.to_string())).and_then(|v| {
+    let Some(&(member, _)) = gmethods.get(&(owner, name.to_string())).and_then(|v| {
         v.iter().find(|(m, _)| {
             matches!(m, Member::Method { generic_params, .. } if generic_params.len() == targs.len())
         })
     }) else {
         return;
     };
-    let Member::Method {
-        modifiers,
-        attributes,
-        ..
-    } = member
+    let Member::Method { modifiers, .. } = member
     else {
         return;
     };
     // GM-A4 collection guards (generic-methods doc §1/§6). v1 deliberately does
     // NOT support certain generic-method shapes; recording a monomorph for them
     // would emit a *wrong* function (a `virtual`/`override` direct call that skips
-    // dispatch, or a `[Comptime]` body that runs at runtime un-folded). Refuse to
-    // record so no bad symbol is ever emitted — the call site already falls
-    // through cleanly to a default value (no dangling call). `virtual`/`override`
-    // additionally gets a loud declaration-level diagnostic in the analyze pass
-    // (`check_generic_method_guards`); `[Comptime]`+generic stays a clean
-    // documented no-garbage fallthrough here (it is legal Beef the corlib relies
-    // on — only our v1 lowering can't instantiate-and-fold it).
+    // dispatch). Refuse to record so no bad symbol is ever emitted;
+    // `virtual`/`override` gets a declaration-level diagnostic in the analyze
+    // pass (`check_generic_method_guards`). A `[Comptime]` one (N40) is
+    // recorded, and its calls are folded as an ordinary one's are.
     if modifiers
         .iter()
         .any(|(mo, _)| matches!(mo, Modifier::Virtual | Modifier::Override))
-        || has_comptime_attr(attributes, mdecl_src)
     {
         return;
     }
@@ -4327,7 +4319,6 @@ fn record_method_inst_tys<'a>(
         params,
         return_ty,
         modifiers,
-        attributes,
         body,
         constraints,
         ..
@@ -4342,7 +4333,6 @@ fn record_method_inst_tys<'a>(
     if modifiers
         .iter()
         .any(|(mo, _)| matches!(mo, Modifier::Virtual | Modifier::Override))
-        || has_comptime_attr(attributes, mdecl_src)
     {
         return;
     }
@@ -5465,6 +5455,21 @@ fn register_delegates(items: &[Item], src: &str, t: &mut StructTable) {
                 let ptys = fn_param_tys(ret, params.iter().map(|p| &p.ty), src, t, env);
                 t.delegate_refs.insert(name.text(src).to_string(), params.iter().map(|p| ref_behind(&p.ty, src, t, env)).collect());
                 t.delegate_sigs.insert(name.text(src).to_string(), (ret, ptys));
+            }
+            // N40: `function int Op(int n);` in a namespace, which the parser
+            // keeps as a name for the type.
+            Item::TypeAlias {
+                name,
+                generic_params,
+                target: AstType::Function { return_ty, params, is_delegate: false, .. },
+                ..
+            } if generic_params.is_empty() => {
+                let ret = lower_value_ty(return_ty, src, t, &[]);
+                let ptys = fn_param_tys(ret, params, src, t, &[]);
+                let n = name.text(src).to_string();
+                t.fn_typedefs.insert(n.clone());
+                t.delegate_refs.insert(n.clone(), params.iter().map(|p| ref_behind(p, src, t, &[])).collect());
+                t.delegate_sigs.insert(n, (ret, ptys));
             }
             Item::Type(td) => register_member_fn_types(td, src, t),
             _ => {}
@@ -11519,6 +11524,7 @@ fn lower_all(all: &[SourceFile<'_>]) -> Module {
             body,
             modifiers,
             constraints,
+            attributes,
             ..
         } = member
             // N39: noted for a call that takes an ordinary overload.
@@ -11528,6 +11534,9 @@ fn lower_all(all: &[SourceFile<'_>]) -> Module {
                 })
             })
         {
+            if has_comptime_attr(attributes, mdecl_src) {
+                m.comptime.push(mono.sym.clone());
+            }
             // N22: `F action` with `where F : delegate void()` is callable.
             let params_fc = fn_constrained_params(params, constraints, mdecl_src);
             let params: &[AstParam] = &params_fc;
@@ -14475,7 +14484,7 @@ fn lower_method(
             lw.scopes.push(HashMap::default());
             let fty = structs.defs[id.0 as usize].fields[fi as usize].ty;
             let fa = lw.fb.field_addr(Value::Param(0), id, fi);
-            lw.bind("_", fa, fty, None);
+            lw.bind("_", fa, fty, structs.field_elems[id.0 as usize][fi as usize]);
             // N15: `~ _.Dispose()` of an event field.
             let fname = structs.defs[id.0 as usize].fields[fi as usize].name.clone();
             // N18: `~ delete _` of a `T[]` field frees the array's block.
@@ -22208,6 +22217,11 @@ impl<'a> Lowerer<'a> {
                 };
                 (self.fb.cmp(cmp_pred(op, ct), l, r), IrType::Bool)
             }
+            // N40: two literals: `"a" <=> "b"`.
+            AstBin::Compare if let (Expr::Str(a), Expr::Str(b)) = (strip_parens(lhs), strip_parens(rhs)) => {
+                let order = decode_string_literal(a.text(src)).cmp(&decode_string_literal(b.text(src)));
+                (Value::int(order as i128, IrType::I64), IrType::I64)
+            }
             // N9: `a <=> b` on scalars is `int`: -1, 0 or 1.
             AstBin::Compare
                 if (lt.is_int() || lt.is_float()) && (rt.is_int() || rt.is_float()) =>
@@ -22544,15 +22558,22 @@ impl<'a> Lowerer<'a> {
                 );
                 // N12: `a[i, j, …]` on a multi-dimensional array: row-major,
                 // each later index scaled by the stored dimension lengths.
+                if args.len() > 1 {
+                    let da = self.md_dim_addr(basev.clone(), elem, Value::int(0, IrType::I64));
+                    self.check_dim(&da, &iv, idx_expr.span(), src);
+                }
                 for (d, ix) in args.iter().enumerate().skip(1) {
                     let da = self.md_dim_addr(basev.clone(), elem, Value::int(d as i128, IrType::I64));
-                    let dl = self.fb.load(da, IrType::I64);
+                    let dl = self.fb.load(da.clone(), IrType::I64);
                     let (jv, jt) = self.index_value(ix, src);
                     let jv = self.coerce(jv, jt, IrType::I64);
+                    self.check_dim(&da, &jv, ix.span(), src);
                     let m = self.fb.bin(IrBin::Mul, iv, dl, IrType::I64);
                     iv = self.fb.bin(IrBin::Add, m, jv, IrType::I64);
                 }
-                self.check_array(base, &basev, &iv, idx_expr.span(), src);
+                if args.len() == 1 {
+                    self.check_array(base, &basev, &iv, idx_expr.span(), src);
+                }
                 Some((self.fb.elem_addr(basev, elem, iv), elem))
             }
             _ => None,
@@ -23336,7 +23357,12 @@ impl<'a> Lowerer<'a> {
             in_const_or_comptime: false,
             cascade,
             place_args: args.iter().enumerate().fold(0u64, |m, (i, a)| {
-                let place = i < 64 && matches!(a, Expr::Ident(n) if self.lookup(n.text(src)).is_some());
+                let place = i < 64
+                    && match a {
+                        Expr::Ident(n) => self.lookup(n.text(src)).is_some() || matches!(self.bare_member(n.text(src)), Some(BareName::Field | BareName::Static(..))),
+                        Expr::Member { conditional: false, .. } | Expr::Index { .. } => true,
+                        _ => false,
+                    };
                 if place { m | (1 << i) } else { m }
             }),
         };
@@ -23440,6 +23466,7 @@ impl<'a> Lowerer<'a> {
         //    param then loads the bound slot — args are never re-evaluated per use
         //    (proven by `mixin_arg_once`). `VarInfer` infers the slot type from
         //    the arg's lowered type (no declared-type coercion).
+        let mut arrays = Vec::new();
         for (p, a) in def.params.iter().zip(args.iter()) {
             // A declared (non-`var`) param type target-types the arg (so a typed
             // slot picks the right monomorph / coercion); a `var` param infers.
@@ -23459,6 +23486,27 @@ impl<'a> Lowerer<'a> {
             {
                 self.bind(&p.name, lslot, lty, None);
                 continue;
+            }
+            // N40: and so is a field or an element (`DeleteAndNullify!(a[0])`).
+            if matches!(a, Expr::Ident(_) | Expr::Member { .. } | Expr::Index { .. })
+                && body_assigns_param(&def.body, &p.name, body_src)
+            {
+                match self.lvalue(a, src) {
+                    Some((place, t)) if declared.is_none_or(|d| d == t) => {
+                        let elem = if t == IrType::Ptr { self.ptr_elem_of(a, src) } else { None };
+                        self.bind(&p.name, place, t, elem);
+                        continue;
+                    }
+                    _ => self.diag_at(a.span(), src, &format!("the mixin `{name}` assigns this argument, and it is not a place")),
+                }
+            }
+            // N40: whether the parameter is an array is the argument's.
+            let was = self.array_locals.contains(&p.name);
+            arrays.push((p.name.clone(), was));
+            if self.is_array_expr(a, src) {
+                self.array_locals.insert(p.name.clone());
+            } else {
+                self.array_locals.remove(&p.name);
             }
             let (v, t) = declared
                 .and_then(|target| self.lower_arg_targeted(target, a, src))
@@ -23518,6 +23566,9 @@ impl<'a> Lowerer<'a> {
         self.end_defers(scope_allocs_snap);
         self.loops.truncate(frame.caller_loops_len);
         self.mixin_stack.truncate(mixin_snap);
+        for (n, was) in arrays {
+            if was { self.array_locals.insert(n) } else { self.array_locals.remove(&n) };
+        }
 
         // 10. Result. A value-yielding call returns the captured yield (or, after
         //     an always-escaping body where `terminated` is set, a dead-code
