@@ -10,11 +10,11 @@
 | Bitfields.bf | yes | 1 / 1 |  |
 | Boxing.bf | no | 0 / 0 | Boxing.bf:75: error: no method 'GetBoxed' matching these arguments on 'saVariant' (in 'Boxing.TestBasics') |
 | Cascades.bf | yes | 1 / 1 |  |
-| Comptime.bf | no | 0 / 0 | Comptime.bf:66: error: no method 'GetParamName' matching these arguments on 'method' (in 'Comptime.LogAttribute.ApplyToMethod') |
+| Comptime.bf | no | 0 / 0 | Comptime.bf:98: error: a declaration as a condition needs a nullable value or a reference (in 'Comptime.ClassA.Generate') |
 | ConstEval.bf | no | 0 / 0 | ConstEval.bf:87: error: cannot iterate over 'numList.Split(',')': NewBF knows no enumerator for its type (in 'ConstEval.GetSorted') |
 | ConstExprs.bf | no | 0 / 0 | ConstExprs.bf:120: error: no enum has a case named '.CONST' (in 'ConstExprs.TestBasics') |
 | ConstraintReification.bf | no | 0 / 0 | ConstraintReification.bf:39: error: undefined value reaches code: cmp sge is undef:i64 (in 'ConstraintReification.GetRuntimeType') |
-| Constraints.bf | no | 0 / 0 | Constraints.bf:35: error: cannot iterate over 'param1': NewBF knows no enumerator for its type (in 'Constraints.Method2$pS90') |
+| Constraints.bf | no | 0 / 0 | Constraints.bf:35: error: cannot iterate over 'param1': NewBF knows no enumerator for its type (in 'Constraints.Method2$pS94') |
 | CrashCatcher.bf | yes | 0 / 0 |  |
 | CustomObjectAlloc.bf | yes | 1 / 1 |  |
 | Defaults.bf | yes | 1 / 1 |  |
@@ -30,7 +30,7 @@
 | Functions.bf | no | 0 / 0 | Functions.bf:216: error: no method 'Invoke' matching these arguments on 'func' (in 'Functions.Zoop.TestDefer') |
 | Generics.bf | no | 0 / 0 | Generics.bf:460: error: member declarations, blocks and '[k] = v' entries inside an initializer are not supported yet (in 'Generics.TestBasics') |
 | Generics2.bf | no | 0 / 0 | Generics2.bf:73: error: the name 'mComparer' does not exist in the current context (an outside symbol needs an 'extern' with '[LinkName]') (in 'TestFunc$R5p.Che |
-| Globals.bf | no | 0 / 0 | Globals.bf:34: error: 'Compiler.EmitTypeBody' is supported only in an '[OnCompile]' generator or an 'IComptimeTypeApply.ApplyToType'; 'OnFieldInit' (an 'IOnFiel |
+| Globals.bf | no | 0 / 0 | Globals.bf:124: error: the name 'LibSpace' does not exist in the current context (in 'Globals.TestBasics') |
 | Helper.bf | yes | 0 / 0 |  |
 | Indexers.bf | yes | 1 / 1 |  |
 | Initializers.bf | yes | 1 / 1 |  |
@@ -57,7 +57,7 @@
 | Precedence.bf | yes | 1 / 1 |  |
 | Program.bf | yes | 0 / 0 |  |
 | Properties.bf | yes | 1 / 1 |  |
-| Reflection.bf | no | 0 / 0 | Reflection.bf:270: error: no method 'GetType' matching these arguments on 'mDefaultValue' (in 'Reflection.OptionAttribute.OnFieldInit') |
+| Reflection.bf | no | 0 / 0 | Reflection.bf:290: error: no method 'GetType' matching these arguments on 'mDefaultValue' (in 'Reflection.ClassF.__newbf_fapply_32_0') |
 | Reflection2.bf | no | 0 / 0 | Reflection2.bf:14: error: undefined value reaches code: cmp ne is undef:i64 (in 'Reflection2.RemovePtr') |
 | ReflectionInvoke.bf | no | 0 / 0 | ReflectionInvoke.bf:81: error: no method 'GetMethods' matching these arguments on 'type' (in 'ReflectionInvoke.Method') |
 | ScopeStackMark.bf | yes | 1 / 1 |  |

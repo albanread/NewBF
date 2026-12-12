@@ -8437,8 +8437,13 @@ fn apply_edits(src: &str, mut edits: Vec<SrcEdit>) -> String {
 fn collect_file_generator_edits(items: &[Item], src: &str, cx: &mut GenCx, edits: &mut Vec<SrcEdit>) {
     for item in items {
         match item {
-            Item::Namespace { body: Some(body), .. } => {
+            Item::Namespace { body: Some(body), path, .. } => {
+                let saved = cx.ns.clone();
+                let p: String = path.span().text(src).chars().filter(|c| !c.is_whitespace()).collect();
+                cx.ns.push_str(&p);
+                cx.ns.push('.');
                 collect_file_generator_edits(body, src, cx, edits);
+                cx.ns = saved;
             }
             Item::Type(td) => {
                 let owner = td.name.text(src).to_string();
@@ -8462,6 +8467,12 @@ struct GenCx {
     appliers: std::rc::Rc<HashMap<String, Applier>>,
     /// N29: `IComptimeTypeApply` generators synthesized so far in this file.
     applies: usize,
+    /// N30: the program's `IComptimeMethodApply` attributes, by type name.
+    mappliers: std::rc::Rc<HashMap<String, Applier>>,
+    /// N30: the namespace path of the types being walked (`A.B.`).
+    ns: String,
+    /// N30: the program's `IOnFieldInit` attributes, by type name.
+    fappliers: std::rc::Rc<HashMap<String, Applier>>,
 }
 
 /// N29: an attribute type implementing `IComptimeTypeApply`: what an
@@ -8473,14 +8484,22 @@ struct Applier {
     body: String,
     /// The attribute's instance fields, which the body reads by bare name.
     fields: Vec<String>,
+    /// N30: the second parameter's name (`IOnFieldInit.OnFieldInit`'s `prev`).
+    param2: Option<String>,
 }
 
 /// N29: collect every `IComptimeTypeApply` attribute type under `items`.
 fn collect_appliers(items: &[Item], src: &str, out: &mut HashMap<String, Applier>) {
-    fn in_type(td: &TypeDecl, src: &str, out: &mut HashMap<String, Applier>) {
+    collect_appliers_of(items, src, ("IComptimeTypeApply", "ApplyToType", 1), out)
+}
+
+/// N30: the attribute types implementing `iface` (`IComptimeTypeApply` or
+/// `IComptimeMethodApply`) with its one-parameter `method`.
+fn collect_appliers_of(items: &[Item], src: &str, kind: (&str, &str, usize), out: &mut HashMap<String, Applier>) {
+    fn in_type(td: &TypeDecl, src: &str, kind: (&str, &str, usize), out: &mut HashMap<String, Applier>) {
         let applies = td.bases.iter().any(|b| {
             matches!(b, AstType::Path { segments, .. }
-                if segments.last().map(|s| s.name.text(src)) == Some("IComptimeTypeApply"))
+                if segments.last().map(|s| s.name.text(src)) == Some(kind.0))
         });
         if applies && td.generic_params.is_empty() && matches!(td.kind, TypeKind::Class | TypeKind::Struct) {
             let mut fields = Vec::new();
@@ -8493,7 +8512,7 @@ fn collect_appliers(items: &[Item], src: &str, out: &mut HashMap<String, Applier
                         fields.push(name.text(src).to_string())
                     }
                     Member::Method { name, params, body, generic_params, .. }
-                        if name.text(src) == "ApplyToType" && params.len() == 1 && generic_params.is_empty() =>
+                        if name.text(src) == kind.1 && params.len() == kind.2 && generic_params.is_empty() =>
                     {
                         let text = match body {
                             MethodBody::Block(b) => {
@@ -8507,29 +8526,30 @@ fn collect_appliers(items: &[Item], src: &str, out: &mut HashMap<String, Applier
                             MethodBody::None => None,
                         };
                         if let (Some(text), Some(pn)) = (text, params[0].name) {
-                            apply = Some((pn.text(src).to_string(), text));
+                            let p2 = params.get(1).and_then(|p| p.name).map(|n| n.text(src).to_string());
+                            apply = Some((pn.text(src).to_string(), text, p2));
                         }
                     }
                     _ => {}
                 }
             }
-            if let Some((param, body)) = apply {
+            if let Some((param, body, param2)) = apply {
                 out.insert(
                     td.name.text(src).to_string(),
-                    Applier { is_class: td.kind == TypeKind::Class, param, body, fields },
+                    Applier { is_class: td.kind == TypeKind::Class, param, body, fields, param2 },
                 );
             }
         }
         for m in &td.members {
             if let Member::Nested(n) = m {
-                in_type(n, src, out);
+                in_type(n, src, kind, out);
             }
         }
     }
     for item in items {
         match item {
-            Item::Namespace { body: Some(body), .. } => collect_appliers(body, src, out),
-            Item::Type(td) => in_type(td, src, out),
+            Item::Namespace { body: Some(body), .. } => collect_appliers_of(body, src, kind, out),
+            Item::Type(td) => in_type(td, src, kind, out),
             _ => {}
         }
     }
@@ -8641,6 +8661,213 @@ fn walk_exprs<'a>(e: &'a Expr, f: &mut dyn FnMut(&'a Expr) -> bool) {
             }
         }
         _ => {}
+    }
+}
+
+/// N30: `IComptimeMethodApply`. A method `M` with an attribute whose type
+/// implements it is renamed `__newbf_mbody_<file>_<n>`, and a wrapper named
+/// `M` with M's signature calls `__newbf_mentry_…(args)`, the body, then
+/// `__newbf_mexit_…(args, @return)`. A `[Comptime]` generator in M's type runs
+/// `ApplyToMethod`'s body with its parameter bound to a
+/// `__NewBFMethodApply` (M's display name, parameter names and count, return
+/// type); the body's `Compiler.EmitMethodEntry/Exit(method, text)` collect
+/// the text, and the generator emits the two helpers holding it. The
+/// emitted code sees M's parameters by value and the result as `@return`.
+/// Generic methods, methods with `ref`/`out`/`params` parameters and
+/// generic types are not rewritten (the attribute then does nothing, which
+/// is reported).
+fn collect_method_apply_edits(td: &TypeDecl, owner: &str, src: &str, cx: &mut GenCx, edits: &mut Vec<SrcEdit>) {
+    if cx.mappliers.is_empty() || !matches!(td.kind, TypeKind::Class | TypeKind::Struct) {
+        return;
+    }
+    let close = td.span.hi as usize;
+    if close == 0 || src.as_bytes().get(close - 1) != Some(&b'}') {
+        return;
+    }
+    let text = |sp: Span| src[sp.lo as usize..sp.hi as usize].to_string();
+    // The attribute's own `ApplyToMethod` only runs at compile time, in the
+    // generator; its compiled copy is emptied (lines kept), as it reads
+    // compile-time-only members of its `MethodInfo`.
+    blank_hook_body(td, src, "IComptimeMethodApply", "ApplyToMethod", edits);
+    let esc = |t: &str| t.replace('\\', "\\\\").replace('"', "\\\"");
+    let mut out = String::new();
+    for m in &td.members {
+        let Member::Method { attributes, modifiers, return_ty, name, generic_params, params, body, explicit_iface: None, .. } = m else {
+            continue;
+        };
+        for a in attributes {
+            let Some(n) = attr_simple_name(a, src) else { continue };
+            let long = format!("{n}Attribute");
+            let (tyname, ap) = match (cx.mappliers.get(&long), cx.mappliers.get(n)) {
+                (Some(ap), _) => (long.clone(), ap),
+                (None, Some(ap)) => (n.to_string(), ap),
+                _ => continue,
+            };
+            let supported = td.generic_params.is_empty()
+                && generic_params.is_empty()
+                && matches!(body, MethodBody::Block(_))
+                && params.iter().all(|p| p.modifier.is_none() && p.name.is_some() && !matches!(p.ty, AstType::Array { .. } if text(p.span).trim_start().starts_with("params")));
+            if !supported {
+                // Leave it: lowering reports the attribute it cannot apply.
+                continue;
+            }
+            let k = cx.applies;
+            cx.applies += 1;
+            let tag = format!("{}_{k}", cx.file);
+            let is_static = modifiers.iter().any(|(mo, _)| matches!(mo, Modifier::Static));
+            let st = if is_static { "static " } else { "" };
+            let rt = text(return_ty.span());
+            let is_void = rt.trim() == "void";
+            let ptexts: Vec<String> = params.iter().map(|p| format!("{} {}", text(p.ty.span()), text(p.name.unwrap()))).collect();
+            let pnames: Vec<String> = params.iter().map(|p| text(p.name.unwrap())).collect();
+            let plist = ptexts.join(", ");
+            let alist = pnames.join(", ");
+            // Rename M; the wrapper takes its name.
+            edits.push(SrcEdit { lo: name.lo as usize, hi: name.hi as usize, text: format!("__newbf_mbody_{tag}") });
+            let mn = text(*name);
+            let call = format!("__newbf_mbody_{tag}({alist})");
+            let exit_args = if alist.is_empty() { "@return".to_string() } else { format!("{alist}, @return") };
+            let wrapper_body = if is_void {
+                format!("__newbf_mentry_{tag}({alist}); {call}; __newbf_mexit_{tag}({alist});")
+            } else {
+                format!("__newbf_mentry_{tag}({alist}); {rt} @return = {call}; __newbf_mexit_{tag}({exit_args}); return @return;")
+            };
+            out.push_str(&format!(" public {st}{rt} {mn}({plist}) {{ {wrapper_body} }} "));
+            // The generator.
+            let sp = a.name.span();
+            let written = &src[sp.lo as usize..sp.hi as usize];
+            let path = if tyname == n { written.to_string() } else { format!("{written}Attribute") };
+            let mut pos = Vec::new();
+            let mut named = String::new();
+            for e in &a.args {
+                match e {
+                    Expr::Assign { target, value, .. } if matches!(**target, Expr::Ident(_)) => {
+                        named.push_str(&format!("__a.{} = {}; ", text(target.span()), text(value.span())));
+                    }
+                    _ => pos.push(text(e.span())),
+                }
+            }
+            let make = if ap.is_class { "scope " } else { "" };
+            let mut locals = String::new();
+            for f in &ap.fields {
+                locals.push_str(&format!("var {f} = __a.{f}; "));
+            }
+            let display = format!("{}{owner}.{mn}({})", cx.ns, ptexts.join(", "));
+            let body = ap
+                .body
+                .replace("Compiler.EmitMethodEntry(", "__NewBFMethodApply.Entry(")
+                .replace("Compiler.EmitMethodExit(", "__NewBFMethodApply.Exit(");
+            let exit_params = if is_void {
+                plist.clone()
+            } else if plist.is_empty() {
+                format!("{rt} @return")
+            } else {
+                format!("{plist}, {rt} @return")
+            };
+            let ret_ty = if is_void { "void".to_string() } else { rt.clone() };
+            let param = &ap.param;
+            out.push_str(&format!(
+                " [OnCompile(.TypeInit), Comptime] public static void __newbf_mapply_{tag}() {{ var __a = {make}{path}({}); {named}{locals}\
+__NewBFMethodApply {param} = scope .(\"{}\", \"{}\", {}, typeof({ret_ty})); \
+{{ {body} }} \
+String __t = scope .(); __t.Append(\"{st}void __newbf_mentry_{tag}({}) {{ \"); __t.Append({param}.mEntry); __t.Append(\" }} \"); \
+__t.Append(\"{st}void __newbf_mexit_{tag}({}) {{ \"); __t.Append({param}.mExit); __t.Append(\" }} \"); \
+Compiler.EmitTypeBody(typeof(Self), __t); }} ",
+                pos.join(", "),
+                esc(&display),
+                esc(&pnames.join(",")),
+                params.len(),
+                esc(&plist),
+                esc(&exit_params),
+            ));
+            break;
+        }
+    }
+    if !out.is_empty() {
+        edits.push(SrcEdit { lo: close - 1, hi: close - 1, text: out });
+    }
+}
+
+/// N30: empty the compiled copy of a compile-time hook (`ApplyToMethod`,
+/// `OnFieldInit`) of an attribute type that implements `iface`, keeping its
+/// lines: it runs only in the generators the rewrite makes, and reads
+/// compile-time-only members of its argument.
+fn blank_hook_body(td: &TypeDecl, src: &str, iface: &str, hook: &str, edits: &mut Vec<SrcEdit>) {
+    if !td.bases.iter().any(|b| matches!(b, AstType::Path { segments, .. } if segments.last().map(|s| s.name.text(src)) == Some(iface))) {
+        return;
+    }
+    for m in &td.members {
+        if let Member::Method { name, body: MethodBody::Block(b), .. } = m
+            && name.text(src) == hook
+        {
+            let sp = b.span();
+            let nl = "\n".repeat(src[sp.lo as usize..sp.hi as usize].matches('\n').count());
+            edits.push(SrcEdit { lo: sp.lo as usize, hi: sp.hi as usize, text: format!("{{{nl}}}") });
+        }
+    }
+}
+
+/// N30: `IOnFieldInit`. Each field with an attribute whose type implements
+/// it gets an `[OnCompile(.TypeInit), Comptime]` generator in its type that
+/// runs `OnFieldInit`'s body with its `FieldInfo` bound to a
+/// `__NewBFFieldApply` (the field's name, its declaring type) and `prev`
+/// null; `Compiler.EmitTypeBody` there emits into the field's type.
+fn collect_field_apply_edits(td: &TypeDecl, src: &str, cx: &mut GenCx, edits: &mut Vec<SrcEdit>) {
+    if cx.fappliers.is_empty() {
+        return;
+    }
+    blank_hook_body(td, src, "IOnFieldInit", "OnFieldInit", edits);
+    if !td.generic_params.is_empty() || !matches!(td.kind, TypeKind::Class | TypeKind::Struct) {
+        return;
+    }
+    let close = td.span.hi as usize;
+    if close == 0 || src.as_bytes().get(close - 1) != Some(&b'}') {
+        return;
+    }
+    let text = |sp: Span| src[sp.lo as usize..sp.hi as usize].to_string();
+    let mut out = String::new();
+    for m in &td.members {
+        let Member::Field { attributes, name, .. } = m else { continue };
+        for a in attributes {
+            let Some(n) = attr_simple_name(a, src) else { continue };
+            let long = format!("{n}Attribute");
+            let (tyname, ap) = match (cx.fappliers.get(&long), cx.fappliers.get(n)) {
+                (Some(ap), _) => (long.clone(), ap),
+                (None, Some(ap)) => (n.to_string(), ap),
+                _ => continue,
+            };
+            let tag = format!("{}_{}", cx.file, cx.applies);
+            cx.applies += 1;
+            let sp = a.name.span();
+            let written = &src[sp.lo as usize..sp.hi as usize];
+            let path = if tyname == n { written.to_string() } else { format!("{written}Attribute") };
+            let mut pos = Vec::new();
+            let mut named = String::new();
+            for e in &a.args {
+                match e {
+                    Expr::Assign { target, value, .. } if matches!(**target, Expr::Ident(_)) => {
+                        named.push_str(&format!("__a.{} = {}; ", text(target.span()), text(value.span())));
+                    }
+                    _ => pos.push(text(e.span())),
+                }
+            }
+            let make = if ap.is_class { "scope " } else { "" };
+            let mut locals = String::new();
+            for f in &ap.fields {
+                locals.push_str(&format!("var {f} = __a.{f}; "));
+            }
+            let prev = ap.param2.as_ref().map_or(String::new(), |p| format!("void* {p} = null; "));
+            out.push_str(&format!(
+                " [OnCompile(.TypeInit), Comptime] public static void __newbf_fapply_{tag}() {{ var __a = {make}{path}({}); {named}{locals}__NewBFFieldApply {} = scope .(\"{}\", typeof(Self)); {prev}{} }} ",
+                pos.join(", "),
+                ap.param,
+                text(*name),
+                ap.body,
+            ));
+        }
+    }
+    if !out.is_empty() {
+        edits.push(SrcEdit { lo: close - 1, hi: close - 1, text: out });
     }
 }
 
@@ -8808,6 +9035,8 @@ fn collect_type_generator_edits(td: &TypeDecl, owner: &str, src: &str, cx: &mut 
     collect_apply_edits(td, src, cx, edits);
     collect_anon_class_edits(td, src, cx, edits);
     collect_append_edits(td, src, cx, edits);
+    collect_method_apply_edits(td, owner, src, cx, edits);
+    collect_field_apply_edits(td, src, cx, edits);
     let _sg = crate::scope::enter_decl(td);
     for m in &td.members {
         match m {
@@ -9065,6 +9294,16 @@ fn rewrite_generators(inputs: &[(&str, &CompUnit)]) -> Vec<(usize, String, CompU
         collect_appliers(&unit.items, src, &mut appliers);
     }
     let appliers = std::rc::Rc::new(appliers);
+    let mut mappliers = HashMap::new();
+    for (src, unit) in inputs {
+        collect_appliers_of(&unit.items, src, ("IComptimeMethodApply", "ApplyToMethod", 1), &mut mappliers);
+    }
+    let mut fappliers = HashMap::new();
+    for (src, unit) in inputs {
+        collect_appliers_of(&unit.items, src, ("IOnFieldInit", "OnFieldInit", 2), &mut fappliers);
+    }
+    let fappliers = std::rc::Rc::new(fappliers);
+    let mappliers = std::rc::Rc::new(mappliers);
     for (i, (src, unit)) in inputs.iter().enumerate() {
         let mut edits: Vec<SrcEdit> = Vec::new();
         let mut bf: Vec<(usize, String)> = Vec::new();
@@ -9080,6 +9319,9 @@ fn rewrite_generators(inputs: &[(&str, &CompUnit)]) -> Vec<(usize, String, CompU
             appended: String::new(),
             appliers: appliers.clone(),
             applies: 0,
+            mappliers: mappliers.clone(),
+            ns: String::new(),
+            fappliers: fappliers.clone(),
         };
         collect_file_generator_edits(&unit.items, src, &mut cx, &mut edits);
         if !cx.appended.is_empty() {
@@ -15948,6 +16190,19 @@ impl<'a> Lowerer<'a> {
                     // A string literal's value, as `"x"` is.
                     return (Value::str(name.to_string()), IrType::Ptr);
                 }
+                // N30: `s.AppendF($"…")`: an interpolated string as the
+                // format is its text (upstream turns it into a format and
+                // arguments, which comes to the same), appended in place.
+                if let Expr::Member { base, name, conditional: false, .. } = &**callee
+                    && name.text(src) == "AppendF"
+                    && let [Expr::Interp { parts, .. }] = args.as_slice()
+                    && let Some(sid) = self.structs.by_name.get("String").copied()
+                    && self.expr_struct_id(base, src) == Some(sid)
+                {
+                    let (b, _) = self.expr(base, src);
+                    self.interp_into(b, sid, parts, src);
+                    return (Value::Const(Const::Undef(IrType::Void)), IrType::Void);
+                }
                 if let Some(r) = self.gen_local_fn_call(callee, args, src) {
                     return r;
                 }
@@ -20931,8 +21186,11 @@ impl<'a> Lowerer<'a> {
             .find(".__newbf_apply_")
             .and_then(|i| self.fb.name().get(i + ".__newbf_apply_".len() + 12..))
             .map(str::to_string);
+        // N30: in an `IOnFieldInit` generator, `fieldInfo.DeclaringType`.
+        let in_fapply = self.fb.name().contains(".__newbf_fapply_");
         let names_owner = |e: &Expr| match e {
             Expr::Ident(n) => apply_param.as_deref() == Some(n.text(src)),
+            Expr::Member { name, base, .. } => in_fapply && name.text(src) == "DeclaringType" && matches!(**base, Expr::Ident(_)),
             Expr::TypeOf { ty, .. } => matches!(ty, AstType::Path { segments, .. } if segments.len() == 1
                 && segments[0].args.is_empty()
                 && {
@@ -21475,7 +21733,12 @@ impl<'a> Lowerer<'a> {
         if let Some(ctor) = self.structs.ctor_for(id, 0) {
             self.fb.call(ctor.full_name, vec![s.clone()], IrType::Void);
         }
+        self.interp_into(s.clone(), id, parts, src);
+        (s, IrType::Ref(id))
+    }
 
+    /// Append the parts of an interpolated string to the `String` `s`.
+    fn interp_into(&mut self, s: Value, id: StructId, parts: &[InterpPart], src: &str) {
         for part in parts {
             match part {
                 InterpPart::Lit(text) => {
@@ -21520,7 +21783,6 @@ impl<'a> Lowerer<'a> {
                 }
             }
         }
-        (s, IrType::Ref(id))
     }
 
     /// Call the `String.Append` overload whose argument type is `arg_ty`,

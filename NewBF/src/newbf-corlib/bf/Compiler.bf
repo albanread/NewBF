@@ -54,3 +54,20 @@ static class Compiler {
 interface IComptimeTypeApply {
 	void ApplyToType(Type type);
 }
+
+// N30: an attribute implementing this runs `ApplyToMethod` at compile time
+// on each method it is applied to; `Compiler.EmitMethodEntry(method, text)`
+// and `EmitMethodExit(method, text)` add code that runs when the method is
+// entered and when it returns (the result is `@return`). NewBF runs the
+// body in a generator with `method` bound to a `__NewBFMethodApply`.
+interface IComptimeMethodApply {
+	void ApplyToMethod(MethodInfo method);
+}
+
+// N30: an attribute implementing this runs `OnFieldInit` at compile time on
+// each field it is on; its `Compiler.EmitTypeBody` emits into the field's
+// type. NewBF runs the body in a generator with the field bound to a
+// `__NewBFFieldApply` and `prev` null.
+interface IOnFieldInit {
+	void OnFieldInit(FieldInfo fieldInfo, void* prev);
+}
