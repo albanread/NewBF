@@ -349,6 +349,28 @@ the target function type names (`method_ref_overload.bf`). A non-generic
 `ref c_int r = ref e.UnderlyingRef` and `e.ToString(str)` (the case name)
 on an enum (`enum_crepr_underlying_ref.bf`).
 
+**N28 additions**: payload-enum patterns are read by position: a name
+binds, `_` skips, `out a` stores the payload into `a`, `ref a` stores it
+only on a match, anything else is a value the field must equal
+(`case .B(123):`, a nested `case .One(.Rect(out w, let h)):`), and
+`case (.)default:` matches the default value (`enum_payload_patterns.bf`).
+`x case .B(out v)` assigns `v` either way (zero on a miss), except as a
+whole `if` condition, where it assigns only on a match
+(`enum_case_out.bf`). A payload enum is laid out as upstream: the payload,
+then the discriminant in its tail padding (`case C(int, int)` makes 17
+bytes). A `delegate`/`function` payload is callable once bound
+(`enum_delegate_payload.bf`). A declaration as a condition, `if (let v =
+maybe)`, `while (let c = cur)`, `if (Node n = e)`, binds the value
+(unwrapped) and tests for one (`decl_in_condition.bf`).
+`(int64 x, int64? y) = (a, 3);` declares each element, `t case (int64 p,
+int64? q)` destructures a tuple (`tuple_typed_decl.bf`,
+`tuple_case_pattern.bf`). `offsetof(T, f)` (`offsetof_basic.bf`); `@@y`
+names the `y` that a `@y` shadows; `(int32)*p` casts `*p`; `global::A.B`.
+Upstream's `[OnCompile(.TypeInit), Comptime]` generator with
+`Compiler.EmitTypeBody(typeof(Self), text)` emits into its (non-generic)
+type (`oncompile_emit.bf`). `NEWBF_UNDEF_DUMP=1` prints the NewBF IR of a
+function the undef lint rejects.
+
 **Comptime and reflection**: `[Comptime]` evaluation, `EmitTypeBody`
 generators, `typeof`, field and method reflection (`comptime_*`,
 `reflect_*`).
