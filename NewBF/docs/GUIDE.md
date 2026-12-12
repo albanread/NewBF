@@ -441,7 +441,10 @@ a `for` are corlib `Range`/`ClosedRange` values with `Contains`, `Length`,
 `Start`, `End`, `Reversed` and `ToString` (`range_values.bf`; a program's
 own `Range` type shadows corlib's). `s == .(1, 2)` builds the struct as
 the other side's type. `f.Invoke(args)` on a function local, `&list[i]`,
-`for (x in sizedArray.GetEnumerator())` (`misc_n31.bf`). Still missing:
+`for (x in sizedArray.GetEnumerator())` (`misc_n31.bf`).
+`int64.Parse(sv, .HexNumber)` / `uint64.Parse` with `NumberStyles`,
+`Int`/`UInt` limits, `T.MinValue` for a type parameter bound to a
+primitive, and `decltype(e) x` locals (`int_parse_styles.bf`). Still missing:
 run-time attribute data for value types, `Type.GetMethods`/`Invoke`,
 `GetGenericArgType`, `^n` indices and slices (`list[1...]`), const generic
 parameters (`params float[C]`).
