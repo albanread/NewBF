@@ -175,14 +175,22 @@ class Dictionary<K, V> {
 		}
 	}
 
-	public DictionaryEnumerator<K, V> GetEnumerator() {
-		DictionaryEnumerator<K, V> e = ?;
-		e.mKeys = this.mKeys;
-		e.mValues = this.mValues;
-		e.mState = this.mState;
-		e.mCap = this.mCap;
-		e.mIndex = -1;
-		return e;
+	public DictionaryEnumerator<K, V> GetEnumerator() { return DictionaryEnumerator<K, V>(this); }
+	// N38: what `for (var kv in ref dict)` goes through.
+	public DictionaryRefEnumerator<K, V> GetRefEnumerator() { return DictionaryRefEnumerator<K, V>(this); }
+
+	// The first full slot after `i`, or mCap.
+	public int NextSlot(int i) {
+		int k = i + 1;
+		while (k < this.mCap && this.mState[k] != 1) { k = k + 1; }
+		return k;
+	}
+	public bool HasSlot(int i) { return i < this.mCap; }
+	public K SlotKey(int i) { return this.mKeys[i]; }
+	public V* SlotValue(int i) { return this.mValues + i; }
+	public void RemoveSlot(int i) {
+		this.mState[i] = 2;
+		this.mCount = this.mCount - 1;
 	}
 }
 
@@ -191,32 +199,60 @@ typealias KeyValuePair<K, V> = (K key, V value);
 // Top-level (nested generic types are not monomorphized), like ListEnumerator.
 // N23: it is an `IEnumerator<(K key, V value)>` too (boxed when passed as
 // one), through `GetNext`.
+// N38: it reads the dictionary itself, so `@kv.Remove()` works in a loop.
 struct DictionaryEnumerator<K, V> : IEnumerator<(K key, V value)> {
-	K* mKeys;
-	V* mValues;
-	int32* mState;
-	int mCap;
+	Dictionary<K, V> mDict;
 	int mIndex;
 
-	public bool MoveNext() {
-		this.mIndex = this.mIndex + 1;
-		while (this.mIndex < this.mCap && this.mState[this.mIndex] != 1) {
-			this.mIndex = this.mIndex + 1;
-		}
-		return this.mIndex < this.mCap;
+	public this(Dictionary<K, V> dict) { mDict = dict; mIndex = -1; }
+	public bool MoveNext() mut {
+		mIndex = mDict.NextSlot(mIndex);
+		return mDict.HasSlot(mIndex);
 	}
+	public K Key { get { return mDict.SlotKey(mIndex); } }
+	public V Value { get { return *mDict.SlotValue(mIndex); } }
 	public (K key, V value) Current {
 		get {
 			(K key, V value) kv = ?;
-			kv.key = this.mKeys[this.mIndex];
-			kv.value = this.mValues[this.mIndex];
+			kv.key = mDict.SlotKey(mIndex);
+			kv.value = *mDict.SlotValue(mIndex);
 			return kv;
 		}
 	}
-	public Result<(K key, V value)> GetNext() {
+	public Result<(K key, V value)> GetNext() mut {
 		if (!MoveNext()) { return .Err; }
 		return .Ok(Current);
 	}
+	public void SetValue(V value) { *mDict.SlotValue(mIndex) = value; }
+	public void Remove() { mDict.RemoveSlot(mIndex); }
+	public void Dispose() { }
+}
+
+// Upstream's is the tuple `(K key, V* valueRef)`; a NewBF tuple does not keep
+// what its pointers point at.
+struct KeyRefValuePair<K, V> {
+	public K key;
+	public V* valueRef;
+}
+
+struct DictionaryRefEnumerator<K, V> {
+	Dictionary<K, V> mDict;
+	int mIndex;
+
+	public this(Dictionary<K, V> dict) { mDict = dict; mIndex = -1; }
+	public bool MoveNext() mut {
+		mIndex = mDict.NextSlot(mIndex);
+		return mDict.HasSlot(mIndex);
+	}
+	public KeyRefValuePair<K, V> Current {
+		get {
+			KeyRefValuePair<K, V> kv = ?;
+			kv.key = mDict.SlotKey(mIndex);
+			kv.valueRef = mDict.SlotValue(mIndex);
+			return kv;
+		}
+	}
+	public void Remove() { mDict.RemoveSlot(mIndex); }
 	public void Dispose() { }
 }
 

@@ -295,7 +295,7 @@ fn child(path: &Path, skip: usize) {
         println!("{s}");
         let _ = std::io::stdout().flush();
     };
-    // The file (or the project's files), the shim, the projects it needs.
+    // The projects it needs, the file (or the project's files), the shim.
     let mut paths = Vec::new();
     let (project, root) = if path.is_dir() {
         bf_files(&path.join("src"), &mut paths);
@@ -305,10 +305,12 @@ fn child(path: &Path, skip: usize) {
         let p = path.parent().and_then(Path::parent).unwrap_or(Path::new("")).to_path_buf();
         (p.clone(), Some(p))
     };
-    let own = paths.len();
+    let own = std::mem::take(&mut paths);
     let mut deps = Vec::new();
     dependencies(&project, &root.unwrap_or_default(), &mut deps);
     deps.iter().for_each(|d| bf_files(&d.join("src"), &mut paths));
+    let own_at = paths.len()..paths.len() + own.len();
+    paths.extend(own);
     let mut texts: Vec<(String, String)> = Vec::new();
     for p in &paths {
         let name = p.file_name().unwrap().to_string_lossy().into_owned();
@@ -388,7 +390,7 @@ fn child(path: &Path, skip: usize) {
         }
     }
     let mut tests = Vec::new();
-    for f in &files[..own] {
+    for f in &files[own_at] {
         find_tests(&f.unit.items, f.src, "", &mut tests);
     }
     say(format!("TOTAL {}", tests.len()));

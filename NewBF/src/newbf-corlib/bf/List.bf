@@ -12,6 +12,9 @@
 // implementation returning a heap `ListIterator<T>`, reached only through an
 // `IEnumerable<T>`-typed value — the consumer owns (deletes) it.
 class List<T> : IEnumerable<T> {
+	// N38: upstream's nested name.
+	public typealias Enumerator = ListEnumerator<T>;
+
 	T* mItems;
 	int mCount;
 	int mCap;
@@ -58,11 +61,7 @@ class List<T> : IEnumerable<T> {
 	// enumerator `foreach` (IT-T1) will drive; today it's exercised manually by
 	// `enum_manual.bf` to prove the generic-value-struct ABI in isolation (R7).
 	public ListEnumerator<T> GetEnumerator() {
-		ListEnumerator<T> e = ?;
-		e.mItems = this.mItems;
-		e.mCount = this.mCount;
-		e.mIndex = -1;          // -1 before the first MoveNext
-		return e;
+		return ListEnumerator<T>(this);
 	}
 
 	// IEnumerable<T>: a heap cursor over this list (caller owns it).
@@ -120,8 +119,8 @@ class List<T> : IEnumerable<T> {
 
 	// Remove the element at `index`, shifting later elements down one slot and
 	// decrementing the count. Assumes a valid index (caller-checked).
-	public void RemoveAt(int32 index) {
-		for (int32 i = index; i < this.mCount - 1; i++) {
+	public void RemoveAt(int index) {
+		for (int i = index; i < this.mCount - 1; i++) {
 			this.mItems[i] = this.mItems[i + 1];
 		}
 		this.mCount = this.mCount - 1;
@@ -249,21 +248,44 @@ class List<T> : IEnumerable<T> {
 // `enum_manual.bf` proves the ABI in isolation (manual MoveNext/Current, no
 // foreach) before IT-T1 layers `foreach` on top. The empty `Dispose` is the
 // scope-cleanup hook IT-T1 will call on every loop-exit edge.
+// N38: it reads the list itself, so `@x.Remove()` in a `for (let x in list)`
+// goes on with the element that took the removed one's place (ported from
+// upstream's List.bf, (c) 2019 BeefyTech LLC, MIT).
 struct ListEnumerator<T> {
-	T* mItems;
-	int mCount;
+	List<T> mList;
 	int mIndex;       // -1 before the first MoveNext
+
+	public this(List<T> list) { mList = list; mIndex = -1; }
 
 	// Advance the cursor; true while it still points at a valid element. Mutates
 	// `mIndex` through `this` — the state mutation that must persist across calls
 	// (a reloaded copy would lose the increment and loop forever; R6/R7).
-	public bool MoveNext() {
-		this.mIndex = this.mIndex + 1;
-		return this.mIndex < this.mCount;
+	public bool MoveNext() mut {
+		mIndex = mIndex + 1;
+		return mIndex < mList.Count;
 	}
-	// The element the cursor currently points at. A read-only property; its
-	// getter lowers to the `get_Current` symbol IT-T1 resolves by name.
-	public T Current { get { return this.mItems[this.mIndex]; } }
+	public Result<T> GetNext() mut {
+		if (!MoveNext()) { return .Err; }
+		return .Ok(mList.Ptr[mIndex]);
+	}
+	// The element the cursor currently points at.
+	public T Current {
+		get { return mList.Ptr[mIndex]; }
+		set { mList.Ptr[mIndex] = value; }
+	}
+	public int Index { get { return mIndex; } }
+	public int Count { get { return mList.Count; } }
+	public void Remove() mut {
+		mList.RemoveAt(mIndex);
+		mIndex = mIndex - 1;
+	}
+	public void RemoveFast() mut {
+		int last = mList.Count - 1;
+		if (mIndex < last) { mList.Ptr[mIndex] = mList.Ptr[last]; }
+		mList.RemoveAt(last);
+		mIndex = mIndex - 1;
+	}
+	public void Reset() mut { mIndex = -1; }
 	// Scope-cleanup hook (no-op for this value enumerator — nothing to free).
 	public void Dispose() { }
 }

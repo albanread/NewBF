@@ -16786,6 +16786,7 @@ impl<'a> Lowerer<'a> {
                     self.fb.store(idx_slot.clone(), Value::int(0, IrType::I64));
                     let var_slot = self.fb.alloca(elem_ty);
                     self.bind_foreach(*name, var_slot.clone(), elem_ty, src);
+                    self.bind_enumerator(*name, idx_slot.clone(), IrType::I64, src);
                     let head = self.fb.create_block("foreach.head");
                     let body_b = self.fb.create_block("foreach.body");
                     let cont = self.fb.create_block("foreach.cont");
@@ -16829,8 +16830,26 @@ impl<'a> Lowerer<'a> {
                 // Lowered as an indexed loop: `for (i = 0; i < coll.Count();
                 // i += 1) { name = coll.Get(i); body }`. A non-iterable
                 // collection (no Count/Get) degrades to a skipped body.
-                let (coll, coll_ty) = self.expr(iter, src);
-                let sigs = if let IrType::Ref(id) = coll_ty {
+                // N38: `in ref` of another collection goes by its
+                // `GetRefEnumerator()`.
+                let mut get_enum = "GetEnumerator";
+                let (coll, coll_ty) = match strip_parens(iter) {
+                    Expr::Prefix { kw: PrefixKw::Ref, operand, .. }
+                        if self
+                            .expr_struct_id(operand, src)
+                            .is_some_and(|id| self.structs.methods[id.0 as usize].contains_key("GetRefEnumerator")) =>
+                    {
+                        get_enum = "GetRefEnumerator";
+                        self.expr(operand, src)
+                    }
+                    _ => self.expr(iter, src),
+                };
+                // N38: a body that says `@x` has the enumerator itself.
+                let named = !name.text(src).starts_with('(') && body.span().text(src).contains(&format!("@{}", name.text(src)));
+                let gives = |id: StructId| self.structs.methods[id.0 as usize].contains_key("GetEnumerator");
+                let sigs = if let IrType::Ref(id) = coll_ty
+                    && !(named && gives(id))
+                {
                     let count = self.structs.methods[id.0 as usize]
                         .get("Count")
                         .and_then(|c| pick_overload(c, &[], true))
@@ -16908,7 +16927,7 @@ impl<'a> Lowerer<'a> {
                 // calls can't run — exactly as the Count/Get path does).
                 if let IrType::Ref(cid) | IrType::Struct(cid) = coll_ty {
                     let ge = self.structs.methods[cid.0 as usize]
-                        .get("GetEnumerator")
+                        .get(get_enum)
                         .and_then(|c| pick_overload(c, &[], true))
                         .cloned();
                     // N24: a value that IS an enumerator (`MoveNext` and
@@ -16986,6 +17005,7 @@ impl<'a> Lowerer<'a> {
                             // from `e_slot` at each use.
                             let var_slot = self.fb.alloca(elem_ty);
                             self.bind_foreach(*name, var_slot.clone(), elem_ty, src);
+                            self.bind_enumerator(*name, e_slot.clone(), enum_ty, src);
 
                             // (d) Register `Dispose` as a scope-cleanup hook in a
                             // dedicated frame BELOW the loop's captured depth (R6).
@@ -17128,6 +17148,7 @@ impl<'a> Lowerer<'a> {
                     let is_ref = matches!(coll_ty, IrType::Ref(_));
                     let var_slot = self.fb.alloca(elem_ty);
                     self.bind_foreach(*name, var_slot.clone(), elem_ty, src);
+                    self.bind_enumerator(*name, this_v.clone(), coll_ty, src);
                     // N32: an enumerator with a `Dispose()` has it called on
                     // every exit from the loop (fall-off, `break`, `return`),
                     // as upstream does (Loops.bf counts the calls).
@@ -17210,6 +17231,7 @@ impl<'a> Lowerer<'a> {
                     self.fb.store(e_slot.clone(), e_val);
                     let var_slot = self.fb.alloca(elem_ty);
                     self.bind_foreach(*name, var_slot.clone(), elem_ty, src);
+                    self.bind_enumerator(*name, e_slot.clone(), IrType::Ref(eiid), src);
                     self.scope_allocs.push((self.fb.current_block(), Vec::new()));
                     if owned {
                         let frame = &mut self.scope_allocs.last_mut().unwrap().1;
@@ -20245,6 +20267,15 @@ impl<'a> Lowerer<'a> {
             } => self.lower_conditional_member(base, name.text(src), src),
             // Member read (`obj.field` / `ref.field`): load the resolved field;
             // degrade if the base isn't a known struct/reference place.
+            // N38: `@x.Index` of a loop that keeps only the index.
+            Expr::Member { base, name, .. }
+                if name.text(src) == "Index"
+                    && let Expr::Ident(s) = strip_parens(base)
+                    && s.text(src).starts_with('@')
+                    && matches!(self.lookup(s.text(src)), Some((_, IrType::I64))) =>
+            {
+                self.expr(base, src)
+            }
             Expr::Member { base, name, .. } => {
                 // N14: `e.Underlying` of an int-backed enum value is its value
                 // (N27: `UnderlyingRef` too, read as a value).
@@ -23773,32 +23804,62 @@ impl<'a> Lowerer<'a> {
             Expr::Prefix { kw: PrefixKw::Ref, operand, .. } => (&**operand, true),
             e => (e, false),
         };
+        // N38: `in ref` of a `T[]`, and of a `List`, whose items and count are
+        // read again for each pass.
+        let array = if by_ref && self.is_array_expr(inner, src) { self.ptr_elem_of(inner, src) } else { None };
+        let list = by_ref
+            .then(|| self.expr_struct_id(inner, src))
+            .flatten()
+            .and_then(|id| self.structs.monos.iter().find(|(m, b, _)| *m == id && b == "List"))
+            .and_then(|(m, _, env)| Some((*m, env.first()?.1)));
         // A `T*` local names its pointee in `expr_struct_id`; iterating a
         // pointer is not iterating the array it points at.
-        if let Expr::Ident(s) = strip_parens(inner)
+        if array.is_none()
+            && let Expr::Ident(s) = strip_parens(inner)
             && matches!(self.lookup(s.text(src)), Some((_, IrType::Ptr)))
         {
             return false;
         }
-        let Some(id) = self.expr_struct_id(inner, src) else { return false };
+        let id = match self.expr_struct_id(inner, src) {
+            Some(id) => id,
+            None if array.is_some() => StructId(0),
+            None => return false,
+        };
         let sized = self.structs.sized_info.get(&id).copied();
         let span = self.span_elem(id);
-        if sized.is_none() && span.is_none() {
+        if sized.is_none() && span.is_none() && array.is_none() && list.is_none() {
             return false;
         }
-        let place = match self.lvalue(inner, src) {
-            Some((a, IrType::Struct(lid))) if lid == id => a,
-            _ => {
-                let (v, t) = self.expr(inner, src);
-                if t != IrType::Struct(id) {
-                    return false;
+        let place = if array.is_some() || list.is_some() {
+            self.expr(inner, src).0
+        } else {
+            match self.lvalue(inner, src) {
+                Some((a, IrType::Struct(lid))) if lid == id => a,
+                _ => {
+                    let (v, t) = self.expr(inner, src);
+                    if t != IrType::Struct(id) {
+                        return false;
+                    }
+                    let slot = self.fb.alloca(t);
+                    self.fb.store(slot.clone(), v);
+                    slot
                 }
-                let slot = self.fb.alloca(t);
-                self.fb.store(slot.clone(), v);
-                slot
             }
         };
-        let (base, count, elem) = if let Some((elem, n)) = sized {
+        let mut live = None;
+        let (base, count, elem) = if let Some(elem) = array {
+            let hdr = self.fb.elem_addr(place.clone(), IrType::U8, Value::int(-8, IrType::I64));
+            let n = self.fb.load(hdr, IrType::I64);
+            (place, n, elem)
+        } else if let Some((lid, elem)) = list {
+            let fields = &self.structs.defs[lid.0 as usize].fields;
+            let at = |n: &str| fields.iter().position(|f| f.name == n).unwrap_or(0) as u32;
+            let (items, count) = (at("mItems"), at("mCount"));
+            let items = self.fb.field_addr(place.clone(), lid, items);
+            let count = self.fb.field_addr(place, lid, count);
+            live = Some((items, count));
+            (Value::Const(Const::Null), Value::int(0, IrType::I64), elem)
+        } else if let Some((elem, n)) = sized {
             (place, Value::int(n as i128, IrType::I64), elem)
         } else {
             let elem = span.unwrap();
@@ -23826,16 +23887,19 @@ impl<'a> Lowerer<'a> {
         if let Some(vs) = &var_slot {
             self.bind_foreach(name, vs.clone(), elem, src);
         }
-        let nm = name.text(src);
-        if !nm.is_empty() && !nm.starts_with('(') {
-            self.bind(&format!("@{nm}"), idx_slot.clone(), IrType::I64, None);
-        }
+        self.bind_enumerator(name, idx_slot.clone(), IrType::I64, src);
         let head = self.fb.create_block("foreach.head");
         let body_b = self.fb.create_block("foreach.body");
         let cont = self.fb.create_block("foreach.cont");
         let exit = self.fb.create_block("foreach.exit");
         self.fb.br(head);
         self.switch(head);
+        if let Some((items, count)) = live {
+            let v = self.fb.load(items, IrType::Ptr);
+            self.fb.store(base_slot.clone(), v);
+            let v = self.fb.load(count, IrType::I64);
+            self.fb.store(cnt_slot.clone(), v);
+        }
         let iv = self.fb.load(idx_slot.clone(), IrType::I64);
         let cv = self.fb.load(cnt_slot.clone(), IrType::I64);
         let test = self.fb.cmp(CmpPred::Slt, iv, cv);
@@ -23892,6 +23956,15 @@ impl<'a> Lowerer<'a> {
             return;
         }
         self.stmt(body, src);
+    }
+
+    /// N38: `@x` in the body of `for (let x in …)`: the enumerator, or the
+    /// index where the loop needs none (whose `.Index` it is).
+    fn bind_enumerator(&mut self, name: Span, slot: Value, ty: IrType, src: &str) {
+        let nm = name.text(src);
+        if !nm.is_empty() && !nm.starts_with('(') {
+            self.bind(&format!("@{nm}"), slot, ty, None);
+        }
     }
 
     fn bind_foreach(&mut self, name: Span, slot: Value, ty: IrType, src: &str) {
