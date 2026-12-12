@@ -103,7 +103,27 @@ pub fn prelude() -> &'static [(&'static str, &'static str)] {
         ("Numerics.bf", include_str!("../bf/Numerics.bf")),
         // N35: reference counts; used only by a program that names them.
         ("RefCounted.bf", include_str!("../bf/RefCounted.bf")),
+        ("Random.bf", include_str!("../bf/Random.bf")),
+        ("Diagnostics.bf", include_str!("../bf/Diagnostics.bf")),
     ]
+}
+
+/// N38: the prelude files that no other one needs, with the words one of
+/// which a program that uses them must contain. A program without any is
+/// compiled without the file.
+pub fn left_out_unless(file: &str) -> Option<&'static [&'static str]> {
+    Some(match file {
+        "Numerics.bf" => &["float4", "int32_4", "bool4"],
+        "RefCounted.bf" => &["RefCounted"],
+        "Random.bf" => &["Random", "gRand"],
+        "Diagnostics.bf" => &["Debug", "Stopwatch", "Thread"],
+        "IO.bf" => &["File", "Directory", "Stream", "Path", "Environment", "Encoding"],
+        "Pool.bf" | "Handle.bf" => &["Pool", "Handle"],
+        "HashSet.bf" => &["HashSet"],
+        "Probe.bf" => &["Probe"],
+        "Option.bf" => &["Option"],
+        _ => return None,
+    })
 }
 
 #[cfg(test)]

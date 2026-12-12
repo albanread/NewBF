@@ -468,7 +468,10 @@ pub fn corlib_seam_symbols() -> Vec<(&'static str, usize)> {
         ("newbf_dir_open", newbf_dir_open as *const () as usize),
         ("newbf_dir_next", newbf_dir_next as *const () as usize),
         ("newbf_dir_close", newbf_dir_close as *const () as usize),
-        ("newbf_temp_dir", newbf_temp_dir as *const () as usize),
+        ("newbf_known_path", newbf_known_path as *const () as usize),
+        ("newbf_tick_micros", newbf_tick_micros as *const () as usize),
+        ("newbf_sleep_ms", newbf_sleep_ms as *const () as usize),
+        ("newbf_console_write_error", newbf_console_write_error as *const () as usize),
         ("newbf_process_id", newbf_process_id as *const () as usize),
     ]
 }
@@ -662,23 +665,54 @@ pub unsafe extern "C" fn newbf_dir_close(h: i64) {
     }
 }
 
-/// The OS temp directory (`$TMPDIR` or `/tmp`; `GetTempPathW` on Windows)
-/// into `buf`, with a trailing separator; returns its byte length.
+/// Into `buf`, its byte length returned: 0 the OS temp directory (`$TMPDIR` or
+/// `/tmp`; `GetTempPathW` on Windows) with a trailing separator, 1 the current
+/// directory, 2 the running program's file.
 ///
 /// # Safety
 /// `buf` must hold `cap` writable bytes.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn newbf_temp_dir(buf: *mut u8, cap: i32) -> i32 {
+pub unsafe extern "C" fn newbf_known_path(which: i32, buf: *mut u8, cap: i32) -> i32 {
     if buf.is_null() || cap <= 0 {
         return 0;
     }
-    let mut s = std::env::temp_dir().to_string_lossy().into_owned();
-    if !s.ends_with('/') && !s.ends_with('\\') {
+    let path = match which {
+        0 => std::env::temp_dir(),
+        1 => std::env::current_dir().unwrap_or_default(),
+        _ => std::env::current_exe().unwrap_or_default(),
+    };
+    let mut s = path.to_string_lossy().into_owned();
+    if which == 0 && !s.ends_with('/') && !s.ends_with('\\') {
         s.push(std::path::MAIN_SEPARATOR);
     }
     let n = s.len().min(cap as usize);
     unsafe { core::ptr::copy_nonoverlapping(s.as_ptr(), buf, n) };
     n as i32
+}
+
+/// N38: microseconds of a clock that only goes forward.
+#[unsafe(no_mangle)]
+pub extern "C" fn newbf_tick_micros() -> i64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    // Not 0 at the first call: a program may take it for "not started".
+    START.get_or_init(std::time::Instant::now).elapsed().as_micros() as i64 + std::process::id() as i64 * 1000 + 1
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn newbf_sleep_ms(ms: i32) {
+    std::thread::sleep(std::time::Duration::from_millis(ms.max(0) as u64));
+}
+
+/// N38: write to standard error.
+///
+/// # Safety
+/// `buf` must hold `len` readable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn newbf_console_write_error(buf: *const u8, len: i32) {
+    use std::io::Write;
+    if !buf.is_null() && len > 0 {
+        let _ = std::io::stderr().write_all(unsafe { core::slice::from_raw_parts(buf, len as usize) });
+    }
 }
 
 /// The current process id.

@@ -4,7 +4,35 @@
 // every platform — GetStdHandle + WriteFile on Windows, write(2) on fd 1 on
 // POSIX — so output is captured correctly when stdout is a pipe or file. The
 // JIT binds it as an absolute symbol; AOT links it from the runtime staticlib.
+// N38: `Console.Out` / `Console.Error` (upstream's are StreamWriters).
+struct ConsoleStream {
+	[LinkName("newbf_console_write_error")]
+	static extern void WriteError(void* buffer, int32 bytes);
+
+	bool mIsError;
+
+	public this(bool isError) { mIsError = isError; }
+	public void Write(String s) {
+		if (mIsError) { ConsoleStream.WriteError(s.Ptr(), (int32)s.Length()); } else { Console.Write(s); }
+	}
+	public void WriteLine(String s) { Write(s); Write("\n"); }
+	public void WriteLine() { Write("\n"); }
+	public void Write(String fmt, params FormatArg[] args) {
+		String s = scope String();
+		NumberFormat.AppendFormat(s, fmt, args);
+		Write(s);
+	}
+	public void WriteLine(String fmt, params FormatArg[] args) {
+		String s = scope String();
+		NumberFormat.AppendFormat(s, fmt, args);
+		WriteLine(s);
+	}
+}
+
 class Console {
+	public static ConsoleStream Out { get { return ConsoleStream(false); } }
+	public static ConsoleStream Error { get { return ConsoleStream(true); } }
+
 	[LinkName("newbf_console_write")]
 	public static extern void ConsoleWrite(void* buffer, int32 bytes);
 

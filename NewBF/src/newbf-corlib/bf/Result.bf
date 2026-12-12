@@ -12,11 +12,6 @@
 // index is FIRST-WINS (`index_generic_decls`), this prelude `Result` is the one
 // definition the whole corpus resolves to.
 //
-// `Value`/`Unwrap`'s `.Err` arm returns `default` (the zeroed `T`) — v1 has NO
-// `Internal.FatalError` (mixins.md §3.7 defers the fatal path to MX-T8). A struct
-// payload `T` is a documented edge (MX-T4.5: `zero_of` on a struct yields `undef`);
-// scalar `T` is correct, which is the v1 contract.
-//
 // Construct it qualified — `Result<int32,bool>.Ok(5)` / `.Err(false)` — or target-
 // typed (`.Ok(x)`/`.Err(x)` against the declared/return type), and read the payload
 // with `switch` / `case .Ok(let v)`, or via `Unwrap()` / the `Value` property.
@@ -36,20 +31,31 @@ enum Result<T, E>
 		return result.Unwrap();
 	}
 
-	// The `Ok` payload, or the zeroed `T` on `Err` (v1: no FatalError). A generic
-	// enum INSTANCE method that `switch (this)` and returns a payload — the shape
-	// MX-T4.5 proved monomorphizes + dispatches on a `this` `Ref`.
+	// The `Ok` payload. N38: an `Err` stops the program, as upstream's (it gave
+	// the zeroed `T`).
 	public T Unwrap()
 	{
 		switch (this)
 		{
 		case .Ok(var v): return v;
-		case .Err(var e): return default;
+		case .Err(var e): Runtime.FatalError("Unhandled error in result"); return default;
 		}
 	}
 
-	// The `Ok` payload as a get-only property, or the zeroed `T` on `Err`. Same
-	// `.Err → default` semantics as `Unwrap` (v1: no FatalError).
+	// N38: upstream's other ways at the value.
+	public void IgnoreError() { }
+	public T Get() { return Unwrap(); }
+	public T Get(T defaultVal)
+	{
+		if (this case .Ok(var v)) { return v; }
+		return defaultVal;
+	}
+	public T GetValueOrDefault()
+	{
+		if (this case .Ok(var v)) { return v; }
+		return default;
+	}
+
 	public T Value
 	{
 		get
@@ -57,7 +63,7 @@ enum Result<T, E>
 			switch (this)
 			{
 			case .Ok(var v): return v;
-			case .Err(var e): return default;
+			case .Err(var e): Runtime.FatalError("Unhandled error in result"); return default;
 			}
 		}
 	}
@@ -82,12 +88,26 @@ enum Result<T>
 		return result.Unwrap();
 	}
 
+	// N38: upstream's other ways at the value.
+	public void IgnoreError() { }
+	public T Get() { return Unwrap(); }
+	public T Get(T defaultVal)
+	{
+		if (this case .Ok(var v)) { return v; }
+		return defaultVal;
+	}
+	public T GetValueOrDefault()
+	{
+		if (this case .Ok(var v)) { return v; }
+		return default;
+	}
+
 	public T Unwrap()
 	{
 		switch (this)
 		{
 		case .Ok(var v): return v;
-		case .Err: return default;
+		case .Err: Runtime.FatalError("Unhandled error in result"); return default;
 		}
 	}
 
@@ -98,7 +118,7 @@ enum Result<T>
 			switch (this)
 			{
 			case .Ok(var v): return v;
-			case .Err: return default;
+			case .Err: Runtime.FatalError("Unhandled error in result"); return default;
 			}
 		}
 	}

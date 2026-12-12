@@ -6729,7 +6729,10 @@ fn fill_members_at(
                 // other body-less member (interface signature) isn't callable
                 // and is skipped.
                 let full_name = if matches!(body, MethodBody::None) && !is_abstract {
-                    match extern_symbol(attributes, src) {
+                    // N38: `[CLink] static extern` is its C name.
+                    let clink = || attributes.iter().any(|a| matches!(&a.name, AstType::Path { segments, .. }
+                        if segments.last().is_some_and(|s| s.name.text(src) == "CLink")));
+                    match extern_symbol(attributes, src).or_else(|| clink().then(|| nm.clone())) {
                         Some(sym) => sym,
                         None => continue,
                     }
@@ -10831,15 +10834,13 @@ pub fn lower_program(files: &[SourceFile<'_>], _program: &Program) -> Module {
     // owned here for the duration of lowering.
     let t_lp = std::time::Instant::now();
     let prelude = newbf_corlib::prelude();
-    // N35: Numerics.bf only for a program that names one of its types.
-    let vectors = ["float4", "int32_4", "bool4"];
-    let use_numerics = files.iter().any(|f| vectors.iter().any(|v| f.src.contains(v)));
-    let use_counted = files.iter().any(|f| f.src.contains("RefCounted"));
+    // N35: a file few programs need is left empty for the others.
+    let names = |w: &&str| files.iter().any(|f| f.src.contains(*w));
     let prelude_units: Vec<CompUnit> = prelude
         .iter()
         .enumerate()
         .map(|(i, ns)| {
-            let left_out = (!use_numerics && ns.0 == "Numerics.bf") || (!use_counted && ns.0 == "RefCounted.bf");
+            let left_out = newbf_corlib::left_out_unless(ns.0).is_some_and(|ws| !ws.iter().any(names));
             parse_file(if left_out { "" } else { ns.1 }, FileId(10_000u32 + i as u32)).0
         })
         .collect();
@@ -25641,6 +25642,14 @@ impl<'a> Lowerer<'a> {
                 }
                 Some(self.structs.ty_of(name).unwrap_or_else(|| primitive(name)))
             }
+            // N38: `new List<String>[n]`.
+            Expr::Generic { .. } => {
+                let path = ctor_type_path(base, src)?;
+                match lower_ty_env(&path, src, self.structs, self.env) {
+                    IrType::Ptr => None,
+                    t => Some(t),
+                }
+            }
             _ => None,
         }
     }
@@ -29239,6 +29248,21 @@ impl<'a> Lowerer<'a> {
         {
             return r;
         }
+        // N38: an extension method goes before members that cannot take the
+        // arguments (`"Abc".Remove(1.2f, 2.3f)`).
+        if self.structs.ext_methods.contains_key(mname)
+            && let Some((_, id)) = recv
+            && let Some(cands) = self.structs.methods[id.0 as usize].get(mname)
+            && let Some(sig) = pick_overload_dflt(cands, &arg_tys, true)
+            && sig.variadic.is_none()
+            && sig.params[sig.is_instance as usize..]
+                .iter()
+                .zip(&arg_tys)
+                .any(|(f, a)| type_affinity(*f, *a) == 0 && !(f.is_float() && a.is_int()))
+            && let Some(r) = self.try_extension_call(base, mname, &arg_vals, src)
+        {
+            return r;
+        }
         // Instance call `obj.Method(args)` / `this.Method(args)`. `members: true`
         // admits instance overloads (matched past `this`) and statics.
         if let Some((body_ptr, owner_id)) = recv
@@ -30183,10 +30207,21 @@ impl<'a> Lowerer<'a> {
                 }
                 _ => None,
             };
+            // N38: `arr = new .[](a, b);`
+            let elem = match strip_parens(value) {
+                Expr::Prefix { kw: PrefixKw::New | PrefixKw::Scope, .. } if self.is_array_expr(target, src) => {
+                    self.ptr_elem_of(target, src)
+                }
+                _ => None,
+            };
+            let saved = elem.is_some().then(|| std::mem::replace(&mut self.arr_target, elem));
             let (rhs, rhs_ty) = fn_sig
                 .and_then(|p| self.fn_targeted(&p, None, false, value, src))
                 .or_else(|| self.lower_arg_targeted(ty, value, src))
                 .unwrap_or_else(|| self.expr_enum_hinted(value, hint.as_deref(), src));
+            if let Some(was) = saved {
+                self.arr_target = was;
+            }
             let rhs = self.coerce(rhs, rhs_ty, ty);
             self.fb.store(slot, rhs.clone());
             return (rhs, ty);

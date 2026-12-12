@@ -28,6 +28,7 @@ class String {
 		this.mLength = n;
 	}
 	// N37: a copy of a view.
+	public this(StringView s, int offset, int length) : this(StringView(s.mPtr + offset, length)) { }
 	public this(StringView s) {
 		int n = s.mLength;
 		this.mCapacity = n + 1;
@@ -55,9 +56,17 @@ class String {
 	public bool IsEmpty { get { return this.mLength == 0; } }
 	public char8 CharAt(int i) { return this.mPtr[i]; }
 	// Indexer: `s[i]` is the i-th char (read-only). Assumes a valid index.
-	public char8 this[int i] { get { return this.mPtr[i]; } }
+	public char8 this[int i] {
+		get { return this.mPtr[i]; }
+		set {
+			if (this.mCapacity == 0) { this.Grow(); }
+			this.mPtr[i] = value;
+		}
+	}
+	public Span<char8> RawChars { get { return Span<char8>(this.mPtr, this.mLength); } }
 	// The raw buffer, for length-based I/O (e.g. Console.Write over WriteFile).
 	public char8* Ptr() { return this.mPtr; }
+	public char8* Ptr { get { return this.mPtr; } }
 
 	// Concatenation: `a + b` builds a new owned String of a's bytes then b's.
 	// Selected over any other `+` because both operands are String.
@@ -294,6 +303,43 @@ class String {
 			this.Append(other.mPtr[i]);
 		}
 	}
+
+	// N38: upstream's `Append(params Span<StringView> strings)` and the parts of
+	// a string.
+	public void Append(StringView a, StringView b) { this.Append(a); this.Append(b); }
+	public void Append(StringView a, StringView b, StringView c) { this.Append(a, b); this.Append(c); }
+	public void Append(StringView a, StringView b, StringView c, StringView d) { this.Append(a, b); this.Append(c, d); }
+	public void Append(StringView a, StringView b, StringView c, StringView d, StringView e) { this.Append(a, b, c); this.Append(d, e); }
+	public void Append(StringView s, int offset) { this.Append(s.Substring(offset)); }
+	public void Append(StringView s, int offset, int length) { this.Append(s.Substring(offset, length)); }
+	public void Append(char8* p, int length) { this.Append(StringView(p, length)); }
+	public void Append(char8 c, int count) { for (int i = 0; i < count; i++) { this.Append(c); } }
+	public void Remove(int start, int length) {
+		if (this.mCapacity == 0) { this.Grow(); }
+		Internal.MemMove(this.mPtr + start, this.mPtr + start + length, this.mLength - start - length);
+		this.mLength = this.mLength - length;
+	}
+	public void RemoveToEnd(int start) { this.Remove(start, this.mLength - start); }
+	public void RemoveFromEnd(int length) { this.Remove(this.mLength - length, length); }
+	public void Insert(int at, StringView s) {
+		String r = scope String(StringView(this.mPtr, at));
+		r.Append(s);
+		r.Append(StringView(this.mPtr + at, this.mLength - at));
+		this.Set(r);
+	}
+	public int CompareTo(StringView other) { return String.Compare(this, other, false); }
+	// By bytes (letter case folded with `ignoreCase`): < 0, 0 or > 0.
+	public static int Compare(StringView a, StringView b, bool ignoreCase) {
+		int n = a.mLength < b.mLength ? a.mLength : b.mLength;
+		for (int i = 0; i < n; i++) {
+			char8 x = a.mPtr[i];
+			char8 y = b.mPtr[i];
+			if (ignoreCase) { x = String.Lower(x); y = String.Lower(y); }
+			if (x != y) { return (int)x - (int)y; }
+		}
+		return a.mLength - b.mLength;
+	}
+	public static bool IsNullOrEmpty(String s) { return s === null || s.mLength == 0; }
 
 	public void Append(int n) {
 		if (n < 0) {

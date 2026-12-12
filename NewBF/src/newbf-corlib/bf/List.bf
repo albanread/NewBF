@@ -126,6 +126,34 @@ class List<T> : IEnumerable<T> {
 		this.mCount = this.mCount - 1;
 	}
 	// Drop all elements (count to 0) while keeping the buffer for reuse.
+	// N38: take the last or the first element out, and give it.
+	public T PopBack() {
+		T v = this.mItems[this.mCount - 1];
+		this.mCount = this.mCount - 1;
+		return v;
+	}
+	public T PopFront() {
+		T v = this.mItems[0];
+		this.RemoveAt(0);
+		return v;
+	}
+	// Remove the first element equal to `value`; whether there was one.
+	public bool Remove(T value) {
+		for (int i = 0; i < this.mCount; i++) {
+			if (this.mItems[i] == value) { this.RemoveAt(i); return true; }
+		}
+		return false;
+	}
+	public void RemoveRange(int index, int count) {
+		for (int i = index; i + count < this.mCount; i++) { this.mItems[i] = this.mItems[i + count]; }
+		this.mCount = this.mCount - count;
+	}
+	public void RemoveAtFast(int index) {
+		this.mCount = this.mCount - 1;
+		this.mItems[index] = this.mItems[this.mCount];
+	}
+	public bool IsEmpty { get { return this.mCount == 0; } }
+
 	public void Clear() {
 		this.mCount = 0;
 	}

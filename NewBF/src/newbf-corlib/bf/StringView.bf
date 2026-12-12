@@ -33,6 +33,7 @@ struct StringView {
 		set mut { this.mLength = value; }
 	}
 	public char8* Ptr { get { return this.mPtr; } }
+	public Span<char8> RawChars { get { return Span<char8>(this.mPtr, this.mLength); } }
 	public bool IsEmpty { get { return this.mLength == 0; } }
 	public char8 this[int i] { get { return this.mPtr[i]; } }
 

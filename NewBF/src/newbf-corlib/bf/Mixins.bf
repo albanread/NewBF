@@ -62,6 +62,10 @@ namespace System
 			}
 		}
 
+		public static mixin NOP()
+		{
+		}
+
 		public static mixin DeleteAndNullify(var val)
 		{
 			delete val;
