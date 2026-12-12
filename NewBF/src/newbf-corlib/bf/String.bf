@@ -292,6 +292,19 @@ class String {
 		this.mLength = 0;
 		this.mPtr[0] = (char8)0;
 	}
+	// N29: upstream's `Set(StringView)`: the string becomes a copy of `v`
+	// (`v` may be a view of this string's own start).
+	public void Set(StringView v) {
+		if (v.mPtr == this.mPtr && v.mLength <= this.mLength) {
+			this.mLength = v.mLength;
+			this.mPtr[v.mLength] = (char8)0;
+			return;
+		}
+		this.Clear();
+		for (int i = 0; i < v.mLength; i++) {
+			this.Append(v.mPtr[i]);
+		}
+	}
 	// Append `this` to `outStr` (the ToString every formatter calls).
 	public void ToString(String outStr) { outStr.Append(this); }
 	public bool Contains(String needle) { return this.IndexOf(needle) >= 0; }

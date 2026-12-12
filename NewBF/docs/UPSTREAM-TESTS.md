@@ -4,7 +4,7 @@
 |---|---|---|---|
 | Aliases.bf | yes | 2 / 2 |  |
 | Anonymous.bf | no | 0 / 0 | Anonymous.bf:19: error: no enum has a case named '.Right' (in 'Anonymous.StructA.GetDirection') |
-| Append.bf | no | 0 / 0 | Append.bf:92: error: the name 'Self' does not exist in the current context (in 'Append.ClassG.get_sValue') |
+| Append.bf | no | 0 / 0 | Append.bf:16: error: undefined value reaches code: inttoptr is undef:i64 (in 'Append.ClassA.$ctor0') |
 | AppendDebugInfo.bf | no | 0 / 0 | AppendDebugInfo.bf:77: error: 'new:alloc': 'alloc' is not an allocator (its type has no 'AllocObject', 'AllocTyped', 'Alloc' or 'Free' method) (in 'AppendDebugI |
 | Arrays.bf | yes | 1 / 1 |  |
 | Bitfields.bf | yes | 1 / 1 |  |
@@ -14,7 +14,7 @@
 | ConstEval.bf | no | 0 / 0 | ConstEval.bf:87: error: cannot iterate over 'numList.Split(',')': NewBF knows no enumerator for its type (in 'ConstEval.GetSorted') |
 | ConstExprs.bf | no | 0 / 0 | ConstExprs.bf:120: error: no enum has a case named '.CONST' (in 'ConstExprs.TestBasics') |
 | ConstraintReification.bf | no | 0 / 0 | ConstraintReification.bf:39: error: undefined value reaches code: cmp sge is undef:i64 (in 'ConstraintReification.GetRuntimeType') |
-| Constraints.bf | no | 0 / 0 | Constraints.bf:35: error: cannot iterate over 'param1': NewBF knows no enumerator for its type (in 'Constraints.Method2$pS86') |
+| Constraints.bf | no | 0 / 0 | Constraints.bf:35: error: cannot iterate over 'param1': NewBF knows no enumerator for its type (in 'Constraints.Method2$pS88') |
 | CrashCatcher.bf | yes | 0 / 0 |  |
 | CustomObjectAlloc.bf | yes | 1 / 1 |  |
 | Defaults.bf | yes | 1 / 1 |  |
@@ -29,7 +29,7 @@
 | FuncRefs.bf | no | 0 / 0 | FuncRefs.bf:101: error: cannot infer the type arguments of generic method 'DoIt' from these arguments; write them explicitly ('DoIt<…>(…)') (in 'FuncRefs.TestA. |
 | Functions.bf | no | 0 / 0 | Functions.bf:216: error: no method 'Invoke' matching these arguments on 'func' (in 'Functions.Zoop.TestDefer') |
 | Generics.bf | no | 0 / 0 | Generics.bf:460: error: no 'Add' method takes this initializer entry (in 'Generics.TestBasics') |
-| Generics2.bf | no | 0 / 0 | Generics2.bf:73: error: the name 'mComparer' does not exist in the current context (an outside symbol needs an 'extern' with '[LinkName]') (in 'TestFunc$R2p.Che |
+| Generics2.bf | no | 0 / 0 | Generics2.bf:73: error: the name 'mComparer' does not exist in the current context (an outside symbol needs an 'extern' with '[LinkName]') (in 'TestFunc$R3p.Che |
 | Globals.bf | no | 0 / 0 | Globals.bf:34: error: 'Compiler.EmitTypeBody' is supported only in an '[OnCompile]' generator or an 'IComptimeTypeApply.ApplyToType'; 'OnFieldInit' (an 'IOnFiel |
 | Helper.bf | yes | 0 / 0 |  |
 | Indexers.bf | yes | 1 / 1 |  |
@@ -52,7 +52,7 @@
 | Numerics.bf | no | 0 / 0 | Numerics.bf:18: error: the name 'bool4' does not exist in the current context (in 'Numerics.TestNativeVectors') |
 | Objects.bf | yes | 2 / 2 |  |
 | Opaques.bf | yes | 1 / 1 |  |
-| Operators.bf | no | 0 / 0 | Operators.bf:358: error: this initializer's object has no type NewBF can resolve here (in 'Operators.StructJ.operator explicit$i8') |
+| Operators.bf | no | 0 / 0 | Operators.bf:735: error: the name 'EventProp' does not exist in the current context (in 'Operators.TestBasics') |
 | Params.bf | no | 0 / 0 | Params.bf:20: error: no method 'GetGenericArgType' matching these arguments on 'methodInfo' (in 'Params.StringFormatAttribute.OnMethodInit') |
 | Precedence.bf | yes | 1 / 1 |  |
 | Program.bf | yes | 0 / 0 |  |
@@ -60,7 +60,7 @@
 | Reflection.bf | no | 0 / 0 | Reflection.bf:270: error: no method 'GetType' matching these arguments on 'mDefaultValue' (in 'Reflection.OptionAttribute.OnFieldInit') |
 | Reflection2.bf | no | 0 / 0 | Reflection2.bf:14: error: undefined value reaches code: cmp ne is undef:i64 (in 'Reflection2.RemovePtr') |
 | ReflectionInvoke.bf | no | 0 / 0 | ReflectionInvoke.bf:81: error: no method 'GetMethods' matching these arguments on 'type' (in 'ReflectionInvoke.Method') |
-| ScopeStackMark.bf | no | 0 / 0 | ScopeStackMark.bf:17: error: the name 'GC' does not exist in the current context (in 'ScopeStackMark.Item.$dtor') |
+| ScopeStackMark.bf | no | 0 / 0 | ScopeStackMark.bf:45: error: member declarations, blocks and '[k] = v' entries inside an initializer are not supported yet (in 'ScopeStackMark.TestCollectDuring |
 | Scopes.bf | yes | 4 / 4 |  |
 | ShortCircuit.bf | yes | 1 / 1 |  |
 | SizedArrays.bf | no | 0 / 0 | SizedArrays.bf:106: error: cannot infer the type arguments of generic method 'SumAll' from these arguments; write them explicitly ('SumAll<…>(…)') (in 'SizedArr |

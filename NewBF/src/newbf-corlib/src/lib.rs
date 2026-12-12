@@ -70,6 +70,8 @@ pub fn prelude() -> &'static [(&'static str, &'static str)] {
         // N6: Dictionary<K, V> (upstream's API, open addressing).
         ("Dictionary.bf", include_str!("../bf/Dictionary.bf")),
         ("HashSet.bf", include_str!("../bf/HashSet.bf")),
+        // N29: upstream's global container mixins (`ClearAndDeleteItems!`).
+        ("Mixins.bf", include_str!("../bf/Mixins.bf")),
         ("IO.bf", include_str!("../bf/IO.bf")),
         // N4/DE-T0: the `event` backing store (verbs hand-emitted in sema).
         ("Delegate.bf", include_str!("../bf/Delegate.bf")),

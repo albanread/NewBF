@@ -362,6 +362,13 @@ pub(crate) fn reg_name(td: &TypeDecl, src: &str) -> String {
 pub(crate) fn rn(name: &str) -> Cow<'_, str> {
     SCOPES.with(|c| {
         let s = c.borrow();
+        // N29: `Self` is the type whose scope we are in.
+        if name == "Self"
+            && let Some(top) = STACK.with(|st| st.borrow().last().cloned())
+            && let Some(i) = s.types.get(&top)
+        {
+            return Cow::Owned(i.reg.clone());
+        }
         if !s.clash.contains(name) {
             return Cow::Borrowed(name);
         }
@@ -446,7 +453,19 @@ pub(crate) fn rn_path(segs: &[String]) -> Option<String> {
     SCOPES.with(|c| {
         let s = c.borrow();
         let scope = STACK.with(|st| st.borrow().last().cloned());
-        let full = s.lookup_path(scope.as_deref(), segs, 0)?;
+        // N29: `Self.X` starts at the type whose scope we are in.
+        let full = match (segs, scope.as_deref()) {
+            ([first, rest @ ..], Some(top)) if first == "Self" && s.types.contains_key(top) => {
+                if rest.is_empty() {
+                    top.to_string()
+                } else {
+                    let mut p = vec![top.to_string()];
+                    p.extend(rest.iter().cloned());
+                    s.lookup_path(None, &p, 0)?
+                }
+            }
+            _ => s.lookup_path(scope.as_deref(), segs, 0)?,
+        };
         s.types.get(&full).map(|i| i.reg.clone())
     })
 }

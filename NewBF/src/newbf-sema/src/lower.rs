@@ -7360,7 +7360,15 @@ fn mixin_expandable(
     }
     // 2. Cross-file (v1 same-file only). Checked early: a cross-file body's spans
     //    resolve against a different src — unsupported until MX-T7.
-    if def.src_file != call.caller_src_file {
+    // N29: corlib's global mixins (`ClearAndDeleteItems!`) are callable from
+    // every file: their bodies name only their params.
+    let body_file = match &def.body {
+        MethodBody::Block(b) => Some(b.span().file.0),
+        MethodBody::Expr(e) => Some(e.span().file.0),
+        MethodBody::None => None,
+    };
+    let from_corlib = body_file.is_some_and(|f| (PRELUDE_FILE_BASE..GENERATOR_FILE_BASE).contains(&f));
+    if def.src_file != call.caller_src_file && !from_corlib {
         return Err(MixinDecline::CrossFile);
     }
     // 3. Const/comptime context (degrades as a non-constant init does today).
@@ -7596,9 +7604,18 @@ fn collect_body_local_names(stmt: &Stmt, src: &str, out: &mut HashSet<String>) {
             collect_case_bind_names(cond, src, out);
             collect_body_local_names(body, src, out);
         }
-        Stmt::For { body, .. } | Stmt::ForEach { body, .. } | Stmt::Defer { body, .. } => {
+        // N29: a `for (var v in …)` binds `v` for its body.
+        Stmt::ForEach { name, body, .. } => {
+            out.insert(name.text(src).to_string());
             collect_body_local_names(body, src, out)
         }
+        Stmt::For { init, init_extra, body, .. } => {
+            for d in init.iter().map(|b| &**b).chain(init_extra.iter()) {
+                collect_body_local_names(d, src, out);
+            }
+            collect_body_local_names(body, src, out)
+        }
+        Stmt::Defer { body, .. } => collect_body_local_names(body, src, out),
         _ => {}
     }
 }
@@ -8543,6 +8560,15 @@ fn collect_static_init_edit(td: &TypeDecl, owner: &str, src: &str, cx: &mut GenC
             let sp = e.span();
             body.push_str(&format!("{} = {}; ", name.text(src), &src[sp.lo as usize..sp.hi as usize]));
         }
+        // N29: a `static append` object with no initializer is constructed
+        // (upstream places it in static storage; it lives as long).
+        if let Member::Field { modifiers, name, ty, init: None, is_event: false, .. } = m
+            && modifiers.iter().any(|(mo, _)| matches!(mo, Modifier::Static))
+            && modifiers.iter().any(|(mo, _)| matches!(mo, Modifier::Append))
+        {
+            let sp = ty.span();
+            body.push_str(&format!("{} = new {}(); ", name.text(src), &src[sp.lo as usize..sp.hi as usize]));
+        }
     }
     let close = td.span.hi as usize;
     if body.is_empty() || close == 0 || src.as_bytes().get(close - 1) != Some(&b'}') {
@@ -8603,6 +8629,8 @@ fn inject_static_inits(m: &mut Module) {
 /// Fresh FileIds for re-parsed generator files, well above the prelude band
 /// (10_000+) and the user band so spans never collide with an existing file.
 const GENERATOR_FILE_BASE: u32 = 50_000;
+/// The prelude (corlib) files' FileIds start here.
+const PRELUDE_FILE_BASE: u32 = 10_000;
 
 fn rewrite_generators(inputs: &[(&str, &CompUnit)]) -> Vec<(usize, String, CompUnit)> {
     // Fresh FileIds for re-parsed generator files, well above the prelude band

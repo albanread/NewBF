@@ -16,6 +16,10 @@ class Internal {
 	public static void MemSet(void* addr, uint8 val, int length) { if (length > 0) { c_memset(addr, (int32)val, length); } }
 	public static int MemCmp(void* a, void* b, int length) { if (length <= 0) { return 0; } return (int)c_memcmp(a, b, length); }
 
+	// N29: an object's address, and back (upstream's unchecked casts).
+	public static void* UnsafeCastToPtr(Object obj) { return (void*)obj; }
+	public static Object UnsafeCastToObject(void* ptr) { return (Object)ptr; }
+
 	// NUL-terminated byte compare of two C-strings (`char8*`). Returns true iff
 	// both run the same bytes up to and including the terminating 0. This is the
 	// natural comparison for string LITERALS (which lower to `char8*`) and for
@@ -29,4 +33,10 @@ class Internal {
 		}
 		return a[i] == b[i];
 	}
+}
+
+// N29: upstream's System.GC surface. NewBF frees by ownership (new/delete,
+// scope), so there is no collector to run: Collect does nothing.
+static class GC {
+	public static void Collect(bool async = true) { }
 }
