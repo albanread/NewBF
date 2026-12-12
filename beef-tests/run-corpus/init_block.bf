@@ -1,6 +1,7 @@
 // expect: 0
 // N12: an initializer block `this { … }` runs after the field initializers
-// and before every constructor body (base type's first).
+// and before the constructor bodies: the derived type's before the base's
+// initializers and constructor (N37, as upstream's EmitCtorBody).
 using System;
 class Program {
 	class Base {
@@ -11,7 +12,7 @@ class Program {
 	}
 	class Derived : Base {
 		public int mB = 2;
-		this { mB = mA * mB; }
+		this { mB = mA * mB + 22; }
 	}
 	public static int32 Main() {
 		int32 bad = 0;

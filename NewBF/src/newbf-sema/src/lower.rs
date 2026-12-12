@@ -3025,7 +3025,7 @@ fn resolve_itable_impl(
     // null slot in release. Routing a real `Diagnostic` would require threading a
     // sink through `build` and every call site (out of IT-T3 scope).
     debug_assert!(
-        name.starts_with("get_") || name.starts_with("set_"),
+        name.starts_with("get_") || name.starts_with("set_") || name == "GetEnumerator",
         "class {} (id {}) does not implement {}.{name}",
         t.prefixes[class.0 as usize],
         class.0,
@@ -3042,8 +3042,11 @@ fn resolve_itable_impl(
 /// falls back to the null placeholder instead of a wrong-typed `call_indirect`.
 fn itable_abi_matches(sig: &MethodSig, isig: &MethodSig) -> bool {
     let ok = abi_sig_matches(sig, isig);
+    // N37: upstream's interfaces return `concrete IEnumerator<T>`, a struct of
+    // the class's own: such a slot stays null (`for` finds the method itself).
+    let concrete = matches!((sig.ret, isig.ret), (IrType::Struct(_), IrType::Ref(_)));
     debug_assert!(
-        ok,
+        ok || concrete,
         "itable ABI mismatch: impl {} {:?}->{:?} vs slot {:?}->{:?}",
         sig.full_name, sig.params, sig.ret, isig.params, isig.ret
     );
@@ -27060,16 +27063,6 @@ impl<'a> Lowerer<'a> {
     /// Keyed by field name so it survives inheritance's field reindexing. Run at
     /// construction, before the constructor body, so a ctor can still override.
     fn emit_field_inits(&mut self, obj: Value, id: StructId) {
-        // Collect (field name, const) for id and its bases (most-derived first;
-        // names are unique across a hierarchy, so order doesn't matter).
-        let mut inits: Vec<(String, Const)> = Vec::new();
-        let mut cur = Some(id);
-        while let Some(cid) = cur {
-            if let Some(list) = self.structs.field_inits.get(&cid) {
-                inits.extend(list.iter().cloned());
-            }
-            cur = self.structs.bases[cid.0 as usize];
-        }
         // N4/DE: an `event` field starts as the empty Multicast (heap memory is
         // not zeroed), so its first `+=` allocates and an unsubscribed raise
         // calls nothing.
@@ -27091,24 +27084,21 @@ impl<'a> Lowerer<'a> {
                 self.fb.store(a, Value::int(0, IrType::I64));
             }
         }
-        for (name, c) in inits {
-            if let Some(idx) = self.structs.defs[id.0 as usize]
-                .fields
-                .iter()
-                .position(|f| f.name == name)
-            {
-                let fp = self.fb.field_addr(obj.clone(), id, idx as u32);
-                self.fb.store(fp, Value::Const(c));
-            }
-        }
-        // N8: then the non-constant initializers, base type's first.
+        // N37: the derived type's first, as upstream runs them before the
+        // base's constructor. N8: the constants, then the others.
         let mut chain = Vec::new();
         let mut cur = Some(id);
         while let Some(cid) = cur {
             chain.push(cid);
             cur = self.structs.bases[cid.0 as usize];
         }
-        for cid in chain.into_iter().rev() {
+        for cid in chain {
+            for (name, c) in self.structs.field_inits.get(&cid).cloned().unwrap_or_default() {
+                if let Some(idx) = self.structs.defs[id.0 as usize].fields.iter().position(|f| f.name == name) {
+                    let fp = self.fb.field_addr(obj.clone(), id, idx as u32);
+                    self.fb.store(fp, Value::Const(c));
+                }
+            }
             if self.structs.field_init_dyn.contains_key(&cid) {
                 let sym = format!("{}$finit", self.structs.prefixes[cid.0 as usize]);
                 self.fb.call(sym, vec![obj.clone()], IrType::Void);

@@ -554,6 +554,10 @@ mod tests {
             ("public static int32 Main() { int i = 1; int* p = &i; Object o = p; return o == null ? 1 : 0; }", "cannot box a pointer"),
             ("public static int32 Main() { Object o = 1; return o is int[] ? 1 : 0; }", "cannot test an `Object`"),
             ("enum E { A } static bool Is<T>(Object o) => o is T; public static int32 Main() { return Is<E>(E.A) || Is<int8>(E.A) ? 1 : 0; }", "cannot tell which to show or box"),
+            ("struct P { public int x; } class C { public P Pos { get; set; } } public static int32 Main() { let c = scope C(); c.Pos.x = 4; return 0; }", "returned by value"),
+            ("class C { } public static int32 Main() { C c = scope C(); String s = c; return s == null ? 1 : 0; }", "cannot convert `Program.C` to `String`"),
+            ("public static int32 Main() { String s = 4; return s == null ? 1 : 0; }", "cannot convert a number to `String`"),
+            ("public static int32 Main() { if (Nothing.Get<int>(1) case .Ok) return 1; return 0; }", "cannot resolve"),
             ("class H { public delegate void(ref int a) mA ~ delete _; public delegate void(ref float a) mB ~ delete _; } public static int32 Main() { let h = scope H(); h.mA = new (x) => { x += 1; }; return 0; }", "cannot tell whether a parameter of this lambda"),
         ] {
             let src = format!("using System; class Program {{ {body} }}");

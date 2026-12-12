@@ -414,6 +414,12 @@ class NumberFormat {
 		if (n != 0) { Runtime.FatalError("formatting a span of Object is not supported"); }
 	}
 
+	static void BadHoles(String fmt) {
+		String msg = new String("Unhandled error in result: bad format string or too few arguments: ");
+		msg.Append(fmt);
+		Runtime.FatalError(msg);
+	}
+
 	// Upstream's AppendF grammar over `args`; frees the owned renderings.
 	public static void AppendFormat(String outStr, String fmt, FormatArg[] args) {
 		int i = 0;
@@ -462,11 +468,13 @@ class NumberFormat {
 						i = i + 1;
 					}
 				}
+				// N37: upstream's AppendF is an error then, and its callers
+				// do not look: the program ends.
+				if (i >= n || fmt[i] != '}') { BadHoles(fmt); }
+				if (idx >= args.Count) { BadHoles(fmt); }
 				i = i + 1;   // the closing '}'
 				item.Clear();
-				if (idx < args.Count) {
-					NumberFormat.FormatArgTo(item, args[idx], spec);
-				}
+				NumberFormat.FormatArgTo(item, args[idx], spec);
 				if (!left) {
 					for (int p = item.Length(); p < align; p++) { outStr.Append(' '); }
 				}
@@ -475,6 +483,7 @@ class NumberFormat {
 					for (int p = item.Length(); p < align; p++) { outStr.Append(' '); }
 				}
 			} else {
+				if (c == '}') { BadHoles(fmt); }
 				outStr.Append(c);
 				i = i + 1;
 			}

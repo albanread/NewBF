@@ -10,7 +10,7 @@ extension Box {
 	static int32 Seven() { return 7; }
 }
 class Big : Box { public int32 mC = 3; }
-extension Big { public int32 mD = mB * 2; }
+extension Big { public int32 mD = mB * 2 + mC; } // N37: mB is not set yet
 struct V { public int32 x; }
 extension V { public int32 y = Program.Nine(); }
 class Program {
@@ -22,7 +22,7 @@ class Program {
 		if (b.mB != 8) bad += 2;
 		if (b.mItems.Count != 2) bad += 4;
 		let g = scope Big();
-		if (g.mD != 16 || g.mArr.Count != 4 || g.mC != 3) bad += 8;
+		if (g.mD != 3 || g.mArr.Count != 4 || g.mC != 3) bad += 8;
 		V v = .();
 		if (v.y != 9) bad += 16;
 		delete b.mArr; delete b.mItems; delete g.mArr; delete g.mItems;
