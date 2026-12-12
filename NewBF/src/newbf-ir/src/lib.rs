@@ -29,7 +29,7 @@ pub use inst::{
     BinOp, BlockId, Callee, CastKind, CmpPred, Const, InstData, InstId, InstKind, Terminator, Value,
 };
 pub use module::{
-    AllocSite, AttrMeta, EmitJob, ExplicitLayout, FieldDef, FieldMeta, GlobalDef, MethodMeta, Module, ReflectPolicy,
+    AllocSite, AttrMeta, EMIT_ENUM_OWNER_BASE, EmitJob, ExplicitLayout, FieldDef, FieldMeta, GlobalDef, MethodMeta, Module, ReflectPolicy,
     StructDef, TypeMeta, ValueTypeMeta, VtableDef,
 };
 pub use lint::{UndefUse, undef_uses};

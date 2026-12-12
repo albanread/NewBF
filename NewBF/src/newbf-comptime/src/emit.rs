@@ -557,7 +557,9 @@ fn owner_id_to_qual(module: &IrModule) -> HashMap<i32, String> {
         name_to_id.insert(s.name.as_str(), i as i32);
     }
     let mut map: HashMap<i32, String> = HashMap::new();
-    for job in &module.emit_jobs {
+    for (k, job) in module.emit_jobs.iter().enumerate() {
+        // N33: a plain enum's generator emits under its job's index.
+        map.insert((newbf_ir::EMIT_ENUM_OWNER_BASE as usize + k) as i32, job.owner_qual_name.clone());
         // N30: a generic type's monomorph is `Mono\u{1}Generic<T>`: found by
         // its monomorph name, it emits into an extension of the generic type.
         let (key, target) = match job.owner_qual_name.split_once('\u{1}') {

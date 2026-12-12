@@ -8665,8 +8665,26 @@ fn collect_apply_edits(td: &TypeDecl, src: &str, cx: &mut GenCx, edits: &mut Vec
         text.push_str(&comptime_fields_helper(td, src));
     }
     if !text.is_empty() {
+        // N33: members after an enum's cases need the `;` that ends them.
+        if td.kind == TypeKind::Enum && enum_cases_unterminated(td, src) {
+            text.insert(0, ';');
+        }
         edits.push(SrcEdit { lo: close - 1, hi: close - 1, text });
     }
+}
+
+/// N33: whether an enum's case list runs to its closing brace with no `;`
+/// (so a member appended there must write one first).
+fn enum_cases_unterminated(td: &TypeDecl, src: &str) -> bool {
+    let close = td.span.hi as usize;
+    let Some(last) = td.members.iter().rev().find(|m| matches!(m, Member::EnumCase { .. })) else {
+        return false;
+    };
+    if td.members.iter().any(|m| !matches!(m, Member::EnumCase { .. })) {
+        return false;
+    }
+    let after = last.span().hi as usize;
+    src.get(after..close.saturating_sub(1)).is_some_and(|t| !t.contains(';'))
 }
 
 /// N32: a block expression written `[IgnoreErrors…] { … }` (the parser
@@ -11621,7 +11639,14 @@ fn lower_type_at(
                     // qual-name via CB-T4's per-round `name → id` map). A generator
                     // with no resolvable owner id (e.g. an interface/template
                     // context) records the job but skips the body rewrite.
-                    owner_id
+                    // N33: a plain enum has no StructId: its generator's owner
+                    // literal is `EMIT_ENUM_OWNER_BASE` + the job's index,
+                    // which the emission loop maps back to the job's owner.
+                    owner_id.or_else(|| {
+                        full_name.starts_with("$enum.").then(|| {
+                            StructId(newbf_ir::EMIT_ENUM_OWNER_BASE + (m.emit_jobs.len() as u32 - 1))
+                        })
+                    })
                 } else {
                     None
                 };
@@ -21934,7 +21959,12 @@ impl<'a> Lowerer<'a> {
                 && segments[0].args.is_empty()
                 && {
                     let n = segments[0].name.text(src);
-                    n == "Self" || self.structs.defs[owner_id.0 as usize].name == n
+                    n == "Self"
+                        || self.structs.defs.get(owner_id.0 as usize).map_or_else(
+                            // N33: a plain enum's generator (`$enum.E.Gen`).
+                            || self.fb.name().rsplit('.').nth(1) == Some(n),
+                            |d| d.name == n,
+                        )
                 }),
             _ => false,
         };

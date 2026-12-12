@@ -193,6 +193,11 @@ pub struct GlobalDef {
 /// **CB-T2 declares this; CB-T3 populates `Module::emit_jobs`; CB-T4 consumes it**
 /// in `newbf_comptime::run_emission`. Empty `emit_jobs` ⇒ the emission loop is a
 /// no-op (the fast path), which is every current corpus program.
+/// N33: the owner literal of a plain enum's emission generator (an enum has
+/// no `StructId`) is this base plus the index of its job in
+/// `Module::emit_jobs`.
+pub const EMIT_ENUM_OWNER_BASE: u32 = 0x2000_0000;
+
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct EmitJob {
     /// The owner's qualified name, e.g. `"Demo.Vec2"` — the cross-round routing
