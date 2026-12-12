@@ -1072,6 +1072,9 @@ type GenMethodDecls<'a> = HashMap<(Option<StructId>, String), Vec<(&'a Member, &
 #[derive(Clone, Debug, Default)]
 struct GenShape {
     arity: usize,
+    /// N25: the last parameter is `params`: a call may pass any number of
+    /// arguments for it.
+    variadic: bool,
     from: Vec<Option<usize>>,
     /// N21: per type parameter not in `from`, a value parameter whose type is
     /// a generic type naming it as an argument (`Dictionary<K, V> d`):
@@ -1198,6 +1201,7 @@ fn gen_shapes_of(gmethods: &GenMethodDecls) -> HashMap<String, Vec<GenShape>> {
                 })
                 .collect();
             out.entry(name.clone()).or_default().push(GenShape {
+                variadic: params.last().is_some_and(|p| matches!(p.modifier, Some((ParamModifier::Params, _)))),
                 arity: params.len(),
                 from,
                 nested,
@@ -1232,6 +1236,8 @@ fn infer_arg_ty(
         }
         Expr::Bool(_) => Some(IrType::Bool),
         Expr::Char(_) => Some(IrType::U8),
+        // N25: a string literal is a `String` (`Test("s", 1)` infers T).
+        Expr::Str(_) => t.ty_of("String"),
         Expr::Ident(s) => lookup(s.text(src)),
         // N14: `this` of a class is `Ref(class)` (both lookups answer it).
         Expr::This(_) => lookup("this"),
@@ -1287,13 +1293,15 @@ fn infer_targs(
     env: &[(String, IrType)],
     lookup: &dyn Fn(&str) -> Option<IrType>,
 ) -> Option<Vec<IrType>> {
-    t.gen_shapes.get(name)?.iter().filter(|g| g.arity == args.len()).find_map(|g| {
+    t.gen_shapes.get(name)?.iter().filter(|g| g.arity == args.len() || (g.variadic && args.len() + 1 >= g.arity)).find_map(|g| {
         let tys = g.from
             .iter()
             .enumerate()
             .map(|(gi, ix)| match ix {
                 // N22: a lambda passed for a bare `F` (`where F : delegate
                 // void()`): every delegate/function value is the one `$Func`.
+                // N25: a `params` parameter given no arguments infers nothing.
+                Some(ix) if *ix >= args.len() => None,
                 Some(ix) if matches!(lambda_core(&args[*ix]), Expr::Lambda { .. }) => {
                     Some(IrType::Struct(t.func_struct))
                 }
@@ -1304,12 +1312,12 @@ fn infer_targs(
                 // declared signature is known: T from its parameter type.
                 None if g.fn_from.get(gi).is_some_and(|f| f.is_some()) => {
                     let (pi, k) = g.fn_from[gi]?;
-                    let Expr::Ident(n) = strip_parens(&args[pi]) else { return None };
+                    let Expr::Ident(n) = strip_parens(args.get(pi)?) else { return None };
                     lookup(&format!("{}\u{0}{k}", n.text(src)))
                 }
                 None => {
                     let (pi, gname, pos) = g.nested.get(gi)?.as_ref()?;
-                    iface_targ(t, infer_arg_ty(&args[*pi], src, t, env, lookup)?, gname, *pos)
+                    iface_targ(t, infer_arg_ty(args.get(*pi)?, src, t, env, lookup)?, gname, *pos)
                 }
             })
             .collect::<Vec<Option<IrType>>>();
@@ -14299,6 +14307,9 @@ impl<'a> Lowerer<'a> {
                     && !self.local_fns.contains_key(n)
                     && !self.fn_sigs.contains_key(n)
                     && let Some(t) = self.structs.ty_of(n)
+                    // N25: a generic method of the same name as a class
+                    // (`Test("s", 1)` beside the `Test` class) is a call.
+                    && !(matches!(t, IrType::Ref(_)) && self.structs.gen_shapes.contains_key(n))
                 {
                     match t {
                         IrType::Struct(id) => return self.construct_value_struct(id, args, src),

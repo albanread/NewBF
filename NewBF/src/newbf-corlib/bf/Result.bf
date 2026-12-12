@@ -59,6 +59,18 @@ enum Result<T>
 	case Ok(T value);
 	case Err;
 
+	// N25: upstream's conversions (`return value;` in a `Result<T>` method;
+	// `T v = result;`).
+	public static implicit operator Result<T>(T value)
+	{
+		return .Ok(value);
+	}
+
+	public static implicit operator T(Result<T> result)
+	{
+		return result.Unwrap();
+	}
+
 	public T Unwrap()
 	{
 		switch (this)
