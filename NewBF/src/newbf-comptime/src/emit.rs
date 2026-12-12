@@ -485,6 +485,8 @@ fn run_emission_inner(
         // loop. A parse error in generated source aborts (a malformed emission is
         // an ordinary diagnostic, not a silent miscompile — comptime-breadth §3.4).
         for (qual, text) in new_units {
+            // N29: a namespace's `static { }` block is the type `Ns.{`
+            // (`extension Ns.{ { … } }` parses).
             let unit_src = format!("extension {qual} {{ {text} }}\n");
             let fid = FileId(GENERATED_FILE_BASE + generated.len() as u32);
             let (unit, pdiags) = parse_file(&unit_src, fid);
@@ -518,7 +520,8 @@ fn owner_id_to_qual(module: &IrModule) -> HashMap<i32, String> {
             .rsplit('.')
             .next()
             .unwrap_or(&job.owner_qual_name);
-        if let Some(&id) = name_to_id.get(simple) {
+        // N29: a type registered under its full name (a clash: `Ns.{`).
+        if let Some(&id) = name_to_id.get(job.owner_qual_name.as_str()).or_else(|| name_to_id.get(simple)) {
             map.insert(id, job.owner_qual_name.clone());
         }
     }

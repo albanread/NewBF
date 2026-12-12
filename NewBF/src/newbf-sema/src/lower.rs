@@ -684,6 +684,18 @@ impl StructTable {
             register_struct_names(&f.unit.items, "", f.src, &mut t);
             register_enums(&f.unit.items, f.src, &mut t);
         }
+        for f in files {
+            collect_namespaces(&f.unit.items, f.src, &mut t.namespaces);
+        }
+        // N29: a namespace's `static { }` block (a class named `{`) holds
+        // globals: its members resolve by bare name from every file, like a
+        // `using static` (`Init()`, and `B.Init()` once the namespace `B` is
+        // dropped).
+        for (i, d) in t.defs.iter().enumerate() {
+            if d.name == "{" || d.name.ends_with(".{") {
+                t.using_statics.push(("*".to_string(), t.prefixes[i].clone()));
+            }
+        }
         // N27: type aliases (`typealias c_int = int32;`), once the type names
         // are known; again after the monomorphs and tuples (step 3b).
         for (fi, f) in files.iter().enumerate() {
@@ -880,9 +892,6 @@ impl StructTable {
         fill_iface_members(files, &monos, &mut t);
         collect_iface_bases(files, &monos, &mut t);
         mint_struct_boxes(&mut t);
-        for f in files {
-            collect_namespaces(&f.unit.items, f.src, &mut t.namespaces);
-        }
         // 5. Compose single inheritance once every type's own layout is filled,
         //    then lay out vtables (which inherit/override across that hierarchy).
         apply_inheritance(&mut t);
@@ -3887,6 +3896,23 @@ fn collect_insts_gen_call<'a>(
         record_method_inst(name, args, src, generics, gmethods, t, seen, monos, env, owner);
     } else if let Expr::Member { name, base: mbase, .. } = base {
         let mname = name.text(src);
+        // N29: `A.B.Zonk<int>` names the generic type `Zonk` in namespace
+        // `A.B` (the lowerer drops the namespace).
+        fn ns_path(e: &Expr, src: &str, t: &StructTable) -> bool {
+            match e {
+                Expr::Ident(n) => t.namespaces.contains(n.text(src)) && !t.by_name.contains_key(n.text(src)),
+                Expr::Member { base, name, .. } => {
+                    t.namespaces.contains(name.text(src)) && !t.by_name.contains_key(name.text(src)) && ns_path(base, src, t)
+                }
+                _ => false,
+            }
+        }
+        if ns_path(mbase, src, t) {
+            record_inst(mname, args, src, generics, gmethods, t, seen, monos, env);
+            // `B.MethodT<float>()`: a global's generic method, called bare.
+            let owner = bare_gen_owner(cur_owner, mname, gmethods);
+            record_method_inst(mname, args, src, generics, gmethods, t, seen, monos, env, owner);
+        }
         // First try a *qualified static* call `Type.Method<Args>(…)`: the
         // receiver names a registered type. Otherwise treat it as an
         // *instance* call `recv.Method<Args>(…)` and resolve the receiver's
@@ -5888,9 +5914,11 @@ fn append_extension_fields(
                 .iter()
                 .any(|(mo, _)| matches!(mo, Modifier::Static | Modifier::Const))
             {
+                // N29: an extension's `const` is registered as the type's own
+                // are (a comptime-emitted `public const int c = 4;`).
                 if modifiers
                     .iter()
-                    .any(|(mo, _)| matches!(mo, Modifier::Static))
+                    .any(|(mo, _)| matches!(mo, Modifier::Static | Modifier::Const))
                 {
                     let fty = lower_ty_env(ty, src, t, env);
                     // N21: aggregate statics (a struct, `int[8]`) too.
@@ -8297,7 +8325,10 @@ const STATIC_INIT_METHOD: &str = "__newbf_sinit";
 /// global's constant initializer — `const_field_init` — so not re-run).
 fn is_literal_init(e: &Expr) -> bool {
     match e {
-        Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Char(_) | Expr::Str(_) | Expr::Null(_) => true,
+        // N29: not a string: a `String` static holds an object the literal
+        // converts to, which `const_field_init` cannot give the global (it
+        // stayed null).
+        Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Char(_) | Expr::Null(_) => true,
         Expr::Unary { operand, .. } | Expr::Paren { inner: operand, .. } => is_literal_init(operand),
         _ => false,
     }
@@ -8314,7 +8345,8 @@ fn collect_static_init_edit(td: &TypeDecl, owner: &str, src: &str, cx: &mut GenC
     // method (and of the statics it assigns), emitted only when the type is
     // instantiated; `inject_static_inits` calls each copy.
     let _ = owner;
-    if !matches!(td.kind, TypeKind::Class | TypeKind::Struct) {
+    // N29: an extension's statics too (its method joins the type's).
+    if !matches!(td.kind, TypeKind::Class | TypeKind::Struct | TypeKind::Extension) {
         return;
     }
     let mut body = String::new();
@@ -10458,14 +10490,19 @@ fn lower_type_at(
                 // N28: an `[OnCompile]` generator of a generic type's instance
                 // (its text may depend on the type arguments), or of a
                 // namespace's `static { }` block, is not run yet.
+                // N29: a namespace's `static { }` block emits too, into
+                // `extension Ns.{ … }` (its full name).
                 let on_compile_in_generic = !has_emit_generator_attr(attributes, src)
                     && has_on_compile_attr(attributes, src)
-                    && (new_prefix.contains('$') || new_prefix.ends_with("{."));
+                    && new_prefix.contains('$');
                 let emit_owner = if comptime_emitter_of(attributes, src) && !on_compile_in_generic {
                     // The owner's qualified name is `new_prefix` minus its
                     // trailing `.` (e.g. `Demo.Vec2.` → `Demo.Vec2`).
-                    let owner_qual_name =
-                        new_prefix.strip_suffix('.').unwrap_or(new_prefix).to_string();
+                    let owner_qual_name = if td.name.text(src) == "{" {
+                        crate::scope::full_of(td).unwrap_or_else(|| "{".to_string())
+                    } else {
+                        new_prefix.strip_suffix('.').unwrap_or(new_prefix).to_string()
+                    };
                     m.emit_jobs.push(EmitJob {
                         owner_qual_name,
                         symbol: full_name.clone(),
@@ -11695,7 +11732,7 @@ impl<'a> Lowerer<'a> {
         }
         // N19: a static of a `using static` type.
         for (file, prefix) in &self.structs.using_statics {
-            if *file != self.file_name {
+            if *file != self.file_name && file != "*" {
                 continue;
             }
             let sym = format!("{prefix}{name}");
@@ -12261,8 +12298,11 @@ impl<'a> Lowerer<'a> {
             || self.structs.mixins.contains_key(name)
             || self.env.iter().any(|(n, _)| n.as_str() == name)
             || self.structs.by_name.keys().any(|k| {
-                k.strip_prefix(name)
-                    .is_some_and(|r| r.starts_with('$') || r.starts_with('.'))
+                // N29: `B.{` (a namespace's global block registered under its
+                // full name) does not make the namespace `B` a type.
+                k.strip_prefix(name).is_some_and(|r| {
+                    r.starts_with('$') || (r.starts_with('.') && !self.structs.namespaces.contains(name))
+                })
             })
             || matches!(name, "void" | "bool" | "int" | "int64" | "intptr" | "int8" | "int16" | "int32" | "uint" | "uint64" | "uintptr" | "uint8" | "char8" | "uint16" | "char16" | "uint32" | "char32" | "float" | "double" | "String" | "Object")
     }
@@ -18649,7 +18689,7 @@ impl<'a> Lowerer<'a> {
         }
         // N19: a static method of a `using static` type.
         for (file, prefix) in &self.structs.using_statics {
-            if *file != self.file_name {
+            if *file != self.file_name && file != "*" {
                 continue;
             }
             let Some(i) = (0..self.structs.prefixes.len()).find(|&i| self.structs.prefixes[i] == *prefix) else {
@@ -18874,6 +18914,11 @@ impl<'a> Lowerer<'a> {
             Expr::Call { callee, args, span } => {
                 let c = self.strip_namespace(callee, src)?;
                 Some(Expr::Call { callee: Box::new(c), args: args.clone(), span: *span })
+            }
+            // N29: `A.B.Zonk<int>.sVal`.
+            Expr::Generic { base, args, span } => {
+                let b = self.strip_namespace(base, src)?;
+                Some(Expr::Generic { base: Box::new(b), args: args.clone(), span: *span })
             }
             _ => None,
         }

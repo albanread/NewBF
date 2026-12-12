@@ -2997,12 +2997,21 @@ impl<'a> Parser<'a> {
         let kind = self
             .type_kind()
             .expect("at_type_kind_kw guaranteed a type-kind keyword");
-        let name = if self.at(TokenKind::Ident) {
+        // N29: `extension Ns.{ … }` / `extension { { … } }` extends a
+        // namespace's `static { }` block (the type named `{`): comptime
+        // emission into a global block writes it.
+        let block_name = |p: &Self, at: usize| p.nth_kind(at) == TokenKind::LBrace && p.nth_kind(at + 1) == TokenKind::LBrace;
+        let name = if kind == TypeKind::Extension && block_name(self, 0) {
+            self.bump().span
+        } else if self.at(TokenKind::Ident) {
             let first = self.bump().span;
             // N28: `extension Outer.Inner { … }` extends a nested type (the
             // name span covers the whole path; scope.rs resolves it).
             let mut hi = first.hi;
-            while kind == TypeKind::Extension && self.at(TokenKind::Dot) && self.nth_kind(1) == TokenKind::Ident {
+            while kind == TypeKind::Extension
+                && self.at(TokenKind::Dot)
+                && (self.nth_kind(1) == TokenKind::Ident || block_name(self, 1))
+            {
                 self.bump();
                 hi = self.bump().span.hi;
             }

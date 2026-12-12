@@ -1,4 +1,4 @@
-**Totals: 34/78 files compiled; 56/56 `[Test]` methods passed** (the total counts only files that compiled).
+**Totals: 35/78 files compiled; 56/56 `[Test]` methods passed** (the total counts only files that compiled).
 
 | file | compiled? | passed / total | first diagnostic |
 |---|---|---|---|
@@ -30,7 +30,7 @@
 | Functions.bf | no | 0 / 0 | Functions.bf:216: error: no method 'Invoke' matching these arguments on 'func' (in 'Functions.Zoop.TestDefer') |
 | Generics.bf | no | 0 / 0 | Generics.bf:460: error: no 'Add' method takes this initializer entry (in 'Generics.TestBasics') |
 | Generics2.bf | no | 0 / 0 | Generics2.bf:73: error: the name 'mComparer' does not exist in the current context (an outside symbol needs an 'extern' with '[LinkName]') (in 'TestFunc$R2p.Che |
-| Globals.bf | no | 0 / 0 | Globals.bf:19: error: no method 'EmitTypeBody' matching these arguments on 'Compiler' (in 'OtherEmit.{.Generate') |
+| Globals.bf | no | 0 / 0 | Globals.bf:34: error: no method 'EmitTypeBody' matching these arguments on 'Compiler' (in 'EmitConstAttribute.OnFieldInit') |
 | Helper.bf | yes | 0 / 0 |  |
 | Indexers.bf | yes | 1 / 1 |  |
 | Initializers.bf | yes | 1 / 1 |  |
@@ -40,7 +40,7 @@
 | LambdaCaptureMarking.bf | no | 0 / 0 | LambdaCaptureMarking.bf:76: error: cannot resolve 'invoke = new () => { holder.mAction(); }': NewBF found no member, method or value for it (in 'LambdaCaptureMa |
 | Lambdas.bf | no | 0 / 0 | Lambdas.bf:169: error: this initializer's object has no type NewBF can resolve here (in 'Lambdas.TestClosuresOfAnotherProjectsTypes') |
 | LocalFunctions.bf | yes | 13 / 13 |  |
-| Lookups.bf | no | 0 / 0 | Lookups.bf:16: error: the name 'Init' does not exist in the current context (an outside symbol needs an 'extern' with '[LinkName]') (in '{.Main') |
+| Lookups.bf | yes | 0 / 0 |  |
 | Loops.bf | no | 0 / 0 | Loops.bf:115: error: operator '...' is not supported on these operands (in 'Loops.TestBasics') |
 | MathIntrinsics.bf | yes | 3 / 3 |  |
 | MemoryIntrinsics.bf | yes | 1 / 1 |  |

@@ -151,6 +151,12 @@ impl Scopes {
             for seg in segs {
                 target = target.and_then(|t| self.member(&t, seg, true, 0));
             }
+            // N29: `extension Ns.{` (a namespace's `static { }` block, the
+            // unit comptime emission into it makes).
+            if target.is_none() && simple.contains('.') {
+                let path: Vec<String> = simple.split('.').map(str::to_string).collect();
+                target = self.lookup_path((!prefix.is_empty()).then_some(prefix), &path, 0);
+            }
             if let Some(t) = target {
                 self.decls.insert(key, t);
             }
