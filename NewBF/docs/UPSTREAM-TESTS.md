@@ -1,17 +1,17 @@
-**Totals: 58/79 files compiled; 147/153 `[Test]` methods passed** (the total counts only files that compiled).
+**Totals: 58/79 files compiled; 148/153 `[Test]` methods passed** (the total counts only files that compiled).
 
 | file | compiled? | passed / total | first diagnostic |
 |---|---|---|---|
 | Aliases.bf | yes | 2 / 2 |  |
 | Anonymous.bf | yes | 1 / 1 |  |
 | Append.bf | yes | 0 / 0 |  |
-| AppendDebugInfo.bf | no | 0 / 0 | AppendDebugInfo.bf:77: error: 'new:alloc': 'alloc' is not an allocator (its type has no 'AllocObject', 'AllocTyped', 'Alloc' or 'Free' method) (in 'AppendDebugI |
+| AppendDebugInfo.bf | no | 0 / 0 | AppendDebugInfo.bf:76: error: the type 'ObjAllocator' does not exist |
 | Arrays.bf | yes | 1 / 1 |  |
 | Bitfields.bf | yes | 1 / 1 |  |
 | Boxing.bf | no | 0 / 0 | Boxing.bf:74: error: cannot resolve '.Create(valA)': NewBF found no member, method or value for it (in 'Boxing.TestBasics') |
 | Cascades.bf | yes | 1 / 1 |  |
 | Comptime.bf | no | 0 / 0 | Comptime.bf:572: error: cannot resolve 'typeof(ClassB).GetField("mA").Value.GetValue<int>(null, var': NewBF found no member, method or value for it (in 'Comptim |
-| ConstEval.bf | no | 0 / 0 | ConstEval.bf:18: error: cannot resolve '.C("InnerTest")': NewBF found no member, method or value for it (in 'ConstEval.EnumA.Inner.__newbf_sinit_00047_00001') |
+| ConstEval.bf | no | 0 / 0 | ConstEval.bf:18: error: cannot resolve '.C("InnerTest")': NewBF found no member, method or value for it (in 'ConstEval.EnumA.Inner.__newbf_sinit_00048_00001') |
 | ConstExprs.bf | no | 0 / 0 | ConstExprs.bf:156: error: no method 'GetGenericArg' matching these arguments on '(type as SpecializedGenericType)' (in 'ConstExprs.GetConstArg') |
 | ConstraintReification.bf | no | 0 / 0 | ConstraintReification.bf:41: error: cannot resolve 'Type.[Friend]GetType((.)typeId)': NewBF found no member, method or value for it (in 'ConstraintReification.G |
 | Constraints.bf | yes | 2 / 2 |  |
@@ -23,7 +23,7 @@
 | Enums.bf | yes | 4 / 4 |  |
 | Expressions.bf | yes | 2 / 2 |  |
 | ExtensionMethods.bf | yes | 1 / 1 |  |
-| Extensions.bf | yes | 1 / 6 | crashed or hung: Extensions.TestSharedData |
+| Extensions.bf | yes | 2 / 6 | crashed or hung: Extensions.TestSharedData |
 | FileHandles.bf | yes | 0 / 0 |  |
 | Floats.bf | yes | 16 / 16 |  |
 | FuncRefs.bf | yes | 5 / 5 |  |

@@ -834,6 +834,56 @@ the program.
 memory that goes back all at once. `delete:null obj` runs the destructor of the
 object's own class and frees nothing.
 
+**What upstream refuses** (N39, `beef-tests/refuse-corpus/`): before the
+lowering, a pass reads the types as they are written, and refuses with a
+message, the file and the line:
+
+- a value in a place of another type: a `String` as an `int`, `s += 4`,
+  `if (1)`, a pointer as an integer and one kind of pointer as another without
+  a cast, `Derived d = base;`, an `int` in an `int32` without a cast;
+- a change to a `let`, a `readonly` field, a `const` or a parameter;
+- a `private` or `protected` member from outside (`[Friend]` and `[NoExtension]`
+  as upstream);
+- a method that can end without its `return`, a variable read before it has a
+  value, a `switch` on an enum that leaves out a case;
+- an interface member or an `abstract` method left out, `new` of an abstract
+  class, a name that is no type, or a type argument too many.
+
+What the pass cannot tell the type of, it says nothing about.
+
+**Casts are checked** (N39, `guard-corpus/wrong_cast.bf`): with the memory
+guard on, `(Dog)animal` of an object that is no `Dog` stops the program with
+the type and the line. `(String)o` of a boxed number does too. Without the
+guard a cast is not checked, as in upstream's release builds.
+
+**Overloads** (N39, `overload_generic_best.bf`): an ordinary method is taken
+before a generic one of the same name. Generic methods that differ only in
+their `where` clauses are told apart by them, also as extension methods
+(`overload_where.bf`), and a type argument may come from what a list goes over
+(`where TList : IEnumerable<T>`) or from what a lambda gives.
+
+**Sort and compare** (N39, `sort_and_compare.bf`): `list.Sort()` of numbers, of
+`String`s and of anything with `operator<=>`, `list.Sort(scope (a, b) => …)`,
+`Array.Sort(array, …)`, `String.Compare`, and `<`, `<=`, `>`, `>=` and `<=>` on
+strings, by their characters. Both sorts keep equal items in their order.
+
+**Printing** (N39, `enum_names_bound.bf`, `print_objects.bf`): an enum value prints its
+case name wherever it came from: `let` in a pattern, a tuple taken apart, an
+`out` argument, a delegate. `Console.WriteLine` takes an object, `null`, a
+struct, a tuple, an array, a `List` and a `Type`.
+
+**Small forms** (N39, `small_forms.bf`): `for (ref int x in ref list)`, `for
+(let c in text)` over a `String` or a `StringView` (its `char8`s; upstream
+wants `text.RawChars`), `for (let x in int[](4, 5))`; `case 0...5:`, `case let n
+when n > 3:`, `case (3, let z):`, and the same after `x case`; `var a = 1, b =
+2;`; `int P { get; set; } = 8;` and `String S { get; } = new String() ~ delete
+_;`; `text[1...3]`, `text[^1]`; `Vec v = .(1, 2) + .(3, 4);`.
+
+**What is not checked** (N39). The check of types speaks only where it is sure:
+an expression whose type it cannot work out is left alone, as is the body of a
+generic method once its types are put in. A cast to the wrong class and an index
+past the end stop a program only where the memory guard is on.
+
 ## Not yet (write it another way, or expect a diagnostic)
 
 - **Keywords cannot be names.** Beef reserves every keyword, so `bool
@@ -892,15 +942,13 @@ object's own class and frees nothing.
   copy, like `S this`.
 - **`Object`** (N36): a pointer or an array does not go into one (an
   error). `Variant` (N38) has `Create`, `Get<T>`, `VariantType` and `Dispose`.
-- **Loud, not supported** (N37): `for` over a `StringView`, `case let n when
-  …`, jagged `int[2][]`, `case (3, let z)` in a `switch` on a tuple. N38:
+- **Loud, not supported** (N37): jagged `int[2][]`. N38:
   the destructor of an allocation (`new () => … ~ …`), `typeof` of a pointer or
-  an array, a generic overload told apart only by its `where` clause.
+  an array.
 - **A pointer from C as a `function`** (N38): `(function int(int))ptr` of an
   address that C gave (`dlsym`) compiles, and the call passes its arguments one
   place off: NewBF's `function` values take a hidden first argument. Declare
-  the C function `extern` and write `=> Name`. A pointer that goes into an
-  integer without a cast is accepted too.
+  the C function `extern` and write `=> Name`.
 - **`[Bitfield]`**: positions `Auto`, `Bits`, `BitsAt`, `ValueRange`
   and their `…Rev`/`…At` forms work; `BitRange` and `ValueRangeAt` do not
   (the property is left out, so a use is a "no member" error). The setter
