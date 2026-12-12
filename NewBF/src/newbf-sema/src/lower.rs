@@ -20897,6 +20897,31 @@ impl<'a> Lowerer<'a> {
         } else if lt == u64t && rt == IrType::I64 && is_lit(rhs) {
             rt = u64t;
         }
+        // N37: a character and a number make a character (`c + 1`). Where a
+        // wider number is wanted, or after a number that is no literal,
+        // upstream asks for a cast: that stays the number it was.
+        if matches!(op, AstBin::Add | AstBin::Sub)
+            && lt != rt
+            && lt.is_int()
+            && rt.is_int()
+            && !want.is_some_and(|w| w.is_int() && w.bit_width() > lt.bit_width().min(rt.bit_width()))
+        {
+            let is_char = |t: IrType, e: &Expr| {
+                matches!(t, IrType::Int { bits: 8 | 16 | 32, signed: false })
+                    && self.quiet_name_of(e, src).is_some_and(|n| n.starts_with("char"))
+            };
+            match (is_char(lt, lhs), is_char(rt, rhs)) {
+                (true, false) => {
+                    let r = self.coerce(r, rt, lt);
+                    return (self.fb.bin(if op == AstBin::Add { IrBin::Add } else { IrBin::Sub }, l, r, lt), lt);
+                }
+                (false, true) if is_lit(lhs) => {
+                    let l = self.coerce(l, lt, rt);
+                    return (self.fb.bin(if op == AstBin::Add { IrBin::Add } else { IrBin::Sub }, l, r, rt), rt);
+                }
+                _ => {}
+            }
+        }
         // N24: pointer arithmetic steps by elements (`p + n` was `p` plus n
         // bytes), and `p - q` counts elements.
         if matches!(op, AstBin::Add | AstBin::Sub) {
@@ -30480,7 +30505,7 @@ impl<'a> Lowerer<'a> {
         // ClassVData, so interface dispatch finds its thunks.
         if let IrType::Ref(iid) = to
             && is_interface(self.structs, iid)
-            && let (IrType::Struct(sid) | IrType::Ref(sid)) = from
+            && let IrType::Struct(sid) | IrType::Ref(sid) = from
             && let Some(&bid) = self.structs.boxes.get(&sid)
             && self.structs.iface_bases[bid.0 as usize].contains(&iid)
         {
@@ -31842,6 +31867,8 @@ fn const_field_init(init: &Expr, fty: IrType, src: &str) -> Option<Const> {
         (Const::Float(..), t) if !t.is_float() => None,
         (Const::Bool(_), t) if t != IrType::Bool => None,
         (Const::Int(..), IrType::Bool) => None,
+        // `Object o = 5;` boxes; a number is no other class.
+        (Const::Int(..), IrType::Ref(_)) => None,
         (c, _) => Some(c),
     }
 }

@@ -170,12 +170,8 @@ fn name_told(n: &str, t: &StructTable) -> bool {
     matches!(n, "uint8" | "char8" | "char16" | "char32") || (t.enums.contains_key(n) && !t.payload_enums.contains_key(n))
 }
 
-/// The names of the type arguments of `ty`; of the element of an array, a
-/// pointer or a `T?`.
-fn targs_of_ty(ty: &AstType, src: &str, t: &StructTable) -> Vec<Option<String>> {
-    targs_by(ty, &|a| name_of_ty(a, src, t))
-}
-
+/// The names of the type arguments of `ty`, by `name`; of the element of an
+/// array, a pointer or a `T?`.
 fn targs_by(ty: &AstType, name: &dyn Fn(&AstType) -> Option<String>) -> Vec<Option<String>> {
     match ty {
         AstType::Path { segments, .. } => match segments.last() {
@@ -491,6 +487,18 @@ impl Lowerer<'_> {
     /// enum, `uint8`, `char8`, `char16` or `char32`. `None` when it is none of
     /// these or the source does not say.
     fn raw_name(&self, e: &Expr, src: &str) -> Option<String> {
+        // `c.ToUpper` of a character is one.
+        let m = match strip_parens(e) {
+            Expr::Call { callee, args, .. } if args.is_empty() => strip_parens(callee),
+            e => e,
+        };
+        if let Expr::Member { base, name, .. } = m
+            && matches!(name.text(src), "ToUpper" | "ToLower")
+            && let Some(n) = self.raw_name(base, src)
+            && n.starts_with("char")
+        {
+            return Some(n);
+        }
         match strip_parens(e) {
             Expr::Char(_) => Some("char8".into()),
             Expr::Ident(s) => {
@@ -545,6 +553,8 @@ impl Lowerer<'_> {
                 let arith = matches!(op, AstBin::Add | AstBin::Sub | AstBin::Mul | AstBin::Div | AstBin::Mod | AstBin::Shl | AstBin::Shr);
                 match op {
                     AstBin::BitOr | AstBin::BitAnd | AstBin::BitXor => a.or(b),
+                    // `'z' - 'a'` is a number.
+                    AstBin::Sub if a.is_some() && a == b && a.as_ref().is_some_and(|a| a.starts_with("char")) => None,
                     _ if arith => a.or(b),
                     _ => None,
                 }

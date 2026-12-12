@@ -740,6 +740,46 @@ method takes its address, unless the method has a `[CallingConvention]`.
 as a delegate (`DoIt(=> mEvt)`), and a delegate-typed *field* (`Action
 mAct;`) cannot be called or given a lambda that captures `this`; use a local.
 
+**Text of values** (N37, `cross_enums.bf`, `number_formats.bf`): `{}` and
+`$"{v}"` of an enum give its case's name (its number when no case has it),
+of a `char8` the character, of a tuple or a struct its `ToString`, of null
+"null". Number formats are upstream's: `D4`, `X2`, `F2`, `N0`, `P1`, `E3`,
+and patterns such as `0.00` and `#,##0.##`. A format NewBF does not know, a
+`{}` with no argument and a brace left open stop the program, as upstream's
+do; they used to print something else.
+
+**`defer`** (N37, `defer_scopes.bf`): `defer` runs at the end of its block,
+`defer::` at the end of the method (in a loop, once for each time it was
+reached, the last first). The receiver, the arguments and what `delete`
+names are read where the `defer` stands. `defer::` inside a deferred
+statement is an error.
+
+**`using (let x = …) { }`** (N37, `using_scopes.bf`) calls `x.Dispose()` when
+the statement is left, by any way.
+
+**Boxes** (N37, `box_loops.bf`): each round of a loop makes a box of its own.
+A box still ends with the method that made it, as upstream's do, so one kept
+in a field or returned through a variable is not valid after it: the memory
+guard then stops the program and names the line that made it. `new box v`
+makes one that lasts.
+
+**Constructors** (N37, `cross_order.bf`): a class's field initializers and
+`this { }` blocks run first, then its base's and the base's constructor, then
+its own, as upstream. `static this()` runs before `Main`, after the static
+initializers; `static ~this()` and the `~` of static fields run when `Main`
+returns, the last type first (`static_ctors.bf`).
+
+**Hidden and overloaded methods** (N37, `virtual_overloads.bf`,
+`iface_overloads.bf`, `iface_properties.bf`, `arrays_given.bf`): each overload
+of a `virtual` or interface method has a slot of its own; a method marked
+`new` does not override; properties, indexers and default methods of an
+interface, and those of the interfaces it inherits, are called through it.
+
+**Number widths** (N37, `int_widths.bf`, `field_inits.bf`, `loop_types.bf`):
+the result of an operator has the width upstream gives it, a field
+initializer is converted to the field's type (`double r = 1;`), and a loop
+variable has its declared type (`for (int32 x in list)`).
+
 `int[0]` is an empty fixed-size array (N23, `sized_zero_len.bf`). A
 `foreach` over a collection NewBF cannot iterate is an error (N23); it used
 to skip the body. That includes a fixed-size array (`int[3]`), a `params
@@ -803,9 +843,14 @@ a fixed-size array with `for (int i < a.Count)`.
   for a method argument. `mut S this` in a `function` type is taken as a
   copy, like `S this`.
 - **`Object`** (N36): a pointer or an array does not go into one (an
-  error). A `char8` is boxed as a `uint8`. In a generic, a `T` bound to an
-  enum is its number: it is boxed as one, and `o is T` there is an error when
-  the program boxes such an enum. `Variant` is not there.
+  error). `Variant` is not there.
+- **No bounds checks** (N37): `a[i]` past the end of a `T[]`, a `List` or a
+  `Span` reads or writes what is there; upstream's debug build stops.
+- **Loud, not supported** (N37): `for (var x in ref list)` over a `List`,
+  `for` over a `StringView`, `@x.Index`, `Try!`, `case let n when …`, jagged
+  `int[2][]`, `case (3, let z)` in a `switch` on a tuple.
+- **Numbers into narrower types** (N37): `int i = 2.5;` and `uint8 b = 300;`
+  are accepted and cut; upstream wants a cast.
 - **`in` parameters** (N36): a call through a vtable, an interface, a
   `function` or a delegate passes a copy; a `function` or a delegate does so of a large struct too.
 - **`[Bitfield]`**: positions `Auto`, `Bits`, `BitsAt`, `ValueRange`
