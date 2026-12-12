@@ -6,7 +6,7 @@
 // backend emits (`emit_metadata`). As a `struct`, its lowered layout has no
 // `$header`, so its field order is BYTE-IDENTICAL to the emitted aggregate:
 //
-//   %struct.Type = type { i32, i32, i32, i32, i32, ptr, ptr, ptr, i32, ptr }
+//   %struct.Type = type { i32, i32, i32, i32, i32, ptr, ptr, ptr, i32, ptr, ptr }
 //   ;             mSize mTypeId mFlags mFieldCount mMethodCount mName mFields mMethods
 //   ;                                          mAttrCount(i32) mAttributes(AttributeInfo*)
 //
@@ -42,6 +42,8 @@ struct Type {
 	// CA-T4 populates them from the policy-gated `[k x %AttributeInfo]` array).
 	int32 mAttrCount;
 	AttributeInfo* mAttributes;
+	// N38: what Reflect.bf asks about the type; null when nothing is told.
+	void* mQuery;
 
 	// The type's simple name (a NUL-terminated `char8*` into .rodata). Compare
 	// it with `Internal.StrEq` (a char8*-vs-char8* compare), not String.Equals.

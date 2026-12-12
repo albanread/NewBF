@@ -4,14 +4,14 @@
 // §4.5) whose lowered layout is BYTE-IDENTICAL to the `%struct.FieldInfo`
 // aggregate the backend emits in `emit_metadata`:
 //
-//   %struct.FieldInfo = type { ptr, i32, i32 }
-//   ;                        mName(char8*) mOffset mTypeId
+//   %struct.FieldInfo = type { ptr, i32, i32, ptr }
+//   ;                        mName(char8*) mOffset mTypeId mQuery
 //
 // `Type.GetField(i)` reads `Type.mFields[i]` — a typed-pointer index into the
 // policy-gated `[k x %FieldInfo]` array the backend emits for a
 // `[Reflect(.Fields)]` type — and returns this value by copy. Because the
-// corlib struct's ABI size matches `%struct.FieldInfo` (16 bytes: ptr=8 +
-// i32+i32=8), the `FieldInfo* mFields` index strides correctly over that array.
+// corlib struct's ABI size matches `%struct.FieldInfo` (24 bytes: ptr=8 +
+// i32+i32=8 + ptr=8), the `FieldInfo* mFields` index strides correctly over that array.
 // The corlib-`FieldInfo`-layout-vs-`%struct.FieldInfo` unit test pins this ABI.
 //
 // A reflected field's metadata: its simple name (a NUL-terminated `char8*` into
@@ -21,6 +21,8 @@ struct FieldInfo {
 	char8* mName;
 	int32 mOffset;
 	int32 mTypeId;
+	// N38: what Reflect.bf asks about the field, or null.
+	void* mQuery;
 
 	// The field's simple name (a NUL-terminated `char8*` into .rodata). Compare
 	// it with `Internal.StrEq` (a char8*-vs-char8* compare), not String.Equals.

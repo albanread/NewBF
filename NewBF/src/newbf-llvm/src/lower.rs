@@ -498,15 +498,16 @@ impl<'ctx> Codegen<'ctx, '_> {
                 ptr_ty.into(), // mMethods : %MethodInfo*
                 i32_ty.into(), // mAttrCount
                 ptr_ty.into(), // mAttributes : %AttributeInfo*
+                ptr_ty.into(), // mQuery
             ],
             false,
         );
-        // %struct.FieldInfo  = { name(char8*), offset(i32), typeId(i32) }
+        // %struct.FieldInfo  = { name(char8*), offset(i32), typeId(i32), query(ptr) }
         let field_ty = self.ctx.opaque_struct_type("struct.FieldInfo");
-        field_ty.set_body(&[ptr_ty.into(), i32_ty.into(), i32_ty.into()], false);
-        // %struct.MethodInfo = { name(char8*), symbol(char8*), paramCount(i32) }
+        field_ty.set_body(&[ptr_ty.into(), i32_ty.into(), i32_ty.into(), ptr_ty.into()], false);
+        // %struct.MethodInfo = { name(char8*), symbol(char8*), paramCount(i32), query(ptr) }
         let method_ty = self.ctx.opaque_struct_type("struct.MethodInfo");
-        method_ty.set_body(&[ptr_ty.into(), ptr_ty.into(), i32_ty.into()], false);
+        method_ty.set_body(&[ptr_ty.into(), ptr_ty.into(), i32_ty.into(), ptr_ty.into()], false);
         // %struct.AttributeInfo = { attrTypeId(i32), argCount(i32), args(i64*) }
         // The args pointer is the uniform `[n x i64]` arg array (custom-
         // attributes.md §2.4); defined here so corlib `AttributeInfo.bf` has a
@@ -527,6 +528,73 @@ impl<'ctx> Codegen<'ctx, '_> {
         let mut metas: Vec<&TypeMeta> = ir.type_meta.iter().collect();
         metas.sort_by_key(|t| t.type_id);
 
+        // N38: the function that answers for a type, a field or a method.
+        let query = |q: &Option<String>| {
+            q.as_ref()
+                .and_then(|n| self.module.get_function(n))
+                .map_or(ptr_ty.const_null(), |f| f.as_global_value().as_pointer_value())
+        };
+        let private = |arr: inkwell::values::ArrayValue<'ctx>, name: &str| {
+            let g = self.module.add_global(arr.get_type(), None, name);
+            g.set_initializer(&arr);
+            g.set_constant(true);
+            g.set_linkage(inkwell::module::Linkage::Private);
+            g.as_pointer_value()
+        };
+        let field_infos = |fields: &[newbf_ir::FieldMeta], id: newbf_ir::StructId| {
+            if fields.is_empty() {
+                return (ptr_ty.const_null(), 0);
+            }
+            let infos: Vec<_> = fields
+                .iter()
+                .map(|f| {
+                    // Field byte offset within the object body (from the
+                    // DataLayout, or as sema laid the struct out); 0 if the
+                    // struct type is somehow absent.
+                    let offset = match ir.explicit_layouts.get(&id.0) {
+                        Some(l) => l.offsets.get(f.field_index as usize).copied().unwrap_or(0),
+                        None => self
+                            .struct_types
+                            .get(id.0 as usize)
+                            .and_then(|st| self.target_data.offset_of_element(st, f.field_index))
+                            .unwrap_or(0),
+                    };
+                    // The field type's own reflection type-id (0 if not a
+                    // reflected struct/class type).
+                    let tyid = match f.ty {
+                        IrType::Struct(id) | IrType::Ref(id) => {
+                            dense_struct_to_typeid.get(&id.0).copied().unwrap_or(0)
+                        }
+                        _ => 0,
+                    };
+                    field_ty.const_named_struct(&[
+                        self.emit_cstr(&f.name).into(),
+                        i32_ty.const_int(offset, false).into(),
+                        i32_ty.const_int(u64::from(tyid), false).into(),
+                        query(&f.query).into(),
+                    ])
+                })
+                .collect();
+            (private(field_ty.const_array(&infos), ".fieldinfo"), infos.len() as u32)
+        };
+        let method_infos = |methods: &[newbf_ir::MethodMeta]| {
+            if methods.is_empty() {
+                return (ptr_ty.const_null(), 0);
+            }
+            let infos: Vec<_> = methods
+                .iter()
+                .map(|m| {
+                    method_ty.const_named_struct(&[
+                        self.emit_cstr(&m.name).into(),
+                        self.emit_cstr(&m.symbol).into(),
+                        i32_ty.const_int(u64::from(m.param_count), false).into(),
+                        query(&m.query).into(),
+                    ])
+                })
+                .collect();
+            (private(method_ty.const_array(&infos), ".methodinfo"), infos.len() as u32)
+        };
+
         // The Type global pointers in dense-id order (for the registry table).
         let mut table_entries: Vec<PointerValue<'ctx>> = Vec::with_capacity(metas.len());
 
@@ -542,76 +610,15 @@ impl<'ctx> Codegen<'ctx, '_> {
                 .unwrap_or(0);
 
             // Policy-gated FieldInfo array. Emitted ONLY when policy.has(FIELDS);
-            // else `mFields` is null + count 0 (the strip differential).
-            let (fields_ptr, field_count) = if tm.policy.has(ReflectPolicy::FIELDS)
-                && !tm.fields.is_empty()
-            {
-                let infos: Vec<_> = tm
-                    .fields
-                    .iter()
-                    .map(|f| {
-                        let fname = self.emit_cstr(&f.name);
-                        // Field byte offset within the object body (from the
-                        // DataLayout); 0 if the struct type is somehow absent.
-                        let offset = self
-                            .struct_types
-                            .get(tm.struct_id.0 as usize)
-                            .and_then(|st| {
-                                self.target_data.offset_of_element(st, f.field_index)
-                            })
-                            .unwrap_or(0) as u32;
-                        // The field type's own reflection type-id (0 if not a
-                        // reflected struct/class type).
-                        let tyid = match f.ty {
-                            IrType::Struct(id) | IrType::Ref(id) => {
-                                dense_struct_to_typeid.get(&id.0).copied().unwrap_or(0)
-                            }
-                            _ => 0,
-                        };
-                        field_ty.const_named_struct(&[
-                            fname.into(),
-                            i32_ty.const_int(u64::from(offset), false).into(),
-                            i32_ty.const_int(u64::from(tyid), false).into(),
-                        ])
-                    })
-                    .collect();
-                let arr = field_ty.const_array(&infos);
-                let g = self.module.add_global(arr.get_type(), None, ".fieldinfo");
-                g.set_initializer(&arr);
-                g.set_constant(true);
-                g.set_linkage(inkwell::module::Linkage::Private);
-                (g.as_pointer_value(), infos.len() as u32)
+            // else `mFields` is null + count 0 (the strip differential). The
+            // MethodInfo array likewise (RF-T7).
+            let (fields_ptr, field_count) = if tm.policy.has(ReflectPolicy::FIELDS) {
+                field_infos(&tm.fields, tm.struct_id)
             } else {
                 (ptr_ty.const_null(), 0)
             };
-
-            // Policy-gated MethodInfo array (RF-T7 consumes it; emitted here so
-            // the strip policy is symmetric and the count is observable).
-            let (methods_ptr, method_count) = if tm.policy.has(ReflectPolicy::METHODS)
-                && !tm.methods.is_empty()
-            {
-                let infos: Vec<_> = tm
-                    .methods
-                    .iter()
-                    .map(|m| {
-                        let mname = self.emit_cstr(&m.name);
-                        let msym = self.emit_cstr(&m.symbol);
-                        method_ty.const_named_struct(&[
-                            mname.into(),
-                            msym.into(),
-                            i32_ty.const_int(u64::from(m.param_count), false).into(),
-                        ])
-                    })
-                    .collect();
-                let arr = method_ty.const_array(&infos);
-                let g = self.module.add_global(arr.get_type(), None, ".methodinfo");
-                g.set_initializer(&arr);
-                g.set_constant(true);
-                g.set_linkage(inkwell::module::Linkage::Private);
-                (g.as_pointer_value(), infos.len() as u32)
-            } else {
-                (ptr_ty.const_null(), 0)
-            };
+            let (methods_ptr, method_count) =
+                if tm.policy.has(ReflectPolicy::METHODS) { method_infos(&tm.methods) } else { (ptr_ty.const_null(), 0) };
 
             // CA-T4: the policy-gated `[k x %struct.AttributeInfo]` array (the
             // exact FieldInfo model above). `tm.attributes` is ALREADY FIELDS-
@@ -703,6 +710,7 @@ impl<'ctx> Codegen<'ctx, '_> {
                 // empty / the type is unmarked — the strip differential).
                 i32_ty.const_int(u64::from(attr_count), false).into(),
                 attrs_ptr.into(),
+                query(&tm.query).into(),
             ]);
             // The global name is keyed by the struct PREFIX (== sema's
             // `type_global_name`); recover it from the ClassVData name we emitted
@@ -735,6 +743,7 @@ impl<'ctx> Codegen<'ctx, '_> {
             ptr_ty.const_null().into(),
             i32_ty.const_zero().into(),  // mAttrCount = 0
             ptr_ty.const_null().into(),  // mAttributes = null
+            ptr_ty.const_null().into(),  // mQuery = null
         ]);
         let unknown = self
             .module
@@ -755,17 +764,21 @@ impl<'ctx> Codegen<'ctx, '_> {
                 None => vt.size,
             };
             let name_ptr = self.emit_cstr(&vt.name);
+            let (fields_ptr, field_count) =
+                vt.struct_id.map_or((ptr_ty.const_null(), 0), |id| field_infos(&vt.fields, id));
+            let (methods_ptr, method_count) = method_infos(&vt.methods);
             let init = type_ty.const_named_struct(&[
                 i32_ty.const_int(u64::from(size), false).into(),
                 i32_ty.const_int(u64::from(vt.type_id), false).into(),
                 i32_ty.const_int(u64::from(vt.flags), false).into(),
-                i32_ty.const_zero().into(),
-                i32_ty.const_zero().into(),
+                i32_ty.const_int(u64::from(field_count), false).into(),
+                i32_ty.const_int(u64::from(method_count), false).into(),
                 name_ptr.into(),
-                ptr_ty.const_null().into(),
-                ptr_ty.const_null().into(),
+                fields_ptr.into(),
+                methods_ptr.into(),
                 i32_ty.const_zero().into(),
                 ptr_ty.const_null().into(),
+                query(&vt.query).into(),
             ]);
             let g = self.module.add_global(type_ty, None, &vt.global);
             g.set_initializer(&init);
@@ -2167,8 +2180,8 @@ mod tests {
 
         let user_fields = || {
             vec![
-                FieldMeta { name: "mX".into(), ty: IrType::I32, field_index: 1 },
-                FieldMeta { name: "mY".into(), ty: IrType::I32, field_index: 2 },
+                FieldMeta { name: "mX".into(), ty: IrType::I32, field_index: 1, query: None },
+                FieldMeta { name: "mY".into(), ty: IrType::I32, field_index: 2, query: None },
             ]
         };
         // Marked: TYPE|FIELDS ⇒ a FieldInfo array. Unmarked: TYPE only ⇒ stripped.

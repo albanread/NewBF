@@ -124,6 +124,27 @@ pub(super) fn param_enum(t: &StructTable, full_name: &str, k: usize) -> Option<S
         let i = env.iter().position(|(p, t)| p == n && t.is_int())?;
         Some(format!("{}/{i}", owner.rsplit('.').next().unwrap_or(owner)))
     })?;
+    targ_of_key(t, key)
+}
+
+/// The enum the member `name` of `id` (a field, or a method's result) is
+/// declared with.
+pub(super) fn member_enum(structs: &StructTable, id: StructId, name: &str) -> Option<String> {
+    let full = &structs.defs[id.0 as usize].name;
+    let owner = full.split('$').next().unwrap_or(full);
+    let owner = owner.rsplit('.').next().unwrap_or(owner);
+    match structs.member_names.names.get(&format!("{owner}.{name}"))?.as_ref()? {
+        MemberName::Named(n) => Some(n.clone()),
+        _ => None,
+    }
+}
+
+/// The enum the type argument `i` of the generic instance `mono` is.
+pub(super) fn targ_name(t: &StructTable, mono: &str, i: usize) -> Option<String> {
+    targ_of_key(t, format!("{}/{i}", mono.rsplit('.').next().unwrap_or(mono)))
+}
+
+fn targ_of_key(t: &StructTable, key: String) -> Option<String> {
     TARG_NAMES.with(|names| {
         let names = &mut *names.borrow_mut();
         let found: Vec<String> =

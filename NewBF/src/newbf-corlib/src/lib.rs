@@ -52,6 +52,8 @@ pub fn prelude() -> &'static [(&'static str, &'static str)] {
         // facade's `System.Reflection.MethodInfo` (simple-name dedup would drop a
         // namespaced redeclaration). Rides the prelude; no consumer in v1.
         ("Reflection.bf", include_str!("../bf/Reflection.bf")),
+        // N38: the fields and methods of a type at run time, and `Variant`.
+        ("Reflect.bf", include_str!("../bf/Reflect.bf")),
         // System.Compiler — the comptime emission surface (comptime-breadth
         // §3.2, CB-T3). A `static class` whose `EmitTypeBody(text)` call sema
         // rewrites to the `__newbf_ct_emit` host shim; rides the prelude like
@@ -122,6 +124,10 @@ pub fn left_out_unless(file: &str) -> Option<&'static [&'static str]> {
         "IO.bf" => &["File", "Directory", "Stream", "Path", "Environment", "Encoding"],
         "ProgramArgs.bf" => &["String[]"],
         "BumpAllocator.bf" => &["BumpAllocator", "ListWithAlloc", "StringWithAlloc"],
+        "Reflect.bf" => &[
+            "GetMethods", "GetFields", "GetField(\"", "GetMethod(\"", "Variant", "BaseType", "GetGenericArg",
+            "IsGenericType", "GenericParamCount",
+        ],
         "Pool.bf" | "Handle.bf" => &["Pool", "Handle"],
         "HashSet.bf" => &["HashSet"],
         "Probe.bf" => &["Probe"],

@@ -1159,8 +1159,8 @@ mod tests {
             ReflectPolicy(ReflectPolicy::TYPE.0 | ReflectPolicy::FIELDS.0),
             true,
             vec![
-                FieldMeta { name: "mX".into(), ty: IrType::I32, field_index: 1 },
-                FieldMeta { name: "mY".into(), ty: IrType::I32, field_index: 2 },
+                FieldMeta { name: "mX".into(), ty: IrType::I32, field_index: 1, query: None },
+                FieldMeta { name: "mY".into(), ty: IrType::I32, field_index: 2, query: None },
             ],
             vec![],
         ));

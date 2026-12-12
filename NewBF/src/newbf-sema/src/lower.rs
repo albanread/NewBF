@@ -35,6 +35,7 @@ use crate::build::SourceFile;
 mod bounds;
 mod defer;
 mod names;
+mod reflect;
 pub use bounds::set_bounds_checks;
 
 /// Whether a registered type is a value `struct` (inline aggregate), a `class`
@@ -586,6 +587,8 @@ struct StructTable {
     /// always-on minimum (name+id+size, no fields/methods), since they carry no
     /// user attributes.
     policies: Vec<ReflectPolicy>,
+    /// N38: the types a `typeof` names, when the program reflects.
+    reflected: RefCell<HashSet<StructId>>,
     /// CA-T1: the per-id RAW custom-attribute data, parallel to `defs`/`policies`
     /// (one `Vec<AttrDataRaw>` per minted struct id; empty for synthetic ids).
     /// Each entry records a type's `[MyAttr(args)]` attributes as their simple
@@ -1320,6 +1323,11 @@ impl StructTable {
         best.map(|(c, _)| c.clone())
     }
 
+    /// N38: whether the program reflects at run time (corlib's Reflect.bf).
+    fn reflects(&self) -> bool {
+        self.by_name.raw("ReflectCalls").is_some()
+    }
+
     fn dtor_of(&self, id: StructId) -> Option<String> {
         self.dtors[id.0 as usize].clone()
     }
@@ -1603,7 +1611,19 @@ fn infer_arg_ty(
         Expr::This(_) => lookup("this"),
         // N37: `E.Case` of a plain enum.
         Expr::Member { base, name, conditional: false, .. } => {
-            let Expr::Ident(n) = strip_parens(base) else { return None };
+            let Expr::Ident(n) = strip_parens(base) else {
+                // N38: a field or a property of what a call gives
+                // (`m.Invoke(obj).Value.Get<int>()`).
+                let id = match infer_arg_ty(base, src, t, env, lookup)? {
+                    IrType::Ref(id) | IrType::Struct(id) => id,
+                    _ => return None,
+                };
+                let n = name.text(src);
+                if let Some(i) = field_pos(t, id, n) {
+                    return Some(t.defs[id.0 as usize].fields[i].ty);
+                }
+                return t.methods[id.0 as usize].get(&format!("get_{n}")).and_then(|v| v.first()).map(|m| m.ret);
+            };
             let n = n.text(src);
             let case = lookup(n).is_none() && t.enums.get(n).is_some_and(|c| c.contains_key(name.text(src)));
             if case { t.ty_of(n) } else { None }
@@ -1634,15 +1654,32 @@ fn infer_arg_ty(
         // N21: `recv.M(args)` on a receiver this function can type: the
         // return type of `M`, when every overload of that arity agrees.
         Expr::Call { callee, args, .. } => {
-            let Expr::Member { base, name, conditional: false, .. } = strip_parens(callee) else { return None };
-            let id = match infer_arg_ty(base, src, t, env, lookup)? {
-                IrType::Ref(id) | IrType::Struct(id) => id,
+            // N38: a bare `Find("x")` is a method of the type being lowered.
+            let (of, name, bare) = match strip_parens(callee) {
+                Expr::Member { base, name, conditional: false, .. } => {
+                    (infer_arg_ty(base, src, t, env, lookup)?, name, false)
+                }
+                Expr::Ident(n) if lookup(n.text(src)).is_none() => (lookup("this")?, n, true),
                 _ => return None,
             };
+            let (IrType::Ref(id) | IrType::Struct(id)) = of else { return None };
             let cands = t.methods.get(id.0 as usize)?.get(name.text(src))?;
+            // N38: an overload for a number is not meant by a text, nor the
+            // other way round.
+            let kinds: Vec<Option<bool>> =
+                args.iter().map(|a| infer_arg_ty(a, src, t, env, lookup).map(is_number)).collect();
             let mut rets = cands
                 .iter()
-                .filter(|c| c.is_instance && c.params.len() == args.len() + 1)
+                .filter(|c| {
+                    let me = usize::from(c.is_instance);
+                    c.variadic.is_some()
+                        || c.params.len() != args.len() + me
+                        || !kinds.iter().zip(&c.params[me..]).any(|(k, p)| k.is_some_and(|k| k != is_number(*p) && (k || *p != IrType::Ptr)))
+                })
+                .filter(|c| {
+                    let n = args.len() + usize::from(c.is_instance);
+                    (c.is_instance || bare) && (c.params.len() == n || c.variadic.is_some() && n + 1 >= c.params.len())
+                })
                 .map(|c| c.ret);
             let r = rets.next()?;
             (rets.all(|x| x == r) && r != IrType::Void).then_some(r)
@@ -3597,7 +3634,17 @@ fn note_value_type((global, name, struct_id, size, flags): ValueTypeSpec) -> Str
             // compares ids.
             let type_id = VALUE_TYPE_ID_BASE + v.len() as u32;
             let name = newbf_ir::user_name(&name).into_owned();
-            v.push(ValueTypeMeta { global: global.clone(), name, struct_id, size, flags, type_id });
+            v.push(ValueTypeMeta {
+                global: global.clone(),
+                name,
+                struct_id,
+                size,
+                flags,
+                type_id,
+                fields: Vec::new(),
+                methods: Vec::new(),
+                query: None,
+            });
         }
     });
     global
@@ -4713,7 +4760,10 @@ fn collect_insts_stmt<'a>(
                 // N8: a `var`/`let` local whose initializer the shallow
                 // inference typing can type (a literal, another local, a
                 // cast) — so `Max(v, 4)` on it infers as the call site does.
-                let lookup = |n: &str| locals.iter().rev().find(|(ln, _)| ln == n).map(|(_, ty)| *ty);
+                let lookup = |n: &str| match n {
+                    "this" => cur_owner.map(IrType::Ref),
+                    _ => locals.iter().rev().find(|(ln, _)| ln == n).map(|(_, ty)| *ty),
+                };
                 if let Some(ty) = infer_arg_ty(e, src, t, env, &lookup) {
                     locals.push((name.text(src).to_string(), ty));
                 }
@@ -4983,7 +5033,7 @@ fn collect_insts_expr<'a>(
             inner, src, generics, gmethods, t, seen, monos, env, cur_owner, locals,
         ),
         // `sizeof(List<int>)` instantiates the type it names.
-        Expr::SizeOf { ty, .. } | Expr::OffsetOf { ty, .. } => use_in_type(ty, src, generics, gmethods, t, seen, monos, env),
+        Expr::TypeOf { ty, .. } | Expr::SizeOf { ty, .. } | Expr::OffsetOf { ty, .. } => use_in_type(ty, src, generics, gmethods, t, seen, monos, env),
         Expr::Unary { operand, .. }
         | Expr::PostInc { operand, .. }
         | Expr::PostDec { operand, .. }
@@ -9348,6 +9398,36 @@ const ATTR_BUILTIN_MARKERS: &[&str] = &[
     "LinkName",
 ];
 
+/// The declared fields of `id` (not a class's `$header`), with their physical
+/// index in the struct body (which the backend turns into an offset).
+fn reflected_fields(structs: &StructTable, id: StructId) -> Vec<FieldMeta> {
+    structs.defs[id.0 as usize]
+        .fields
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| !f.name.starts_with('$'))
+        .map(|(idx, f)| FieldMeta { name: f.name.clone(), ty: f.ty, field_index: idx as u32, query: None })
+        .collect()
+}
+
+/// One `MethodMeta` per overload, sorted by `(name, symbol)` so the order is
+/// the same each time (the `methods` map iterates in unspecified order).
+fn reflected_methods(structs: &StructTable, id: StructId) -> Vec<MethodMeta> {
+    let mut ms: Vec<MethodMeta> = structs.methods[id.0 as usize]
+        .iter()
+        .flat_map(|(name, sigs)| {
+            sigs.iter().map(|sig| MethodMeta {
+                name: name.clone(),
+                symbol: sig.full_name.clone(),
+                param_count: explicit_param_count(sig),
+                query: None,
+            })
+        })
+        .collect();
+    ms.sort_by(|a, b| (&a.name, &a.symbol).cmp(&(&b.name, &b.symbol)));
+    ms
+}
+
 fn assign_type_ids_and_meta(structs: &StructTable, m: &mut Module) {
     // 1. Collect the reflectable ids (every `Ref`), then sort by mangled name
     //    (the per-id prefix) so the dense ids are deterministic and stable.
@@ -9380,45 +9460,9 @@ fn assign_type_ids_and_meta(structs: &StructTable, m: &mut Module) {
             type_id,
         });
 
-        // Fields — policy-gated. Skip the synthetic `$header` (offset-0
-        // `ClassVData*`); record only user-declared fields, with their physical
-        // field index in the struct body (the index the backend uses for the
-        // GEP offset).
-        let fields: Vec<FieldMeta> = if policy.has(ReflectPolicy::FIELDS) {
-            structs.defs[i]
-                .fields
-                .iter()
-                .enumerate()
-                .filter(|(_, f)| f.name != "$header")
-                .map(|(idx, f)| FieldMeta {
-                    name: f.name.clone(),
-                    ty: f.ty,
-                    field_index: idx as u32,
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-
-        // Methods — policy-gated. One `MethodMeta` per overload (each distinct
-        // mangled symbol), sorted by `(name, symbol)` so the recorded order is
-        // deterministic (the `methods` map iterates in unspecified order).
-        let methods: Vec<MethodMeta> = if policy.has(ReflectPolicy::METHODS) {
-            let mut ms: Vec<MethodMeta> = Vec::new();
-            for (name, sigs) in &structs.methods[i] {
-                for sig in sigs {
-                    ms.push(MethodMeta {
-                        name: name.clone(),
-                        symbol: sig.full_name.clone(),
-                        param_count: explicit_param_count(sig),
-                    });
-                }
-            }
-            ms.sort_by(|a, b| (&a.name, &a.symbol).cmp(&(&b.name, &b.symbol)));
-            ms
-        } else {
-            Vec::new()
-        };
+        // Fields and methods — policy-gated.
+        let fields = if policy.has(ReflectPolicy::FIELDS) { reflected_fields(structs, *id) } else { Vec::new() };
+        let methods = if policy.has(ReflectPolicy::METHODS) { reflected_methods(structs, *id) } else { Vec::new() };
 
         // Custom attributes (CA-T3) — policy-gated by the SAME FIELDS bit (v1
         // piggybacks it, custom-attributes.md §3.2). For each raw attribute
@@ -9461,6 +9505,7 @@ fn assign_type_ids_and_meta(structs: &StructTable, m: &mut Module) {
             // resolved to a reflectable class). NOT emitted yet — CA-T4 lowers
             // this into the `%struct.AttributeInfo` table.
             attributes,
+            query: None,
         });
     }
 }
@@ -11656,6 +11701,9 @@ fn lower_all(all: &[SourceFile<'_>]) -> Module {
     emit_box_thunks(&structs, &mut m);
     emit_object_dispatch(&structs, &mut m);
     note_box_types(&structs, &mut m);
+    if structs.reflects() {
+        reflect::emit(&structs, &mut m);
+    }
     crate::by_addr::rewrite(&mut m, &large_structs(&structs));
     // N4: move the lowering diagnostics (unresolved bare names) into the module.
     m.diagnostics = LOWER_DIAGS.with(|d| std::mem::take(&mut *d.borrow_mut()));
@@ -15350,7 +15398,9 @@ impl<'a> Lowerer<'a> {
                         || args.len() == n
                         || args.len() < n && (args.len()..n).all(|i| matches!(m.defaults.get(i), Some(Some(_))))
                 };
-                if self.structs.methods[c.0 as usize].get(name).is_some_and(|v| v.iter().any(takes)) {
+                if self.structs.methods[c.0 as usize].get(name).is_some_and(|v| v.iter().any(takes))
+                    || is_interface(self.structs, c) && self.structs.imethods[c.0 as usize].iter().any(|(n, _)| n == name)
+                {
                     return true;
                 }
                 cur = self.structs.bases[c.0 as usize];
@@ -21597,8 +21647,14 @@ impl<'a> Lowerer<'a> {
                 } else {
                     v
                 };
-                let a = self.fb.field_addr(base, tid, 1);
-                self.fb.load(a, IrType::I32)
+                let a = self.fb.field_addr(base.clone(), tid, 1);
+                let id = self.fb.load(a, IrType::I32);
+                // N38: a null `Type` has the id 0 of the first class.
+                let (IrType::Struct(_), Some(fi)) = (t, field_pos(self.structs, tid, "mName")) else { return id };
+                let a = self.fb.field_addr(base, tid, fi as u32);
+                let n = self.fb.load(a, IrType::Ptr);
+                let none = self.fb.cmp(CmpPred::Eq, n, Value::Const(Const::Null));
+                self.fb.select(none, Value::int(-2, IrType::I32), id, IrType::I32)
             };
             let li = id_of(l.clone(), lt);
             let ri = id_of(r.clone(), rt);
@@ -25865,6 +25921,12 @@ impl<'a> Lowerer<'a> {
         let type_id = self.structs.by_name.get("Type").copied();
         let result_ty = type_id.map_or(IrType::Ptr, IrType::Ref);
         let resolved = self.unwrapped(lower_ty_env(ty, src, self.structs, self.env));
+        if let IrType::Ref(id) | IrType::Struct(id) = resolved
+            && self.structs.reflects()
+            && !(PRELUDE_FILE_BASE..GENERATOR_FILE_BASE).contains(&ty.span().file.0)
+        {
+            self.structs.reflected.borrow_mut().insert(id);
+        }
         if let IrType::Ref(id) = resolved
             && matches!(self.structs.kinds[id.0 as usize], StructKind::Ref)
         {
@@ -34799,7 +34861,7 @@ mod tests {
         // The exact field IR types `emit_metadata`'s `%struct.Type` uses, in
         // order. A value struct has NO `$header`, so field 0 is `mSize`.
         // CA-T2 appended mAttrCount@8 + mAttributes@9 (10 fields total).
-        let expected: [IrType; 10] = [
+        let expected: [IrType; 11] = [
             IrType::I32, // mSize
             IrType::I32, // mTypeId
             IrType::I32, // mFlags
@@ -34810,6 +34872,7 @@ mod tests {
             IrType::Ptr, // mMethods : %MethodInfo*
             IrType::I32, // mAttrCount
             IrType::Ptr, // mAttributes : %AttributeInfo*
+            IrType::Ptr, // mQuery
         ];
         assert_eq!(
             ty.fields.len(),
@@ -34860,10 +34923,11 @@ mod tests {
 
         // The exact field IR types `emit_metadata`'s `%struct.FieldInfo` uses, in
         // order. A value struct has NO `$header`, so field 0 is `mName`.
-        let expected: [IrType; 3] = [
+        let expected: [IrType; 4] = [
             IrType::Ptr, // mName : char8*
             IrType::I32, // mOffset
             IrType::I32, // mTypeId
+            IrType::Ptr, // mQuery
         ];
         assert_eq!(
             fi.fields.len(),
@@ -34915,10 +34979,11 @@ mod tests {
 
         // The exact field IR types `emit_metadata`'s `%struct.MethodInfo` uses, in
         // order. A value struct has NO `$header`, so field 0 is `mName`.
-        let expected: [IrType; 3] = [
+        let expected: [IrType; 4] = [
             IrType::Ptr, // mName : char8*
             IrType::Ptr, // mSymbol : char8*
             IrType::I32, // mParamCount
+            IrType::Ptr, // mQuery
         ];
         assert_eq!(
             mi.fields.len(),

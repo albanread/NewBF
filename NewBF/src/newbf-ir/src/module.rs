@@ -79,6 +79,8 @@ pub struct FieldMeta {
     pub name: String,
     pub ty: IrType,
     pub field_index: u32,
+    /// N38: the function that answers for it (`FieldInfo.mQuery`).
+    pub query: Option<String>,
 }
 
 /// One reflected method of a [`TypeMeta`]: its source name, mangled symbol, and
@@ -89,6 +91,8 @@ pub struct MethodMeta {
     pub name: String,
     pub symbol: String,
     pub param_count: u32,
+    /// N38: the function that answers for it and calls it (`MethodInfo.mQuery`).
+    pub query: Option<String>,
 }
 
 /// One custom-attribute instance attached to a [`TypeMeta`] (custom-attributes.md
@@ -139,6 +143,8 @@ pub struct TypeMeta {
     /// densify) and CA-T4 emits the `%struct.AttributeInfo` table from it, so it
     /// is dead (behavior-preserving) plumbing until then.
     pub attributes: Vec<AttrMeta>,
+    /// N38: the function that answers for it (`Type.mQuery`).
+    pub query: Option<String>,
 }
 
 impl TypeMeta {
@@ -167,6 +173,7 @@ impl TypeMeta {
             fields,
             methods,
             attributes: Vec::new(),
+            query: None,
         }
     }
 }
@@ -281,7 +288,7 @@ pub struct Module {
 }
 
 /// N32: a non-class type's `Type` global (see [`Module::value_types`]).
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Debug)]
 pub struct ValueTypeMeta {
     /// The global's symbol, e.g. `"int$vtype"`.
     pub global: String,
@@ -295,6 +302,10 @@ pub struct ValueTypeMeta {
     pub flags: u32,
     /// `Type.mTypeId`: distinct per value type, outside the class registry.
     pub type_id: u32,
+    /// N38: its fields and methods, when the program reflects on it.
+    pub fields: Vec<FieldMeta>,
+    pub methods: Vec<MethodMeta>,
+    pub query: Option<String>,
 }
 
 /// N20: a struct layout computed by sema (see [`Module::explicit_layouts`]).
