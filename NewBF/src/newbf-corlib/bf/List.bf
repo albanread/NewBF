@@ -90,9 +90,10 @@ class List<T> : IEnumerable<T> {
 
 	// Append every element of `other` (in order). Reads through `other`'s public
 	// surface, so it works for any same-typed list.
-	public void AddRange(List<T> other) {
-		for (int i = 0; i < other.Count(); i++) {
-			this.Add(other.Get(i));
+	// N33: any sequence of T (a list, a fixed-size array, a span, …).
+	public void AddRange<TEnum>(TEnum items) where TEnum : IEnumerable<T> {
+		for (let item in items.GetEnumerator()) {
+			this.Add(item);
 		}
 	}
 	// First / last element. Assume non-empty (caller-checked).

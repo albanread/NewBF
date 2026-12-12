@@ -9425,8 +9425,11 @@ fn rewrite_generators(inputs: &[(&str, &CompUnit)]) -> Vec<(usize, String, CompU
     // N31: `using` members and anonymous member types (using_fwd.rs).
     let using_ix = crate::using_fwd::UsingIndex::build(inputs);
     let mut using_rw = crate::using_fwd::UsingRewrite::new(&using_ix);
+    // N33: const generic methods, copied per value (const_generic.rs).
+    let mut cg_edits = crate::const_generic::const_generic_edits(inputs);
     for (i, (src, unit)) in inputs.iter().enumerate() {
         let mut edits: Vec<SrcEdit> = Vec::new();
+        edits.extend(std::mem::take(&mut cg_edits[i]).into_iter().map(|(lo, hi, text)| SrcEdit { lo, hi, text }));
         edits.extend(using_rw.edits(&unit.items, src, i).into_iter().map(|(lo, hi, text)| SrcEdit { lo, hi, text }));
         edits.extend(crate::attr_fold::attr_edits(&unit.items, src, i, &using_ix).into_iter().map(|(lo, hi, text)| SrcEdit { lo, hi, text }));
         edits.extend(crate::method_fold::method_edits(&unit.items, src, i, &using_ix).into_iter().map(|(lo, hi, text)| SrcEdit { lo, hi, text }));
@@ -21622,6 +21625,24 @@ impl<'a> Lowerer<'a> {
                 return out;
             }
         }
+        // N33: `params T[N]`: the args fill a fixed-size array value (the
+        // call gives exactly N of them; a missing tail is zero).
+        if let Some(&IrType::Struct(sid)) = formal.last()
+            && let Some(&(_, n)) = self.structs.sized_info.get(&sid)
+        {
+            let sp = self.fb.alloca(IrType::Struct(sid));
+            let mut rest = rest.into_iter();
+            for i in 0..n {
+                let fa = self.fb.field_addr(sp.clone(), sid, i as u32);
+                let cv = match rest.next() {
+                    Some((v, t)) => self.coerce(v, t, elem),
+                    None => zero_of(elem),
+                };
+                self.fb.store(fa, cv);
+            }
+            out.push(self.fb.load(sp, IrType::Struct(sid)));
+            return out;
+        }
         // MS-T7: a `params T[]` pack is compiler-synthesized (no user `new`), so
         // it carries no named site.
         let arr = self.alloc_array(Value::int(rest.len() as i128, IrType::I64), elem, None);
@@ -25944,6 +25965,14 @@ fn params_elem_env(ty: &AstType, src: &str, structs: &StructTable, env: TyEnv) -
         && let [arg] = seg.args.as_slice()
     {
         return Some(lower_ty_env(arg, src, structs, env));
+    }
+    // N33: `params float[3]` (a const generic method's `params float[C]`
+    // once `C` is bound): the args fill the fixed-size array.
+    if let AstType::Sized { inner, .. } = ty
+        && let IrType::Struct(id) = lower_ty_env(ty, src, structs, env)
+        && structs.sized_info.contains_key(&id)
+    {
+        return Some(lower_ty_env(inner, src, structs, env));
     }
     pointer_elem_env(ty, src, structs, env)
 }

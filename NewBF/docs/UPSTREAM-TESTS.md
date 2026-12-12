@@ -44,7 +44,7 @@
 | Loops.bf | yes | 1 / 1 |  |
 | MathIntrinsics.bf | yes | 3 / 3 |  |
 | MemoryIntrinsics.bf | yes | 1 / 1 |  |
-| MethodCalls.bf | no | 0 / 0 | MethodCalls.bf:286: error: cannot infer the type arguments of generic method 'AddFloats' from these arguments; write them explicitly ('AddFloats<…>(…)') (in 'Me |
+| MethodCalls.bf | no | 0 / 0 | MethodCalls.bf:333: error: cannot infer the type arguments of generic method 'ParamsTest2' from these arguments; write them explicitly ('ParamsTest2<…>(…)') (in |
 | MethodSelection.bf | no | 0 / 0 | MethodSelection.bf:135: error: the name 'Handler' does not exist in the current context (in 'MethodSelection.TestBasics') |
 | Mixins.bf | no | 0 / 0 | Mixins.bf:182: error: no method 'MixA' matching these arguments on 'mc' (in 'Mixins.TestBasics') |
 | NullConditional.bf | yes | 3 / 3 |  |
