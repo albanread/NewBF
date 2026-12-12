@@ -295,6 +295,19 @@ a concrete tuple type (`generic_tuple_return.bf`).
 .Some(let v))`, `foreach` over arrays, ranges, `List` and your own
 enumerators, `yield` iterators (`lazy_*`, `yield_*`), local functions.
 
+**N25 additions**: pointer arithmetic, `*p`, `p[i]`, `p++`/`--p` step by
+elements wherever the pointer comes from: a getter (`list.Ptr + i`), a call
+(`h.Get()[4]`), a field (`h.mP += 2`) or a `var` copy
+(`ptr_arith_sources.bf`). `{}` takes the next format argument and `$"…"`
+formats float and struct holes; `scope $"…"` / `new $"…"` work
+(`format_auto_index.bf`). The cascade `x..M()` calls M on x and yields x,
+also as `scope String()..Append(s)` (`cascade.bf`). `Span<int32>(arr)`
+constructs, as `.(arr)` does (`generic_struct_by_name.bf`); a `List<T>`
+converts to `Span<T>`. A value converts to `Result<T>` (`return v;`) and a
+`Result<T>` to `T` (`result_implicit.bf`; not yet for `Result<T, E>`). A
+`scope` object made in an `if` condition is destroyed when the `if` ends
+(`scope_if_lifetime.bf`).
+
 **Comptime and reflection**: `[Comptime]` evaluation, `EmitTypeBody`
 generators, `typeof`, field and method reflection (`comptime_*`,
 `reflect_*`).
@@ -434,9 +447,10 @@ a fixed-size array with `for (int i < a.Count)`.
   `generic_infer_delegate.bf`), `T` of `IGet<T> g` from the interfaces an
   argument's class or struct implements, and a type parameter that only a
   `where TL : ISrc<TSource>` clause names, from `TL`'s (N23,
-  `struct_iface_box.bf`). Not from `params T[C]`, nor for a generic
-  extension method called on its receiver (`list.SequenceEquals(span)`).
-  For those, write `M<int32>(…)` or call it as `Ext.M(list, span)`. A type argument that appears in no parameter (`R Make<R>()`)
+  `struct_iface_box.bf`). Not from `params T[C]`. A generic extension
+  method called on its receiver (`x.Pick(5, false)`, `a.SumWith(b)`)
+  infers with the receiver first when exactly one type declares it
+  (N25, `generic_ext_receiver.bf`); otherwise write `Ext.M(x, …)`. A type argument that appears in no parameter (`R Make<R>()`)
   must always be written out.
 - **A bare `.Case`** whose enum cannot be told from the source (no declared
   type, return type, other `==` operand or `Result<T, E>` argument), and
