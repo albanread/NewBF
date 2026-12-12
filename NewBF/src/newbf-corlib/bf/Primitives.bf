@@ -353,3 +353,33 @@ static class BitConverter {
 		return *(TTo*)&f;
 	}
 }
+
+// N37: the character types. The IR type of a `char8` is that of a `uint8`;
+// the compiler picks the struct by what the source calls the value.
+struct Char8 {
+	public static char8 ToLower(char8 self) { return (self >= 'A' && self <= 'Z') ? (char8)((int)self + 32) : self; }
+	public static char8 ToUpper(char8 self) { return (self >= 'a' && self <= 'z') ? (char8)((int)self - 32) : self; }
+	public static bool IsLower(char8 self) { return self >= 'a' && self <= 'z'; }
+	public static bool IsUpper(char8 self) { return self >= 'A' && self <= 'Z'; }
+	public static bool IsWhiteSpace(char8 self) { return self == ' ' || self == '\t' || self == '\n' || self == '\r'; }
+	public static bool IsDigit(char8 self) { return self >= '0' && self <= '9'; }
+	public static bool IsNumber(char8 self) { return self >= '0' && self <= '9'; }
+	public static bool IsLetter(char8 self) { return (self >= 'A' && self <= 'Z') || (self >= 'a' && self <= 'z'); }
+	public static bool IsLetterOrDigit(char8 self) { return Char8.IsLetter(self) || Char8.IsDigit(self); }
+	public static bool IsControl(char8 self) { return (int)self <= 0x1F || ((int)self >= 0x7F && (int)self <= 0x9F); }
+	public static int GetHashCode(char8 self) { return (int)self; }
+	public static bool Equals(char8 self, char8 other) { return self == other; }
+	public static void ToString(char8 self, String outStr) { outStr.Append(self); }
+}
+
+struct Char16 {
+	public static int GetHashCode(char16 self) { return (int)self; }
+	public static bool Equals(char16 self, char16 other) { return self == other; }
+	public static void ToString(char16 self, String outStr) { NumberFormat.AppendChar32(outStr, (uint32)self); }
+}
+
+struct Char32 {
+	public static int GetHashCode(char32 self) { return (int)self; }
+	public static bool Equals(char32 self, char32 other) { return self == other; }
+	public static void ToString(char32 self, String outStr) { NumberFormat.AppendChar32(outStr, (uint32)self); }
+}

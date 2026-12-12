@@ -16,6 +16,10 @@ class Console {
 		Console.WriteBytes(s.Ptr(), s.Length());
 	}
 
+	public static void WriteLine() {
+		Console.Write("\n");
+	}
+
 	public static void WriteLine(String s) {
 		Console.Write(s);
 		String nl = "\n";
@@ -53,6 +57,15 @@ class Console {
 			Console.WriteLine(f);
 			delete f;
 		}
+	}
+
+	// N37: `Write(x)` / `WriteLine(x)` of a value whose type has a text of its
+	// own (an enum, a char): what `{}` gives.
+	static void WriteArg(FormatArg a, bool line) {
+		String s = scope String();
+		NumberFormat.AppendArg(s, a);
+		if (line) { s.Append('\n'); }
+		Console.Write(s);
 	}
 
 	// N7: composite formatting (Format.bf), upstream's `Write(fmt, args)`.

@@ -32,6 +32,8 @@ use newbf_parser::{
 use crate::Program;
 use crate::build::SourceFile;
 
+mod names;
+
 /// Whether a registered type is a value `struct` (inline aggregate), a `class`
 /// (heap object referenced by pointer), or an `interface` (a nominal,
 /// pointer-like type with no layout — no `$header`, no fields; never `new`'d).
@@ -342,6 +344,11 @@ struct StructTable {
     /// type names, across every user type; `None` when same-named members
     /// disagree (the name then gives no hint).
     member_enums: HashMap<String, Option<String>>,
+    /// N37: what members' declared types say that the IR loses (names.rs).
+    member_names: names::MemberNames,
+    /// N37: each int-backed enum's cases, value and name, in the order they
+    /// are declared; of cases with one value the first.
+    enum_names: crate::scope::NameMap<Vec<(i64, String)>>,
     /// N9: the same keys → the int-backed enums named among the generic
     /// arguments of the member's type (`Result<int32, MyErr> Get()` →
     /// `[MyErr]`), so a payload binding `case .Err(let e)` can resolve `.Case`.
@@ -435,6 +442,9 @@ struct StructTable {
     /// mutability, and read back when the lambda body is emitted. Empty (or
     /// absent) ⇒ a non-capturing lambda (a bare function pointer).
     lambda_captures: RefCell<HashMap<String, Vec<(String, IrType)>>>,
+    /// N37: the names the enclosing locals' types have (`local_names`,
+    /// `local_targs`), for the body of a lambda or a local function.
+    cap_names: RefCell<HashMap<String, (HashMap<String, String>, HashMap<String, Vec<Option<String>>>)>>,
     /// N14: a local function's captured enclosing locals (by reference), by
     /// its `$localfn{N}` symbol. Its hidden first param `$env` points at an
     /// array holding each capture's address, in this order.
@@ -861,6 +871,7 @@ impl StructTable {
         // `x.Kind()` / `mKind` resolves against that enum.
         for f in files {
             register_member_enums(&f.unit.items, f.src, &mut t);
+            names::register(&f.unit.items, f.src, &mut t);
         }
         // 1b. Reclassify payload-bearing enums as tagged-union structs *before*
         //     members/signatures fill — so a `Shape`-typed param/field/return
@@ -3428,6 +3439,38 @@ fn note_box_types(structs: &StructTable, m: &mut Module) {
     }
 }
 
+/// N37: for each box of an enum or a tuple, a function that appends its text
+/// to a String, by box class.
+fn emit_box_texts(structs: &StructTable, m: &mut Module, string: StructId) -> HashMap<StructId, String> {
+    let mut out = HashMap::new();
+    let Some(&fa) = structs.by_name.raw("FormatArg") else { return out };
+    let mut boxes: Vec<(&StructId, &(String, IrType))> = structs.box_vals.iter().collect();
+    boxes.sort_by_key(|(b, _)| b.0);
+    for (bid, (key, ty)) in boxes {
+        let en = structs.enums.contains_key(key) && ty.is_int();
+        let sid = match ty {
+            IrType::Struct(sid) if structs.enum_cases.contains_key(sid) || structs.defs[sid.0 as usize].name.starts_with("$tuple$") => Some(*sid),
+            _ => None,
+        };
+        if !en && sid.is_none_or(|s| structs.methods[s.0 as usize].contains_key("ToString")) {
+            continue;
+        }
+        let sym = format!("{}$text", structs.prefixes[bid.0 as usize]);
+        let at = if en { *ty } else { IrType::Ptr };
+        let ps = vec![IrParam { name: None, ty: at }, IrParam { name: None, ty: IrType::Ref(string) }];
+        let fb = FunctionBuilder::new(sym.clone(), ps, IrType::Void);
+        let none = HashMap::new();
+        let mut lw = Lowerer::new(fb, IrType::Void, &none, structs, &[], None, "", &mut m.alloc_sites);
+        let v = if en { Value::Param(0) } else { lw.fb.load(Value::Param(0), *ty) };
+        lw.append_value_text(v, *ty, en.then(|| key.clone()), &Value::Param(1), IrType::Struct(fa));
+        lw.ret(None);
+        let f = lw.fb.finish();
+        m.add_function(f);
+        out.insert(*bid, sym);
+    }
+    out
+}
+
 /// N36: the bodies of `Object`'s methods: a test of the object's header
 /// against each class with a method of the name, and each box whose value's
 /// type has one.
@@ -3436,7 +3479,8 @@ fn emit_object_dispatch(structs: &StructTable, m: &mut Module) {
     let append = |t: IrType| {
         structs.methods[string.0 as usize].get("Append").and_then(|c| pick_overload(c, &[t], true)).map(|s| s.full_name.clone())
     };
-    let (Some(app_s), Some(app_i)) = (append(IrType::Ptr), append(IrType::I64)) else { return };
+    let Some(app_s) = append(IrType::Ptr) else { return };
+    let texts = emit_box_texts(structs, m, string);
     let have: HashSet<String> = m.funcs.iter().map(|f| f.name.clone()).collect();
     for name in ["ToString", "GetHashCode"] {
         let Some(sig) = structs.methods[obj.0 as usize].get(name).and_then(|c| c.first()).cloned() else { continue };
@@ -3462,18 +3506,13 @@ fn emit_object_dispatch(structs: &StructTable, m: &mut Module) {
                 continue;
             }
             let boxed = structs.box_vals.get(&id);
-            let cases: Option<Vec<(i64, String)>> = boxed.filter(|_| name == "ToString").and_then(|(k, _)| structs.enums.get(k.as_str())).map(|c| {
-                let mut v: Vec<(i64, String)> = c.iter().map(|(n, v)| (*v, n.clone())).collect();
-                v.sort();
-                v.dedup_by_key(|c| c.0);
-                v
-            });
+            let text = texts.get(&id).filter(|_| name == "ToString");
             let target = match boxed {
                 None => method(id, true, None),
                 Some((_, IrType::Struct(sid))) => method(*sid, true, None),
-                Some((_, t)) => prim_struct_of(*t).and_then(|n| structs.by_name.raw(n)).and_then(|&p| method(p, false, Some(*t))),
+                Some((k, t)) => char_struct_of(k).or(prim_struct_of(*t)).and_then(|n| structs.by_name.raw(n)).and_then(|&p| method(p, false, Some(*t))),
             };
-            if target.is_none() && cases.is_none() {
+            if target.is_none() && text.is_none() {
                 continue;
             }
             let hit = fb.create_block("obj.hit");
@@ -3489,25 +3528,8 @@ fn emit_object_dispatch(structs: &StructTable, m: &mut Module) {
                     vec![if matches!(t, IrType::Struct(_)) { p } else { fb.load(p, *t) }]
                 }
             };
-            if let Some(cases) = cases {
-                // An enum: the case's name, else the number.
-                let (_, t) = boxed.unwrap();
-                let x = args[0].clone();
-                for (v, n) in cases {
-                    let (yes, no) = (fb.create_block("obj.case"), fb.create_block("obj.nocase"));
-                    let c = fb.cmp(CmpPred::Eq, x.clone(), Value::int(v as i128, *t));
-                    fb.cond_br(c, yes, no);
-                    fb.switch_to(yes);
-                    fb.call(app_s.clone(), vec![rest[0].clone(), Value::str(n)], IrType::Void);
-                    fb.ret(None);
-                    fb.switch_to(no);
-                }
-                let w = if t.bit_width() < 64 {
-                    fb.cast(if t.is_signed() { CastKind::SExt } else { CastKind::ZExt }, x, IrType::I64)
-                } else {
-                    x
-                };
-                fb.call(app_i.clone(), vec![rest[0].clone(), w], IrType::Void);
+            if let Some(text) = text {
+                fb.call(text.clone(), vec![args[0].clone(), rest[0].clone()], IrType::Void);
                 fb.ret(None);
             } else if let Some(s) = target {
                 args.extend(rest.iter().cloned());
@@ -3533,6 +3555,16 @@ fn emit_object_dispatch(structs: &StructTable, m: &mut Module) {
         }
         m.funcs[at] = fb.finish();
     }
+}
+
+/// N37: the same of a character type, by its name.
+fn char_struct_of(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "char8" => "Char8",
+        "char16" => "Char16",
+        "char32" => "Char32",
+        _ => return None,
+    })
 }
 
 /// The corlib struct with a primitive's methods.
@@ -5765,6 +5797,10 @@ fn register_enum_type(td: &TypeDecl, src: &str, t: &mut StructTable) {
                     .entry(enum_name.clone())
                     .or_default()
                     .insert(name.text(src).to_string(), val);
+                let names = t.enum_names.entry(enum_name.clone()).or_default();
+                if !names.iter().any(|(v, _)| *v == val) {
+                    names.push((val, name.text(src).to_string()));
+                }
             }
         }
         let empty = HashMap::new();
@@ -13424,6 +13460,7 @@ fn lower_method(
                 continue;
             }
             lw.bind(n, addr, *t, None);
+            lw.take_cap_name(&lsym, n);
         }
         // A recursive call passes the same env on (through a slot, as every
         // local function's env is reached).
@@ -13487,6 +13524,7 @@ fn lower_method(
                     pointee,
                     None,
                 );
+                lw.note_ty_names(nm.text(src), &p.ty, src);
                 continue;
             }
             // FV-T3: the spill slot's type is the *param* IR type — a by-value
@@ -13673,6 +13711,7 @@ fn emit_closure(
             lw.array_locals.insert(n.clone());
         }
         lw.bind(n, addr, *t, elem.and_then(|(_, e, _)| *e));
+        lw.take_cap_name(name, n);
     }
     // The lambda's params follow `$self` (param indices offset by 1).
     let ref_elems = structs.lambda_ref_params.borrow().get(name).cloned().unwrap_or_default();
@@ -13773,6 +13812,10 @@ struct Lowerer<'a> {
     unbox_key: Option<String>,
     /// N36: the box names of enum and delegate arguments, by value.
     arg_boxes: Vec<(Value, String)>,
+    /// N37: and the names of an argument's tuple elements.
+    arg_targs: Vec<(Value, Vec<Option<String>>)>,
+    /// N37: the arguments being lowered are of a call that may format them.
+    fmt_call: bool,
     /// N36: where the `scope::` allocation being lowered begins.
     method_scope_at: Option<u32>,
     /// The same for the last place ([`Lowerer::lvalue`]).
@@ -13876,6 +13919,13 @@ struct Lowerer<'a> {
     /// recovers it — letting a bare `.Case` pattern in `switch (x)` resolve
     /// against `x`'s enum (the scrutinee determines the enum, as Beef requires).
     enum_locals: HashMap<String, String>,
+    /// N37: locals whose value type the IR loses, and the names of the type
+    /// arguments locals are declared with (names.rs).
+    local_names: HashMap<String, String>,
+    local_targs: HashMap<String, Vec<Option<String>>>,
+    /// N37: the variables the `for (… in …)` being lowered declares, with
+    /// what is to be noted of their types.
+    loop_names: Vec<(String, Option<String>, Vec<Option<String>>)>,
     /// N15: locals of type `Event<D>`, with `D`'s signature.
     event_locals: HashMap<String, (IrType, Vec<IrType>)>,
     /// N13: per argument, the int-backed enum its parameter declares (set
@@ -13969,6 +14019,8 @@ impl<'a> Lowerer<'a> {
             last_base: None,
             unbox_key: None,
             arg_boxes: Vec::new(),
+            arg_targs: Vec::new(),
+            fmt_call: false,
             method_scope_at: None,
             last_place: None,
             held_bases: Vec::new(),
@@ -14000,6 +14052,9 @@ impl<'a> Lowerer<'a> {
             local_fn_ret_sigs: HashMap::new(),
             scope_allocs: vec![(BlockId(0), Vec::new())],
             enum_locals: HashMap::new(),
+            local_names: HashMap::new(),
+            local_targs: HashMap::new(),
+            loop_names: Vec::new(),
             event_locals: HashMap::new(),
             arg_enum_hints: Vec::new(),
             enum_arg_locals: HashMap::new(),
@@ -14155,6 +14210,15 @@ impl<'a> Lowerer<'a> {
         if let Some(sig) = self.structs.dlg_sig(ty) {
             self.fn_sigs.insert(name.to_string(), sig);
         }
+        self.local_names.remove(name);
+        self.local_targs.remove(name);
+        if let Some(i) = self.loop_names.iter().position(|l| l.0 == name) {
+            let (name, n, targs) = self.loop_names.swap_remove(i);
+            if let Some(n) = n {
+                self.local_names.insert(name.clone(), n);
+            }
+            self.local_targs.insert(name, targs);
+        }
         self.scopes
             .last_mut()
             .unwrap()
@@ -14164,6 +14228,7 @@ impl<'a> Lowerer<'a> {
     /// If `ty` names an int-backed `enum`, remember that `name` has that enum
     /// type — so a bare `.Case` pattern in `switch (name)` can resolve against it.
     fn note_enum_local(&mut self, name: &str, ty: &AstType, src: &str) {
+        self.note_ty_names(name, ty, src);
         match event_inner_ty(ty, src).and_then(|d| delegate_sig_of(d, src, self.structs, self.env)) {
             Some(sig) => {
                 self.event_locals.insert(name.to_string(), sig);
@@ -15483,6 +15548,11 @@ impl<'a> Lowerer<'a> {
                 {
                     frame.push(ScopeAlloc::StructDtor { addr: slot.clone(), id: sid });
                 }
+                if matches!(ty, None | Some(AstType::Var(_)))
+                    && let Some(e) = init
+                {
+                    self.note_init_names(name.text(src), e, src);
+                }
                 // N14: `var x = <enum-typed expr>;` keeps the enum, so a bare
                 // `.Case` compared with `x` resolves.
                 if matches!(ty, None | Some(AstType::Var(_)))
@@ -15491,7 +15561,7 @@ impl<'a> Lowerer<'a> {
                 {
                     self.enum_locals.insert(name.text(src).to_string(), en);
                 }
-                if let Some(t) = ty {
+                if let Some(t) = ty.as_ref().filter(|t| !matches!(t, AstType::Var(_))) {
                     self.note_enum_local(name.text(src), t, src);
                 } else if let Some(e) = init {
                     // N9: `var r = Get();` keeps `Get`'s generic-arg enums.
@@ -15786,6 +15856,7 @@ impl<'a> Lowerer<'a> {
             Stmt::ForEach {
                 name, iter, body, ..
             } => {
+                self.note_loop_names(*name, iter, src);
                 // N31: `for (x in a.GetEnumerator())` over a fixed-size array
                 // iterates the array.
                 let iter: &Expr = match iter {
@@ -16975,6 +17046,7 @@ impl<'a> Lowerer<'a> {
     /// N16: the declaration of local function `sym` ran with captures `caps`.
     fn local_fn_declared(&mut self, sym: &str, name: Span, has_caps: bool, src: &str) {
         self.lf_declared.insert(sym.to_string());
+        self.keep_cap_names(sym);
         if has_caps && self.lf_early.contains(sym) {
             self.diag_at(
                 name,
@@ -18013,6 +18085,19 @@ impl<'a> Lowerer<'a> {
             self.scopes.pop();
             return r;
         }
+        // N37: the arguments of a formatting call keep their types' names.
+        if let Expr::Call { callee, .. } = e {
+            let fmt = match &**callee {
+                Expr::Member { name, .. } | Expr::Ident(name) => matches!(name.text(src), "AppendF" | "Format" | "Write" | "WriteLine"),
+                _ => false,
+            };
+            if fmt != self.fmt_call {
+                let was = std::mem::replace(&mut self.fmt_call, fmt);
+                let r = self.expr(e, src);
+                self.fmt_call = was;
+                return r;
+            }
+        }
         // N35: `default(T)` where no type is expected.
         if let Expr::Call { callee, args, .. } = e
             && let Expr::Ident(d) = &**callee
@@ -18376,6 +18461,7 @@ impl<'a> Lowerer<'a> {
                 for ((n, _, _), _) in caps.iter().zip(&by_refs).filter(|(_, r)| **r) {
                     self.structs.lambda_by_ref.borrow_mut().insert(format!("{name}\0{n}"));
                 }
+                self.keep_cap_names(&name);
                 self.structs.lambda_captures.borrow_mut().insert(
                     name.clone(),
                     caps.iter().map(|(n, _, t)| (n.clone(), *t)).collect(),
@@ -18617,6 +18703,43 @@ impl<'a> Lowerer<'a> {
                     }
                     return (Value::Const(Const::Undef(IrType::Void)), IrType::Void);
                 }
+                // N37: `Console.WriteLine(x)` of an enum, a char or a payload
+                // enum prints what `{}` would.
+                if let Expr::Member { base, name, conditional: false, .. } = &**callee
+                    && matches!(name.text(src), "Write" | "WriteLine")
+                    && matches!(&**base, Expr::Ident(b) if b.text(src) == "Console" && self.lookup("Console").is_none())
+                    && let [arg] = args.as_slice()
+                    && let Some(fa) = self.structs.by_name.get("FormatArg").copied()
+                    && let Some(con) = self.structs.by_name.get("Console").copied()
+                    && let Some(sig) = self.structs.methods[con.0 as usize].get("WriteArg").map(|c| c[0].clone())
+                    && self.named_of_expr(arg, src).is_some()
+                {
+                    let (v, t) = self.arg_value(arg, src);
+                    let a = self.make_format_arg(v, t, IrType::Struct(fa));
+                    let line = Value::bool(name.text(src) == "WriteLine");
+                    self.fb.call(sig.full_name, vec![a, line], IrType::Void);
+                    return (Value::Const(Const::Undef(IrType::Void)), IrType::Void);
+                }
+                // N37: `s.Append(x)` of an enum, a `uint8` or a `char32`: the
+                // text of its type (it took the number's overload).
+                if let Expr::Member { base, name, conditional: false, .. } = &**callee
+                    && name.text(src) == "Append"
+                    && let [arg] = args.as_slice()
+                    && let Some(sid) = self.structs.by_name.get("String").copied()
+                    && self.expr_struct_id(base, src) == Some(sid)
+                    && let Some(n) = self.named_of_expr(arg, src).filter(|n| n != "char8")
+                    && let Some(fa) = self.structs.by_name.get("FormatArg").copied()
+                {
+                    let (b, _) = self.expr(base, src);
+                    let (v, t) = self.expr(arg, src);
+                    if t.is_int() && self.box_key(t, Some(&n)).as_ref() == Some(&n) {
+                        self.append_value_text(v, t, Some(n), &b, IrType::Struct(fa));
+                    } else {
+                        let w = self.coerce(v, t, IrType::I64);
+                        self.append_to_string(b, sid, w, IrType::I64);
+                    }
+                    return (Value::Const(Const::Undef(IrType::Void)), IrType::Void);
+                }
                 // N30: `s.AppendF($"…")`: an interpolated string as the
                 // format is its text (upstream turns it into a format and
                 // arguments, which comes to the same), appended in place.
@@ -18682,14 +18805,36 @@ impl<'a> Lowerer<'a> {
                 if let Expr::Member { base, name, .. } = &**callee
                     && name.text(src) == "ToString"
                     && args.len() == 1
-                    && let Some(en) = self.enum_of_expr(base, src)
+                    && let Some(en) = self.named_of_expr(base, src).or_else(|| self.enum_of_expr(base, src))
                     && self.structs.enums.contains_key(&en)
+                    && !self.structs.payload_enums.contains_key(&en)
                     && !self.structs.by_name.get(&en).is_some_and(|&id| {
                         self.structs.methods[id.0 as usize].contains_key("ToString")
                     })
                     && let Some(r) = self.enum_to_string(base, &args[0], &en, src)
                 {
                     return r;
+                }
+                // N37: the same of a payload enum or a tuple.
+                if let Expr::Member { base, name, conditional: false, .. } = &**callee
+                    && name.text(src) == "ToString"
+                    && let [out] = args.as_slice()
+                    && let Some(id) = self.expr_struct_id(base, src)
+                    && self.has_value_text(id)
+                    && !self.structs.methods[id.0 as usize].contains_key("ToString")
+                    && let Some(fa) = self.structs.by_name.get("FormatArg").copied()
+                    && let Some(sid) = self.structs.by_name.get("String").copied()
+                {
+                    let (v, t) = self.expr(base, src);
+                    let (v, t) = match t {
+                        IrType::Ref(id) => (self.fb.load(v, IrType::Struct(id)), IrType::Struct(id)),
+                        _ => (v, t),
+                    };
+                    let (o, ot) = self.expr(out, src);
+                    let o = self.coerce(o, ot, IrType::Ref(sid));
+                    self.note_arg_targs(&v, t, base, src);
+                    self.append_value_text(v, t, None, &o, IrType::Struct(fa));
+                    return (Value::Const(Const::Undef(IrType::Void)), IrType::Void);
                 }
                 // N24: `mAct(args)` / `obj.mAct(args)` of a delegate-typed field.
                 if let Some(r) = self.try_delegate_field_call(callee, args, src) {
@@ -24576,6 +24721,11 @@ impl<'a> Lowerer<'a> {
         out
     }
 
+    /// N37: the name [`Self::arg_value`] kept for the argument `v`.
+    fn arg_box_of(&self, v: &Value) -> Option<&str> {
+        self.arg_boxes.iter().rev().find(|(a, _)| a == v).map(|(_, k)| k.as_str())
+    }
+
     /// N7: wrap one `params FormatArg[]` argument (the corlib's formatting
     /// variant, `String.AppendF` / `Console.WriteLine(fmt, …)`): a number,
     /// bool or char keeps its value and kind; a `String` is passed by
@@ -24585,6 +24735,28 @@ impl<'a> Lowerer<'a> {
     /// `char8` and `uint8` are one IR type, so an 8-bit unsigned value
     /// formats as a character.
     fn make_format_arg(&mut self, v: Value, t: IrType, elem: IrType) -> Value {
+        // N37: a `T?` formats as its value, or as `null`.
+        if let Some(inner) = nullable_inner(self.structs, t) {
+            let key = self.arg_box_of(&v).map(str::to_string);
+            let (has, val) = self.nullable_parts(v, t);
+            let out = self.fb.alloca(elem);
+            let (some_b, none_b, done) =
+                (self.fb.create_block("fmt.some"), self.fb.create_block("fmt.none"), self.fb.create_block("fmt.done"));
+            self.fb.cond_br(has, some_b, none_b);
+            self.fb.switch_to(some_b);
+            if let Some(key) = key {
+                self.arg_boxes.push((val.clone(), key));
+            }
+            let a = self.make_format_arg(val, inner, elem);
+            self.fb.store(out.clone(), a);
+            self.fb.br(done);
+            self.fb.switch_to(none_b);
+            let a = self.make_format_arg(Value::Const(Const::Null), IrType::Ptr, elem);
+            self.fb.store(out.clone(), a);
+            self.fb.br(done);
+            self.fb.switch_to(done);
+            return self.fb.load(out, elem);
+        }
         let IrType::Struct(fid) = elem else { return undef(elem) };
         let string_id = self.structs.by_name.get("String").copied();
         let slot = self.fb.alloca(elem);
@@ -24600,8 +24772,23 @@ impl<'a> Lowerer<'a> {
         set(self, "mCStr", Value::Const(Const::Null));
         set(self, "mOwned", Value::bool(false));
         let kind = |k: i128| Value::int(k, IrType::I32);
+        // N37: what the argument's type is called, where the IR does not say.
+        let key = self.arg_box_of(&v).map(str::to_string);
         match t {
-            IrType::Int { bits: 8, signed: false } => {
+            IrType::Int { .. } if string_id.is_some() && let Some(en) = key.as_deref().filter(|k| self.structs.enums.contains_key(k)) => {
+                let out = self.construct_string(Value::str(String::new()));
+                let x = self.coerce(v, t, IrType::I64);
+                self.append_enum_name(x, out.clone(), en);
+                set(self, "mKind", kind(5));
+                set(self, "mStr", out);
+                set(self, "mOwned", Value::bool(true));
+            }
+            IrType::Int { .. } if matches!(key.as_deref(), Some("char16" | "char32")) => {
+                set(self, "mKind", kind(8));
+                let w = self.coerce(v, t, IrType::I64);
+                set(self, "mInt", w);
+            }
+            IrType::Int { bits: 8, signed: false } if key.as_deref() != Some("uint8") => {
                 set(self, "mKind", kind(4));
                 let w = self.coerce(v, t, IrType::I64);
                 set(self, "mInt", w);
@@ -24655,6 +24842,9 @@ impl<'a> Lowerer<'a> {
                         } else {
                             self.fb.call(sig.full_name, args, IrType::Void);
                         }
+                    }
+                    None if matches!(t, IrType::Struct(_)) && self.has_value_text(id) => {
+                        self.append_value_text(v, t, None, &out, elem);
                     }
                     None => {
                         let name = self.structs.prefixes[id.0 as usize].trim_end_matches('.').to_string();
@@ -25470,6 +25660,25 @@ impl<'a> Lowerer<'a> {
                 }
                 InterpPart::Hole(e) => {
                     let (v, t) = self.expr(e, src);
+                    self.note_arg_targs(&v, t, e, src);
+                    let key = if t.is_int() {
+                        self.box_key_expr(e, t, src)
+                    } else if nullable_inner(self.structs, t).is_some() {
+                        self.targs_of_expr(e, src).and_then(|t| t.into_iter().next()).flatten()
+                    } else {
+                        None
+                    };
+                    if let Some(k) = key.as_deref().filter(|k| self.structs.enums.contains_key(k))
+                        && t.is_int()
+                        && hole_format(e, src).is_none()
+                    {
+                        let x = self.coerce(v, t, IrType::I64);
+                        self.append_enum_name(x, s.clone(), k);
+                        continue;
+                    }
+                    if let Some(key) = key {
+                        self.arg_boxes.push((v.clone(), key));
+                    }
                     // N34: `{x:X4}`, `{x,8}` (the format used to be dropped).
                     if let Some((align, spec)) = hole_format(e, src) {
                         let fa = self.structs.by_name.get("FormatArg").copied();
@@ -25487,10 +25696,10 @@ impl<'a> Lowerer<'a> {
                         IrType::Ref(rid) if rid == id => {
                             self.append_to_string(s.clone(), id, v, IrType::Ref(id));
                         }
-                        IrType::U8 => {
+                        IrType::U8 if self.arg_box_of(&v) != Some("uint8") => {
                             self.append_to_string(s.clone(), id, v, IrType::U8);
                         }
-                        IrType::Int { .. } => {
+                        IrType::Int { bits, signed } if (signed || bits < 64) && !self.arg_box_of(&v).is_some_and(|k| k.starts_with("char")) => {
                             let w = self.coerce(v, t, IrType::I64);
                             self.append_to_string(s.clone(), id, w, IrType::I64);
                         }
@@ -26344,10 +26553,22 @@ impl<'a> Lowerer<'a> {
         let (v, t) = self.arg_value_of(a, src);
         // N36: the enum or the delegate type of an argument, for when the
         // parameter proves to be an `Object` (`coerce` has only the value).
-        if self.structs.names_object
+        if self.fmt_call {
+            self.note_arg_targs(&v, t, a, src);
+        }
+        if self.fmt_call
+            && let Some(inner) = nullable_inner(self.structs, t)
+            && inner.is_int()
+        {
+            if let Some(Some(key)) = self.targs_of_expr(a, src).and_then(|t| t.into_iter().next()) {
+                self.arg_boxes.push((v.clone(), key));
+            }
+            return (v, t);
+        }
+        if (self.structs.names_object || self.fmt_call)
             && (t.is_int() || matches!(t, IrType::Struct(id) if self.structs.is_func(id)))
             && let Some(key) = self.box_key_expr(a, t, src)
-            && Some(&key) != self.box_key(t, None).as_ref()
+            && (self.fmt_call || Some(&key) != self.box_key(t, None).as_ref())
         {
             // A constant is made a value of its own, to be told by.
             let v = match v {
@@ -26586,7 +26807,10 @@ impl<'a> Lowerer<'a> {
             }),
             IrType::Struct(id) => Some(self.structs.defs[id.0 as usize].name.clone()),
             _ if t.is_int() || t.is_float() => match named {
-                Some(n) if self.structs.enums.contains_key(n) => Some(n.to_string()),
+                Some(n) if self.structs.enums.contains_key(n) => (self.structs.enum_ty(n) == t).then(|| n.to_string()),
+                Some(n) if matches!((n, t), ("uint8" | "char8", IrType::U8) | ("char16", IrType::Int { bits: 16, signed: false }) | ("char32", IrType::U32)) => {
+                    Some(n.to_string())
+                }
                 _ => value_type_spec(self.structs, t).map(|s| s.1),
             },
             _ => None,
@@ -26628,7 +26852,7 @@ impl<'a> Lowerer<'a> {
             let sig = sig.or_else(|| self.delegate_field_of(e, src).map(|r| r.1));
             return Some(sig.map_or_else(|| "delegate".to_string(), |(ret, ps)| dlg_box_key(ret, &ps)));
         }
-        self.box_key(t, self.enum_of_expr(e, src).as_deref())
+        self.box_key(t, self.named_of_expr(e, src).as_deref())
     }
 
     /// The box class of `key`; one that does not exist is there in the next
@@ -27796,26 +28020,39 @@ impl<'a> Lowerer<'a> {
     }
 
     /// N27: `e.ToString(out)` of the int-backed enum `en`: one compare per
-    /// distinct case value (when cases share a value, the alphabetically
-    /// first name; upstream takes the first declared), the number otherwise.
+    /// distinct case value (when cases share a value, the first declared),
+    /// the number otherwise.
     fn enum_to_string(&mut self, base: &Expr, out: &Expr, en: &str, src: &str) -> Option<(Value, IrType)> {
         let sid = *self.structs.by_name.get("String")?;
-        let app_s = self.structs.methods[sid.0 as usize]
-            .get("Append")
-            .and_then(|c| pick_overload(c, &[IrType::Ptr], true))
-            .cloned()?;
-        let app_i = self.structs.methods[sid.0 as usize]
-            .get("Append")
-            .and_then(|c| pick_overload(c, &[IrType::I64], true))
-            .cloned()?;
-        let mut cases: Vec<(i64, String)> =
-            self.structs.enums[en].iter().map(|(n, v)| (*v, n.clone())).collect();
-        cases.sort();
-        cases.dedup_by_key(|c| c.0);
         let (x, xt) = self.expr(base, src);
         let x = self.coerce(x, xt, IrType::I64);
         let (o, ot) = self.expr(out, src);
         let o = self.coerce(o, ot, IrType::Ref(sid));
+        self.append_enum_name(x, o, en);
+        Some((Value::int(0, IrType::I32), IrType::Void))
+    }
+
+    /// Append to the String `o` the name of the case of `en` whose value is
+    /// `x`, an `int64`; the number when there is none.
+    fn append_enum_name(&mut self, x: Value, o: Value, en: &str) {
+        let Some(&sid) = self.structs.by_name.get("String") else { return };
+        // The enum's own `ToString`.
+        if let Some(m) = self.structs.enum_methods.get(en).and_then(|ms| {
+            ms.iter().find(|m| m.name == "ToString" && !m.is_static && !m.is_mut && m.params == [IrType::Ref(sid)])
+        }) {
+            let sym = m.sym.clone();
+            let x = self.coerce(x, IrType::I64, self.structs.enum_ty(en));
+            self.fb.call(sym, vec![x, o], IrType::Void);
+            return;
+        }
+        let append = |t: IrType| {
+            self.structs.methods[sid.0 as usize]
+                .get("Append")
+                .and_then(|c| pick_overload(c, &[t], true))
+                .cloned()
+        };
+        let (Some(app_s), Some(app_i)) = (append(IrType::Ptr), append(IrType::I64)) else { return };
+        let cases = self.structs.enum_names.get(en).cloned().unwrap_or_default();
         let done = self.fb.create_block("enumstr.done");
         for (v, n) in cases {
             let hit = self.fb.create_block("enumstr.hit");
@@ -27830,7 +28067,6 @@ impl<'a> Lowerer<'a> {
         self.fb.call(app_i.full_name.clone(), vec![o, x], IrType::Void);
         self.fb.br(done);
         self.fb.switch_to(done);
-        Some((Value::int(0, IrType::I32), IrType::Void))
     }
 
     /// N27: a property of a primitive value (`f.IsNaN`): the corlib's
@@ -27891,13 +28127,20 @@ impl<'a> Lowerer<'a> {
             IrType::Int { signed: false, .. } => "UInt64",
             _ => return None,
         };
-        let id = *self.structs.by_name.get(sname)?;
         let mut tys = vec![rt];
         tys.extend(arg_vals.iter().map(|(_, t)| *t));
-        let sig = self.structs.methods[id.0 as usize]
-            .get(mname)
-            .and_then(|c| pick_overload(c, &tys, false))
-            .cloned()?;
+        // N37: a `char8` is not a `uint8` here; nor a `char32` a `uint32`.
+        let said = if rt.is_int() { self.named_of_expr(base, src) } else { None };
+        let is_char = match said.as_deref() {
+            Some(n) => char_struct_of(n),
+            None if rt == IrType::U8 => Some("Char8"),
+            None => None,
+        };
+        let find = |sname: &str| {
+            let id = *self.structs.by_name.get(sname)?;
+            self.structs.methods[id.0 as usize].get(mname).and_then(|c| pick_overload(c, &tys, false)).cloned()
+        };
+        let sig = is_char.and_then(find).or_else(|| find(sname))?;
         let mut call_args = vec![self.coerce(rv, rt, sig.params[0])];
         for (i, (v, t)) in arg_vals.iter().enumerate() {
             let pt = sig.params.get(i + 1).copied().unwrap_or(*t);

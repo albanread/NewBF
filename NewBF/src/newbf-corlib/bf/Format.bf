@@ -12,7 +12,7 @@
 // by value, a String by reference, any other object rendered through its own
 // `ToString(String)` into an owned String.
 struct FormatArg {
-	public int32 mKind;    // 0 signed, 1 unsigned, 2 float, 3 bool, 4 char8, 5 String, 6 none, 7 char8*
+	public int32 mKind;    // 0 signed, 1 unsigned, 2 float, 3 bool, 4 char8, 5 String, 6 none, 7 char8*, 8 char16/char32
 	public int32 mBits;
 	public int64 mInt;
 	public double mFloat;
@@ -267,7 +267,28 @@ class NumberFormat {
 				outStr.Append(a.mStr);
 			}
 		} else if (a.mKind == 7) {
-			outStr.Append(a.mCStr);
+			if (a.mCStr == null) { outStr.Append("null"); } else { outStr.Append(a.mCStr); }
+		} else if (a.mKind == 8) {
+			NumberFormat.AppendChar32(outStr, (uint32)a.mInt);
+		}
+	}
+
+	/// N37: a `char16` or `char32`, as UTF-8.
+	public static void AppendChar32(String outStr, uint32 c) {
+		if (c < 0x80) {
+			outStr.Append((char8)c);
+		} else if (c < 0x800) {
+			outStr.Append((char8)(0xC0 | (c >> 6)));
+			outStr.Append((char8)(0x80 | (c & 0x3F)));
+		} else if (c < 0x10000) {
+			outStr.Append((char8)(0xE0 | (c >> 12)));
+			outStr.Append((char8)(0x80 | ((c >> 6) & 0x3F)));
+			outStr.Append((char8)(0x80 | (c & 0x3F)));
+		} else {
+			outStr.Append((char8)(0xF0 | (c >> 18)));
+			outStr.Append((char8)(0x80 | ((c >> 12) & 0x3F)));
+			outStr.Append((char8)(0x80 | ((c >> 6) & 0x3F)));
+			outStr.Append((char8)(0x80 | (c & 0x3F)));
 		}
 	}
 
