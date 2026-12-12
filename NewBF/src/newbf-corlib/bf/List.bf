@@ -34,6 +34,8 @@ class List<T> : IEnumerable<T> {
 	public int Count { get { return this.mCount; } }
 	/// N25: the backing store (upstream's `Ptr`).
 	public T* Ptr { get { return this.mItems; } }
+	/// N25: a list converts to a span over its items (upstream's operator).
+	public static implicit operator Span<T>(List<T> list) { return Span<T>(list.mItems, list.mCount); }
 	public T Get(int i) { return this.mItems[i]; }
 
 	// A by-value cursor over this list's buffer: GetEnumerator copies the buffer

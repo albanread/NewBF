@@ -295,6 +295,8 @@ struct StructTable {
     /// N8: per generic-method name, each declaration's inference shape (see
     /// [`GenShape`]) — so `Max(a, b)` infers `T` from its arguments.
     gen_shapes: HashMap<String, Vec<GenShape>>,
+    /// N25: per generic extension method name, the types declaring it.
+    gen_ext_owners: HashMap<String, Vec<StructId>>,
     /// N8: field name → the `(ret, params)` of its `function R(P)` type, for
     /// every user field (instance or static) of function type; `None` when
     /// same-named function fields disagree. Lets `o.mOp(a, b)` call through it.
@@ -688,6 +690,21 @@ impl StructTable {
         }
         // N8: the inference shape of every generic method, by name.
         t.gen_shapes = gen_shapes_of(&gmethods);
+        // N25: the types declaring a generic extension method (`static R
+        // M<T>(this T self, …)`), by name.
+        for ((owner, name), decls) in &gmethods {
+            let Some(o) = owner else { continue };
+            let is_ext = decls.iter().any(|(m, _)| {
+                matches!(m, Member::Method { params, .. }
+                    if params.first().is_some_and(|p| matches!(p.modifier, Some((ParamModifier::This, _)))))
+            });
+            if is_ext {
+                let v = t.gen_ext_owners.entry(name.clone()).or_default();
+                if !v.contains(o) {
+                    v.push(*o);
+                }
+            }
+        }
         // N8: function-typed fields, by name.
         for f in files {
             register_field_fn_sigs(&f.unit.items, f.src, &mut t);
@@ -1076,6 +1093,27 @@ struct GenShape {
     fn_params: Vec<Option<(Vec<String>, bool)>>,
 }
 
+/// N25: `recv.name(args)` as a call of the generic extension method `name`
+/// declared by exactly one type: that type, the type arguments inferred with
+/// the receiver as the first argument, and the full argument list.
+fn gen_ext_call(
+    name: &str,
+    recv: &Expr,
+    args: &[Expr],
+    src: &str,
+    t: &StructTable,
+    env: TyEnv,
+    lookup: &dyn Fn(&str) -> Option<IrType>,
+) -> Option<(StructId, Vec<IrType>, Vec<Expr>)> {
+    let owners = t.gen_ext_owners.get(name)?;
+    let [owner] = owners.as_slice() else { return None };
+    let mut all = Vec::with_capacity(args.len() + 1);
+    all.push(recv.clone());
+    all.extend(args.iter().cloned());
+    let tys = infer_targs(name, &all, src, t, env, lookup)?;
+    Some((*owner, tys, all))
+}
+
 fn gen_shapes_of(gmethods: &GenMethodDecls) -> HashMap<String, Vec<GenShape>> {
     let mut out: HashMap<String, Vec<GenShape>> = HashMap::new();
     for ((owner, name), decls) in gmethods {
@@ -1203,6 +1241,21 @@ fn infer_arg_ty(
             ..
         } => infer_arg_ty(operand, src, t, env, lookup),
         Expr::Cast { ty, .. } => Some(lower_ty_env(ty, src, t, env)),
+        // N25: `scope Dictionary<int32, int32>()` / `new List<T>()` is the
+        // class it allocates (`let d = scope …` typed nothing).
+        Expr::Prefix { kw: PrefixKw::New | PrefixKw::Scope, operand, .. } => {
+            let Expr::Call { callee, .. } = strip_parens(operand) else { return None };
+            let ty = match strip_parens(callee) {
+                Expr::Generic { base, args, .. } => {
+                    let Expr::Ident(n) = strip_parens(base) else { return None };
+                    let argtys: Vec<IrType> = args.iter().map(|a| lower_ty_env(a, src, t, env)).collect();
+                    t.ty_of(&mangle_generic(n.text(src), &argtys))?
+                }
+                Expr::Ident(n) => t.ty_of(n.text(src))?,
+                _ => return None,
+            };
+            matches!(ty, IrType::Ref(_)).then_some(ty)
+        }
         // N21: `recv.M(args)` on a receiver this function can type: the
         // return type of `M`, when every overload of that arity agrees.
         Expr::Call { callee, args, .. } => {
@@ -3630,7 +3683,17 @@ fn collect_insts_expr<'a>(
                         (f.ty == IrType::Struct(t.func_struct)).then_some(f.ty)
                     })
                 };
-                if let Some(tys) = infer_targs(name, args, src, t, env, &lookup) {
+                // N25: `recv.M(args)` of a generic extension method: infer
+                // with the receiver as the first argument.
+                let ext = match &**callee {
+                    Expr::Member { base: mbase, .. } if qualified_gen_owner(mbase, src, t).is_none() => {
+                        gen_ext_call(name, mbase, args, src, t, env, &lookup)
+                    }
+                    _ => None,
+                };
+                if let Some((owner, tys, _)) = ext {
+                    record_method_inst_tys(name, tys, generics, gmethods, t, seen, monos, env, Some(owner));
+                } else if let Some(tys) = infer_targs(name, args, src, t, env, &lookup) {
                     match &**callee {
                         Expr::Ident(_) => {
                             let owner = bare_gen_owner(cur_owner, name, gmethods);
@@ -10655,6 +10718,9 @@ struct Lowerer<'a> {
     /// `function`/`delegate` kind is not recorded: decide by arity (one
     /// more parameter than the method's is unbound, the same is bound).
     want_fn_any: bool,
+    /// N25: the owner a bare generic call resolves in first (a generic
+    /// extension method called on its receiver).
+    gen_owner_override: Option<StructId>,
     lf_early: HashSet<String>,
     /// N13: a local function's delegate/`function` return signature, so a
     /// `var` initialized by calling it is callable by name.
@@ -10782,6 +10848,7 @@ impl<'a> Lowerer<'a> {
             lf_by_name: HashMap::new(),
             want_fn: None,
             want_fn_any: false,
+            gen_owner_override: None,
             lf_early: HashSet::new(),
             local_fn_ret_sigs: HashMap::new(),
             scope_allocs: vec![(BlockId(0), Vec::new())],
@@ -11216,6 +11283,21 @@ impl<'a> Lowerer<'a> {
                 {
                     return None;
                 }
+            }
+            Expr::Member { base, name: nspan, .. } if qualified_gen_owner(base, src, self.structs).is_none() && {
+                let lookup = |n: &str| self.lookup(n).map(|(_, ty)| ty);
+                gen_ext_call(name, base, args, src, self.structs, self.env, &lookup).is_some()
+            } => {
+                let lookup = |n: &str| self.lookup(n).map(|(_, ty)| ty);
+                let (owner, tys, all) = gen_ext_call(name, base, args, src, self.structs, self.env, &lookup)?;
+                self.gen_owner_override = Some(owner);
+                let r = self.lower_generic_call_tys(&Expr::Ident(*nspan), name, &tys, &all, src);
+                self.gen_owner_override = None;
+                if r.is_some() {
+                    return r;
+                }
+                self.diag_at(*nspan, src, &format!("cannot call the generic extension method `{name}` on this receiver"));
+                return Some((undef(IrType::I64), IrType::I64));
             }
             Expr::Member { base, .. } => {
                 let owner = qualified_gen_owner(base, src, self.structs).or_else(|| {
@@ -20089,8 +20171,10 @@ impl<'a> Lowerer<'a> {
             // Bare `M<T>(x)`: same-class (`cur_type`) then the retained `None`
             // bucket (bare cross-class static, e.g. `list_hof.bf`'s `Map`).
             Expr::Ident(_) => {
-                let sig = [self.cur_type, None]
+                let first = self.gen_owner_override.take();
+                let sig = [first, self.cur_type, None]
                     .into_iter()
+                    .filter(|o| first.is_none() || *o == first)
                     .find_map(|o| lookup_sig(self.structs, o))?;
                 // An instance same-class generic call (`Wrap<int32>(x)` inside
                 // another instance method) prepends the current `this`.
@@ -21693,6 +21777,10 @@ impl<'a> Lowerer<'a> {
                         exact.get_or_insert_with(|| sig.clone());
                     } else if (p.is_int() || p.is_float() || p.is_pointer())
                         && (from.is_int() || from.is_float() || from.is_pointer())
+                        // N25: an object is not an array or a raw pointer (a
+                        // `List<T>` went through `Span<T>(T[])` and read garbage).
+                        && !matches!(p, IrType::Ref(_))
+                        && !matches!(from, IrType::Ref(_))
                     {
                         loose.get_or_insert_with(|| sig.clone());
                     }
