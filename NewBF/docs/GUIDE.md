@@ -537,7 +537,15 @@ static property is read and assigned by its bare name inside its type
 `=> T.M`, and by assignment as well as in a declaration; `this` may be a class
 derived from the method's, and with `(.)=> C.M` or `(function …)=> C.M` a base
 of it. `mut S this` passes the struct's address. A method or function value
-whose parameters do not fit is an error (`fn_this_refs.bf`).
+whose parameters do not fit is an error (`fn_this_refs.bf`). A call may name
+its arguments, `F(b: 2, a: 1)`, `.(y: 4, x: 3)`, `new C(b: 2, a: 1)`; they are
+evaluated as written and parameters with defaults may be left out anywhere
+(`named_args.bf`; not for a generic method). `System.Numerics` has `float4`,
+`int32_4` and `bool4` as plain structs, read only by a program that names one
+(`numerics_vectors.bf`). `===` never calls `operator==`. An `in` parameter and
+a large struct are passed by value: upstream passes the caller's own storage,
+which shows only when a program writes through its address (the one test of
+MethodCalls.bf that fails).
 
 **Comptime and reflection**: `[Comptime]` evaluation, `EmitTypeBody`
 generators, `typeof`, field and method reflection (`comptime_*`,

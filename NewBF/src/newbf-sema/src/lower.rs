@@ -356,6 +356,10 @@ struct StructTable {
     /// N13: per method symbol, each explicit parameter's declared type text,
     /// so a bare `.A` argument resolves against an int-backed enum parameter.
     param_enum_tys: HashMap<String, Vec<String>>,
+    /// N35: per method and constructor symbol its parameters' names, kept
+    /// only for a program that names an argument (`F(b: 2)`).
+    param_names: HashMap<String, Vec<String>>,
+    names_args: bool,
     /// `static` fields → a mutable global. Key is the global symbol
     /// `{prefix}{field}` (e.g. "Counter.Total"); value is its IR type.
     statics: HashMap<String, IrType>,
@@ -688,6 +692,31 @@ struct GenMethodMono {
     decl: usize,
 }
 
+/// N35: whether `src` may hold a named argument: `(` or `,`, a name and a
+/// single `:`.
+fn may_name_args(src: &str) -> bool {
+    let b = src.as_bytes();
+    let back = |mut i: usize, f: &dyn Fn(u8) -> bool| {
+        while i > 0 && f(b[i - 1]) {
+            i -= 1;
+        }
+        i
+    };
+    (1..b.len()).any(|i| {
+        if b[i] != b':' || b[i - 1] == b':' || b.get(i + 1) == Some(&b':') {
+            return false;
+        }
+        let e = back(i, &|c| c == b' ' || c == b'\t');
+        let s = back(e, &|c| c.is_ascii_alphanumeric() || c == b'_');
+        let p = back(s, &|c| c.is_ascii_whitespace());
+        s < e && p > 0 && matches!(b[p - 1], b'(' | b',')
+    })
+}
+
+fn param_names(params: &[AstParam], src: &str) -> Vec<String> {
+    params.iter().map(|p| p.name.map_or_else(String::new, |n| n.text(src).to_string())).collect()
+}
+
 /// N35: how many value arguments a method with `params` takes: whether `n`
 /// fits, its own count first.
 fn fn_args_fit(ptys: &[IrType], variadic: Option<IrType>, n: usize) -> bool {
@@ -755,6 +784,7 @@ impl StructTable {
         //    (`StructId(t.defs.len())`) or `by_name`/loop indices — nothing
         //    hardcodes a numeric id.
         t.func_struct = register_func_struct(&mut t);
+        t.names_args = files.iter().any(|f| f.file.0 < PRELUDE_FILE_BASE && may_name_args(f.src));
         for f in files {
             // N21: a `using static` applies in its own file only.
             let mut v = Vec::new();
@@ -6033,6 +6063,9 @@ fn fill_members_at(
                         format!("{}$ctor{arity}_{k}", t.prefixes[id.0 as usize])
                     };
                     t.ctor_decls.insert(key, full_name.clone());
+                    if t.names_args {
+                        t.param_names.insert(full_name.clone(), param_names(params, src));
+                    }
                     if chain.is_some() {
                         t.ctor_chained.insert(full_name.clone());
                     }
@@ -6126,6 +6159,9 @@ fn fill_members_at(
                 let is_instance = !modifiers
                     .iter()
                     .any(|(mo, _)| matches!(mo, Modifier::Static));
+                if t.names_args {
+                    t.param_names.insert(full_name.clone(), param_names(params, src));
+                }
                 t.param_enum_tys.insert(
                     full_name.clone(),
                     params.iter().map(|p| p.ty.span().text(src).to_string()).collect(),
@@ -9966,6 +10002,10 @@ pub fn lower_program(files: &[SourceFile<'_>], _program: &Program) -> Module {
     // indexers out of Span.bf and List.bf (cut between markers, blanked so
     // spans keep their offsets).
     let user_index = files.iter().any(|f| declares(&f.unit.items, f.src, &["Index", "IndexRange"]));
+    // N35: Numerics.bf only for a program that names one of its types.
+    let vectors = ["float4", "int32_4", "bool4"];
+    let use_numerics = files.iter().any(|f| vectors.iter().any(|v| f.src.contains(v)))
+        && !files.iter().any(|f| declares(&f.unit.items, f.src, &vectors));
     let cut_index = |t: &str| -> String {
         let mut out = String::with_capacity(t.len());
         let mut rest = t;
@@ -9982,7 +10022,10 @@ pub fn lower_program(files: &[SourceFile<'_>], _program: &Program) -> Module {
         .iter()
         .enumerate()
         .map(|(i, ns)| {
-            let text = if (user_range && ns.0 == "Range.bf") || (user_index && ns.0 == "Index.bf") {
+            let text = if (user_range && ns.0 == "Range.bf")
+                || (user_index && ns.0 == "Index.bf")
+                || (!use_numerics && ns.0 == "Numerics.bf")
+            {
                 String::new()
             } else if user_index && matches!(ns.0, "Span.bf" | "List.bf") {
                 cut_index(ns.1)
@@ -11460,6 +11503,12 @@ struct MethodSig {
     defaults: Vec<Option<String>>,
 }
 
+/// N35: `*(.)x`: a read through the pointer `x` of whatever type is wanted.
+fn is_deref_dot_cast(e: &Expr) -> bool {
+    matches!(e, Expr::Unary { op: UnOp::Deref, operand, .. }
+        if matches!(strip_parens(operand), Expr::Cast { ty: AstType::Var(_), .. }))
+}
+
 /// Whether `e` is a *target-typed pending* expression: a leading-dot dot-form
 /// whose `IrType` is not known without a target type to construct it against.
 /// Pure, no `self`, no emission, O(1) — a syntactic shape check only. This is
@@ -11490,6 +11539,7 @@ fn arg_is_pending(e: &Expr, src: &str) -> bool {
         // N11: bare `default` and `(.)x` take the formal's type.
         Expr::Ident(s) if s.text(src) == "default" => true,
         Expr::Cast { ty: AstType::Var(_), .. } => true,
+        Expr::Unary { .. } => is_deref_dot_cast(e),
         Expr::Prefix { kw: PrefixKw::New | PrefixKw::Scope, operand, .. } => is_dot_new_operand(operand, src),
         // bare `.Case`
         Expr::DotIdent { .. } => true,
@@ -11560,6 +11610,7 @@ fn pending_kind<'a>(e: &'a Expr, src: &'a str) -> Option<PendingKind<'a>> {
     match e {
         Expr::Ident(s) if s.text(src) == "default" => Some(PendingKind::Any),
         Expr::Cast { ty: AstType::Var(_), .. } => Some(PendingKind::Any),
+        Expr::Unary { .. } if is_deref_dot_cast(e) => Some(PendingKind::Any),
         Expr::Prefix { kw: PrefixKw::New | PrefixKw::Scope, operand, .. } if is_dot_new_operand(operand, src) => {
             Some(PendingKind::NewDot)
         }
@@ -13113,6 +13164,9 @@ struct Lowerer<'a> {
     /// N35: arguments for a `function`/delegate parameter, about to be
     /// lowered, with its parameter types ([`Self::fn_targeted`]).
     fn_targets: HashMap<Span, Vec<IrType>>,
+    /// N35: integer literal arguments about to be lowered, with the size the
+    /// overloads give them.
+    lit_targets: HashMap<Span, (i128, u32)>,
     /// N35: the `params xs` argument just lowered: the value offered to the
     /// overloads, the value of `xs` itself, its place and source.
     params_fwd: Option<(Value, (Value, IrType), Span, String)>,
@@ -13257,6 +13311,7 @@ impl<'a> Lowerer<'a> {
             lf_by_name: HashMap::new(),
             want_fn: None,
             fn_targets: HashMap::new(),
+            lit_targets: HashMap::new(),
             params_fwd: None,
             want_fn_any: false,
             gen_owner_override: None,
@@ -16376,11 +16431,56 @@ impl<'a> Lowerer<'a> {
         Some((self.build_func_value(code, target), func))
     }
 
+    /// N35: `F(-43)` with overloads that differ in that parameter only, an
+    /// `int16`, an `int32` and an `int`, takes the smallest the number fits.
+    fn prime_int_literals(&mut self, cands: &[MethodSig], args: &[Expr], src: &str) {
+        if cands.len() < 2 {
+            return;
+        }
+        for (i, a) in args.iter().enumerate() {
+            let a = strip_parens(a);
+            let (lit, neg) = match a {
+                Expr::Unary { op: UnOp::Neg, operand, .. } => (strip_parens(operand), true),
+                a => (a, false),
+            };
+            let Expr::Int(s) = lit else { continue };
+            if !s.text(src).bytes().all(|b| b.is_ascii_digit() || b == b'\'' || b == b'_') {
+                continue;
+            }
+            let lists: Vec<&[IrType]> = cands
+                .iter()
+                .filter(|c| c.variadic.is_none())
+                .map(|c| &c.params[usize::from(c.is_instance)..])
+                .filter(|p| p.len() == args.len())
+                .collect();
+            let alike = lists.windows(2).all(|w| w[0].iter().zip(w[1]).enumerate().all(|(k, (a, b))| k == i || a == b));
+            if !alike {
+                continue;
+            }
+            let (Value::Const(Const::Int(v, _)), _) = self.expr(lit, src) else { continue };
+            let v = if neg { -v } else { v };
+            let mut sizes: Vec<u32> = lists
+                .iter()
+                .filter_map(|p| match p[i] {
+                    IrType::Int { bits, signed: true } => Some(bits as u32),
+                    _ => None,
+                })
+                .filter(|b| v >= -(1i128 << (b - 1)) && v < 1i128 << (b - 1))
+                .collect();
+            sizes.sort_unstable();
+            sizes.dedup();
+            if sizes.len() > 1 {
+                self.lit_targets.insert(args[i].span(), (v, sizes[0]));
+            }
+        }
+    }
+
     /// N18: `M(=> GetB)` / `o.M(scope => GetB)` with a non-generic callee:
     /// target the method-ref argument by the candidates' function-typed
     /// parameter at its position (when they agree), as a generic callee's
     /// inferred parameter does.
     fn prime_fn_arg_target(&mut self, cands: &[MethodSig], args: &[Expr], src: &str) {
+        self.prime_int_literals(cands, args, src);
         for (i, a) in args.iter().enumerate() {
             let mut sigs = cands.iter().filter_map(|s| {
                 let explicit = s.params.len() - usize::from(s.is_instance);
@@ -17469,6 +17569,22 @@ impl<'a> Lowerer<'a> {
             Expr::Assign {
                 op, target, value, ..
             } => self.assign(*op, target, value, src),
+            Expr::Call { args, .. } if args.iter().any(|a| matches!(a, Expr::Named { .. })) => {
+                let cands = self.named_call_cands(e, src);
+                self.lower_named_call(e, &cands, src, |lw, c| lw.expr(c, src))
+            }
+            Expr::Prefix { span, kw: kw @ (PrefixKw::New | PrefixKw::Scope), qualifier, operand }
+                if matches!(strip_parens(operand), Expr::Call { callee, args, .. }
+                    if args.iter().any(|a| matches!(a, Expr::Named { .. }))
+                        && !matches!(strip_parens(callee), Expr::DotIdent { .. })) =>
+            {
+                let cands =
+                    self.new_class_id(operand, src).map_or_else(Vec::new, |id| self.structs.ctors[id.0 as usize].clone());
+                self.lower_named_call(strip_parens(operand), &cands, src, |lw, c| {
+                    let e = Expr::Prefix { span: *span, kw: *kw, qualifier: *qualifier, operand: Box::new(c.clone()) };
+                    lw.expr(&e, src)
+                })
+            }
             Expr::Call { span, callee, args } => {
                 // N31: `f.Invoke(args)` on a `function`/`delegate` local or
                 // parameter is `f(args)`.
@@ -19004,8 +19120,16 @@ impl<'a> Lowerer<'a> {
         // taking both operands, call it. Scalars skip this and take the kernel
         // paths below; a `Ref==Ref` with no `operator==` still falls to the
         // String-`Equals` / identity path.
-        if (matches!(lt, IrType::Struct(_) | IrType::Ref(_))
-            || matches!(rt, IrType::Struct(_) | IrType::Ref(_)))
+        // N35: `===` / `!==` never call it: structs compare member by member,
+        // objects by identity.
+        let strict = matches!(op, AstBin::Eq | AstBin::Ne)
+            && matches!((lt, rt), (IrType::Struct(a), IrType::Struct(b)) | (IrType::Ref(a), IrType::Ref(b)) if a == b)
+            && src
+                .get(lhs.span().hi as usize..rhs.span().lo as usize)
+                .is_some_and(|t| t.contains("===") || t.contains("!=="));
+        if !strict
+            && (matches!(lt, IrType::Struct(_) | IrType::Ref(_))
+                || matches!(rt, IrType::Struct(_) | IrType::Ref(_)))
             && let Some(sym) = operator_symbol(op)
             && let Some(res) = self.try_operator_overload(sym, l.clone(), lt, r.clone(), rt)
         {
@@ -19793,6 +19917,18 @@ impl<'a> Lowerer<'a> {
         {
             return Some((v, target));
         }
+        // N35: `.(y: 4, x: 3)`, named arguments of a struct's constructor.
+        if let IrType::Struct(id) = target
+            && let Expr::Call { callee, args, .. } = strip_parens(e)
+            && matches!(&**callee, Expr::DotIdent { name, .. } if name.text(src) == ".")
+            && args.iter().any(|a| matches!(a, Expr::Named { .. }))
+            && !self.is_tuple_struct(id)
+        {
+            let cands = self.structs.ctors[id.0 as usize].clone();
+            return Some(self.lower_named_call(strip_parens(e), &cands, src, |lw, c| {
+                lw.lower_arg_targeted(target, c, src).unwrap_or_else(|| (zero_of(target), target))
+            }));
+        }
         // N35: a lambda or `=> M` where a delegate type argument is wanted.
         if let Some(sig) = self.structs.dlg_sig(target) {
             self.record_inline_lambda_sigs(&[Some(sig)], std::slice::from_ref(e));
@@ -19856,6 +19992,18 @@ impl<'a> Lowerer<'a> {
             let r = self.expr(e, src);
             self.new_target = None;
             return Some(r);
+        }
+        // N35: `*(.)&x`: the target type read through the pointer.
+        if let Expr::Unary { op: UnOp::Deref, operand, .. } = strip_parens(e)
+            && let Expr::Cast { ty: AstType::Var(_), operand: p, .. } = strip_parens(operand)
+            && target != IrType::Void
+        {
+            let (pv, pt) = self.expr(p, src);
+            if pt == IrType::Ptr {
+                return Some((self.fb.load(pv, target), target));
+            }
+            self.diag_at(p.span(), src, "`*(.)x` needs a pointer");
+            return Some((zero_of(target), target));
         }
         // N10: `(.)x` casts to the target type.
         if let Expr::Cast { ty: AstType::Var(_), operand, .. } = strip_parens(e) {
@@ -20381,6 +20529,129 @@ impl<'a> Lowerer<'a> {
             .lower_arg_targeted(param_ty, &e, text)
             .unwrap_or_else(|| self.expr(&e, text));
         self.coerce(v, t, param_ty)
+    }
+
+    /// N35: the methods or constructors a call with named arguments may mean.
+    fn named_call_cands(&self, call: &Expr, src: &str) -> Vec<MethodSig> {
+        let Expr::Call { callee, .. } = call else { return Vec::new() };
+        let chain = |start: Option<StructId>, n: &str| {
+            let mut cur = start;
+            while let Some(id) = cur {
+                if let Some(c) = self.structs.methods[id.0 as usize].get(n) {
+                    return c.clone();
+                }
+                cur = self.structs.bases[id.0 as usize];
+            }
+            Vec::new()
+        };
+        match strip_parens(callee) {
+            Expr::Ident(n) => {
+                let own = chain(self.cur_type, n.text(src));
+                match self.structs.ty_of(n.text(src)) {
+                    Some(IrType::Struct(id)) if own.is_empty() => self.structs.ctors[id.0 as usize].clone(),
+                    _ => own,
+                }
+            }
+            Expr::Member { base, name, .. } => {
+                let owner = if self.names_type_path(base, src) {
+                    qualified_gen_owner(base, src, self.structs)
+                } else {
+                    self.expr_struct_id(base, src)
+                };
+                chain(owner, name.text(src))
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// N35: a call with named arguments (`F(b: 2, a: 1)`; one without a name
+    /// follows the one before it). The first candidate the names fit is
+    /// taken. The arguments are evaluated as written into slots, and `lower`
+    /// gets the call with them in the parameters' order, each a local whose
+    /// name is an ending of the call's own text (no identifier ends in `)`,
+    /// and no two endings are alike).
+    fn lower_named_call(
+        &mut self,
+        call: &Expr,
+        cands: &[MethodSig],
+        src: &str,
+        lower: impl FnOnce(&mut Self, &Expr) -> (Value, IrType),
+    ) -> (Value, IrType) {
+        let Expr::Call { span, callee, args } = call else { return (undef(IrType::I64), IrType::I64) };
+        let place = |sig: &MethodSig| -> Option<Vec<Option<usize>>> {
+            let names = self.structs.param_names.get(&sig.full_name)?;
+            let mut at: Vec<Option<usize>> = vec![None; names.len()];
+            let mut pos = 0;
+            for (i, a) in args.iter().enumerate() {
+                if let Expr::Named { name, .. } = a {
+                    pos = names.iter().position(|n| n == name.text(src))?;
+                }
+                if at.get(pos)?.is_some() {
+                    return None;
+                }
+                at[pos] = Some(i);
+                pos += 1;
+            }
+            let ok = at.iter().enumerate().all(|(k, a)| a.is_some() || sig.defaults.get(k).is_some_and(|d| d.is_some()));
+            (ok && sig.variadic.is_none()).then_some(at)
+        };
+        let Some((sig, at)) = cands.iter().find_map(|s| Some((s.clone(), place(s)?))) else {
+            self.diag_at(*span, src, "no method or constructor takes these named arguments");
+            return (undef(IrType::I64), IrType::I64);
+        };
+        let formal = &sig.params[usize::from(sig.is_instance)..];
+        let mut starts = span.text(src).char_indices().skip(1).map(|(i, _)| i as u32);
+        let mut fresh = || Span { file: span.file, lo: span.lo + starts.next().unwrap_or(1), hi: span.hi };
+        let mut new_args: Vec<Option<Expr>> = vec![None; formal.len()];
+        let mut binds: Vec<(Span, Value, IrType)> = Vec::new();
+        for (i, a) in args.iter().enumerate() {
+            let Some(k) = at.iter().position(|p| *p == Some(i)) else { continue };
+            let value = match a {
+                Expr::Named { value, .. } => value,
+                a => a,
+            };
+            // `ref x` and lambdas are typed by the call itself.
+            if matches!(value, Expr::Prefix { kw: PrefixKw::Ref | PrefixKw::Out, .. })
+                || matches!(lambda_core(value), Expr::Lambda { .. })
+                || is_arrow_ref(value, src)
+            {
+                new_args[k] = Some(value.clone());
+                continue;
+            }
+            let pt = formal[k];
+            let (v, t) = self.lower_arg_targeted(pt, value, src).unwrap_or_else(|| self.expr(value, src));
+            let v = self.coerce(v, t, pt);
+            let slot = self.fb.alloca(pt);
+            self.fb.store(slot.clone(), v);
+            let at = fresh();
+            binds.push((at, slot, pt));
+            new_args[k] = Some(Expr::Ident(at));
+        }
+        // A parameter left out before the last one given takes its default.
+        let last = new_args.iter().rposition(|a| a.is_some()).map_or(0, |k| k + 1);
+        for (k, a) in new_args.iter_mut().enumerate().take(last) {
+            if a.is_none() {
+                let text = sig.defaults[k].clone().unwrap_or_default();
+                let v = self.lower_default(&text, formal[k]);
+                let slot = self.fb.alloca(formal[k]);
+                self.fb.store(slot.clone(), v);
+                let at = fresh();
+                binds.push((at, slot, formal[k]));
+                *a = Some(Expr::Ident(at));
+            }
+        }
+        self.scopes.push(HashMap::new());
+        for (at, slot, t) in binds {
+            self.bind(at.text(src), slot, t, None);
+        }
+        let call = Expr::Call {
+            span: *span,
+            callee: callee.clone(),
+            args: new_args.into_iter().take(last).flatten().collect(),
+        };
+        let r = lower(self, &call);
+        self.scopes.pop();
+        r
     }
 
     /// N10: append the defaults of the explicit params after the `given`
@@ -24685,6 +24956,12 @@ impl<'a> Lowerer<'a> {
     /// (typed `Ptr`), so the callee — whose matching param is also `Ptr` — can
     /// mutate the caller's variable. Every other argument is an ordinary value.
     fn arg_value(&mut self, a: &Expr, src: &str) -> (Value, IrType) {
+        if !self.lit_targets.is_empty()
+            && let Some((v, bits)) = self.lit_targets.remove(&a.span())
+        {
+            let ty = IrType::Int { bits: bits as _, signed: true };
+            return (Value::int(v, ty), ty);
+        }
         if !self.fn_targets.is_empty()
             && let Some(ptys) = self.fn_targets.remove(&a.span())
             && let Some(r) = self.fn_targeted(&ptys, None, false, a, src)
@@ -24718,6 +24995,16 @@ impl<'a> Lowerer<'a> {
         }
         if let Some(r) = self.arrow_object(a, src) {
             return r;
+        }
+        // N35: `ref *(.)&x` is that address.
+        if let Expr::Prefix { kw: PrefixKw::Ref | PrefixKw::Out, operand, .. } = a
+            && let Expr::Unary { op: UnOp::Deref, operand, .. } = strip_parens(operand)
+            && let Expr::Cast { ty: AstType::Var(_), operand: p, .. } = strip_parens(operand)
+        {
+            let r = self.expr(p, src);
+            if r.1 == IrType::Ptr {
+                return r;
+            }
         }
         self.expr(a, src)
     }

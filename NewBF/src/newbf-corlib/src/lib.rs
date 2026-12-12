@@ -99,6 +99,8 @@ pub fn prelude() -> &'static [(&'static str, &'static str)] {
         ("Index.bf", include_str!("../bf/Index.bf")),
         // N32: System.Runtime (Assert, FatalError) and comptime field records.
         ("Runtime.bf", include_str!("../bf/Runtime.bf")),
+        // N35: the four-lane vectors; used only by a program that names one.
+        ("Numerics.bf", include_str!("../bf/Numerics.bf")),
     ]
 }
 

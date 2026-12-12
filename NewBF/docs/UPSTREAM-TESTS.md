@@ -1,4 +1,4 @@
-**Totals: 49/78 files compiled; 114/114 `[Test]` methods passed** (the total counts only files that compiled).
+**Totals: 50/78 files compiled; 114/115 `[Test]` methods passed** (the total counts only files that compiled).
 
 | file | compiled? | passed / total | first diagnostic |
 |---|---|---|---|
@@ -44,12 +44,12 @@
 | Loops.bf | yes | 1 / 1 |  |
 | MathIntrinsics.bf | yes | 3 / 3 |  |
 | MemoryIntrinsics.bf | yes | 1 / 1 |  |
-| MethodCalls.bf | no | 0 / 0 | MethodCalls.bf:336: error: the type of a '(.)' cast cannot be inferred here (in 'MethodCalls.TestBasics') |
+| MethodCalls.bf | yes | 0 / 1 |  |
 | MethodSelection.bf | no | 0 / 0 | MethodSelection.bf:135: error: the name 'Handler' does not exist in the current context (in 'MethodSelection.TestBasics') |
 | Mixins.bf | no | 0 / 0 | Mixins.bf:178: error: the name 'ExtendSpan' does not exist in the current context (an outside symbol needs an 'extern' with '[LinkName]') (in 'Mixins.TestBasics |
 | NullConditional.bf | yes | 3 / 3 |  |
 | Nullable.bf | yes | 3 / 3 |  |
-| Numerics.bf | no | 0 / 0 | Numerics.bf:18: error: the name 'bool4' does not exist in the current context (in 'Numerics.TestNativeVectors') |
+| Numerics.bf | no | 0 / 0 | Numerics.bf:119: error: cannot assign to '*outPtr': not a storable place (in 'Numerics.StackLocalVector') |
 | Objects.bf | yes | 2 / 2 |  |
 | Opaques.bf | yes | 1 / 1 |  |
 | Operators.bf | no | 0 / 0 | Operators.bf:735: error: this compound assignment has no operator for the property's type (in 'Operators.TestBasics') |
@@ -57,7 +57,7 @@
 | Precedence.bf | yes | 1 / 1 |  |
 | Program.bf | yes | 0 / 0 |  |
 | Properties.bf | yes | 1 / 1 |  |
-| Reflection.bf | no | 0 / 0 | Reflection.bf:290: error: no method 'GetType' matching these arguments on 'mDefaultValue' (in 'Reflection.ClassF.__newbf_fapply_35_0') |
+| Reflection.bf | no | 0 / 0 | Reflection.bf:290: error: no method 'GetType' matching these arguments on 'mDefaultValue' (in 'Reflection.ClassF.__newbf_fapply_36_0') |
 | Reflection2.bf | no | 0 / 0 | Reflection2.bf:14: error: undefined value reaches code: cmp ne is undef:i64 (in 'Reflection2.RemovePtr') |
 | ReflectionInvoke.bf | no | 0 / 0 | ReflectionInvoke.bf:81: error: no method 'GetMethods' matching these arguments on 'type' (in 'ReflectionInvoke.Method') |
 | ScopeStackMark.bf | yes | 1 / 1 |  |
