@@ -8532,7 +8532,7 @@ fn collect_free_names(e: &Expr, bound: &HashSet<String>, src: &str, out: &mut Ve
     match e {
         Expr::Ident(s) => {
             let n = s.text(src);
-            if !bound.contains(n) {
+            if !bound.contains(n) && !matches!(n, "default" | "?") {
                 out.push(n.to_string());
             }
         }
@@ -14883,7 +14883,12 @@ impl<'a> Lowerer<'a> {
                     }
                     None => (None, None),
                 };
-                let slot_ty = declared.unwrap_or_else(|| init_ty.unwrap_or(IrType::I64));
+                // N35: `var x = a + 2` has `a`'s type when the literal fits it.
+                let natural = match (declared, init_ty, init) {
+                    (None, Some(IrType::I64), Some(e @ Expr::Binary { .. })) => self.natural_int_ty(e, src),
+                    _ => None,
+                };
+                let slot_ty = declared.or(natural).unwrap_or_else(|| init_ty.unwrap_or(IrType::I64));
                 // N25: `var p = obj.Ptr;` points where the getter says.
                 let init_elem = match (&init_val, init) {
                     (Some(v), Some(e)) if slot_ty == IrType::Ptr => {
@@ -17398,6 +17403,26 @@ impl<'a> Lowerer<'a> {
             self.scopes.pop();
             return r;
         }
+        // N35: `default(T)` where no type is expected.
+        if let Expr::Call { callee, args, .. } = e
+            && let Expr::Ident(d) = &**callee
+            && d.text(src) == "default"
+            && let [arg] = args.as_slice()
+        {
+            let ty = match strip_parens(arg) {
+                Expr::Ident(n) => {
+                    let ty = AstType::Path { span: *n, segments: vec![TypeSeg { name: *n, args: vec![] }] };
+                    Some(lower_ty_env(&ty, src, self.structs, self.env))
+                }
+                a => self.type_id_of(a, src).map(|id| match self.structs.kinds[id.0 as usize] {
+                    StructKind::Value => IrType::Struct(id),
+                    _ => IrType::Ref(id),
+                }),
+            };
+            if let Some(t) = ty {
+                return (zero_of(t), t);
+            }
+        }
         // N27: `float[2](a, b)` builds the fixed-size array `float[2]`.
         if let Expr::Call { callee, args, .. } = e
             && let Some(ty) = sized_ctor_type(callee)
@@ -19201,6 +19226,18 @@ impl<'a> Lowerer<'a> {
     /// typeof(B)`. `decltype(e)` is the type of `e`. `None` when `e` is not a
     /// `typeof`.
     fn typeof_operand(&mut self, e: &Expr, src: &str) -> Option<IrType> {
+        // N35: `x.GetType()` of a number in a local is its declared type's.
+        if let Expr::Call { callee, args, .. } = strip_parens(e)
+            && args.is_empty()
+            && let Expr::Member { base, name, .. } = &**callee
+            && name.text(src) == "GetType"
+            && let Expr::Ident(n) = strip_parens(base)
+            && let Some((_, t)) = self.lookup(n.text(src))
+            && (t.is_int() || t.is_float())
+            && self.enum_of_expr(base, src).is_none()
+        {
+            return Some(t);
+        }
         let Expr::TypeOf { ty, .. } = strip_parens(e) else { return None };
         if let AstType::Computed { kind, expr, .. } = ty {
             // Other computed types (`comptype`, …) keep the run-time path.
@@ -19224,6 +19261,55 @@ impl<'a> Lowerer<'a> {
         self.fb.elem_addr(p, elem, n)
     }
 
+    /// N35: the type upstream gives the integer arithmetic `e`: a literal
+    /// takes the other operand's type when it fits (an 8-bit one stays
+    /// `int`: NewBF does not tell `uint8` from `char8` here); of two types
+    /// the wider, `int` when neither holds the other.
+    fn natural_int_ty(&self, e: &Expr, src: &str) -> Option<IrType> {
+        match strip_parens(e) {
+            Expr::Binary { op, lhs, rhs, .. }
+                if matches!(
+                    op,
+                    AstBin::Add | AstBin::Sub | AstBin::Mul | AstBin::Div | AstBin::Mod | AstBin::BitAnd | AstBin::BitOr | AstBin::BitXor
+                ) =>
+            {
+                let lit = |x: &Expr| match strip_parens(x) {
+                    Expr::Int(s) => s.text(src).parse::<u64>().ok(),
+                    _ => None,
+                };
+                let fits = |n: u64, t: IrType| {
+                    let bits = u32::from(t.bit_width()) - u32::from(t.is_signed());
+                    t.bit_width() >= 16 && (bits >= 64 || n < 1u64 << bits)
+                };
+                match (lit(lhs), lit(rhs)) {
+                    (None, Some(n)) => self.natural_int_ty(lhs, src).filter(|t| fits(n, *t)),
+                    (Some(n), None) => self.natural_int_ty(rhs, src).filter(|t| fits(n, *t)),
+                    (None, None) => {
+                        let (a, b) = (self.natural_int_ty(lhs, src)?, self.natural_int_ty(rhs, src)?);
+                        let (wa, wb) = (a.bit_width(), b.bit_width());
+                        if a == b || wa > wb && a.is_signed() >= b.is_signed() {
+                            Some(a)
+                        } else if wb > wa && b.is_signed() >= a.is_signed() {
+                            Some(b)
+                        } else {
+                            Some(IrType::I64)
+                        }
+                    }
+                    _ => None,
+                }
+            }
+            x => {
+                let lookup = |n: &str| self.infer_name_ty(n);
+                let t = match infer_arg_ty(x, src, self.structs, self.env, &lookup)? {
+                    t @ IrType::Struct(_) => self.user_conversion(t, IrType::F64, false)?.0.ret,
+                    _ if self.enum_of_expr(x, src).is_some() => return None,
+                    t => t,
+                };
+                matches!(t, IrType::Int { .. }).then_some(t)
+            }
+        }
+    }
+
     /// N35: the text of a constant string expression.
     fn const_text_of(&self, e: &Expr, src: &str) -> Option<String> {
         const_text(e, src, &|n| {
@@ -19235,6 +19321,15 @@ impl<'a> Lowerer<'a> {
     }
 
     fn binary(&mut self, op: AstBin, lhs: &Expr, rhs: &Expr, src: &str) -> (Value, IrType) {
+        // N35: `n.GetType() == typeof(uint16)` of a number is decided here.
+        if matches!(op, AstBin::Eq | AstBin::Ne)
+            && matches!(strip_parens(lhs), Expr::Call { .. })
+            && matches!(strip_parens(rhs), Expr::TypeOf { .. })
+            && let Some(a) = self.typeof_operand(lhs, src)
+            && let Some(b) = self.typeof_operand(rhs, src)
+        {
+            return (Value::bool((a == b) == (op == AstBin::Eq)), IrType::Bool);
+        }
         // N35: `"A" + "B"` and `cName + "C"` are constants; two constant
         // texts are one object when they are equal.
         if matches!(op, AstBin::Add | AstBin::Eq | AstBin::Ne)
@@ -19345,6 +19440,22 @@ impl<'a> Lowerer<'a> {
         };
         let (l, mut lt, r, mut rt);
         match (infer_cast(lhs), infer_cast(rhs)) {
+            // N35: `r == .Err(.Overflow)` / `r == .Err`, of the payload enum
+            // `r` is.
+            (None, None)
+                if matches!(op, AstBin::Eq | AstBin::Ne)
+                    && rhint.is_none()
+                    && !is_dot(lhs)
+                    && !is_dot_ctor(rhs)
+                    && (is_dot(rhs) || matches!(strip_parens(rhs), Expr::Call { callee, .. } if is_dot(callee))) =>
+            {
+                (l, lt) = self.expr(lhs, src);
+                (r, rt) = match lt {
+                    IrType::Struct(_) => self.lower_arg_targeted(lt, rhs, src),
+                    _ => None,
+                }
+                .unwrap_or_else(|| self.expr(rhs, src));
+            }
             (None, None) if is_dot_ctor(rhs) && !is_dot_ctor(lhs) => {
                 (l, lt) = self.expr_enum_hinted(lhs, lhint.as_deref(), src);
                 (r, rt) = self.lower_arg_targeted(lt, rhs, src).unwrap_or_else(|| self.expr(rhs, src));
@@ -19571,6 +19682,17 @@ impl<'a> Lowerer<'a> {
             r = self.operator_arg(r, rt, sig.params[0]);
             r = self.fb.call(sig.full_name, vec![r], sig.ret);
             rt = sig.ret;
+        } else if let (IrType::Struct(_), IrType::Struct(_)) = (lt, rt)
+            && (lt != rt || !matches!(op, AstBin::Eq | AstBin::Ne))
+            && let Some((a, _)) = self.user_conversion(lt, IrType::F64, false)
+            && let Some((b, _)) = self.user_conversion(rt, IrType::F64, false)
+        {
+            // Two of them (`Result<uint16> + Result<int16>`).
+            l = self.operator_arg(l, lt, a.params[0]);
+            l = self.fb.call(a.full_name, vec![l], a.ret);
+            r = self.operator_arg(r, rt, b.params[0]);
+            r = self.fb.call(b.full_name, vec![r], b.ret);
+            (lt, rt) = (a.ret, b.ret);
         }
         match op {
             AstBin::Add
@@ -20756,7 +20878,13 @@ impl<'a> Lowerer<'a> {
             let slot = self.fb.alloca(slot_ty);
             let cv = self.coerce(v, t, slot_ty);
             self.fb.store(slot.clone(), cv);
-            self.bind(&p.name, slot, slot_ty, None);
+            // N35: a pointer parameter keeps its element type (`*p = v`).
+            let elem = match (&p.ty, p.kind) {
+                _ if slot_ty != IrType::Ptr => None,
+                (Some(t), MixinParamKind::ByValue) => pointer_elem_env(t, body_src, self.structs, self.env),
+                _ => self.ptr_elem_of(a, src),
+            };
+            self.bind(&p.name, slot, slot_ty, elem);
         }
 
         // 8. SPLICE the body, capturing the yield for a value-yielding call.
@@ -26298,6 +26426,24 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// The type `base` names in a static call `base.M(…)`.
+    fn static_call_owner(&self, base: &Expr, src: &str) -> Option<StructId> {
+        self.generic_type_base(base, src).or_else(|| match base {
+            Expr::Ident(s) if self.lookup(s.text(src)).is_none() => self
+                .structs
+                .by_name
+                .get(s.text(src))
+                .or_else(|| prim_struct_name(s.text(src)).and_then(|n| self.structs.by_name.get(n)))
+                .copied(),
+            // N15: a nested type named by its path, `Outer.Inner.M()`.
+            Expr::Member { .. } => crate::scope::expr_path(base, src)
+                .filter(|p| self.lookup(&p[0]).is_none())
+                .and_then(|p| crate::scope::rn_path(&p))
+                .and_then(|n| self.structs.by_name.raw(&n).copied()),
+            _ => None,
+        })
+    }
+
     fn lower_method_call(
         &mut self,
         base: &Expr,
@@ -26389,20 +26535,7 @@ impl<'a> Lowerer<'a> {
         // Qualified static call `Type.Method(args)`: the base names a registered
         // type (not a local) — or (N6) a generic instantiation `Box<int32>`,
         // whose monomorph is the owner. `members: false` keeps only statics.
-        if let Some(id) = self.generic_type_base(base, src).or_else(|| match base {
-            Expr::Ident(s) if self.lookup(s.text(src)).is_none() => self
-                .structs
-                .by_name
-                .get(s.text(src))
-                .or_else(|| prim_struct_name(s.text(src)).and_then(|n| self.structs.by_name.get(n)))
-                .copied(),
-            // N15: a nested type named by its path, `Outer.Inner.M()`.
-            Expr::Member { .. } => crate::scope::expr_path(base, src)
-                .filter(|p| self.lookup(&p[0]).is_none())
-                .and_then(|p| crate::scope::rn_path(&p))
-                .and_then(|n| self.structs.by_name.raw(&n).copied()),
-            _ => None,
-        }) {
+        if let Some(id) = self.static_call_owner(base, src) {
             if let Some(sig) = self.structs.methods[id.0 as usize]
                     .get(mname)
                     .and_then(|cands| pick_overload_dflt(cands, &arg_tys, false))
@@ -26855,10 +26988,7 @@ impl<'a> Lowerer<'a> {
         // Qualified static call `Type.Method(args)`: the base names a registered
         // type (not a local), or (N6) a generic instantiation `Box<int32>`.
         // `members: false` keeps only static overloads.
-        if let Some(id) = self.generic_type_base(base, src).or_else(|| match base {
-            Expr::Ident(s) if self.lookup(s.text(src)).is_none() => structs.by_name.get(s.text(src)).copied(),
-            _ => None,
-        }) {
+        if let Some(id) = self.static_call_owner(base, src) {
             {
                 let sig = structs.methods[id.0 as usize]
                     .get(mname)
@@ -28269,8 +28399,14 @@ fn common_type(a: IrType, b: IrType) -> IrType {
         },
         (x, y) if x.is_int() && y.is_int() => {
             let bits = x.bit_width().max(y.bit_width()).max(1);
+            // N35: a signed and an unsigned type of which neither holds the
+            // other (`uint32 + int32`) meet in `int`.
+            let unsigned_top = (x.bit_width() == bits && !x.is_signed()) || (y.bit_width() == bits && !y.is_signed());
+            let small = x.bit_width().min(y.bit_width());
             if bits <= 1 {
                 IrType::Bool
+            } else if bits < 64 && small > 1 && x.is_signed() != y.is_signed() && unsigned_top {
+                IrType::I64
             } else {
                 IrType::Int {
                     bits,

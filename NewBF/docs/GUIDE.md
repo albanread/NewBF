@@ -574,6 +574,11 @@ operator first; `operator+<T2>` is generic; `++`/`--` and `v op= w` use
 `operator++` and `operator op=` (a static `operator op` comes first). A
 conversion takes the nearest number type, and an `explicit` one counts only
 in a cast. `const String` sums (`cA + "b"`) are constants.
+Numbers (`numeric_types_n35.bf`): `var x = a + 2` has the type of `a` when
+the literal fits it (an 8-bit `a` gives `int`); a signed and an unsigned type
+of which neither holds the other meet in `int`; a `Result` of a number takes
+part in arithmetic and compares with `.Err(.Overflow)`; every integer type
+has `Parse(text, NumberStyles)`, and `'` separates digits.
 
 **Comptime and reflection**: `[Comptime]` evaluation, `EmitTypeBody`
 generators, `typeof`, field and method reflection (`comptime_*`,

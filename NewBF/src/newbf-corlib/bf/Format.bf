@@ -97,6 +97,8 @@ class NumberFormat {
 		int64 acc = 0;
 		while (i < n) {
 			char8 c = s[i];
+			// `'` between digits is upstream's separator.
+			if (c == '\'' && i + 1 < n && s[i + 1] != '\'') { i = i + 1; continue; }
 			if (c < '0' || c > '9') { return 2; }
 			int64 d = (int64)c - 48;
 			if (acc > (9223372036854775807 - d) / 10) { return 3; }
@@ -132,6 +134,7 @@ class NumberFormat {
 		uint64 radix = hex ? 16 : 10;
 		while (i < n) {
 			char8 c = s[i];
+			if (c == '\'' && i + 1 < n && s[i + 1] != '\'') { i = i + 1; continue; }
 			uint64 d = 0;
 			if (c >= '0' && c <= '9') { d = (uint64)c - 48; }
 			else if (hex && c >= 'a' && c <= 'f') { d = (uint64)c - 87; }

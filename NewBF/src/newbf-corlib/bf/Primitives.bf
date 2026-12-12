@@ -22,6 +22,16 @@ struct Int8 {
 		default: return .Err(.Overflow);
 		}
 	}
+	// N35: see Int64.Parse(StringView, NumberStyles).
+	public static Result<int8, ParseError> Parse(StringView s, NumberStyles style) {
+		uint64 v = 0;
+		bool neg = false;
+		int32 r = NumberFormat.ParseStyled(s, style, true, out v, out neg);
+		if (r == 1) { return .Err(.NoValue); }
+		if (r == 2) { return .Err(.InvalidChar); }
+		if (r != 0 || v > (neg ? 128 : 127)) { return .Err(.Overflow); }
+		return .Ok(neg ? (int8)(0 - (int64)v) : (int8)v);
+	}
 	public static int GetHashCode(int8 self) { return (int)self; }
 	public static bool Equals(int8 self, int8 other) { return self == other; }
 }
@@ -41,6 +51,16 @@ struct UInt8 {
 		case 2: return .Err(.InvalidChar);
 		default: return .Err(.Overflow);
 		}
+	}
+	// N35: see Int64.Parse(StringView, NumberStyles).
+	public static Result<uint8, ParseError> Parse(StringView s, NumberStyles style) {
+		uint64 v = 0;
+		bool neg = false;
+		int32 r = NumberFormat.ParseStyled(s, style, false, out v, out neg);
+		if (r == 1) { return .Err(.NoValue); }
+		if (r == 2) { return .Err(.InvalidChar); }
+		if (r != 0 || v > 255) { return .Err(.Overflow); }
+		return .Ok((uint8)v);
 	}
 	public static int GetHashCode(uint8 self) { return (int)self; }
 	public static bool Equals(uint8 self, uint8 other) { return self == other; }
@@ -62,6 +82,16 @@ struct Int16 {
 		default: return .Err(.Overflow);
 		}
 	}
+	// N35: see Int64.Parse(StringView, NumberStyles).
+	public static Result<int16, ParseError> Parse(StringView s, NumberStyles style) {
+		uint64 v = 0;
+		bool neg = false;
+		int32 r = NumberFormat.ParseStyled(s, style, true, out v, out neg);
+		if (r == 1) { return .Err(.NoValue); }
+		if (r == 2) { return .Err(.InvalidChar); }
+		if (r != 0 || v > (neg ? 32768 : 32767)) { return .Err(.Overflow); }
+		return .Ok(neg ? (int16)(0 - (int64)v) : (int16)v);
+	}
 	public static int GetHashCode(int16 self) { return (int)self; }
 	public static bool Equals(int16 self, int16 other) { return self == other; }
 }
@@ -81,6 +111,16 @@ struct UInt16 {
 		case 2: return .Err(.InvalidChar);
 		default: return .Err(.Overflow);
 		}
+	}
+	// N35: see Int64.Parse(StringView, NumberStyles).
+	public static Result<uint16, ParseError> Parse(StringView s, NumberStyles style) {
+		uint64 v = 0;
+		bool neg = false;
+		int32 r = NumberFormat.ParseStyled(s, style, false, out v, out neg);
+		if (r == 1) { return .Err(.NoValue); }
+		if (r == 2) { return .Err(.InvalidChar); }
+		if (r != 0 || v > 65535) { return .Err(.Overflow); }
+		return .Ok((uint16)v);
 	}
 	public static int GetHashCode(uint16 self) { return (int)self; }
 	public static bool Equals(uint16 self, uint16 other) { return self == other; }
@@ -102,6 +142,16 @@ struct Int32 {
 		default: return .Err(.Overflow);
 		}
 	}
+	// N35: see Int64.Parse(StringView, NumberStyles).
+	public static Result<int32, ParseError> Parse(StringView s, NumberStyles style) {
+		uint64 v = 0;
+		bool neg = false;
+		int32 r = NumberFormat.ParseStyled(s, style, true, out v, out neg);
+		if (r == 1) { return .Err(.NoValue); }
+		if (r == 2) { return .Err(.InvalidChar); }
+		if (r != 0 || v > (neg ? 2147483648 : 2147483647)) { return .Err(.Overflow); }
+		return .Ok(neg ? (int32)(0 - (int64)v) : (int32)v);
+	}
 	public static int GetHashCode(int32 self) { return (int)self; }
 	public static bool Equals(int32 self, int32 other) { return self == other; }
 }
@@ -121,6 +171,16 @@ struct UInt32 {
 		case 2: return .Err(.InvalidChar);
 		default: return .Err(.Overflow);
 		}
+	}
+	// N35: see Int64.Parse(StringView, NumberStyles).
+	public static Result<uint32, ParseError> Parse(StringView s, NumberStyles style) {
+		uint64 v = 0;
+		bool neg = false;
+		int32 r = NumberFormat.ParseStyled(s, style, false, out v, out neg);
+		if (r == 1) { return .Err(.NoValue); }
+		if (r == 2) { return .Err(.InvalidChar); }
+		if (r != 0 || v > 4294967295) { return .Err(.Overflow); }
+		return .Ok((uint32)v);
 	}
 	public static int GetHashCode(uint32 self) { return (int)self; }
 	public static bool Equals(uint32 self, uint32 other) { return self == other; }

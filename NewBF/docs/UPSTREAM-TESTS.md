@@ -1,4 +1,4 @@
-**Totals: 52/78 files compiled; 121/122 `[Test]` methods passed** (the total counts only files that compiled).
+**Totals: 53/78 files compiled; 132/133 `[Test]` methods passed** (the total counts only files that compiled).
 
 | file | compiled? | passed / total | first diagnostic |
 |---|---|---|---|
@@ -49,7 +49,7 @@
 | Mixins.bf | no | 0 / 0 | Mixins.bf:178: error: the name 'ExtendSpan' does not exist in the current context (an outside symbol needs an 'extern' with '[LinkName]') (in 'Mixins.TestBasics |
 | NullConditional.bf | yes | 3 / 3 |  |
 | Nullable.bf | yes | 3 / 3 |  |
-| Numerics.bf | no | 0 / 0 | Numerics.bf:119: error: cannot assign to '*outPtr': not a storable place (in 'Numerics.StackLocalVector') |
+| Numerics.bf | yes | 11 / 11 |  |
 | Objects.bf | yes | 2 / 2 |  |
 | Opaques.bf | yes | 1 / 1 |  |
 | Operators.bf | yes | 6 / 6 |  |
