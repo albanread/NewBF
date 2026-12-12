@@ -141,8 +141,33 @@ struct Int64 {
 		default: return .Err(.Overflow);
 		}
 	}
+	// N31: upstream's `Parse(StringView, NumberStyles)`: decimal, or hex
+	// (`0x` prefix optional) with `.HexNumber`.
+	public static Result<int64, ParseError> Parse(StringView s, NumberStyles style) {
+		uint64 v = 0;
+		bool neg = false;
+		switch (NumberFormat.ParseStyled(s, style, true, out v, out neg)) {
+		case 0:
+			if (neg) { return .Ok((int64)(0 - v)); }
+			return .Ok((int64)v);
+		case 1: return .Err(.NoValue);
+		case 2: return .Err(.InvalidChar);
+		default: return .Err(.Overflow);
+		}
+	}
 	public static int GetHashCode(int64 self) { return (int)self; }
 	public static bool Equals(int64 self, int64 other) { return self == other; }
+}
+
+// N31: `Int` / `UInt` (int, uint): their limits, as upstream's.
+struct Int {
+	public const int MaxValue = 9223372036854775807;
+	public const int MinValue = -9223372036854775807 - 1;
+}
+
+struct UInt {
+	public const uint MaxValue = 0xFFFFFFFFFFFFFFFF;
+	public const uint MinValue = 0;
 }
 
 struct UInt64 {
@@ -155,6 +180,17 @@ struct UInt64 {
 		switch (NumberFormat.ParseInt(s, false, out v)) {
 		case 0:
 			return .Ok((uint64)v);
+		case 1: return .Err(.NoValue);
+		case 2: return .Err(.InvalidChar);
+		default: return .Err(.Overflow);
+		}
+	}
+	// N31: see Int64.Parse(StringView, NumberStyles).
+	public static Result<uint64, ParseError> Parse(StringView s, NumberStyles style) {
+		uint64 v = 0;
+		bool neg = false;
+		switch (NumberFormat.ParseStyled(s, style, false, out v, out neg)) {
+		case 0: return .Ok(v);
 		case 1: return .Err(.NoValue);
 		case 2: return .Err(.InvalidChar);
 		default: return .Err(.Overflow);
@@ -217,6 +253,19 @@ struct Boolean {
 
 // Upstream's integer ParseError (`case NoValue, Overflow, InvalidChar(pos)`;
 // here InvalidChar carries no position).
+// N31: upstream's NumberStyles (System.Globalization), the flags the
+// integer parsers read: `.HexNumber` parses hexadecimal.
+enum NumberStyles {
+	case None = 0;
+	case AllowLeadingWhite = 1;
+	case AllowTrailingWhite = 2;
+	case AllowLeadingSign = 4;
+	case AllowHexSpecifier = 0x200;
+	case Integer = 7;
+	case Number = 0x6F;
+	case HexNumber = 0x203;
+}
+
 enum ParseError {
 	case NoValue;
 	case Overflow;

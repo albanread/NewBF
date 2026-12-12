@@ -106,6 +106,47 @@ class NumberFormat {
 		return 0;
 	}
 
+	// N31: an integer in `s` per `style` (hex with `.AllowHexSpecifier`,
+	// an optional `0x`/`0X` after the sign). 0 ok, 1 no value, 2 a bad
+	// character, 3 overflow; the magnitude in `v`, the sign in `neg`.
+	public static int32 ParseStyled(StringView s, NumberStyles style, bool allowNeg, out uint64 v, out bool neg) {
+		v = 0;
+		neg = false;
+		bool hex = ((int)style & 0x200) != 0;
+		int i = 0;
+		int n = s.Length;
+		while (i < n && (s[i] == ' ' || s[i] == '\t')) { i = i + 1; }
+		while (n > i && (s[n - 1] == ' ' || s[n - 1] == '\t' || s[n - 1] == '\r' || s[n - 1] == '\n')) { n = n - 1; }
+		if (i < n && (s[i] == '-' || s[i] == '+')) {
+			neg = s[i] == '-';
+			if (neg && !allowNeg) { return 2; }
+			i = i + 1;
+		}
+		if (hex && i + 1 < n && s[i] == '0' && (s[i + 1] == 'x' || s[i + 1] == 'X')) {
+			i = i + 2;
+		}
+		if (i >= n) { return 1; }
+		uint64 acc = 0;
+		uint64 radix = hex ? 16 : 10;
+		while (i < n) {
+			char8 c = s[i];
+			uint64 d = 0;
+			if (c >= '0' && c <= '9') { d = (uint64)c - 48; }
+			else if (hex && c >= 'a' && c <= 'f') { d = (uint64)c - 87; }
+			else if (hex && c >= 'A' && c <= 'F') { d = (uint64)c - 55; }
+			else { return 2; }
+			if (acc > (0xFFFFFFFFFFFFFFFF - d) / radix) { return 3; }
+			acc = acc * radix + d;
+			i = i + 1;
+		}
+		if (allowNeg) {
+			if (neg && acc > 0x8000000000000000) { return 3; }
+			if (!neg && acc > 0x7FFFFFFFFFFFFFFF) { return 3; }
+		}
+		v = acc;
+		return 0;
+	}
+
 	// `prec < 0`: the shortest round-trip text (`-2` for a float32 value).
 	public static void AppendFloat(String outStr, double v, int32 prec) {
 		char8* buf = Internal.Malloc(64);

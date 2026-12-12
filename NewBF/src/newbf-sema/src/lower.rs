@@ -8009,7 +8009,13 @@ fn collect_free_names(e: &Expr, bound: &HashSet<String>, src: &str, out: &mut Ve
         Expr::Initializer { base, entries, .. } => {
             collect_free_names(base, bound, src, out);
             for a in entries {
-                collect_free_names(a, bound, src, out);
+                // N31: `mA = 1` names a member of the initialized object.
+                match a {
+                    Expr::Assign { target, value, .. } if matches!(**target, Expr::Ident(_)) => {
+                        collect_free_names(value, bound, src, out)
+                    }
+                    _ => collect_free_names(a, bound, src, out),
+                }
             }
         }
         Expr::Tuple { elems, .. } => {
@@ -12931,6 +12937,26 @@ impl<'a> Lowerer<'a> {
         Some((undef(IrType::I64), IrType::I64))
     }
 
+    /// N31: the corlib struct of the primitive a type parameter is bound
+    /// to (`T.MinValue` with `T = int32` is `Int32.MinValue`).
+    fn env_prim_struct(&self, n: &str) -> Option<&'static str> {
+        let (_, t) = self.env.iter().find(|(g, _)| g == n)?;
+        Some(match *t {
+            IrType::Int { bits: 8, signed: true } => "Int8",
+            IrType::Int { bits: 8, signed: false } => "UInt8",
+            IrType::Int { bits: 16, signed: true } => "Int16",
+            IrType::Int { bits: 16, signed: false } => "UInt16",
+            IrType::Int { bits: 32, signed: true } => "Int32",
+            IrType::Int { bits: 32, signed: false } => "UInt32",
+            IrType::Int { bits: 64, signed: true } => "Int64",
+            IrType::Int { bits: 64, signed: false } => "UInt64",
+            IrType::Float { bits: 32 } => "Float",
+            IrType::Float { bits: 64 } => "Double",
+            IrType::Bool => "Boolean",
+            _ => return None,
+        })
+    }
+
     /// N8: the enclosing type's simple (last-segment) name.
     fn cur_type_simple_name(&self) -> Option<String> {
         let id = self.cur_type?;
@@ -13629,9 +13655,11 @@ impl<'a> Lowerer<'a> {
                 // so its slot is the `$Func` value-struct (via `lower_value_ty`).
                 // The lambda/method-ref initializer's value (`Func$` or bare
                 // `Ptr`) is coerced into it below (`coerce` auto-wraps a `Ptr`).
-                let declared = ty
-                    .as_ref()
-                    .map(|t| lower_value_ty(t, src, self.structs, self.env));
+                let declared = ty.as_ref().map(|t| match t {
+                    // N31: `decltype(e) x` declares `x` with `e`'s type.
+                    AstType::Computed { kind: ComputedKind::Decltype, expr, .. } => self.expr(expr, src).1,
+                    _ => lower_value_ty(t, src, self.structs, self.env),
+                });
                 // MS-T4: remember whether this local is initialized directly from a
                 // `scope T()` so we can tag the just-pushed scope-alloc entry with
                 // this local's storage slot — letting `lower_delete` de-register an
@@ -17996,7 +18024,7 @@ impl<'a> Lowerer<'a> {
                         return Some((self.fb.global_addr(sym), ty));
                     }
                     // N27: `int32.MaxValue` is `Int32.MaxValue`.
-                    if let Some(sn) = prim_struct_name(s.text(src))
+                    if let Some(sn) = prim_struct_name(s.text(src)).or_else(|| self.env_prim_struct(s.text(src)))
                         && self.lookup(s.text(src)).is_none()
                     {
                         let sym = format!("{sn}.{}", name.text(src));
@@ -18935,6 +18963,8 @@ impl<'a> Lowerer<'a> {
                 || self.local_fns.contains_key(n)
                 || self.structs.mixins.contains_key(n)
                 || own_member(n)
+                // N31: a type name (`=> RetHolder.GetBig` in a mixin body).
+                || self.names_a_type(n)
         })
     }
 
@@ -20629,7 +20659,7 @@ impl<'a> Lowerer<'a> {
         }
         // N27: `int32.MaxValue` is `Int32.MaxValue` (the corlib struct).
         if let [kw] = p.as_slice()
-            && let Some(sn) = prim_struct_name(kw)
+            && let Some(sn) = prim_struct_name(kw).or_else(|| self.env_prim_struct(kw))
         {
             let sym = format!("{sn}.{name}");
             if let Some(&ty) = self.structs.statics.get(&sym) {
