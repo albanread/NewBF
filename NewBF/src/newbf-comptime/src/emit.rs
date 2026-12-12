@@ -487,7 +487,11 @@ fn run_emission_inner(
         for (qual, text) in new_units {
             // N29: a namespace's `static { }` block is the type `Ns.{`
             // (`extension Ns.{ { … } }` parses).
-            let unit_src = format!("extension {qual} {{ {text} }}\n");
+            // N29: `Compiler.EmitAddInterface` sends `\u{1}IFACE <name>`.
+            let unit_src = match text.strip_prefix("\u{1}IFACE ") {
+                Some(iface) => format!("extension {qual} : {iface} {{ }}\n"),
+                None => format!("extension {qual} {{ {text} }}\n"),
+            };
             let fid = FileId(GENERATED_FILE_BASE + generated.len() as u32);
             let (unit, pdiags) = parse_file(&unit_src, fid);
             if !pdiags.is_empty() {

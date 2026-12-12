@@ -37,4 +37,20 @@ static class Compiler {
 	// so the call parses + verifies.
 	[Comptime]
 	public static void EmitTypeBody(String text) { }
+
+	// N29: upstream's spelling, `EmitTypeBody(typeof(Self), text)`, and
+	// `EmitAddInterface(type, typeof(IFace))`. Inside a generator or an
+	// `IComptimeTypeApply.ApplyToType` body sema rewrites both to the shim;
+	// these stubs exist so the calls parse and resolve elsewhere.
+	[Comptime]
+	public static void EmitTypeBody(Type owner, String text) { }
+	[Comptime]
+	public static void EmitAddInterface(Type owner, Type iface) { }
+}
+
+// N29: an attribute implementing this runs `ApplyToType` at compile time on
+// each type it is applied to (`[Widget] struct S { }`); the method's
+// `Compiler.EmitTypeBody`/`EmitAddInterface` calls emit into that type.
+interface IComptimeTypeApply {
+	void ApplyToType(Type type);
 }

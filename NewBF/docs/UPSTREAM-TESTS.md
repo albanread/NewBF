@@ -1,4 +1,4 @@
-**Totals: 35/78 files compiled; 56/56 `[Test]` methods passed** (the total counts only files that compiled).
+**Totals: 36/78 files compiled; 57/57 `[Test]` methods passed** (the total counts only files that compiled).
 
 | file | compiled? | passed / total | first diagnostic |
 |---|---|---|---|
@@ -10,16 +10,16 @@
 | Bitfields.bf | yes | 1 / 1 |  |
 | Boxing.bf | no | 0 / 0 | Boxing.bf:75: error: no method 'GetBoxed' matching these arguments on 'saVariant' (in 'Boxing.TestBasics') |
 | Cascades.bf | yes | 1 / 1 |  |
-| Comptime.bf | no | 0 / 0 | Comptime.bf:48: error: no method 'EmitTypeBody' matching these arguments on 'Compiler' (in 'Comptime.IFaceAAttribute.ApplyToType') |
+| Comptime.bf | no | 0 / 0 | Comptime.bf:66: error: no method 'GetParamName' matching these arguments on 'method' (in 'Comptime.LogAttribute.ApplyToMethod') |
 | ConstEval.bf | no | 0 / 0 | ConstEval.bf:87: error: cannot iterate over 'numList.Split(',')': NewBF knows no enumerator for its type (in 'ConstEval.GetSorted') |
 | ConstExprs.bf | no | 0 / 0 | ConstExprs.bf:120: error: no enum has a case named '.CONST' (in 'ConstExprs.TestBasics') |
 | ConstraintReification.bf | no | 0 / 0 | ConstraintReification.bf:39: error: undefined value reaches code: cmp sge is undef:i64 (in 'ConstraintReification.GetRuntimeType') |
-| Constraints.bf | no | 0 / 0 | Constraints.bf:35: error: cannot iterate over 'param1': NewBF knows no enumerator for its type (in 'Constraints.Method2$pS85') |
+| Constraints.bf | no | 0 / 0 | Constraints.bf:35: error: cannot iterate over 'param1': NewBF knows no enumerator for its type (in 'Constraints.Method2$pS86') |
 | CrashCatcher.bf | yes | 0 / 0 |  |
 | CustomObjectAlloc.bf | yes | 1 / 1 |  |
 | Defaults.bf | yes | 1 / 1 |  |
 | Delegates.bf | no | 0 / 0 | Delegates.bf:278: error: undefined value reaches code: stored value is undef:ptr (in 'Delegates.TestCasting') |
-| EmittedInterfaces.bf | no | 0 / 0 | EmittedInterfaces.bf:17: error: no method 'EmitAddInterface' matching these arguments on 'Compiler' (in 'EmittedInterfaces.WidgetAttribute.ApplyToType') |
+| EmittedInterfaces.bf | yes | 1 / 1 |  |
 | Enums.bf | yes | 4 / 4 |  |
 | Expressions.bf | no | 0 / 0 | Expressions.bf:15: error: the name '{ |
 | ExtensionMethods.bf | yes | 1 / 1 |  |
@@ -30,7 +30,7 @@
 | Functions.bf | no | 0 / 0 | Functions.bf:216: error: no method 'Invoke' matching these arguments on 'func' (in 'Functions.Zoop.TestDefer') |
 | Generics.bf | no | 0 / 0 | Generics.bf:460: error: no 'Add' method takes this initializer entry (in 'Generics.TestBasics') |
 | Generics2.bf | no | 0 / 0 | Generics2.bf:73: error: the name 'mComparer' does not exist in the current context (an outside symbol needs an 'extern' with '[LinkName]') (in 'TestFunc$R2p.Che |
-| Globals.bf | no | 0 / 0 | Globals.bf:34: error: no method 'EmitTypeBody' matching these arguments on 'Compiler' (in 'EmitConstAttribute.OnFieldInit') |
+| Globals.bf | no | 0 / 0 | Globals.bf:34: error: 'Compiler.EmitTypeBody' is supported only in an '[OnCompile]' generator or an 'IComptimeTypeApply.ApplyToType'; 'OnFieldInit' (an 'IOnFiel |
 | Helper.bf | yes | 0 / 0 |  |
 | Indexers.bf | yes | 1 / 1 |  |
 | Initializers.bf | yes | 1 / 1 |  |

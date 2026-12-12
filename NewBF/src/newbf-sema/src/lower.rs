@@ -2861,6 +2861,11 @@ fn collect_iface_bases(files: &[SourceFile<'_>], monos: &MonoList<'_>, t: &mut S
     for f in files {
         collect_iface_bases_items(&f.unit.items, f.src, t, &iface_links);
     }
+    // N29: `extension T : IFace { }` adds IFace to T (comptime's
+    // `EmitAddInterface` writes such a unit), after T's own list.
+    for f in files {
+        collect_ext_iface_bases(&f.unit.items, f.src, t, &iface_links);
+    }
     // N3 (generic class on a generic interface): a generic CLASS template is
     // skipped by the AST walk above (its bases mention unbound params). Each of
     // its class-kind monos resolves the template's bases through the mono's
@@ -3027,6 +3032,50 @@ fn collect_iface_links_type(td: &TypeDecl, src: &str, t: &StructTable, links: &m
     for m in &td.members {
         if let Member::Nested(n) = m {
             collect_iface_links_type(n, src, t, links);
+        }
+    }
+}
+
+/// N29: the interfaces an extension lists, merged into its target's.
+fn collect_ext_iface_bases(items: &[Item], src: &str, t: &mut StructTable, links: &IfaceLinks) {
+    fn in_type(td: &TypeDecl, src: &str, t: &mut StructTable, links: &IfaceLinks) {
+        let _sg = crate::scope::enter_decl(td);
+        if td.kind == TypeKind::Extension
+            && td.generic_params.is_empty()
+            && !td.bases.is_empty()
+            && let Some(&id) = t.by_name.raw(&crate::scope::reg_name(td, src))
+        {
+            let flat = class_iface_flat(td, id, src, t, &[], links);
+            match t.kinds[id.0 as usize] {
+                StructKind::Ref => {
+                    for i in flat {
+                        if !t.iface_bases[id.0 as usize].contains(&i) {
+                            t.iface_bases[id.0 as usize].push(i);
+                        }
+                    }
+                }
+                StructKind::Value if !flat.is_empty() => {
+                    let v = t.struct_ifaces.entry(id).or_default();
+                    for i in flat {
+                        if !v.contains(&i) {
+                            v.push(i);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        for m in &td.members {
+            if let Member::Nested(n) = m {
+                in_type(n, src, t, links);
+            }
+        }
+    }
+    for item in items {
+        match item {
+            Item::Namespace { body: Some(body), .. } => collect_ext_iface_bases(body, src, t, links),
+            Item::Type(td) => in_type(td, src, t, links),
+            _ => {}
         }
     }
 }
@@ -8177,6 +8226,140 @@ struct GenCx {
     /// N6: static-initializer methods synthesized so far in this file.
     sinit: usize,
     appended: String,
+    /// N29: the program's `IComptimeTypeApply` attributes, by type name.
+    appliers: std::rc::Rc<HashMap<String, Applier>>,
+    /// N29: `IComptimeTypeApply` generators synthesized so far in this file.
+    applies: usize,
+}
+
+/// N29: an attribute type implementing `IComptimeTypeApply`: what an
+/// application of it needs to become a generator in the target type.
+struct Applier {
+    is_class: bool,
+    /// `ApplyToType`'s parameter name and body (a block, braces included).
+    param: String,
+    body: String,
+    /// The attribute's instance fields, which the body reads by bare name.
+    fields: Vec<String>,
+}
+
+/// N29: collect every `IComptimeTypeApply` attribute type under `items`.
+fn collect_appliers(items: &[Item], src: &str, out: &mut HashMap<String, Applier>) {
+    fn in_type(td: &TypeDecl, src: &str, out: &mut HashMap<String, Applier>) {
+        let applies = td.bases.iter().any(|b| {
+            matches!(b, AstType::Path { segments, .. }
+                if segments.last().map(|s| s.name.text(src)) == Some("IComptimeTypeApply"))
+        });
+        if applies && td.generic_params.is_empty() && matches!(td.kind, TypeKind::Class | TypeKind::Struct) {
+            let mut fields = Vec::new();
+            let mut apply = None;
+            for m in &td.members {
+                match m {
+                    Member::Field { modifiers, name, is_event: false, .. }
+                        if !modifiers.iter().any(|(mo, _)| matches!(mo, Modifier::Static | Modifier::Const)) =>
+                    {
+                        fields.push(name.text(src).to_string())
+                    }
+                    Member::Method { name, params, body, generic_params, .. }
+                        if name.text(src) == "ApplyToType" && params.len() == 1 && generic_params.is_empty() =>
+                    {
+                        let text = match body {
+                            MethodBody::Block(b) => {
+                                let sp = b.span();
+                                src.get(sp.lo as usize..sp.hi as usize).map(str::to_string)
+                            }
+                            MethodBody::Expr(e) => {
+                                let sp = e.span();
+                                src.get(sp.lo as usize..sp.hi as usize).map(|t| format!("{{ {t}; }}"))
+                            }
+                            MethodBody::None => None,
+                        };
+                        if let (Some(text), Some(pn)) = (text, params[0].name) {
+                            apply = Some((pn.text(src).to_string(), text));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some((param, body)) = apply {
+                out.insert(
+                    td.name.text(src).to_string(),
+                    Applier { is_class: td.kind == TypeKind::Class, param, body, fields },
+                );
+            }
+        }
+        for m in &td.members {
+            if let Member::Nested(n) = m {
+                in_type(n, src, out);
+            }
+        }
+    }
+    for item in items {
+        match item {
+            Item::Namespace { body: Some(body), .. } => collect_appliers(body, src, out),
+            Item::Type(td) => in_type(td, src, out),
+            _ => {}
+        }
+    }
+}
+
+/// N29: each `IComptimeTypeApply` attribute on a non-generic type becomes an
+/// `[OnCompile(.TypeInit), Comptime]` generator in that type: it builds the
+/// attribute (positional arguments to its constructor, `Name = v` ones set
+/// after), binds its fields and `ApplyToType`'s parameter as locals, and runs
+/// `ApplyToType`'s body there, so `Compiler.EmitTypeBody(type, …)` and
+/// `EmitAddInterface(type, …)` emit into the type.
+fn collect_apply_edits(td: &TypeDecl, src: &str, cx: &mut GenCx, edits: &mut Vec<SrcEdit>) {
+    if !td.generic_params.is_empty() || !matches!(td.kind, TypeKind::Class | TypeKind::Struct | TypeKind::Enum) {
+        return;
+    }
+    let close = td.span.hi as usize;
+    if close == 0 || src.as_bytes().get(close - 1) != Some(&b'}') {
+        return;
+    }
+    let mut text = String::new();
+    for a in &td.attributes {
+        let Some(n) = attr_simple_name(a, src) else { continue };
+        let long = format!("{n}Attribute");
+        let (tyname, ap) = match (cx.appliers.get(&long), cx.appliers.get(n)) {
+            (Some(ap), _) => (long.clone(), ap),
+            (None, Some(ap)) => (n.to_string(), ap),
+            _ => continue,
+        };
+        let sp = a.name.span();
+        let written = &src[sp.lo as usize..sp.hi as usize];
+        let path = if tyname == n { written.to_string() } else { format!("{written}Attribute") };
+        let text_of = |e: &Expr| {
+            let sp = e.span();
+            src[sp.lo as usize..sp.hi as usize].to_string()
+        };
+        let mut pos = Vec::new();
+        let mut named = String::new();
+        for e in &a.args {
+            match e {
+                Expr::Assign { target, value, .. } if matches!(**target, Expr::Ident(_)) => {
+                    named.push_str(&format!("__a.{} = {}; ", text_of(target), text_of(value)));
+                }
+                _ => pos.push(text_of(e)),
+            }
+        }
+        let make = if ap.is_class { "scope " } else { "" };
+        let mut locals = String::new();
+        for f in &ap.fields {
+            locals.push_str(&format!("var {f} = __a.{f}; "));
+        }
+        let name = format!("__newbf_apply_{:05}_{:05}_{}", cx.file, cx.applies, ap.param);
+        cx.applies += 1;
+        text.push_str(&format!(
+            " [OnCompile(.TypeInit), Comptime] public static void {name}() {{ var __a = {make}{path}({}); {named}Type {} = typeof(Self); {locals}{} }} ",
+            pos.join(", "),
+            ap.param,
+            ap.body
+        ));
+    }
+    if !text.is_empty() {
+        edits.push(SrcEdit { lo: close - 1, hi: close - 1, text });
+    }
 }
 
 /// IL-T0: whether a member carries the `[Coroutine]` marker (lazy generator).
@@ -8188,6 +8371,7 @@ fn collect_type_generator_edits(td: &TypeDecl, owner: &str, src: &str, cx: &mut 
     let _sg = crate::scope::enter_decl(td);
     // Pre-order (an outer type's initializers before its nested types').
     collect_static_init_edit(td, owner, src, cx, edits);
+    collect_apply_edits(td, src, cx, edits);
     let _sg = crate::scope::enter_decl(td);
     for m in &td.members {
         match m {
@@ -8429,6 +8613,11 @@ fn rewrite_generators(inputs: &[(&str, &CompUnit)]) -> Vec<(usize, String, CompU
     for (src, unit) in inputs {
         crate::bitfield::collect_enum_ranges(&unit.items, src, &mut enum_ranges);
     }
+    let mut appliers = HashMap::new();
+    for (src, unit) in inputs {
+        collect_appliers(&unit.items, src, &mut appliers);
+    }
+    let appliers = std::rc::Rc::new(appliers);
     for (i, (src, unit)) in inputs.iter().enumerate() {
         let mut edits: Vec<SrcEdit> = Vec::new();
         let mut bf: Vec<(usize, String)> = Vec::new();
@@ -8442,6 +8631,8 @@ fn rewrite_generators(inputs: &[(&str, &CompUnit)]) -> Vec<(usize, String, CompU
             next: 0,
             sinit: 0,
             appended: String::new(),
+            appliers: appliers.clone(),
+            applies: 0,
         };
         collect_file_generator_edits(&unit.items, src, &mut cx, &mut edits);
         if !cx.appended.is_empty() {
@@ -15440,6 +15631,29 @@ impl<'a> Lowerer<'a> {
                     {
                         return r;
                     }
+                    // N29: emission from anywhere else (an `IOnFieldInit`
+                    // hook, an ordinary method) is not run yet: say so rather
+                    // than call the empty stub.
+                    if self.emit_owner.is_none()
+                        && matches!(name.text(src), "EmitTypeBody" | "EmitAddInterface")
+                        && matches!(&**base, Expr::Ident(b) if b.text(src) == "Compiler")
+                        && !self.fb.name().ends_with(".ApplyToType")
+                    {
+                        let site = self.fb.name().rsplit('.').next().unwrap_or("").to_string();
+                        let hook = match site.as_str() {
+                            "OnFieldInit" => " (an `IOnFieldInit` hook)",
+                            "ApplyToMethod" => " (an `IComptimeMethodApply` hook)",
+                            _ => "",
+                        };
+                        self.diag_at(
+                            e.span(),
+                            src,
+                            &format!(
+                                "`Compiler.{}` is supported only in an `[OnCompile]` generator or an `IComptimeTypeApply.ApplyToType`; `{site}`{hook} is not run at compile time yet",
+                                name.text(src)
+                            ),
+                        );
+                    }
                     // `Enum.Case(payload)` for a payload enum constructs its struct.
                     if let Some(r) = self.try_enum_construct(base, name.text(src), args, src) {
                         return r;
@@ -20150,13 +20364,53 @@ impl<'a> Lowerer<'a> {
         src: &str,
     ) -> Option<(Value, IrType)> {
         let owner_id = self.emit_owner?;
-        if name != "EmitTypeBody" {
+        if name != "EmitTypeBody" && name != "EmitAddInterface" {
             return None;
         }
         // Receiver must be the bare `Compiler` static class.
         let Expr::Ident(b) = base else { return None };
         if b.text(src) != "Compiler" {
             return None;
+        }
+        // N29: in an `IComptimeTypeApply` generator (synthesized as
+        // `__newbf_apply_<file>_<seq>_<param>`), the `ApplyToType` parameter
+        // names the type the attribute is on: the owner.
+        let apply_param = self
+            .fb
+            .name()
+            .find(".__newbf_apply_")
+            .and_then(|i| self.fb.name().get(i + ".__newbf_apply_".len() + 12..))
+            .map(str::to_string);
+        let names_owner = |e: &Expr| match e {
+            Expr::Ident(n) => apply_param.as_deref() == Some(n.text(src)),
+            Expr::TypeOf { ty, .. } => matches!(ty, AstType::Path { segments, .. } if segments.len() == 1
+                && segments[0].args.is_empty()
+                && {
+                    let n = segments[0].name.text(src);
+                    n == "Self" || self.structs.defs[owner_id.0 as usize].name == n
+                }),
+            _ => false,
+        };
+        // N29: `Compiler.EmitAddInterface(type, typeof(IFace))` emits a marker
+        // text the emission loop turns into `extension Owner : IFace { }`.
+        if name == "EmitAddInterface" {
+            let [owner, Expr::TypeOf { ty, .. }] = args else { return None };
+            if !names_owner(owner) {
+                return None;
+            }
+            let IrType::Ref(iid) = lower_ty_env(ty, src, self.structs, self.env) else { return None };
+            if !matches!(self.structs.kinds[iid.0 as usize], StructKind::Interface) {
+                return None;
+            }
+            let pre = &self.structs.prefixes[iid.0 as usize];
+            let text = format!("\u{1}IFACE {}", pre.strip_suffix('.').unwrap_or(pre));
+            let len = text.len() as i128;
+            self.fb.call(
+                "__newbf_ct_emit",
+                vec![Value::int(owner_id.0 as i128, IrType::I32), Value::str(text), Value::int(len, IrType::I32)],
+                IrType::Void,
+            );
+            return Some((Value::int(0, IrType::I32), IrType::Void));
         }
         // Exactly one text argument; otherwise decline EARLY (before any
         // emission) — an arity mismatch is the ordinary unresolved-call path's
@@ -20167,16 +20421,7 @@ impl<'a> Lowerer<'a> {
         // argument form does.
         let arg = match args {
             [arg] => arg,
-            [Expr::TypeOf { ty, .. }, arg]
-                if matches!(ty, AstType::Path { segments, .. } if segments.len() == 1
-                    && segments[0].args.is_empty()
-                    && {
-                        let n = segments[0].name.text(src);
-                        n == "Self" || self.structs.defs[owner_id.0 as usize].name == n
-                    }) =>
-            {
-                arg
-            }
+            [owner, arg] if names_owner(owner) => arg,
             _ => return None,
         };
 
