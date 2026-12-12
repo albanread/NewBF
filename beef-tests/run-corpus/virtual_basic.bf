@@ -11,7 +11,7 @@ class Dog : Animal {
 class Program {
 	public static int32 Main() {
 		Animal a = new Dog();
-		int32 r = a.Speak();   // virtual -> Dog.Speak == 42
+		int32 r = (int32)a.Speak();   // virtual -> Dog.Speak == 42
 		delete a;
 		return r;
 	}

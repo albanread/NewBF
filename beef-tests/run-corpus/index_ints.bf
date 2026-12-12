@@ -6,7 +6,7 @@ class Program {
 	[LinkName("malloc")] static extern void* malloc(int size);
 	[LinkName("free")] static extern void free(void* p);
 	public static int32 Main() {
-		int32* a = malloc(16);
+		int32* a = (int32*)malloc(16);
 		for (int32 i = 0; i < 4; i++) {
 			a[i] = i * 10;
 		}

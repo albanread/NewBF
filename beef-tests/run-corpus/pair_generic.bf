@@ -16,6 +16,6 @@ class Program {
 		Pair<int32> q;
 		q.a = 1;
 		q.b = 1;
-		return p.a + p.b + q.a + q.b;
+		return (int32)(p.a + p.b + q.a + q.b);
 	}
 }

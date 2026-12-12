@@ -4,10 +4,10 @@
 // CRT through [LinkName]. No bare externs in the program.
 class Program {
 	public static int32 Main() {
-		char8* a = Internal.Malloc(4);
-		char8* b = Internal.Malloc(4);
-		a[0] = 65;
-		a[1] = 66;
+		char8* a = (char8*)Internal.Malloc(4);
+		char8* b = (char8*)Internal.Malloc(4);
+		a[0] = (char8)65;
+		a[1] = (char8)66;
 		Internal.MemCpy(b, a, 2);
 		int32 r = b[0] + b[1];
 		Internal.Free(a);

@@ -51,7 +51,7 @@ class Program {
 
 		uint8 b = 65;
 		char8 ch = 'A';
-		char32 e = 0xE9;
+		char32 e = (char32)0xE9;
 		Is(scope $"{b} {ch} {e} {sB} {U()} {(uint8)7}", "65 A \u{e9} 65 66 7");
 		s.AppendF("{} {} {} {:X2}", b, ch, e, b);
 		Is(s, "65 A \u{e9} 41");

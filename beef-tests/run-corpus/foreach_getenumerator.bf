@@ -11,11 +11,11 @@
 // the loop hangs / reads slot 0 forever (R6). Summing {10,20,30} → 60 proves
 // the state persists and `Current` reads through the same slot.
 struct BagEnumerator {
-	int32* mItems;
-	int32 mCount;
-	int32 mIndex;       // -1 before the first MoveNext
+	public int32* mItems;
+	public int32 mCount;
+	public int32 mIndex;       // -1 before the first MoveNext
 
-	public bool MoveNext() {
+	public bool MoveNext() mut {
 		this.mIndex = this.mIndex + 1;
 		return this.mIndex < this.mCount;
 	}
@@ -24,8 +24,8 @@ struct BagEnumerator {
 }
 
 struct Bag {
-	int32* mItems;
-	int32 mCount;
+	public int32* mItems;
+	public int32 mCount;
 
 	public BagEnumerator GetEnumerator() {
 		BagEnumerator e = ?;
@@ -38,7 +38,7 @@ struct Bag {
 
 class Program {
 	public static int32 Main() {
-		int32* buf = Internal.Malloc(3 * 4);
+		int32* buf = (int32*)Internal.Malloc(3 * 4);
 		buf[0] = 10;
 		buf[1] = 20;
 		buf[2] = 30;

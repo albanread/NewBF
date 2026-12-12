@@ -8,7 +8,7 @@
 //   r = g[0] + g[1] + g[2] = 15 + 40 + 20 = 75
 class Grid {
 	int32* data;
-	public this() { this.data = Internal.Malloc(4 * 4); }
+	public this() { this.data = (int32*)Internal.Malloc(4 * 4); }
 	public ~this() { Internal.Free(this.data); }
 	public int32 this[int32 i] {
 		get { return this.data[i]; }

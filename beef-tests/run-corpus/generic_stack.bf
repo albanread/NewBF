@@ -10,7 +10,7 @@ class Stack<T> {
 
 	public void Push(T v) { this.items.Add(v); }
 	public T Pop() {
-		int32 last = this.items.Count() - 1;
+		int32 last = (int32)(this.items.Count() - 1);
 		T v = this.items[last];
 		this.items.RemoveAt(last);
 		return v;
@@ -26,7 +26,7 @@ class Program {
 
 		int32 a = s.Pop();   // 30
 		int32 b = s.Pop();   // 20
-		int32 c = s.Count(); // 1
+		int32 c = (int32)s.Count(); // 1
 
 		delete s;
 		return a + b + c * 100; // 30 + 20 + 100 = 150

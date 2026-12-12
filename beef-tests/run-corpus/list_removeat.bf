@@ -20,10 +20,10 @@ class Program {
 		xs.Add(40);
 
 		xs.RemoveAt(1);
-		int32 r = xs.Count() * 100 + xs.Get(0) * 10 + xs.Get(1) + xs.Get(2);
+		int32 r = (int32)(xs.Count() * 100 + xs.Get(0) * 10 + xs.Get(1) + xs.Get(2));
 
 		xs.Clear();
-		r = r + xs.Count() * 1000;
+		r = (int32)(r + xs.Count() * 1000);
 
 		delete xs;
 		return r;

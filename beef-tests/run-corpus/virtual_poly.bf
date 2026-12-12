@@ -12,7 +12,7 @@ class Program {
 	public static int32 Main() {
 		Animal x = new Animal();
 		Animal y = new Dog();
-		int32 r = x.Speak() + y.Speak();   // 7 + 42 == 49
+		int32 r = (int32)(x.Speak() + y.Speak());   // 7 + 42 == 49
 		delete x;
 		delete y;
 		return r;

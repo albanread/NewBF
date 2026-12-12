@@ -10,7 +10,7 @@ class Box<T> {
 class Program {
 	public static int32 Main() {
 		var a = new Box<int>(42);
-		int32 r = a.Get();
+		int32 r = (int32)a.Get();
 		delete a;
 		return r;
 	}

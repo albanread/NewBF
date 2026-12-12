@@ -15,6 +15,6 @@ class Program {
 		Pair<int32, int> q;
 		q.first = 0;
 		q.second = 0;
-		return p.first + p.second + q.first + q.second;
+		return (int32)(p.first + p.second + q.first + q.second);
 	}
 }

@@ -8,7 +8,7 @@ struct G<T> {
 	public T mA;
 	public int32 mS;
 	public T Get() { return mA; }
-	public bool Next() { mS++; return mS < 3; }
+	public bool Next() mut { mS++; return mS < 3; }
 }
 
 class Box<T> {

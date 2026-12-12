@@ -70,7 +70,7 @@ class Program {
 		ClassA e = new:alloc ClassA();
 		delete:null e;
 		if (sDtors != 4 || alloc.mFrees != 1) { bad |= 128; }
-		alloc.Free(e);
+		alloc.Free(Internal.UnsafeCastToPtr(e));
 		return (int32)bad;
 	}
 }

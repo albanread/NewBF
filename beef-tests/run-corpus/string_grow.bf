@@ -18,7 +18,7 @@ class Str {
 		int n = 0;
 		while (s[n] != 0) { n = n + 1; }   // strlen, by hand
 		this.cap = n + 1;
-		this.buf = malloc(this.cap);
+		this.buf = (char8*)malloc(this.cap);
 		for (int i = 0; i < n; i++) { this.buf[i] = s[i]; }
 		this.len = n;
 	}
@@ -34,7 +34,7 @@ class Str {
 	}
 	void Grow() {
 		int nc = this.cap * 2;
-		char8* nb = malloc(nc);
+		char8* nb = (char8*)malloc(nc);
 		for (int i = 0; i < this.len; i++) { nb[i] = this.buf[i]; }
 		free(this.buf);
 		this.buf = nb;
@@ -53,6 +53,6 @@ class Program {
 		for (int i = 0; i < s.Length(); i++) { sum = sum + s.CharAt(i); }
 		int r = s.Length() * 1000 + sum;
 		delete s;
-		return r;
+		return (int32)r;
 	}
 }

@@ -12,7 +12,7 @@ class MiniString {
 	int32 len;
 
 	public this() {
-		this.buf = malloc(16);
+		this.buf = (char8*)malloc(16);
 		this.len = 0;
 	}
 	public ~this() { free(this.buf); }

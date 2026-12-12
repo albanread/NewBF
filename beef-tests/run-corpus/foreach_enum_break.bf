@@ -7,11 +7,11 @@
 // to `exit`, where the Dispose hook fires once. The committed semantics (stop at
 // the third element) give an unambiguous 30.
 struct BagEnumerator {
-	int32* mItems;
-	int32 mCount;
-	int32 mIndex;
+	public int32* mItems;
+	public int32 mCount;
+	public int32 mIndex;
 
-	public bool MoveNext() {
+	public bool MoveNext() mut {
 		this.mIndex = this.mIndex + 1;
 		return this.mIndex < this.mCount;
 	}
@@ -20,8 +20,8 @@ struct BagEnumerator {
 }
 
 struct Bag {
-	int32* mItems;
-	int32 mCount;
+	public int32* mItems;
+	public int32 mCount;
 
 	public BagEnumerator GetEnumerator() {
 		BagEnumerator e = ?;
@@ -34,7 +34,7 @@ struct Bag {
 
 class Program {
 	public static int32 Main() {
-		int32* buf = Internal.Malloc(3 * 4);
+		int32* buf = (int32*)Internal.Malloc(3 * 4);
 		buf[0] = 10;
 		buf[1] = 20;
 		buf[2] = 30;

@@ -22,7 +22,7 @@ class Program {
 			ysum = ysum + ys.Get(i);
 		}
 
-		int32 r = sum + ysum;
+		int32 r = (int32)(sum + ysum);
 		delete xs;
 		delete ys;
 		return r;

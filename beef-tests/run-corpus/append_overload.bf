@@ -14,7 +14,7 @@ class Program {
 		for (int32 i = 0; i < s.Length(); i++) {
 			sum = sum + s.CharAt(i);
 		}
-		int32 r = s.Length() * 1000 + sum;
+		int32 r = (int32)(s.Length() * 1000 + sum);
 		delete s;
 		delete t;
 		return r;

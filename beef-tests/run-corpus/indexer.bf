@@ -8,7 +8,7 @@
 class Grid {
 	int32* data;
 	public this() {
-		this.data = Internal.Malloc(4 * 4); // room for 4 int32s
+		this.data = (int32*)Internal.Malloc(4 * 4); // room for 4 int32s
 	}
 	public ~this() { Internal.Free(this.data); }
 

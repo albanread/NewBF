@@ -7,7 +7,7 @@ class Program {
 	public static int32 Main() {
 		String s = new String("Hello, world!");
 		Console.WriteLine(s);
-		int32 n = s.Length();
+		int32 n = (int32)s.Length();
 		delete s;
 		return n;
 	}

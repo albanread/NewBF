@@ -6,9 +6,9 @@ class Program {
 	[LinkName("malloc")] static extern void* malloc(int size);
 	[LinkName("free")] static extern void free(void* p);
 	public static int32 Main() {
-		char8* buf = malloc(4);
-		buf[0] = 65;
-		buf[1] = 66;
+		char8* buf = (char8*)malloc(4);
+		buf[0] = (char8)65;
+		buf[1] = (char8)66;
 		int32 r = buf[0] + buf[1];
 		free(buf);
 		return r;

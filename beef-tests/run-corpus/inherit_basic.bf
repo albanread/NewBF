@@ -17,7 +17,7 @@ class Program {
 		Dog d = new Dog();
 		d.legs = 30;
 		d.tail = 12;
-		int32 r = d.Total();             // 42 — own method over inherited + own field
+		int32 r = (int32)d.Total();             // 42 — own method over inherited + own field
 		if (d.Legs() != 30) { r = 0; }   // inherited method
 		delete d;
 		return r;

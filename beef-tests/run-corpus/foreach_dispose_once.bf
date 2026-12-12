@@ -9,12 +9,12 @@
 // (below the loop's captured depth), so `break`'s `free_scopes_down_to(depth)`
 // leaves it alone and the single `exit`-block `free_scope_top` runs it once.
 struct DispEnum {
-	int32* mItems;
-	int32 mCount;
-	int32 mIndex;
-	int32* mCounter;
+	public int32* mItems;
+	public int32 mCount;
+	public int32 mIndex;
+	public int32* mCounter;
 
-	public bool MoveNext() {
+	public bool MoveNext() mut {
 		this.mIndex = this.mIndex + 1;
 		return this.mIndex < this.mCount;
 	}
@@ -23,9 +23,9 @@ struct DispEnum {
 }
 
 struct DispBag {
-	int32* mItems;
-	int32 mCount;
-	int32* mCounter;
+	public int32* mItems;
+	public int32 mCount;
+	public int32* mCounter;
 
 	public DispEnum GetEnumerator() {
 		DispEnum e = ?;
@@ -39,11 +39,11 @@ struct DispBag {
 
 class Program {
 	public static int32 Main() {
-		int32* buf = Internal.Malloc(3 * 4);
+		int32* buf = (int32*)Internal.Malloc(3 * 4);
 		buf[0] = 5;
 		buf[1] = 6;
 		buf[2] = 7;
-		int32* counter = Internal.Malloc(4);
+		int32* counter = (int32*)Internal.Malloc(4);
 		counter[0] = 0;
 		DispBag bag = ?;
 		bag.mItems = buf;

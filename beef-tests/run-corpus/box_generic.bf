@@ -13,7 +13,7 @@ class Program {
 	public static int32 Main() {
 		Box<int> a = new Box<int>(40);
 		Box<int32> b = new Box<int32>(2);
-		int32 r = a.Get() + b.Get();
+		int32 r = (int32)(a.Get() + b.Get());
 		delete a;
 		delete b;
 		return r;

@@ -16,7 +16,7 @@ class Inst
 	public double half = 1 / 2;
 	public double half2 = 1 / 2.0;
 	public float q = K / 2;
-	public int i = 'a';
+	public int i = (int)'a';
 	public E e = .C;
 	public int? nn = 4;
 	public double? dn = 2;

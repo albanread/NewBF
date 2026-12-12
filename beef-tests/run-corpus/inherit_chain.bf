@@ -20,7 +20,7 @@ class Program {
 		obj.a = 20;   // inherited from A (through B)
 		obj.b = 12;   // inherited from B
 		obj.c = 10;   // own
-		int32 r = obj.Sum();           // 42
+		int32 r = (int32)obj.Sum();           // 42
 		A up = obj;                    // upcast C -> A
 		if (up.GetA() != 20) { r = 0; }
 		delete obj;

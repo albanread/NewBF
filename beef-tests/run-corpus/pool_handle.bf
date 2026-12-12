@@ -12,10 +12,10 @@ class Program {
 	public static int32 Main() {
 		Pool p = new Pool();
 		Box b = new Box(42);
-		int h = p.Alloc(b);
+		int h = p.Alloc(Internal.UnsafeCastToPtr(b));
 
-		Box got = p.Get(h);          // live -> b
-		int32 r = got.v;             // 42
+		Box got = (Box)Internal.UnsafeCastToObject(p.Get(h));          // live -> b
+		int32 r = (int32)got.v;             // 42
 
 		p.Free(h);
 		void* stale = p.Get(h);      // stale -> null

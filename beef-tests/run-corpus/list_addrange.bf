@@ -15,7 +15,7 @@ class Program {
 
 		a.AddRange(b);
 
-		int32 r = a.Count() * 1000 + a.Last() * 20 + a.First() * 30 + a.Get(3);
+		int32 r = (int32)(a.Count() * 1000 + a.Last() * 20 + a.First() * 30 + a.Get(3));
 		delete a;
 		delete b;
 		return r;

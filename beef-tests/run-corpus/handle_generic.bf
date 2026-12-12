@@ -10,11 +10,11 @@ class Program {
 	public static int32 Main() {
 		Pool p = new Pool();
 		Thing t = new Thing(42);
-		int raw = p.Alloc(t);
+		int raw = p.Alloc(Internal.UnsafeCastToPtr(t));
 		Handle<Thing> h = new Handle<Thing>(raw);
 
 		Thing got = h.Get(p);        // live -> t
-		int32 r = got.v;             // 42
+		int32 r = (int32)got.v;             // 42
 
 		p.Free(raw);
 		Thing stale = h.Get(p);      // stale -> null

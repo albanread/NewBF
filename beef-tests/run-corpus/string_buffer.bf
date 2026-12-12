@@ -7,9 +7,9 @@ class Buffer {
 	[LinkName("malloc")] static extern void* malloc(int size);
 	[LinkName("free")] static extern void free(void* p);
 	public char8* data;
-	public this() { this.data = malloc(4); }
-	public void Set(int32 i, int32 v) { this.data[i] = v; }
-	public int32 Get(int32 i) { return this.data[i]; }
+	public this() { this.data = (char8*)malloc(4); }
+	public void Set(int32 i, int32 v) { this.data[i] = (char8)v; }
+	public int32 Get(int32 i) { return (int32)this.data[i]; }
 	public ~this() { free(this.data); }
 }
 class Program {

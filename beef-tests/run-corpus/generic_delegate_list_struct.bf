@@ -21,7 +21,7 @@ class Program {
 		Pt a = .(1, 2); l.Add(a);
 		Pt b = .(3, 4); l.Add(b); for (int i = 0; i < 20; i++) { Pt c = .(0, 0); l.Add(c); }
 		Fold<Pt> f = Program.SumPts;
-		Func<List<Pt>, int32> g = (xs) => xs.Count() + xs[1].y;
+		Func<List<Pt>, int32> g = (xs) => (int32)(xs.Count() + xs[1].y);
 		return f(l) + g(l) - 6 - 20;
 	}
 }

@@ -12,7 +12,7 @@ struct UptoGen {
 	public int32 mA_n;
 	public int32 mL_i;
 	public int32 mR_hi0;
-	public bool MoveNext() {
+	public bool MoveNext() mut {
 		while (true) {
 			if (this.mState == 0) {
 				this.mL_i = 1;

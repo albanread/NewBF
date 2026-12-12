@@ -5,7 +5,7 @@ class Holder {
 	[LinkName("malloc")] static extern void* malloc(int size);
 	[LinkName("free")] static extern void free(void* p);
 	public int32* nums;
-	public this() { this.nums = malloc(16); }
+	public this() { this.nums = (int32*)malloc(16); }
 	public ~this() { free(this.nums); }
 }
 class Program {
