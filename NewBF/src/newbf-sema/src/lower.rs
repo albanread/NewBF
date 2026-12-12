@@ -14239,6 +14239,17 @@ impl<'a> Lowerer<'a> {
                 if let Some(r) = self.try_inferred_generic_call(callee, args, src) {
                     return r;
                 }
+                // N25: `Span<int32>(arr)` — a generic value struct called by
+                // name constructs it, as `Pt(1, 2)` does (it lowered to undef).
+                if let Expr::Generic { base, .. } = &**callee
+                    && let Expr::Ident(n) = strip_parens(base)
+                    && self.lookup(n.text(src)).is_none()
+                    && !self.methods.contains_key(n.text(src))
+                    && let Some(id) = self.generic_type_base(callee, src)
+                    && matches!(self.structs.kinds[id.0 as usize], StructKind::Value)
+                {
+                    return self.construct_value_struct(id, args, src);
+                }
                 // Generic-method call `Name<Args>(args)`: resolve to the mangled
                 // monomorph emitted during lowering and call it directly.
                 if let Expr::Generic {
