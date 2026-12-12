@@ -559,6 +559,10 @@ struct StructTable {
     /// extension's name span, field names). Each extension lowers its own
     /// `{prefix}{suffix}(this)`, called after the primary `$finit`.
     field_init_ext: HashMap<StructId, Vec<(String, Vec<String>)>>,
+    /// N38: what a type's extensions add to its destructor: each one's own
+    /// `~this()` and then its field destructors, as symbols without the
+    /// type's prefix, the last extension first (upstream's order).
+    ext_dtors: HashMap<StructId, Vec<String>>,
     /// MX-T2: mixin definitions, keyed by mixin NAME → its overloads (by arity in
     /// v1) (mixins.md §3.2). A `Member::Mixin` records `owner = Some(id)`; a
     /// `Stmt::MixinDecl` (local mixin) records `owner = None`. Generic mixins are
@@ -7191,6 +7195,21 @@ fn append_extension_fields(
     t: &mut StructTable,
     env: TyEnv,
 ) {
+    let of_instance = |ms: &[(Modifier, Span)]| !ms.iter().any(|(m, _)| matches!(m, Modifier::Static | Modifier::Const));
+    let mut calls: Vec<String> = Vec::new();
+    for m in td.members.iter().rev() {
+        match m {
+            Member::Field { name, dtor: Some(_), modifiers, .. } if of_instance(modifiers) => {
+                calls.push(format!("$fdtor{}", name.text(src)));
+            }
+            Member::Destructor { modifiers, .. } if of_instance(modifiers) => calls.insert(0, ext_dtor_suffix(td)),
+            _ => {}
+        }
+    }
+    if !calls.is_empty() {
+        let all = t.ext_dtors.entry(id).or_default();
+        all.splice(0..0, calls);
+    }
     let _sg = crate::scope::enter_decl(td);
     let _sg = crate::scope::enter_decl(td);
     for m in &td.members {
@@ -13332,8 +13351,17 @@ fn lower_type_at(
             .members
             .iter()
             .any(|m| matches!(m, Member::Destructor { modifiers, .. } if !modifiers.iter().any(|(m, _)| matches!(m, Modifier::Static))));
-        if !fdtors.is_empty() && !has_dtor {
-            let calls = dtor_exit_calls(structs, id, &fdtors);
+        // N38: with extensions that have their own, `$dtor` only calls all the
+        // parts; an extension itself emits just its parts.
+        let ext = structs.ext_dtors.get(&id);
+        if td.kind != TypeKind::Extension && (ext.is_some() || !fdtors.is_empty() && !has_dtor) {
+            let mut calls: Vec<String> = ext.into_iter().flatten().map(|s| format!("{new_prefix}{s}")).collect();
+            if has_dtor {
+                calls.push(format!("{new_prefix}$dtor$own"));
+                calls.extend(dtor_exit_calls(structs, id, &[]));
+            } else {
+                calls.extend(dtor_exit_calls(structs, id, &fdtors));
+            }
             DTOR_SETUP.with(|d| *d.borrow_mut() = Some((calls, None)));
             let empty = MethodBody::Block(Stmt::Block { span: td.name, stmts: Vec::new() });
             if let Some(func) = lower_method(
@@ -13647,9 +13675,14 @@ fn lower_type_at(
                 if !modifiers.iter().any(|(m, _)| matches!(m, Modifier::Static))
                     && let Some(id) = owner_id
                 {
-                    let full_name = format!("{new_prefix}$dtor");
                     let this = Some(IrType::Ref(id));
-                    let calls = dtor_exit_calls(structs, id, &fdtors);
+                    let (full_name, calls) = if td.kind == TypeKind::Extension {
+                        (format!("{new_prefix}{}", ext_dtor_suffix(td)), Vec::new())
+                    } else if structs.ext_dtors.contains_key(&id) {
+                        (format!("{new_prefix}$dtor$own"), fdtors.iter().rev().cloned().collect())
+                    } else {
+                        (format!("{new_prefix}$dtor"), dtor_exit_calls(structs, id, &fdtors))
+                    };
                     DTOR_SETUP.with(|d| *d.borrow_mut() = Some((calls, None)));
                     if let Some(func) = lower_method(
                         full_name,
@@ -32307,6 +32340,11 @@ fn primitive(name: &str) -> IrType {
 fn ext_finit_suffix(td: &TypeDecl) -> String {
     let _sg = crate::scope::enter_decl(td);
     format!("$finit$x{}_{}", td.name.file.0, td.name.lo)
+}
+
+/// N38: the suffix of the symbol an extension's own `~this()` has.
+fn ext_dtor_suffix(td: &TypeDecl) -> String {
+    format!("$dtor$x{}_{}", td.name.file.0, td.name.lo)
 }
 
 /// Evaluate a *constant* field default initializer (`int32 v = 9;`) to an IR
