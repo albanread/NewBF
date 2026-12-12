@@ -22,12 +22,15 @@ thread_local! {
     /// addresses.
     static THUNKS: RefCell<HashMap<String, Vec<usize>>> = RefCell::new(HashMap::default());
     static CALLS: RefCell<HashMap<String, Vec<(u32, Vec<usize>)>>> = RefCell::new(HashMap::default());
+    /// The calls of a function value, whose target comes first as yet.
+    static FN_CALLS: RefCell<HashMap<String, Vec<u32>>> = RefCell::new(HashMap::default());
 }
 
 pub(crate) fn clear() {
     NOTED.with(|n| n.borrow_mut().clear());
     CALLS.with(|n| n.borrow_mut().clear());
     THUNKS.with(|n| n.borrow_mut().clear());
+    FN_CALLS.with(|n| n.borrow_mut().clear());
 }
 
 /// The method `name` takes its parameters at `which` by address.
@@ -59,6 +62,55 @@ pub(crate) fn note_thunk(name: &str, which: Vec<usize>) {
     if !which.is_empty() {
         note(name, which.clone());
         THUNKS.with(|n| n.borrow_mut().insert(name.to_string(), which));
+    }
+}
+
+/// The call `call` (through a pointer) in `func` is of a function value: its
+/// target comes first in the arguments.
+pub(crate) fn note_fn_value_call(func: &str, call: &Value) {
+    if let Value::Inst(id) = call {
+        FN_CALLS.with(|n| n.borrow_mut().entry(func.to_string()).or_default().push(id.0));
+    }
+}
+
+/// N40: a function value's target goes last. Lowering writes it first, as
+/// `$self` or `$env` before the parameters; here it moves behind them. So the
+/// code of a method or of a lambda that captures nothing is a C function
+/// pointer (C passes one argument less, and the code never reads it), and a C
+/// function pointer is the code of a function value (it gets one argument more
+/// than it reads).
+pub(crate) fn target_last(m: &mut Module) {
+    let calls = FN_CALLS.with(|n| std::mem::take(&mut *n.borrow_mut()));
+    let mut moved: crate::fxmap::HashMap<String, u32> = Default::default();
+    for f in &mut m.funcs {
+        let n = f.params.len() as u32;
+        if f.is_extern || n < 2 || !matches!(f.params[0].name.as_deref(), Some("$self" | "$env")) {
+            continue;
+        }
+        moved.insert(f.name.clone(), n);
+        f.params.rotate_left(1);
+        let shift = |v: &mut Value| {
+            if let Value::Param(i) = v {
+                *i = if *i == 0 { n - 1 } else { *i - 1 };
+            }
+        };
+        f.insts.iter_mut().for_each(|d| d.kind.for_each_value_mut(shift));
+        f.blocks.iter_mut().for_each(|b| b.term.for_each_value_mut(shift));
+    }
+    for f in &mut m.funcs {
+        for d in &mut f.insts {
+            if let InstKind::Call { callee, args } = &mut d.kind
+                && args.len() > 1
+                && moved.contains_key(&callee.name)
+            {
+                args.rotate_left(1);
+            }
+        }
+        for &at in calls.get(&f.name).into_iter().flatten() {
+            if let Some(InstKind::CallIndirect { args, .. }) = f.insts.get_mut(at as usize).map(|d| &mut d.kind) {
+                args.rotate_left(1);
+            }
+        }
     }
 }
 

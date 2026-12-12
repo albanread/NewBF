@@ -60,6 +60,34 @@ pub(crate) struct Edit {
     pub text: String,
 }
 
+pub(crate) use newbf_parser::NOTE;
+
+/// `text` without the types noted in it.
+pub(crate) fn without_notes(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(i) = rest.find(NOTE) {
+        out.push_str(&rest[..i]);
+        rest = &rest[i + NOTE.len()..];
+        rest = rest.find("*/").map_or(rest, |n| &rest[n + 2..]);
+        // Its end: the parenthesis nothing opened.
+        let mut depth = 1;
+        let end = rest.find(|c: char| {
+            depth += i32::from(c == '(') - i32::from(c == ')');
+            depth == 0
+        });
+        match end {
+            Some(n) => {
+                out.push_str(&without_notes(&rest[..n]));
+                rest = &rest[n + 1..];
+            }
+            None => break,
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 /// `src` with the texts in their places.
 pub(crate) fn edited(src: &str, edits: &[Edit], file: usize) -> Option<String> {
     let mut mine: Vec<&Edit> = edits.iter().filter(|e| e.file == file).collect();
@@ -93,4 +121,60 @@ pub(crate) fn check(prelude: &[(&str, &str)], units: &[CompUnit], files: &[Sourc
         c.file(at, &files[at - prelude.len()].unit.items);
     }
     c.finish()
+}
+
+/// What the pass alone says of a program, for `newbf-tests`' `check_stats`.
+pub struct CheckReport {
+    /// `file:line: error: …`
+    pub refused: Vec<String>,
+    /// How many expressions were read, and those whose type was not found:
+    /// the file, the line, the kind, the text, and whether all in it had one.
+    pub read: usize,
+    pub untyped: Vec<(String, u32, &'static str, String, bool)>,
+}
+
+/// Run this pass over the program, and nothing after it. `corlib`: another
+/// corlib than ours (upstream's); `its_bodies`: read that one's methods too.
+pub fn check_report(files: &[SourceFile<'_>], corlib: &[SourceFile<'_>], its_bodies: bool) -> CheckReport {
+    let prelude = if corlib.is_empty() { newbf_corlib::prelude() } else { &[] };
+    let units: Vec<CompUnit> = prelude
+        .iter()
+        .enumerate()
+        .map(|(i, (_, src))| newbf_parser::parse_file(src, newbf_lexer::FileId(10_000 + i as u32)).0)
+        .collect();
+    let mut ix = ty::Index::default();
+    for ((name, src), unit) in prelude.iter().zip(&units) {
+        ix.add_file(name, src, unit, false);
+    }
+    for f in corlib {
+        ix.add_file(f.name, f.src, f.unit, false);
+    }
+    for f in files {
+        ix.add_file(f.name, f.src, f.unit, true);
+    }
+    ix.finish();
+    let mut c = infer::Checker::new(&ix);
+    c.untyped = Some(Vec::new());
+    let first = prelude.len() + corlib.len();
+    if its_bodies {
+        c.read_from(prelude.len());
+    }
+    for (i, f) in corlib.iter().enumerate().filter(|_| its_bodies) {
+        c.file(prelude.len() + i, &f.unit.items);
+    }
+    for (i, f) in files.iter().enumerate() {
+        c.file(first + i, &f.unit.items);
+    }
+    let read = c.read;
+    let untyped = c
+        .untyped
+        .take()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|u| {
+            let f = &ix.files[u.file];
+            (f.name.to_string(), crate::lower::line_of(f.src, u.at), u.kind, u.at.text(f.src).to_string(), u.first)
+        })
+        .collect();
+    CheckReport { refused: c.finish().0.iter().map(Refusal::text).collect(), read, untyped }
 }

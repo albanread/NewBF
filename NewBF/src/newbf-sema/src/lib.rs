@@ -46,6 +46,7 @@ mod user_types;
 
 pub use api::{ApiImport, ResolvedApi, discover_extern_methods, resolve_apis};
 pub use build::SourceFile;
+pub use check::{CheckReport, check_report};
 pub use intern::{Interner, Symbol};
 pub use lower::{MIXIN_JOB, clear_mixin_texts, lower_program, set_bounds_checks, set_mixin_text};
 pub use mixin_fold::COMPUTED as MIXIN_GENERATOR;
@@ -561,11 +562,10 @@ typealias Id = int;
         );
     }
 
-    /// An instance generic call on an unresolvable receiver (a call-return
-    /// value) is deferred: the receiver owner can't be resolved at compile
-    /// time, so the call falls through cleanly with no monomorph symbol.
+    /// An instance generic call on what another call gives (N40: the checks
+    /// say the receiver's type; before, this was an error).
     #[test]
-    fn unresolvable_receiver_generic_call_is_clean() {
+    fn generic_call_on_a_call_result_resolves() {
         let ir = lower_src(
             "class Box { public T Get<T>(T x) { return x; } } \
              class Program { \
@@ -573,8 +573,8 @@ typealias Id = int;
                  public static int32 Main() { return MakeBox().Get<int32>(7); } }",
         );
         assert!(
-            !ir.contains("Box.Get$"),
-            "an unresolvable-receiver generic call must not emit/call a monomorph: {ir}"
+            ir.contains("call i32 @Box.Get$i32"),
+            "the call must reach the method of the receiver's type: {ir}"
         );
     }
 

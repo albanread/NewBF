@@ -1,5 +1,11 @@
 //! The order things happen in: a variable has a value before it is read, and
 //! a method that gives a value ends with a `return`.
+//!
+//! N40: where upstream takes more than the paths alone allow, so does this
+//! (`BfDeferredLocalAssignData`): what the right side of `&&` sets outside an
+//! `if`, and what either arm of `?:` sets, is set; a `break` out of a
+//! `repeat` takes nothing away; a variable of an inner block that an `else`
+//! sets has its value from there on.
 
 use newbf_lexer::Span;
 use newbf_parser::{BinOp, Expr, InterpPart, PrefixKw, Stmt, SwitchArm, Type, TypeKind, UnOp};
@@ -26,6 +32,19 @@ struct Var<'a> {
     name: &'a str,
     at: Span,
     reported: bool,
+    /// It was given a value somewhere above.
+    touched: bool,
+    /// It has its value for good, as upstream has it.
+    done: bool,
+}
+
+/// Which variables are older than the branch or the loop being read: those
+/// before `from`. `None`: in no branch at all.
+#[derive(Clone, Copy)]
+struct Region {
+    from: Option<usize>,
+    /// The branch is an `else` inside another branch or loop.
+    inner_else: bool,
 }
 
 struct Flow<'a, 'c, 'i, 'x> {
@@ -42,6 +61,11 @@ struct Flow<'a, 'c, 'i, 'x> {
     /// What is unset where each loop or `switch` is left: its label, whether
     /// `continue` knows it, and the states at its `break`s.
     exits: Vec<(Option<&'a str>, bool, Vec<Unset>)>,
+    region: Region,
+    /// The variables without a value whose type is a class.
+    objects: Vec<&'a str>,
+    /// Reading the condition of an `if`.
+    in_if: bool,
     _x: std::marker::PhantomData<&'x ()>,
 }
 
@@ -60,6 +84,14 @@ fn meet(a: Unset, b: Unset) -> Unset {
     }
 }
 
+/// Both were read: without a value only if neither gave it one.
+fn both(a: Unset, b: Unset) -> Unset {
+    match (a, b) {
+        (None, x) | (x, None) => x,
+        (Some(a), Some(b)) => Some(a.into_iter().filter(|v| b.contains(v)).collect()),
+    }
+}
+
 impl<'a> Checker<'a, '_> {
     /// Read the body of a method in the order it runs.
     pub fn flow(&mut self, body: &'a Stmt, must_return: bool) {
@@ -71,13 +103,16 @@ impl<'a> Checker<'a, '_> {
         let n = outs.len();
         let mut f = Flow {
             c: self,
-            vars: outs.iter().map(|o| Var { name: o, at: body.span(), reported: false }).collect(),
+            vars: outs.iter().map(|o| Var { name: o, at: body.span(), reported: false, touched: false, done: false }).collect(),
             scope: outs.iter().enumerate().map(|(i, o)| (*o, Some(i))).collect(),
             consts: Vec::new(),
             outs: n,
             ret_at: body.span(),
             at: Some((0..n).collect()),
             exits: Vec::new(),
+            region: Region { from: None, inner_else: false },
+            objects: Vec::new(),
+            in_if: false,
             _x: std::marker::PhantomData,
         };
         f.stmt(body);
@@ -106,15 +141,36 @@ impl<'a> Flow<'a, '_, '_, '_> {
 
     fn set(&mut self, name: &str) {
         let id = self.scope.iter().rev().find(|(n, _)| *n == name).and_then(|(_, v)| *v);
-        if let (Some(id), Some(at)) = (id, &mut self.at) {
+        let Some(id) = id else { return };
+        if let Some(at) = &mut self.at {
             at.retain(|v| *v != id);
         }
+        self.vars[id].touched = true;
+        self.vars[id].done |= self.region.inner_else && self.region.from.is_some_and(|f| id >= f);
+    }
+
+    /// In a branch or a loop of its own.
+    fn within<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        let from = Some(self.vars.len());
+        let was = std::mem::replace(&mut self.region, Region { from, inner_else: false });
+        let r = f(self);
+        self.region = was;
+        r
     }
 
     fn read(&mut self, s: Span) {
+        self.read_as(s, false);
+    }
+
+    /// `part`: only a member of what it holds is read.
+    fn read_as(&mut self, s: Span, part: bool) {
         let n = self.text(s);
         let Some(id) = self.scope.iter().rev().find(|(m, _)| *m == n).and_then(|(_, v)| *v) else { return };
-        if self.at.as_ref().is_some_and(|a| a.contains(&id)) && !self.vars[id].reported {
+        let v = &self.vars[id];
+        if v.done || part && v.touched {
+            return;
+        }
+        if self.at.as_ref().is_some_and(|a| a.contains(&id)) && !v.reported {
             self.vars[id].reported = true;
             let v = &self.vars[id];
             let (name, _) = (v.name, v.at);
@@ -125,7 +181,7 @@ impl<'a> Flow<'a, '_, '_, '_> {
     /// The method is left here: each `out` parameter has a value.
     fn leaves(&mut self) {
         let Some(at) = &self.at else { return };
-        if let Some(&v) = at.iter().find(|&&v| v < self.outs && !self.vars[v].reported) {
+        if let Some(&v) = at.iter().find(|&&v| v < self.outs && !self.vars[v].reported && !self.vars[v].done) {
             self.vars[v].reported = true;
             let n = self.vars[v].name;
             self.c.refuse(self.ret_at, format!("the method can end here without a value for the `out` parameter `{n}`"));
@@ -178,8 +234,12 @@ impl<'a> Flow<'a, '_, '_, '_> {
                     }
                     (Some(t), None) if self.needs_value(t) => {
                         let id = self.vars.len();
-                        self.vars.push(Var { name: text, at: *name, reported: false });
+                        self.vars.push(Var { name: text, at: *name, reported: false, touched: false, done: false });
                         self.scope.push((text, Some(id)));
+                        self.objects.retain(|o| *o != text);
+                        if self.c.is_class(&self.c.ix.ty(t, &self.c.place)) {
+                            self.objects.push(text);
+                        }
                         if let Some(at) = &mut self.at {
                             at.push(id);
                         }
@@ -190,12 +250,22 @@ impl<'a> Flow<'a, '_, '_, '_> {
             Stmt::Locals { decls, .. } => self.block(decls),
             Stmt::If { cond, then, els, .. } => {
                 let n = self.scope.len();
-                let (yes, no) = self.cond(cond);
-                self.at = yes;
-                self.scoped(then);
+                let was = self.region;
+                let no = self.within(|f| {
+                    f.in_if = true;
+                    let (yes, no) = f.cond(cond);
+                    f.in_if = false;
+                    f.at = yes;
+                    f.scoped(then);
+                    no
+                });
                 let after = std::mem::replace(&mut self.at, no);
                 if let Some(e) = els {
+                    // (Upstream takes the bounds of the branch around.)
+                    let from = was.from.or(Some(self.vars.len()));
+                    self.region = Region { from, inner_else: was.from.is_some() };
                     self.scoped(e);
+                    self.region = was;
                 }
                 self.at = meet(after, self.at.take());
                 self.scope.truncate(n);
@@ -205,14 +275,14 @@ impl<'a> Flow<'a, '_, '_, '_> {
                 let (yes, no) = self.cond(cond);
                 self.at = yes;
                 self.exits.push((self.label_of(s.span()), true, Vec::new()));
-                self.scoped(body);
+                self.within(|f| f.scoped(body));
                 self.at = no;
                 self.leave();
                 self.scope.truncate(n);
             }
             Stmt::DoWhile { body, cond, .. } => {
                 self.exits.push((self.label_of(s.span()), true, Vec::new()));
-                self.scoped(body);
+                self.within(|f| f.scoped(body));
                 if matches!(cond, Expr::Ident(s) if self.text(*s).is_empty()) {
                     // `do { … }`, which runs once.
                 } else {
@@ -225,7 +295,12 @@ impl<'a> Flow<'a, '_, '_, '_> {
                     let (_, no) = self.cond(cond);
                     self.at = no;
                 }
-                self.leave();
+                let (_, _, states) = self.exits.pop().unwrap_or_default();
+                if self.at.is_none() {
+                    for s in states {
+                        self.at = meet(self.at.take(), s);
+                    }
+                }
             }
             Stmt::For { init, init_extra, cond, update, update_extra, body, .. } => {
                 let n = self.scope.len();
@@ -241,7 +316,7 @@ impl<'a> Flow<'a, '_, '_, '_> {
                     None => None,
                 };
                 self.exits.push((self.label_of(s.span()), true, Vec::new()));
-                self.scoped(body);
+                self.within(|f| f.scoped(body));
                 for u in update.iter().chain(update_extra) {
                     if self.at.is_some() {
                         self.expr(u);
@@ -259,7 +334,7 @@ impl<'a> Flow<'a, '_, '_, '_> {
                 }
                 let before = self.at.clone();
                 self.exits.push((self.label_of(s.span()), true, Vec::new()));
-                self.scoped(body);
+                self.within(|f| f.scoped(body));
                 // `for (int i < 2)` runs at least once.
                 if !matches!(iter, Expr::Int(s) if crate::lower::parse_int(self.text(*s)) > 0) {
                     self.at = before;
@@ -340,7 +415,7 @@ impl<'a> Flow<'a, '_, '_, '_> {
                 self.at = yes;
             }
             self.at = meet(self.at.take(), falls.take());
-            self.block(&a.body);
+            self.within(|f| f.block(&a.body));
             let falls_on = a.body.iter().any(|s| matches!(s, Stmt::Expr { expr: Expr::Ident(s), .. } if self.text(*s) == "fallthrough"))
                 || a.body.last().is_some_and(|s| self.text(s.span()).starts_with("fallthrough"));
             if falls_on {
@@ -444,9 +519,15 @@ impl<'a> Flow<'a, '_, '_, '_> {
             }
             Expr::Binary { op: BinOp::And, lhs, rhs, .. } => {
                 let (yes, no) = self.cond(lhs);
-                self.at = yes;
-                let (yes, no2) = self.cond(rhs);
-                (yes, meet(no, no2))
+                self.at = yes.clone();
+                let (yes2, no2) = self.cond(rhs);
+                if self.in_if {
+                    return (yes2, meet(no, no2));
+                }
+                let after = meet(yes2.clone(), no2.clone());
+                let set = |v: &usize| yes.as_ref().is_some_and(|y| y.contains(v)) && after.as_ref().is_some_and(|a| !a.contains(v));
+                let no = no.map(|no| no.into_iter().filter(|v| !set(v)).collect());
+                (yes2, meet(no, no2))
             }
             Expr::Binary { op: BinOp::Or, lhs, rhs, .. } => {
                 let (yes, no) = self.cond(lhs);
@@ -535,9 +616,7 @@ impl<'a> Flow<'a, '_, '_, '_> {
             Expr::Binary { op: BinOp::Is | BinOp::As, lhs, .. } => self.expr(lhs),
             Expr::Binary { op: BinOp::NullCoalesce, lhs, rhs, .. } => {
                 self.expr(lhs);
-                let at = self.at.clone();
                 self.expr(rhs);
-                self.at = meet(at, self.at.take());
             }
             Expr::Binary { lhs, rhs, .. } => {
                 self.expr(lhs);
@@ -556,7 +635,7 @@ impl<'a> Flow<'a, '_, '_, '_> {
                 self.expr(then);
                 let a = std::mem::replace(&mut self.at, no);
                 self.expr(els);
-                self.at = meet(a, self.at.take());
+                self.at = both(a, self.at.take());
             }
             Expr::Call { callee, args, .. } => {
                 // `nameof(x)`, `sizeof(x)` read nothing.
@@ -606,7 +685,11 @@ impl<'a> Flow<'a, '_, '_, '_> {
                 self.expr(base);
                 args.iter().for_each(|a| self.expr(a));
             }
-            Expr::Member { base, .. } => self.receiver(base),
+            Expr::Member { base, .. } => match &**base {
+                // Upstream does not look at the object a member is read of.
+                Expr::Ident(s) if self.is_object(*s) => self.read_as(*s, true),
+                b => self.receiver(b),
+            },
             Expr::Prefix { kw, operand, .. } => match kw {
                 PrefixKw::Out => self.out(operand),
                 PrefixKw::Sizeof | PrefixKw::Alignof | PrefixKw::Strideof | PrefixKw::Typeof | PrefixKw::Nameof | PrefixKw::Comptype | PrefixKw::Default => {}
@@ -653,6 +736,11 @@ impl<'a> Flow<'a, '_, '_, '_> {
     /// `x.F()`, `x.f`: a name that is a type's is no variable.
     fn receiver(&mut self, e: &'a Expr) {
         self.expr(e);
+    }
+
+    /// Whether the name is a variable that holds an object.
+    fn is_object(&self, s: Span) -> bool {
+        self.objects.contains(&self.text(s))
     }
 
     /// What is after `new`: a type, with arguments.

@@ -31,6 +31,35 @@ pub fn parse_expr(src: &str, file: FileId) -> (Expr, Vec<Diagnostic>) {
     (e, p.diagnostics)
 }
 
+/// N40: what begins the parentheses around an expression whose type the
+/// checks tell lowering: `(/*:int[]*/l[0])`. Never a cast.
+pub const NOTE: &str = "(/*:";
+
+/// N40: the expression written at `at` in `src` (of a `new:(…)`).
+pub fn parse_expr_at(src: &str, at: Span) -> Expr {
+    parser_at(src, at).expr()
+}
+
+/// N40: the type written there.
+pub fn parse_type_at(src: &str, at: Span) -> Type {
+    parser_at(src, at).ty()
+}
+
+fn parser_at(src: &str, at: Span) -> Parser<'_> {
+    let mut p = Parser::new("", at.file);
+    p.src = src;
+    p.toks = lex(at.text(src), at.file)
+        .into_iter()
+        .filter(|t| !t.kind.is_trivia())
+        .map(|mut t| {
+            t.span.lo += at.lo;
+            t.span.hi += at.lo;
+            t
+        })
+        .collect();
+    p
+}
+
 /// Parse a statement-sequence fragment (a method body without braces)
 /// until end of input. Used by `dump-parse` on snippet files; whole-file
 /// parsing waits for declarations (Sprint 04).
@@ -516,6 +545,11 @@ impl<'a> Parser<'a> {
                 None // `scope::` — enclosing scope; no named qualifier
             } else if self.eat(TokenKind::Colon) {
                 let q = self.cur().span;
+                // N40: `new:(mList.mAlloc) T()`: any expression.
+                if self.at(TokenKind::LParen) {
+                    self.skip_balanced(TokenKind::LParen, TokenKind::RParen);
+                    Some(self.finish(q.lo))
+                } else
                 if matches!(self.kind(), TokenKind::Ident | TokenKind::Keyword(_)) {
                     self.bump();
                     Some(q)
@@ -526,7 +560,13 @@ impl<'a> Parser<'a> {
             } else {
                 None
             };
-            let operand = self.unary();
+            let operand = if matches!(kw, PrefixKw::New | PrefixKw::Scope | PrefixKw::Append)
+                && let Some(elem) = self.try_elem_type()
+            {
+                self.postfix(elem)
+            } else {
+                self.unary()
+            };
             // Allocation types can carry trailing pointer suffix that the
             // expression grammar doesn't see: `new uint8[size]*`.
             if matches!(
@@ -568,6 +608,45 @@ impl<'a> Parser<'a> {
         }
         let primary = self.primary();
         self.postfix(primary)
+    }
+
+    /// N40: the element type of `new char8*[n]`, `new Rect?[n]`,
+    /// `new (int, int)[n]`, `new function void()[n]`, which the expression
+    /// grammar does not read: kept as the `TypeOf` that is then indexed.
+    fn try_elem_type(&mut self) -> Option<Expr> {
+        if !matches!(self.kind(), TokenKind::Ident | TokenKind::LParen | TokenKind::Keyword(Keyword::Function | Keyword::Delegate)) {
+            return None;
+        }
+        let lo = self.start();
+        let save = self.save();
+        let mut ty = match self.kind() {
+            TokenKind::LParen => self.tuple_type(lo),
+            TokenKind::Ident => self.path_type(lo),
+            _ => {
+                let is_delegate = self.at_kw(Keyword::Delegate);
+                self.bump();
+                let return_ty = Box::new(self.ty());
+                if !self.at(TokenKind::LParen) {
+                    self.restore(save);
+                    return None;
+                }
+                let params = self.params().into_iter().map(|p| p.ty).collect();
+                Type::Function { span: self.finish(lo), is_delegate, return_ty, params }
+            }
+        };
+        let plain = matches!(ty, Type::Path { .. });
+        let mut suffixed = false;
+        while matches!(self.kind(), TokenKind::Star | TokenKind::Question) {
+            let star = self.bump().kind == TokenKind::Star;
+            let (span, inner) = (self.finish(lo), Box::new(ty));
+            ty = if star { Type::Pointer { span, inner } } else { Type::Nullable { span, inner } };
+            suffixed = true;
+        }
+        if self.diagnostics.len() > save.diag_len || plain && !suffixed || !self.at(TokenKind::LBracket) {
+            self.restore(save);
+            return None;
+        }
+        Some(Expr::TypeOf { span: self.finish(lo), ty })
     }
 
     fn postfix(&mut self, mut e: Expr) -> Expr {
@@ -705,6 +784,26 @@ impl<'a> Parser<'a> {
                 // `(args)` itself) so a generic mixin call routes to the same
                 // variant — instead of the old `Expr::Generic` that left the
                 // trailing `(args)` to a separate `Expr::Call` wrap.
+                // N40: `name!:label(args)`: `scope:label` in it.
+                TokenKind::Bang
+                    if self.nth_kind(1) == TokenKind::Colon
+                        && matches!(self.nth_kind(2), TokenKind::Ident | TokenKind::Keyword(Keyword::Mixin))
+                        && self.nth_kind(3) == TokenKind::LParen =>
+                {
+                    self.bump(); // !
+                    self.bump(); // :
+                    self.bump(); // the label
+                    self.bump(); // (
+                    let args = self.arg_list(TokenKind::RParen);
+                    self.expect(TokenKind::RParen, "`)` to close mixin call");
+                    e = Expr::MixinCall {
+                        span: self.finish(lo),
+                        callee: Box::new(e),
+                        scope_qualifier: true,
+                        type_args: Vec::new(),
+                        args,
+                    };
+                }
                 TokenKind::Bang if matches!(self.nth_kind(1), TokenKind::Lt) => {
                     self.bump(); // !
                     let type_args = self.type_args();
@@ -1248,6 +1347,12 @@ impl<'a> Parser<'a> {
     fn paren_or_cast(&mut self) -> Expr {
         let save = self.save();
         let lo = self.start();
+        if self.src[lo as usize..].starts_with(NOTE) {
+            self.bump(); // (
+            let inner = Box::new(self.expr());
+            self.expect(TokenKind::RParen, "`)` to close parenthesized expression");
+            return Expr::Paren { span: self.finish(lo), inner };
+        }
         // N29: `(var a, obj.P, int b) = t;` — a tuple assignment target with
         // declarations (`try_tuple_pattern`'s shape).
         if let Some(t) = self.try_tuple_pattern() {
@@ -1745,6 +1850,7 @@ impl<'a> Parser<'a> {
                 } else {
                     Vec::new()
                 };
+                let _ = self.where_clauses();
                 let body = if self.at(TokenKind::LBrace) {
                     self.block()
                 } else if self.eat(TokenKind::FatArrow) {
@@ -3024,6 +3130,24 @@ impl<'a> Parser<'a> {
         if self.at_kw(Keyword::TypeAlias) {
             return self.type_alias_item(lo, attributes, modifiers);
         }
+        // N40: `function int Pick(int a);`: another name for the type.
+        if self.at_kw(Keyword::Function) {
+            let tlo = self.start();
+            self.bump();
+            let return_ty = Box::new(self.ty());
+            let name = self.expect_ident_span("function type name");
+            let generic_params = if self.at(TokenKind::Lt) { self.generic_params() } else { Vec::new() };
+            let params = if self.at(TokenKind::LParen) {
+                self.params().into_iter().map(|p| p.ty).collect()
+            } else {
+                self.error("expected `(` after the function type's name");
+                Vec::new()
+            };
+            let target = Type::Function { span: self.finish(tlo), is_delegate: false, return_ty, params };
+            let _ = self.where_clauses();
+            self.expect(TokenKind::Semicolon, "`;` after function type");
+            return Item::TypeAlias { span: self.finish(lo), attributes, modifiers, name, generic_params, target };
+        }
         if self.at_type_kind_kw() {
             return Item::Type(self.type_decl(lo, attributes, modifiers));
         }
@@ -3833,6 +3957,8 @@ impl<'a> Parser<'a> {
             // Suppress trailing-`{` initializer parsing so the chain doesn't
             // swallow the constructor body `{ … }` (it's still allowed inside
             // the chain's argument parens).
+            // N40: `this<T>(T v) where T : struct : this(…)` too.
+            let mut constraints = self.where_clauses();
             let mut chain = None;
             if self.eat(TokenKind::Colon) {
                 let prev = self.suppress_init;
@@ -3841,7 +3967,7 @@ impl<'a> Parser<'a> {
                 self.suppress_init = prev;
             }
             // Optional `where` constraints on a generic constructor.
-            let constraints = self.where_clauses();
+            constraints.extend(self.where_clauses());
             let body = self.method_body();
             return Member::Constructor {
                 span: self.finish(lo),
@@ -4221,7 +4347,11 @@ impl<'a> Parser<'a> {
                     });
                 }
                 self.extra_members.extend(extras);
-                self.expect(TokenKind::Semicolon, "`;` after field");
+                // N40: `~ { … }` may end the field by itself.
+                let closed = matches!(dtor.as_deref(), Some(Stmt::Block { .. })) && self.toks[self.pos - 1].kind == TokenKind::RBrace;
+                if !self.eat(TokenKind::Semicolon) && !closed {
+                    self.error("expected `;` after field");
+                }
                 Member::Field {
                     span: self.finish(lo),
                     attributes,

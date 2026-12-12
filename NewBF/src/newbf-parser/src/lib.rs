@@ -21,6 +21,7 @@ pub use ast::{
     Type, TypeDecl, TypeKind, TypeSeg, UnOp, WhereClause,
 };
 pub use parser::{
+    NOTE, parse_expr_at, parse_type_at,
     Diagnostic, parse_expr, parse_file, parse_file_with_trivia, parse_fragment, parse_type,
 };
 pub use print::{format_ast, format_expr, format_parse};

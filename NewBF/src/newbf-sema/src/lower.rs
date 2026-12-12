@@ -1596,7 +1596,9 @@ fn infer_arg_ty(
     lookup: &dyn Fn(&str) -> Option<IrType>,
 ) -> Option<IrType> {
     match e {
-        Expr::Paren { inner, .. } | Expr::Named { value: inner, .. } => infer_arg_ty(inner, src, t, env, lookup),
+        Expr::Paren { inner, .. } => infer_arg_ty(inner, src, t, env, lookup)
+            .or_else(|| noted_ty(e, src).map(|ty| lower_ty_env(&ty, src, t, env))),
+        Expr::Named { value: inner, .. } => infer_arg_ty(inner, src, t, env, lookup),
         Expr::Int(_) => Some(IrType::I64),
         Expr::Float(s) => {
             let txt = s.text(src);
@@ -2723,8 +2725,14 @@ fn struct_layout(t: &StructTable, id: StructId) -> newbf_ir::ExplicitLayout {
         let mut off = 0u64;
         let mut size = 0u64;
         let mut align = 1u64;
-        for (i, f) in fields.iter().enumerate().skip(1) {
-            let (fs, fa) = ty_layout(t, f.ty);
+        let cases = &t.enum_cases[&id];
+        for i in 1..fields.len() {
+            // N40: room for whichever case has the most here.
+            let (fs, fa) = cases
+                .iter()
+                .filter_map(|c| c.2.get(i - 1))
+                .map(|&ty| ty_layout(t, ty))
+                .fold((0, 1), |(s, a), (fs, fa)| (s.max(fs), a.max(fa)));
             off = round_up(off, fa);
             offsets[i] = off;
             size = size.max(off + fs);
@@ -4749,6 +4757,18 @@ fn collect_insts_stmt<'a>(
             }
             locals.truncate(mark);
         }
+        // `(let a, int b) = t;`
+        Stmt::Local { ty: Some(AstType::Tuple { elems, .. }), name, init, .. } if name.text(src).starts_with('(') => {
+            for (n, ty) in tuple_decl_names(name.text(src)).into_iter().zip(elems) {
+                use_in_type(ty, src, generics, gmethods, t, seen, monos, env);
+                if !matches!(ty, AstType::Var(_)) {
+                    locals.push((n, lower_value_ty(ty, src, t, env)));
+                }
+            }
+            if let Some(e) = init {
+                collect_insts_expr(e, src, generics, gmethods, t, seen, monos, env, cur_owner, locals);
+            }
+        }
         Stmt::Local { ty, name, init, .. } => {
             if let Some(ty) = ty {
                 use_in_type(ty, src, generics, gmethods, t, seen, monos, env);
@@ -5300,7 +5320,7 @@ fn instance_recv_owner(
     };
     match recv {
         Expr::Paren { inner, .. } => {
-            instance_recv_owner(inner, src, lookup_local, this_owner, env, t)
+            instance_recv_owner(inner, src, lookup_local, this_owner, env, t).or_else(|| noted_id(recv, src, t, env))
         }
         // `this` → the enclosing type.
         Expr::This(_) => this_owner,
@@ -5691,6 +5711,8 @@ fn register_field_fn_sigs(items: &[Item], src: &str, t: &mut StructTable) {
                 Member::Field { name, ty: ty @ AstType::Function { is_delegate: false, .. }, .. } => {
                     let sig = ret_fn_sig_of_ty(ty, src, t, &[]);
                     let key = name.text(src).to_string();
+                    let own = format!("{}.{key}", td.name.text(src));
+                    t.field_fn_sigs.entry(own).and_modify(|e| if *e != sig { *e = None }).or_insert_with(|| sig.clone());
                     match t.field_fn_sigs.get(&key) {
                         None => {
                             t.field_fn_sigs.insert(key, sig);
@@ -6235,12 +6257,9 @@ fn payload_enum_slots(
             // (each case stores and loads its own type at the slot).
             let lay: Vec<(IrType, (u64, u64))> =
                 tys.iter().map(|&ty| (ty, ty_layout(t, ty))).collect();
-            let max_align = lay.iter().map(|l| l.1.1).max().unwrap_or(1);
-            let &(big, (bsize, balign)) =
-                lay.iter().max_by_key(|l| (l.1.0, l.1.1)).unwrap();
-            if bsize == 0 || balign < max_align {
-                return None;
-            }
+            // N40: `struct_layout` gives it room once every struct has its
+            // fields (here some have none yet).
+            let &(big, _) = lay.iter().max_by_key(|l| (l.1.0, l.1.1)).unwrap();
             slots.push(big);
         } else {
             return None;
@@ -6907,6 +6926,14 @@ fn fill_members_at(
                     t.ret_elems.insert(full_name.clone(), el);
                     if let Some(sig) = event_inner_ty(inner, src).and_then(|d| delegate_sig_of(d, src, t, env)) {
                         t.ret_events.insert(full_name.clone(), sig);
+                    }
+                }
+                // N40: C's parameter of a `function` type is its code alone.
+                if matches!(body, MethodBody::None) && !is_abstract {
+                    for p in &mut ps {
+                        if matches!(*p, IrType::Struct(f) if t.is_func(f)) {
+                            *p = IrType::Ptr;
+                        }
                     }
                 }
                 let sig = MethodSig {
@@ -11885,6 +11912,7 @@ fn lower_all(all: &[SourceFile<'_>]) -> Module {
         reflect::emit(&structs, &mut m);
     }
     crate::by_addr::rewrite(&mut m, &large_structs(&structs));
+    crate::by_addr::target_last(&mut m);
     // N4: move the lowering diagnostics (unresolved bare names) into the module.
     m.diagnostics = LOWER_DIAGS.with(|d| std::mem::take(&mut *d.borrow_mut()));
     place_diags(all, &mut m.diagnostics);
@@ -11901,6 +11929,9 @@ fn lower_all(all: &[SourceFile<'_>]) -> Module {
         lint_undefs(all, &mut m);
     }
     for d in &mut m.diagnostics {
+        if d.contains(crate::check::NOTE) {
+            *d = crate::check::without_notes(d);
+        }
         if d.contains(newbf_ir::USER_MARK) || d.contains(newbf_ir::TWIN_MARK) {
             *d = newbf_ir::user_name(d).into_owned();
         }
@@ -12151,6 +12182,29 @@ fn fn_param_ty(t: &AstType, src: &str, structs: &StructTable, env: TyEnv) -> IrT
         }
         ty => ty,
     }
+}
+
+/// The names that `(int64 x, let y)` declares.
+fn tuple_decl_names(text: &str) -> Vec<String> {
+    let inner = &text[1..text.len().saturating_sub(1)];
+    let mut names = Vec::new();
+    let mut depth = 0i32;
+    let mut cur = String::new();
+    for ch in inner.chars().chain(std::iter::once(',')) {
+        match ch {
+            '(' | '<' | '[' => depth += 1,
+            ')' | '>' | ']' => depth -= 1,
+            ',' if depth == 0 => {
+                let word = cur.trim_end().rsplit(|c: char| !(c.is_alphanumeric() || c == '_' || c == '@')).next();
+                names.push(word.unwrap_or("").to_string());
+                cur.clear();
+                continue;
+            }
+            _ => {}
+        }
+        cur.push(ch);
+    }
+    names
 }
 
 /// N13: a side-effect-free name path: `a`, `this`, `a.b.c`.
@@ -12516,6 +12570,7 @@ fn emit_event_loop(fb: &mut FunctionBuilder, structs: &StructTable, slot: &Value
     let mut call_args = vec![target];
     call_args.extend(argv.iter().cloned());
     let call = fb.call_indirect(code, call_args, ret);
+    crate::by_addr::note_fn_value_call(fb.name(), &call);
     let inext = fb.bin(IrBin::Add, iv, Value::int(1, IrType::I64), IrType::I64);
     fb.store(i_slot, inext);
     fb.br(head);
@@ -16373,32 +16428,7 @@ impl<'a> Lowerer<'a> {
             // name span is the whole `(…)`).
             Stmt::Local { ty: Some(tty @ AstType::Tuple { elems, .. }), name, init, .. } if name.text(src).starts_with('(') => {
                 let text = name.text(src);
-                let inner = &text[1..text.len().saturating_sub(1)];
-                let mut names = Vec::new();
-                let mut depth = 0i32;
-                let mut cur = String::new();
-                for ch in inner.chars().chain(std::iter::once(',')) {
-                    match ch {
-                        '(' | '<' | '[' => depth += 1,
-                        ')' | '>' | ']' => depth -= 1,
-                        ',' if depth == 0 => {
-                            let nm: String = cur
-                                .trim_end()
-                                .chars()
-                                .rev()
-                                .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '@')
-                                .collect::<Vec<_>>()
-                                .into_iter()
-                                .rev()
-                                .collect();
-                            names.push(nm);
-                            cur.clear();
-                            continue;
-                        }
-                        _ => {}
-                    }
-                    cur.push(ch);
-                }
+                let names = tuple_decl_names(text);
                 let t = lower_value_ty(tty, src, self.structs, self.env);
                 let ety: Vec<IrType> = elems.iter().map(|e| lower_value_ty(e, src, self.structs, self.env)).collect();
                 if names.len() != ety.len() {
@@ -16409,12 +16439,15 @@ impl<'a> Lowerer<'a> {
                     Some(Expr::Tuple { elems: es, .. }) if es.len() == ety.len() => es
                         .iter()
                         .zip(&ety)
-                        .map(|(e, &et)| {
+                        .zip(elems)
+                        .map(|((e, &et), ast)| {
                             let (v, vt) = if arg_is_pending(e, src) {
                                 self.lower_arg_targeted(et, e, src).unwrap_or_else(|| self.expr(e, src))
                             } else {
                                 self.expr(e, src)
                             };
+                            // `let a`: the value's own type.
+                            let et = if matches!(ast, AstType::Var(_)) { vt } else { et };
                             (self.coerce(v, vt, et), et)
                         })
                         .collect(),
@@ -16439,6 +16472,7 @@ impl<'a> Lowerer<'a> {
                         for (i, (&ft, &et)) in fields.iter().zip(&ety).enumerate() {
                             let a = self.fb.field_addr(slot.clone(), vid, i as u32);
                             let fv = self.fb.load(a, ft);
+                            let et = if matches!(elems[i], AstType::Var(_)) { ft } else { et };
                             out.push((self.coerce(fv, ft, et), et));
                         }
                         out
@@ -16935,10 +16969,18 @@ impl<'a> Lowerer<'a> {
                 self.loops.push((cond_b, exit, self.scope_allocs.len()));
                 self.stmt(body, src);
                 self.loops.pop();
+                // N40: `do { … }` alone runs once.
+                let once = matches!(cond, Expr::Ident(s) if s.lo == s.hi);
                 if !self.terminated {
-                    self.fb.br(cond_b);
+                    self.fb.br(if once { exit } else { cond_b });
                 }
                 self.switch(cond_b);
+                if once {
+                    self.fb.br(exit);
+                    self.terminated = true;
+                    self.switch(exit);
+                    return;
+                }
                 self.expect(cond, IrType::Bool);
                 let (cv, ct) = self.expr(cond, src);
                 let cond_v = self.coerce_bool(cv, ct);
@@ -20190,7 +20232,7 @@ impl<'a> Lowerer<'a> {
                     && !self.local_fns.contains_key(n)
                     && !self.fn_sigs.contains_key(n)
                     && matches!(self.bare_member(n), Some(BareName::Field | BareName::Static(..)))
-                    && let Some(Some((ret, ptys))) = self.structs.field_fn_sigs.get(n).cloned()
+                    && let Some((ret, ptys)) = self.field_fn_sig(self.cur_type, n)
                     && ptys.len() == args.len()
                 {
                     let (fp, _) = self.expr(callee, src);
@@ -22437,9 +22479,11 @@ impl<'a> Lowerer<'a> {
             // `p[i]` over a typed pointer: address = base + index·sizeof(elem).
             Expr::Index { base, args, .. }
                 if args.len() == 1
-                    && self
-                        .expr_struct_id(base, src)
-                        .is_some_and(|id| self.structs.sized_info.contains_key(&id)) =>
+                    && self.expr_struct_id(base, src).is_some_and(|id| {
+                        // (`p[i]` of an `int[3]*` is an `int[3]`.)
+                        self.structs.sized_info.contains_key(&id)
+                            && self.ptr_elem_of(base, src) != Some(IrType::Struct(id))
+                    }) =>
             {
                 // N11: `a[i]` on a fixed-size array: the element in place.
                 let id = self.expr_struct_id(base, src)?;
@@ -25878,7 +25922,9 @@ impl<'a> Lowerer<'a> {
 
     fn ptr_elem_of(&self, e: &Expr, src: &str) -> Option<IrType> {
         match e {
-            Expr::Paren { inner, .. } => self.ptr_elem_of(inner, src),
+            Expr::Paren { inner, .. } => {
+                self.ptr_elem_of(inner, src).or_else(|| noted_elem(e, src, self.structs, self.env))
+            }
             // N24: `p + n` / `n + p` / `p - n` points at what `p` does.
             Expr::Binary { op: AstBin::Add | AstBin::Sub, lhs, rhs, .. } => {
                 self.ptr_elem_of(lhs, src).or_else(|| self.ptr_elem_of(rhs, src))
@@ -26059,7 +26105,9 @@ impl<'a> Lowerer<'a> {
 
     fn expr_struct_id(&self, e: &Expr, src: &str) -> Option<StructId> {
         let ty = match e {
-            Expr::Paren { inner, .. } => return self.expr_struct_id(inner, src),
+            Expr::Paren { inner, .. } => {
+                return self.expr_struct_id(inner, src).or_else(|| noted_id(e, src, self.structs, self.env));
+            }
             Expr::This(_) => self.this_slot.as_ref().map(|(_, t)| *t)?,
             Expr::Ident(s) => match self.lookup(s.text(src)) {
                 // N11: a `T*` local reaches `T`'s members (`p.mData[0]`).
@@ -26089,10 +26137,20 @@ impl<'a> Lowerer<'a> {
                 if *conditional { self.qdot_result_ty(fty) } else { fty }
             }
             // N11: an element of a fixed-size array.
-            Expr::Index { base, args, .. } if args.len() == 1 => {
-                let id = self.expr_struct_id(base, src)?;
-                self.structs.sized_info.get(&id)?.0
-            }
+            // N40: of a pointer's or an array's, and of a `ref T this[int]`'s.
+            Expr::Index { base, args, .. } if args.len() == 1 => match self.ptr_elem_of(base, src) {
+                Some(t) => t,
+                None => {
+                    let id = self.expr_struct_id(base, src)?;
+                    match self.structs.sized_info.get(&id) {
+                        Some(s) => s.0,
+                        None => {
+                            let c = self.structs.methods[id.0 as usize].get("ref_this")?;
+                            *self.structs.ret_elems.get(&c.first()?.full_name)?
+                        }
+                    }
+                }
+            },
             _ => return None,
         };
         match ty {
@@ -26335,8 +26393,10 @@ impl<'a> Lowerer<'a> {
                 }
                 Some(self.structs.ty_of(name).unwrap_or_else(|| primitive(name)))
             }
-            // N38: `new List<String>[n]`.
-            Expr::Generic { .. } => {
+            // N40: `new char8*[n]` (see the parser's `try_elem_type`).
+            Expr::TypeOf { ty, .. } => Some(lower_ty_env(ty, src, self.structs, self.env)),
+            // N38: `new List<String>[n]`, N40: `new Outer.Inner[n]`.
+            Expr::Generic { .. } | Expr::Member { .. } => {
                 let path = ctor_type_path(base, src)?;
                 match lower_ty_env(&path, src, self.structs, self.env) {
                     IrType::Ptr => None,
@@ -26384,10 +26444,13 @@ impl<'a> Lowerer<'a> {
     /// allocator (`alloc_qualifier_diag` reports those).
     fn custom_allocator(&mut self, q: Span, src: &str) -> Option<(Value, StructId)> {
         let qn = q.text(src);
-        if matches!(qn, "null" | "mixin" | "append") || !self.names_value(qn) {
+        let (v, t) = if qn.starts_with('(') {
+            self.expr(&newbf_parser::parse_expr_at(src, q), src)
+        } else if matches!(qn, "null" | "mixin" | "append") || !self.names_value(qn) {
             return None;
-        }
-        let (v, t) = self.expr(&Expr::Ident(q), src);
+        } else {
+            self.expr(&Expr::Ident(q), src)
+        };
         let IrType::Ref(cid) = t else { return None };
         ["AllocObject", "AllocTyped", "Alloc", "Free"]
             .iter()
@@ -27321,7 +27384,9 @@ impl<'a> Lowerer<'a> {
                         && self.is_array_expr(&implicit_this_member(*s), src))
                     || self.gives_array(e, src)
             }
-            Expr::Paren { inner, .. } => self.is_array_expr(inner, src),
+            Expr::Paren { inner, .. } => {
+                matches!(noted_ty(e, src), Some(AstType::Array { .. })) || self.is_array_expr(inner, src)
+            }
             Expr::Call { .. } => self.gives_array(e, src),
             Expr::Member { base, name, .. } => {
                 if let Some(p) = dotted_path(base, src)
@@ -28555,8 +28620,24 @@ impl<'a> Lowerer<'a> {
                 && let Expr::Ident(nm) = &**tgt
                 && let Some(i) = fields.iter().position(|(n, _)| n == nm.text(src))
             {
+                // N40: a lambda or `=> M` takes the field's function type.
+                let sig = match fields[i].1 {
+                    IrType::Ptr => self.field_fn_sig(Some(id), nm.text(src)),
+                    IrType::Struct(f) if self.structs.is_func(f) => self.structs.field_dlg_sigs.get(nm.text(src)).cloned().flatten(),
+                    _ => None,
+                };
+                if let Some(sig) = sig {
+                    if let Some(n) = method_name_in(value) {
+                        self.want_fn = Some((n, sig.1.clone(), fields[i].1 != IrType::Ptr));
+                        self.want_fn_any = fields[i].1 != IrType::Ptr;
+                    }
+                    self.record_inline_lambda_sigs("", &[Some(sig)], std::slice::from_ref(value));
+                }
                 let (v, vt) = self.lower_arg_targeted(fields[i].1, value, src)
                     .unwrap_or_else(|| self.expr(value, src));
+                if fields[i].1 == IrType::Ptr {
+                    self.refuse_captures(value, src);
+                }
                 let cv = self.coerce(v, vt, fields[i].1);
                 let fp = self.fb.field_addr(obj.clone(), id, i as u32);
                 self.fb.store(fp, cv);
@@ -28810,6 +28891,68 @@ impl<'a> Lowerer<'a> {
                 .borrow_mut()
                 .insert(sym.clone(), (ret, ptys));
         }
+    }
+
+    /// N40: the signature of the `function R(P)` field `name`: of every type
+    /// that has one, or of `owner`'s where they differ.
+    fn field_fn_sig(&self, owner: Option<StructId>, name: &str) -> Option<(IrType, Vec<IrType>)> {
+        if let Some(sig) = self.structs.field_fn_sigs.get(name)? {
+            return Some(sig.clone());
+        }
+        let mut cur = owner;
+        while let Some(id) = cur {
+            let full = self.structs.prefixes[id.0 as usize].trim_end_matches('.');
+            let own = full.rsplit('.').next()?.split('$').next()?;
+            if let Some(sig) = self.structs.field_fn_sigs.get(&format!("{own}.{name}")) {
+                return sig.clone();
+            }
+            cur = self.structs.bases[id.0 as usize];
+        }
+        None
+    }
+
+    /// A `function` field holds a code address, so its lambda captures nothing.
+    fn refuse_captures(&self, value: &Expr, src: &str) {
+        if let Expr::Lambda { span, .. } = lambda_core(value)
+            && let Some(sym) = self.structs.lambda_names.get(span)
+            && let Some((n, _)) = self.structs.lambda_captures.borrow().get(sym).and_then(|c| c.first())
+        {
+            let what = if n == "this" || n.starts_with('$') { "an enclosing method's".to_string() } else { format!("`{n}`") };
+            self.diag_at(*span, src, &format!("a `function` is a code address and cannot capture {what}: make the field a delegate"));
+        }
+    }
+
+    fn field_fn_sig_of(&self, base: &Expr, name: &str, src: &str) -> Option<(IrType, Vec<IrType>)> {
+        if let Some(sig) = self.structs.field_fn_sigs.get(name)? {
+            return Some(sig.clone());
+        }
+        let owner = match strip_parens(base) {
+            Expr::Ident(b) if self.lookup(b.text(src)).is_none() => self.structs.by_name.get(b.text(src)).copied(),
+            _ => None,
+        };
+        self.field_fn_sig(owner.or_else(|| self.expr_struct_id(base, src)), name)
+    }
+
+    /// N40: `value` is stored in the `function` field `target`: a lambda takes
+    /// its parameters from the field, a method's name the overload that fits.
+    /// Gives the field's parameters.
+    fn note_fn_field(&mut self, target: &Expr, value: &Expr, src: &str) -> Option<Vec<IrType>> {
+        if self.structs.field_fn_sigs.is_empty() {
+            return None;
+        }
+        let sig = match strip_parens(target) {
+            Expr::Ident(n) if matches!(self.bare_member(n.text(src)), Some(BareName::Field | BareName::Static(..))) => {
+                self.field_fn_sig(self.cur_type, n.text(src))?
+            }
+            Expr::Member { base, name, .. } => self.field_fn_sig_of(base, name.text(src), src)?,
+            _ => return None,
+        };
+        if let Some(n) = method_name_in(value) {
+            self.want_fn = Some((n, sig.1.clone(), false));
+        }
+        let ptys = sig.1.clone();
+        self.record_inline_lambda_sigs("", &[Some(sig)], std::slice::from_ref(value));
+        Some(ptys)
     }
 
     /// Whether class `c` is `t` or a transitive subclass of it (walks `bases`).
@@ -30059,7 +30202,7 @@ impl<'a> Lowerer<'a> {
         // N8: `o.mOp(a, b)` / `Type.sOp(a)` — no method of that name, but a
         // `function R(P)` field: load the code pointer and call through it.
         // (Only for a place-like receiver, which loading again can't change.)
-        if let Some(Some((ret, ptys))) = self.structs.field_fn_sigs.get(mname).cloned()
+        if let Some((ret, ptys)) = self.field_fn_sig_of(base, mname, src)
             && ptys.len() == arg_vals.len()
             && is_place_like(base)
         {
@@ -30428,7 +30571,7 @@ impl<'a> Lowerer<'a> {
         }
         // N18: `o.mOp(.(1, 2))` — a `function R(P)` field, its pending args
         // target-typed by the field's signature (as the eager path).
-        if let Some(Some((ret, ptys))) = structs.field_fn_sigs.get(mname).cloned()
+        if let Some((ret, ptys)) = self.field_fn_sig_of(base, mname, src)
             && ptys.len() == args.len()
             && is_place_like(base)
         {
@@ -30498,7 +30641,7 @@ impl<'a> Lowerer<'a> {
             && !self.local_fns.contains_key(name)
             && !self.fn_sigs.contains_key(name)
             && matches!(self.bare_member(name), Some(BareName::Field | BareName::Static(..)))
-            && let Some(Some((ret, ptys))) = self.structs.field_fn_sigs.get(name).cloned()
+            && let Some((ret, ptys)) = self.field_fn_sig(self.cur_type, name)
             && ptys.len() == args.len()
         {
             let (fp, _) = self.expr(c, src);
@@ -30691,6 +30834,7 @@ impl<'a> Lowerer<'a> {
     /// N38: a call of a function value, its target first in `args`.
     fn call_fn_value(&mut self, code: Value, args: Vec<Value>, ret: IrType, ptys: &[IrType], at: Span, src: &str) -> Value {
         let r = self.fb.call_indirect(code, args, ret);
+        crate::by_addr::note_fn_value_call(self.fb.name(), &r);
         self.note_fn_ins(&r, ret, ptys, at, src);
         r
     }
@@ -30944,6 +31088,7 @@ impl<'a> Lowerer<'a> {
                 Expr::Ident(n) if matches!(ty, IrType::Struct(id) if self.structs.is_func(id)) => {
                     self.fn_sigs.get(n.text(src)).map(|s| s.1.clone())
                 }
+                _ if ty == IrType::Ptr => self.note_fn_field(target, value, src),
                 _ => None,
             };
             // N38: `arr = new .[](a, b);`
@@ -30960,6 +31105,9 @@ impl<'a> Lowerer<'a> {
                 .unwrap_or_else(|| self.expr_enum_hinted(value, hint.as_deref(), src));
             if let Some(was) = saved {
                 self.arr_target = was;
+            }
+            if ty == IrType::Ptr {
+                self.refuse_captures(value, src);
             }
             let rhs = self.coerce(rhs, rhs_ty, ty);
             self.fb.store(slot, rhs.clone());
@@ -31730,7 +31878,17 @@ impl<'a> Lowerer<'a> {
         // param / return auto-wraps to `Func${code = v, target = null}`. A
         // `Const::Null` flows through the same arm (its IR type is `Ptr`) to
         // `Func${null, null}`, giving `function R(P) f = null;` a defined value.
-        // There is deliberately NO `Func$ → Ptr` path (it would drop `target`).
+        // N40: and the other way: a `function` field, a C parameter or a
+        // `void*` takes the code (a `function` captures nothing).
+        if let IrType::Struct(fid) = from
+            && to == IrType::Ptr
+            && self.structs.is_func(fid)
+        {
+            let slot = self.fb.alloca(from);
+            self.fb.store(slot.clone(), v);
+            let code = self.fb.field_addr(slot, self.structs.func_struct, 0);
+            return self.fb.load(code, IrType::Ptr);
+        }
         if let IrType::Struct(tid) = to
             && self.structs.is_func(tid)
         {
@@ -33744,11 +33902,12 @@ mod tests {
     /// function value passes the verifier yet miscompiles. This walks the lowered
     /// `Module.funcs` and asserts the uniform callee ABI invariants the
     /// run-corpus alone otherwise guards:
-    ///   - every `$lambda*` and `$mref*` has `param[0].ty == Ptr` (the `$self`),
+    ///   - every `$lambda*` and `$mref*` ends with a `Ptr` (the `$self`), so
+    ///     that a C function pointer and a `function` are one thing (N40),
     ///   - `$Func` is a 2-`Ptr`-field value struct,
     ///   - every `Func$` indirect call (`$mref$` thunk callee) is arity-clean.
     #[test]
-    fn lowered_function_values_have_uniform_self_leading_abi() {
+    fn lowered_function_values_have_uniform_self_trailing_abi() {
         // A program exercising all three producers: a non-capturing lambda, a
         // capturing closure (env), and a static method-ref (thunked), each into a
         // `function`-typed local, plus a generic HOF call through the value.
@@ -33786,23 +33945,23 @@ mod tests {
             "$Func fields must both be Ptr"
         );
 
-        // Every emitted lambda/method-ref-thunk leads with a `Ptr` `$self`.
+        // Every emitted lambda/method-ref-thunk ends with a `Ptr` `$self` (N40).
         let mut saw_lambda = false;
         let mut saw_mref = false;
         for f in &module.funcs {
             if f.name.starts_with("$lambda") {
                 saw_lambda = true;
                 assert!(
-                    !f.params.is_empty() && f.params[0].ty == IrType::Ptr,
-                    "{}: param[0] must be the Ptr $self",
+                    f.params.last().is_some_and(|p| p.ty == IrType::Ptr && p.name.as_deref() == Some("$self")),
+                    "{}: the last parameter must be the Ptr $self",
                     f.name
                 );
             }
             if f.name.starts_with("$mref") {
                 saw_mref = true;
                 assert!(
-                    !f.params.is_empty() && f.params[0].ty == IrType::Ptr,
-                    "{}: param[0] must be the Ptr $self",
+                    f.params.last().is_some_and(|p| p.ty == IrType::Ptr && p.name.as_deref() == Some("$self")),
+                    "{}: the last parameter must be the Ptr $self",
                     f.name
                 );
             }
@@ -33817,7 +33976,7 @@ mod tests {
     /// symbol (T6a's pre-pass walk of call args) and emitted as a free function —
     /// NOT lowered to `undef` — and (b) bind its body param at the RESOLVED
     /// callee param type (T6b: `function int32(int32)`'s `int32`), so the emitted
-    /// `$lambdaN($self: Ptr, x: i32)` is `$self`-leading with `x : I32`. The
+    /// `$lambdaN(x: i32, $self: Ptr)` is `$self`-trailing with `x : I32`. The
     /// run-corpus (`lambda_direct_arg.bf`) gates the behavior; this pins the ABI.
     #[test]
     fn fv_t6_inline_arg_lambda_emits_with_targeted_params() {
@@ -33843,7 +34002,7 @@ mod tests {
         let module = lower_program(&files, &program);
 
         // The single-param inline `Map` lambda must be emitted as a `$lambdaN`
-        // function whose param[0] is the Ptr `$self` and param[1] is the
+        // function whose param[1] is the Ptr `$self` and param[0] is the
         // target-typed `x : i32` — proving T6a collected it and T6b typed it.
         let one_param_lambda = module
             .funcs
@@ -33852,13 +34011,13 @@ mod tests {
             .find(|f| f.params.len() == 2)
             .expect("an inline 1-param ($self + x) lambda was emitted (not undef)");
         assert_eq!(
-            one_param_lambda.params[0].ty,
+            one_param_lambda.params[1].ty,
             IrType::Ptr,
-            "{}: param[0] must be the Ptr $self",
+            "{}: the last parameter must be the Ptr $self",
             one_param_lambda.name
         );
         assert_eq!(
-            one_param_lambda.params[1].ty,
+            one_param_lambda.params[0].ty,
             IrType::I32,
             "{}: inline lambda's `x` must be target-typed to the callee param (i32)",
             one_param_lambda.name
@@ -35841,6 +36000,35 @@ mod tests {
 }
 
 /// N7: `e` without any wrapping parentheses.
+/// N40: the type the checks found for the expression in these parentheses,
+/// which they put there: `(/*:int[]*/l[0])`.
+fn noted_ty(paren: &Expr, src: &str) -> Option<AstType> {
+    let at = paren.span();
+    let text = src.get(at.lo as usize..)?.strip_prefix(crate::check::NOTE)?;
+    let lo = at.lo + crate::check::NOTE.len() as u32;
+    let hi = lo + text.find("*/")? as u32;
+    Some(newbf_parser::parse_type_at(src, Span { lo, hi, ..at }))
+}
+
+/// N40: what that type's elements, or what it points to, lower to.
+fn noted_elem(paren: &Expr, src: &str, t: &StructTable, env: TyEnv) -> Option<IrType> {
+    match noted_ty(paren, src)? {
+        AstType::Pointer { inner, .. } | AstType::Array { inner, .. } => match lower_ty_env(&inner, src, t, env) {
+            IrType::Void => Some(IrType::U8),
+            t => Some(t),
+        },
+        _ => None,
+    }
+}
+
+/// N40: the class or struct that type is.
+fn noted_id(paren: &Expr, src: &str, t: &StructTable, env: TyEnv) -> Option<StructId> {
+    match lower_ty_env(&noted_ty(paren, src)?, src, t, env) {
+        IrType::Struct(id) | IrType::Ref(id) => Some(id),
+        _ => None,
+    }
+}
+
 fn strip_parens(e: &Expr) -> &Expr {
     match e {
         Expr::Paren { inner, .. } => strip_parens(inner),

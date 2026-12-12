@@ -173,6 +173,8 @@ impl<'a> Index<'a> {
             Ty::Fn { .. } => match from {
                 Ty::Prim(_) | Ty::Array(..) | Ty::Tuple(_) => No,
                 _ if v.lit => No,
+                // A delegate is an object, a `function` a code address.
+                Ty::Fn { dlg, .. } if matches!(to, Ty::Fn { dlg: d, .. } if d != dlg) => No,
                 _ => Maybe,
             },
             Ty::Named(id, args) => self.to_named(v, to, *id, args, within, ops),
