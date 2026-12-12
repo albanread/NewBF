@@ -698,6 +698,36 @@ pub fn set_program_args(args: Vec<String>) {
     let _ = PROGRAM_ARGS.set(args);
 }
 
+/// The process's command line, its own name first. A compiled program starts in
+/// the C `main` the compiler made, not in Rust's. Rust's std then knows the
+/// arguments on macOS, Windows and glibc, but not in a static musl program, where
+/// its list is empty; Linux has them in /proc.
+fn command_line() -> Vec<String> {
+    let args: Vec<String> = std::env::args_os().map(|a| a.to_string_lossy().into_owned()).collect();
+    #[cfg(target_os = "linux")]
+    if args.is_empty() {
+        if let Ok(line) = std::fs::read("/proc/self/cmdline") {
+            return split_command_line(&line);
+        }
+    }
+    args
+}
+
+/// /proc/self/cmdline's words: each is ended by a NUL, so an empty one counts.
+#[cfg(any(target_os = "linux", test))]
+fn split_command_line(line: &[u8]) -> Vec<String> {
+    let mut words: Vec<String> = line.split(|&b| b == 0).map(|w| String::from_utf8_lossy(w).into_owned()).collect();
+    words.pop();
+    words
+}
+
+#[cfg(test)]
+#[test]
+fn a_command_line_keeps_its_empty_words() {
+    assert_eq!(split_command_line(b"prog\0one\02 x\0\0"), ["prog", "one", "2 x", ""]);
+    assert_eq!(split_command_line(b"prog\0"), ["prog"]);
+}
+
 /// N38: the program's argument `index` (its own name is not one): its length
 /// in bytes, as many of which as `cap` allows are put in `buf`; -1 past the
 /// last.
@@ -707,7 +737,7 @@ pub fn set_program_args(args: Vec<String>) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn newbf_program_arg(index: i32, buf: *mut u8, cap: i32) -> i32 {
     let args = PROGRAM_ARGS
-        .get_or_init(|| std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect());
+        .get_or_init(|| command_line().into_iter().skip(1).collect());
     let Some(a) = usize::try_from(index).ok().and_then(|i| args.get(i)) else { return -1 };
     let n = a.len().min(cap.max(0) as usize);
     if !buf.is_null() {
