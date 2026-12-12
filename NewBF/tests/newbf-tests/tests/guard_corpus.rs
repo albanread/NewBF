@@ -232,6 +232,29 @@ fn event_dispose_balanced_exits_clean_with_zero_live() {
     assert_eq!(code, 0, "event_dispose_balanced: expected clean exit, got {code}: {err}");
 }
 
+/// N39: a cast to a class the object is not of stops the program and names
+/// the class and the line; one that holds, and one of null, go on.
+#[cfg(unix)]
+#[test]
+fn a_cast_to_the_wrong_class_stops_the_program_and_names_its_line() {
+    let src = std::fs::read_to_string(guard_corpus_dir().join("wrong_cast.bf")).expect("program");
+    let dir = std::env::temp_dir();
+    for (which, want) in ["", "", "", "", "Dog", "String", "INamed", "Puppy"].iter().enumerate() {
+        let path = dir.join(format!("newbf_cast_{}_{which}.bf", std::process::id()));
+        std::fs::write(&path, src.replace("Test(0)", &format!("Test({which})"))).expect("write");
+        let out = Command::new(env!("CARGO_BIN_EXE_guard_runner")).arg("run").arg(&path).output().expect("runs");
+        let _ = std::fs::remove_file(&path);
+        let text = String::from_utf8_lossy(&out.stdout);
+        if want.is_empty() {
+            assert!(out.status.success(), "case {which} must hold, got:\n{text}");
+            continue;
+        }
+        let msg = format!("_{which}.bf:{}: error: the object is not of type '{want}'", 18 + which);
+        assert!(text.contains(&msg), "case {which}: wanted `{msg}`, got:\n{text}");
+        assert!(!out.status.success(), "case {which} must stop");
+    }
+}
+
 /// N38: an index outside a `T[]`, a fixed-size array, a `List`, a `Span` or a
 /// `String` stops the program and names the index, the length and the line.
 #[cfg(unix)]

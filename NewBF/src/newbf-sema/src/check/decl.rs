@@ -1,0 +1,270 @@
+//! What a type must have: the types it names, the methods its interfaces and
+//! its abstract bases ask for.
+
+use newbf_lexer::Span;
+use newbf_parser::{Member, MethodBody, Modifier, Param, Type, TypeKind};
+
+use super::infer::Checker;
+use super::ty::{Found, Mem, Part, Ty, has, modifiers};
+
+/// Types of upstream's corlib that ours lacks. (The compiler makes a few of
+/// them itself.)
+const UPSTREAM: &str = include_str!("upstream_types.txt");
+
+impl<'a> Checker<'a, '_> {
+    /// Every name in `t` is the name of some type.
+    pub fn known_type(&mut self, t: &'a Type) {
+        match t {
+            Type::Path { segments, span } => {
+                if matches!(self.ix.resolve(t, &self.place), Found::Nothing)
+                    && self.names_type(segments.last().map(|s| s.name))
+                    && !self.corlib_base()
+                    && !UPSTREAM.lines().any(|l| segments.last().is_some_and(|s| self.text(s.name) == l))
+                {
+                    let n = self.text(segments.last().map_or(*span, |s| s.name));
+                    self.refuse(*span, format!("the type `{n}` does not exist"));
+                }
+                for s in segments {
+                    for a in &s.args {
+                        // (An argument may be a constant's name.)
+                        if let Type::Path { segments, .. } = a
+                            && segments.iter().all(|s| s.args.is_empty())
+                            && segments.first().is_some_and(|s| {
+                                let n = self.text(s.name);
+                                self.find_local(n).is_some() || self.bare_member(n).is_some()
+                            })
+                        {
+                            continue;
+                        }
+                        self.known_type(a);
+                    }
+                }
+            }
+            Type::Pointer { inner, .. } | Type::Nullable { inner, .. } | Type::Array { inner, .. } | Type::Sized { inner, .. } => {
+                self.known_type(inner)
+            }
+            Type::Tuple { elems, .. } => elems.iter().for_each(|e| self.known_type(e)),
+            Type::Function { return_ty, params, .. } => {
+                self.known_type(return_ty);
+                params.iter().for_each(|p| self.known_type(p));
+            }
+            _ => {}
+        }
+    }
+
+    /// A type around has a base outside the program, whose own types the
+    /// corlib may lack.
+    fn corlib_base(&self) -> bool {
+        self.ix.chain(self.place.decl).any(|i| {
+            self.ix.bases_deep(i).iter().any(|&b| !self.ix.files[self.ix.decls[b].file].user || self.ix.bases(b).iter().any(Option::is_none))
+        })
+    }
+
+    /// Whether the name could be one a programmer wrote for a type.
+    fn names_type(&self, s: Option<Span>) -> bool {
+        s.is_some_and(|s| {
+            let t = self.text(s);
+            t.starts_with(|c: char| c.is_alphabetic() || c == '_') && t.chars().all(|c| c.is_alphanumeric() || c == '_')
+        })
+    }
+
+    pub fn type_rules(&mut self, id: usize, part: Part<'a>) {
+        let td: &'a newbf_parser::TypeDecl = part.td;
+        let was = self.place.decl;
+        for b in &td.bases {
+            self.known_type(b);
+        }
+        self.place.decl = was;
+        if !matches!(td.kind, TypeKind::Class | TypeKind::Struct) || has(&td.modifiers, Modifier::Static) {
+            return;
+        }
+        let args: Vec<Ty> = self.ix.decls[id].gps.iter().map(|g| Ty::Param((*g).into())).collect();
+        let me = self.ix.named(id, args);
+        let is_abstract = has(&td.modifiers, Modifier::Abstract);
+        if !is_abstract {
+            self.abstract_left(&me, td.name);
+        }
+        self.interfaces_left(&me, td.name, is_abstract);
+    }
+
+    /// The abstract methods of the bases that nobody wrote.
+    fn abstract_left(&mut self, me: &Ty, at: Span) {
+        let mut seen: Vec<(String, usize)> = Vec::new();
+        let mut t = me.clone();
+        for depth in 0..40 {
+            let Ty::Named(id, args) = &t else { break };
+            let d = &self.ix.decls[*id];
+            let name = d.name;
+            for p in &d.parts {
+                let src = self.ix.src(p.file);
+                for m in &p.td.members {
+                    let mods = modifiers(m);
+                    let (n, arity) = match m {
+                        Member::Method { name, params, .. } => (name.text(src).to_string(), params.len()),
+                        Member::Property { name, accessors, .. } => {
+                            // A getter in one place, a setter in another.
+                            let abs = has(mods, Modifier::Abstract);
+                            let n = name.text(src);
+                            for a in accessors {
+                                let key = (format!("{n} {}", a.kind.as_str()), 0);
+                                if abs && depth > 0 && !seen.contains(&key) {
+                                    self.refuse(at, format!("`{}` leaves out `{name}.{n}`, which is abstract", self.ix.show(me), name = d.name));
+                                }
+                                seen.push(key);
+                            }
+                            continue;
+                        }
+                        _ => continue,
+                    };
+                    let key = (n, arity);
+                    if has(mods, Modifier::Abstract) {
+                        if depth > 0 && !seen.contains(&key) {
+                            let n = &key.0;
+                            self.refuse(at, format!("`{}` leaves out `{name}.{n}()`, which is abstract", self.ix.show(me)));
+                        }
+                    }
+                    seen.push(key);
+                }
+            }
+            if self.ix.bases(*id).iter().any(Option::is_none) {
+                break;
+            }
+            let map: Vec<(&str, Ty)> = d.gps.iter().copied().zip(args.iter().cloned()).collect();
+            match self.ix.base_class(*id) {
+                Some(b) if b != t => t = b.subst(&map),
+                _ => break,
+            }
+        }
+    }
+
+    /// The members an interface asks for that the type does not have.
+    fn interfaces_left(&mut self, me: &Ty, at: Span, is_abstract: bool) {
+        let Ty::Named(id, args) = me else { return };
+        let d = &self.ix.decls[*id];
+        let map: Vec<(&str, Ty)> = d.gps.iter().copied().zip(args.iter().cloned()).collect();
+        let bases = self.ix.bases(*id);
+        if bases.iter().any(Option::is_none) {
+            return;
+        }
+        // A base that is not known may have them.
+        for b in self.ix.bases_deep(*id) {
+            if self.ix.bases(b).iter().any(Option::is_none) {
+                return;
+            }
+        }
+        let mut todo: Vec<Ty> = bases.into_iter().flatten().map(|b| b.subst(&map)).collect();
+        let mut seen: Vec<usize> = Vec::new();
+        while let Some(i) = todo.pop() {
+            let Ty::Named(iid, iargs) = &i else { continue };
+            let idecl = &self.ix.decls[*iid];
+            if !idecl.is(TypeKind::Interface) || seen.contains(iid) {
+                continue;
+            }
+            seen.push(*iid);
+            let imap: Vec<(&str, Ty)> = idecl.gps.iter().copied().zip(iargs.iter().cloned()).collect();
+            todo.extend(self.ix.bases(*iid).into_iter().flatten().map(|b| b.subst(&imap)));
+            // (The corlib asks for less, or more, than upstream's.)
+            if !self.ix.files[idecl.file].user && !matches!(idecl.name, "IDisposable" | "IEnumerator" | "IEnumerable") {
+                continue;
+            }
+            for p in idecl.parts.iter().take(1) {
+                for m in &p.td.members {
+                    self.has_member(me, &i, m, *p, &imap, at, is_abstract);
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn has_member(&mut self, me: &Ty, iface: &Ty, m: &'a Member, part: Part<'a>, map: &[(&str, Ty)], at: Span, is_abstract: bool) {
+        let src = self.ix.src(part.file);
+        let mods = modifiers(m);
+        let (n, arity) = match m {
+            // One with a body has a default.
+            Member::Method { name, params, body: MethodBody::None, generic_params, .. }
+                if !has(mods, Modifier::Concrete) && generic_params.is_empty() =>
+            {
+                (name.text(src), params.len())
+            }
+            Member::Property { name, accessors, index_params, .. }
+                if accessors.iter().all(|a| matches!(a.body, MethodBody::None)) =>
+            {
+                (name.text(src), index_params.len())
+            }
+            _ => return,
+        };
+        if n.starts_with("operator") {
+            return;
+        }
+        let Ty::Named(iid, _) = iface else { return };
+        // All of that name, of the type and its bases.
+        let mut mine: Vec<Mem<'a>> = Vec::new();
+        for b in self.chain_of(me) {
+            if let Ty::Named(i, a) = &b {
+                mine.extend(self.ix.own(*i, a, n));
+            }
+        }
+        let place = self.ix.place_in(*iid, part);
+        let wanted: Vec<Ty> = match m {
+            Member::Method { params, .. } => params.iter().map(|p| self.ix.ty(&p.ty, &place).subst(map)).collect(),
+            _ => Vec::new(),
+        };
+        let fits = |x: &Mem<'a>| match (m, x.m) {
+            (Member::Method { .. }, Member::Method { params, .. }) => {
+                params.len() == arity && self.same_params(x, params, &wanted)
+            }
+            (Member::Property { accessors, .. }, Member::Property { accessors: mine, index_params, modifiers, .. }) => {
+                index_params.len() == arity
+                    && (has(modifiers, Modifier::Ref) || accessors.iter().all(|a| mine.iter().any(|b| b.kind == a.kind)) || index_params.is_empty() && !mine.is_empty())
+            }
+            // (A field may stand for a property: upstream says no; the
+            // compiler's own do.)
+            (Member::Property { .. }, Member::Field { .. }) => false,
+            _ => false,
+        };
+        if mine.iter().any(fits) {
+            return;
+        }
+        // A default given by another interface, or by an extension of this.
+        let i = self.ix.show(iface);
+        let given = self.ix.methods(me, n).iter().filter(|x| self.ix.decls[x.owner].is(TypeKind::Interface)).any(|x| match x.m {
+            Member::Method { body, params, .. } => !matches!(body, MethodBody::None) && params.len() == arity,
+            Member::Property { accessors, .. } => accessors.iter().any(|a| !matches!(a.body, MethodBody::None)),
+            _ => false,
+        });
+        if given {
+            return;
+        }
+        let _ = is_abstract;
+        let call = if matches!(m, Member::Method { .. }) { "()" } else { "" };
+        let (me, close) = (self.ix.show(me), if mine.is_empty() { "" } else { "; the one it has takes other parameters" });
+        self.refuse(at, format!("`{me}` does not implement `{i}.{n}{call}`{close}"));
+    }
+
+    fn chain_of(&self, t: &Ty) -> Vec<Ty> {
+        let mut out = vec![t.clone()];
+        let mut at = t.clone();
+        for _ in 0..40 {
+            let Ty::Named(id, args) = &at else { break };
+            let map: Vec<(&str, Ty)> = self.ix.decls[*id].gps.iter().copied().zip(args.iter().cloned()).collect();
+            match self.ix.base_class(*id) {
+                Some(b) if b != at => {
+                    at = b.subst(&map);
+                    out.push(at.clone());
+                }
+                _ => break,
+            }
+        }
+        out
+    }
+
+    fn same_params(&self, x: &Mem<'a>, params: &'a [Param], wanted: &[Ty]) -> bool {
+        let place = self.ix.place_in(x.owner, x.part);
+        params.iter().zip(wanted).all(|(p, w)| {
+            let t = self.ix.ty(&p.ty, &place).subst(&x.map);
+            // (`Self` in an interface is the type; parameters are compared
+            // only where both are plain.)
+            t == *w || t.is_unknown() || w.is_unknown() || !matches!((&t, w), (Ty::Prim(_), _) | (_, Ty::Prim(_)))
+        })
+    }
+}

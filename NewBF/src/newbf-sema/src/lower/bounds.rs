@@ -95,6 +95,32 @@ impl Lowerer<'_> {
         }
     }
 
+    /// N39: `(Dog)animal`: the object must be a `Dog`, or null. Without the
+    /// checks the cast is taken at its word, as in upstream's release build.
+    pub(super) fn check_cast(&mut self, obj: &Value, from: IrType, to: IrType, at: Span, src: &str) {
+        let (IrType::Ref(f), IrType::Ref(t)) = (from, to) else { return };
+        if !self.checks(at)
+            || f == t
+            || matches!(obj, Value::Const(_))
+            || self.is_subtype_of(f, t)
+            || matches!(self.structs.kinds[t.0 as usize], StructKind::Value)
+        {
+            return;
+        }
+        let Some(is) = self.type_test(obj.clone(), t) else { return };
+        let null = self.fb.cmp(CmpPred::Eq, obj.clone(), Value::Const(Const::Null));
+        let ok = self.fb.bin(IrBin::Or, is, null, IrType::Bool);
+        let good = self.fb.create_block("cast.ok");
+        let bad = self.fb.create_block("cast.bad");
+        self.fb.cond_br(ok, good, bad);
+        self.fb.switch_to(bad);
+        let place = self.place_text(at, src);
+        let name = shown_name(self.structs, t.0 as usize);
+        self.fb.call("Runtime.CastFail", vec![place, Value::str(name)], IrType::Void);
+        self.fb.br(good);
+        self.fb.switch_to(good);
+    }
+
     /// The type and field that hold the length of a corlib sequence.
     fn seq_len(&self, owner: StructId) -> Option<(StructId, u32)> {
         let mut cur = Some(owner);

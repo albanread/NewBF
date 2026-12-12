@@ -81,6 +81,7 @@ pub(super) fn targ_names_round() -> bool {
         let changed = t.asked.iter().any(|k| t.before.get(k) != t.now.get(k));
         t.before = std::mem::take(&mut t.now);
         t.asked.clear();
+        t.mono = None;
         changed
     })
 }

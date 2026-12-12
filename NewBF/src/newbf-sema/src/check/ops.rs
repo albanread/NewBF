@@ -1,0 +1,191 @@
+//! The type of a binary operation, as upstream's `PerformBinaryOperation`
+//! gives it.
+
+use newbf_parser::{BinOp, Member};
+
+use super::conv::{Tri, Val};
+use super::ty::{Found, Index, Prim, Ty};
+
+fn arithmetic(op: BinOp) -> bool {
+    matches!(
+        op,
+        BinOp::Mul
+            | BinOp::Div
+            | BinOp::Mod
+            | BinOp::Add
+            | BinOp::Sub
+            | BinOp::Shl
+            | BinOp::Shr
+            | BinOp::BitAnd
+            | BinOp::BitOr
+            | BinOp::BitXor
+    )
+}
+
+fn fold(op: BinOp, a: i128, b: i128) -> Option<i128> {
+    Some(match op {
+        BinOp::Add => a.checked_add(b)?,
+        BinOp::Sub => a.checked_sub(b)?,
+        BinOp::Mul => a.checked_mul(b)?,
+        BinOp::Div => a.checked_div(b)?,
+        BinOp::Mod => a.checked_rem(b)?,
+        BinOp::BitAnd => a & b,
+        BinOp::BitOr => a | b,
+        BinOp::BitXor => a ^ b,
+        BinOp::Shl if (0..64).contains(&b) => a.checked_mul(1i128 << b)?,
+        BinOp::Shr if (0..64).contains(&b) => a >> b,
+        _ => return None,
+    })
+}
+
+impl<'a> Index<'a> {
+    /// `l op r`, where a value of type `want` is expected.
+    pub fn binary(&self, op: BinOp, l: &Val, r: &Val, want: &Ty, within: Option<usize>) -> Val {
+        if let Some(t) = self.by_symbol(op, l, r) {
+            return Val::of(t);
+        }
+        if !arithmetic(op) {
+            return Val::unknown();
+        }
+        let shift = matches!(op, BinOp::Shl | BinOp::Shr);
+        match (&l.ty, &r.ty) {
+            (Ty::Prim(a), Ty::Prim(b)) => {
+                let constant = (l.constant || l.k.is_some()) && (r.constant || r.k.is_some());
+                let k = match (l.k, r.k) {
+                    (Some(a), Some(b)) => fold(op, a, b),
+                    _ => None,
+                };
+                let ty = self.prims(op, l, *a, r, *b, want, within);
+                let constant = constant && k.is_none();
+                Val { ty, k, constant, untyped: l.untyped && r.untyped, lit: false }
+            }
+            (Ty::Ptr(_), Ty::Ptr(_)) if op == BinOp::Sub => Val::of(Ty::Prim(Prim::Int)),
+            (Ty::Ptr(_), Ty::Prim(b)) if b.is_int() && matches!(op, BinOp::Add | BinOp::Sub) => Val::of(l.ty.clone()),
+            (Ty::Prim(a), Ty::Ptr(_)) if a.is_int() && op == BinOp::Add => Val::of(r.ty.clone()),
+            (Ty::Named(a, _), Ty::Named(b, _)) if a == b && self.is_typed_prim(*a) && op != BinOp::Sub => l.clone().plain(),
+            (Ty::Named(a, _), Ty::Prim(b))
+                if self.is_typed_prim(*a) && b.is_int() && (matches!(op, BinOp::Add | BinOp::Sub) || shift) =>
+            {
+                Val::of(l.ty.clone())
+            }
+            _ if l.lit && r.lit && op == BinOp::Add => l.clone(),
+            _ => Val::unknown(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prims(&self, op: BinOp, l: &Val, a: Prim, r: &Val, b: Prim, want: &Ty, within: Option<usize>) -> Ty {
+        if matches!(op, BinOp::Shl | BinOp::Shr) {
+            // (A number alone is shifted as what is wanted.)
+            return match want {
+                Ty::Prim(w) if l.untyped && r.k.is_none() && w.is_int() && l.k.is_some_and(|k| w.holds(k)) => want.clone(),
+                _ => l.ty.clone(),
+            };
+        }
+        if a != b
+            && let Ty::Prim(w) = want
+            && (w.is_int() || w.is_float())
+            && self.converts(l, want, within) == Tri::Yes
+            && self.converts(r, want, within) == Tri::Yes
+        {
+            return want.clone();
+        }
+        if a == b {
+            if a == Prim::Bool {
+                return if matches!(op, BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor) { l.ty.clone() } else { Ty::Unknown };
+            }
+            if op == BinOp::Sub && !a.is_signed() {
+                if l.untyped && r.untyped {
+                    return l.ty.clone();
+                }
+                let signed_wanted = match want {
+                    Ty::Prim(w) => w.is_signed() || a.is_char(),
+                    // (What was expected is not always known here.)
+                    _ => return Ty::Unknown,
+                };
+                if signed_wanted {
+                    return Ty::Prim(match (a.size(), a.is_char()) {
+                        (4, true) => Prim::I32,
+                        (1, _) => Prim::I16,
+                        (2, _) => Prim::I32,
+                        (4, _) => Prim::I64,
+                        _ => return l.ty.clone(),
+                    });
+                }
+            }
+            return if a.is_char() && !matches!(op, BinOp::BitAnd | BinOp::BitOr) { Ty::Unknown } else { l.ty.clone() };
+        }
+        if a == Prim::Bool || b == Prim::Bool {
+            return Ty::Unknown;
+        }
+        if a.is_char() || b.is_char() {
+            return Ty::Unknown;
+        }
+        let is_const = |v: &Val| v.k.is_some() || v.constant;
+        if is_const(r) {
+            match self.converts(r, &l.ty, within) {
+                Tri::Yes => return l.ty.clone(),
+                Tri::Maybe => return Ty::Unknown,
+                Tri::No => {}
+            }
+        }
+        if l.untyped {
+            match self.converts(l, &r.ty, within) {
+                Tri::Yes => return r.ty.clone(),
+                Tri::Maybe => return Ty::Unknown,
+                Tri::No => {}
+            }
+        }
+        // The larger of the two, a fraction before a whole number.
+        let rank = |p: Prim| p.size() + if p.is_float() { 16 } else { 0 };
+        let (ty, other) = if rank(b) > rank(a) { (b, a) } else { (a, b) };
+        if super::conv::prim_widens(other, ty) { Ty::Prim(ty) } else { Ty::Unknown }
+    }
+
+    /// The result of the operators `op` of the two types, where they all give
+    /// the same; `None` when neither has one.
+    fn by_symbol(&self, op: BinOp, l: &Val, r: &Val) -> Option<Ty> {
+        self.symbol_gives(op.as_str(), &[&l.ty, &r.ty])
+    }
+
+    /// The same of one operand, or of two.
+    pub fn symbol_gives(&self, sym: &str, of: &[&Ty]) -> Option<Ty> {
+        let mut got: Option<Ty> = None;
+        for t in of {
+            let mut at = (*t).clone();
+            for _ in 0..20 {
+                let Ty::Named(i, args) = &at else { break };
+                let map: Vec<(&str, Ty)> = self.decls[*i].gps.iter().copied().zip(args.iter().cloned()).collect();
+                for p in &self.decls[*i].parts {
+                    let src = self.src(p.file);
+                    for m in &p.td.members {
+                        let Member::Method { name, return_ty, params, generic_params, .. } = m else { continue };
+                        if name.text(src).strip_prefix("operator").map(str::trim) != Some(sym) || params.len() != of.len() {
+                            continue;
+                        }
+                        let ty = match self.resolve(return_ty, &self.place_in(*i, *p)) {
+                            Found::Ty(t) if generic_params.is_empty() => t.subst(&map),
+                            _ => Ty::Unknown,
+                        };
+                        match &got {
+                            None => got = Some(ty),
+                            Some(g) if *g == ty => {}
+                            _ => got = Some(Ty::Unknown),
+                        }
+                    }
+                }
+                match self.base_class(*i) {
+                    Some(b) if b != at => at = b.subst(&map),
+                    _ => break,
+                }
+            }
+        }
+        got
+    }
+}
+
+impl Val {
+    fn plain(self) -> Val {
+        Val::of(self.ty)
+    }
+}

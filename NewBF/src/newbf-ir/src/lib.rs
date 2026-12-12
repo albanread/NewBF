@@ -40,15 +40,22 @@ pub const USER_MARK: &str = "__nbuser";
 
 /// N36: `text` as the program wrote its names: without [`USER_MARK`]s.
 pub fn user_name(text: &str) -> std::borrow::Cow<'_, str> {
-    if !text.contains(USER_MARK) {
-        return text.into();
+    let mut out = std::borrow::Cow::Borrowed(text);
+    for mark in [USER_MARK, TWIN_MARK] {
+        if out.contains(mark) {
+            let mut s = String::with_capacity(out.len());
+            for (i, part) in out.split(mark).enumerate() {
+                s.push_str(if i == 0 { part } else { part.trim_start_matches(|c: char| c.is_ascii_digit()) });
+            }
+            out = s.into();
+        }
     }
-    let mut out = String::with_capacity(text.len());
-    for (i, part) in text.split(USER_MARK).enumerate() {
-        out.push_str(if i == 0 { part } else { part.trim_start_matches(|c: char| c.is_ascii_digit()) });
-    }
-    out.into()
+    out
 }
+
+/// N39: between a method's name and its number, where several of one type
+/// differ only in their `where` clauses.
+pub const TWIN_MARK: &str = "__nbtwin";
 pub use print::{format_function, format_ir, format_reflection};
 pub use ty::{IrType, StructId};
 

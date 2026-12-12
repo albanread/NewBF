@@ -22,6 +22,7 @@ mod globals;
 mod api;
 mod bitfield;
 mod build;
+mod check;
 mod constraints;
 mod coroutine;
 mod intern;

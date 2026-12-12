@@ -1,0 +1,947 @@
+//! The types of the source, and the declarations they name.
+
+use std::rc::Rc;
+
+use newbf_lexer::Span;
+use newbf_parser::{
+    Attribute, CompUnit, Expr, GenericParam, Item, Member, Modifier, Param, Type, TypeDecl, TypeKind,
+};
+
+use crate::fxmap::HashMap;
+
+/// A primitive type, as it is written: `int` is not `int64`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Prim {
+    Bool,
+    I8,
+    I16,
+    I32,
+    I64,
+    Int,
+    U8,
+    U16,
+    U32,
+    U64,
+    UInt,
+    C8,
+    C16,
+    C32,
+    F32,
+    F64,
+}
+
+impl Prim {
+    pub fn of(name: &str) -> Option<Prim> {
+        Some(match name {
+            "bool" => Prim::Bool,
+            "int8" => Prim::I8,
+            "int16" => Prim::I16,
+            "int32" => Prim::I32,
+            "int64" => Prim::I64,
+            "int" => Prim::Int,
+            "uint8" => Prim::U8,
+            "uint16" => Prim::U16,
+            "uint32" => Prim::U32,
+            "uint64" => Prim::U64,
+            "uint" => Prim::UInt,
+            "char8" => Prim::C8,
+            "char16" => Prim::C16,
+            "char32" => Prim::C32,
+            "float" => Prim::F32,
+            "double" => Prim::F64,
+            _ => return None,
+        })
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Prim::Bool => "bool",
+            Prim::I8 => "int8",
+            Prim::I16 => "int16",
+            Prim::I32 => "int32",
+            Prim::I64 => "int64",
+            Prim::Int => "int",
+            Prim::U8 => "uint8",
+            Prim::U16 => "uint16",
+            Prim::U32 => "uint32",
+            Prim::U64 => "uint64",
+            Prim::UInt => "uint",
+            Prim::C8 => "char8",
+            Prim::C16 => "char16",
+            Prim::C32 => "char32",
+            Prim::F32 => "float",
+            Prim::F64 => "double",
+        }
+    }
+
+    /// The corlib struct with its members.
+    pub fn struct_name(self) -> &'static str {
+        match self {
+            Prim::Bool => "Boolean",
+            Prim::I8 => "Int8",
+            Prim::I16 => "Int16",
+            Prim::I32 => "Int32",
+            Prim::I64 | Prim::Int => "Int64",
+            Prim::U8 => "UInt8",
+            Prim::U16 => "UInt16",
+            Prim::U32 => "UInt32",
+            Prim::U64 | Prim::UInt => "UInt64",
+            Prim::C8 => "Char8",
+            Prim::C16 => "Char16",
+            Prim::C32 => "Char32",
+            Prim::F32 => "Float",
+            Prim::F64 => "Double",
+        }
+    }
+
+    pub fn is_char(self) -> bool {
+        matches!(self, Prim::C8 | Prim::C16 | Prim::C32)
+    }
+
+    pub fn is_float(self) -> bool {
+        matches!(self, Prim::F32 | Prim::F64)
+    }
+
+    /// An integer that is not a character.
+    pub fn is_int(self) -> bool {
+        !self.is_char() && !self.is_float() && self != Prim::Bool
+    }
+
+    pub fn is_signed(self) -> bool {
+        matches!(self, Prim::I8 | Prim::I16 | Prim::I32 | Prim::I64 | Prim::Int | Prim::F32 | Prim::F64)
+    }
+
+    pub fn size(self) -> u32 {
+        match self {
+            Prim::Bool | Prim::I8 | Prim::U8 | Prim::C8 => 1,
+            Prim::I16 | Prim::U16 | Prim::C16 => 2,
+            Prim::I32 | Prim::U32 | Prim::C32 | Prim::F32 => 4,
+            _ => 8,
+        }
+    }
+
+    /// Whether the number `n` has room in it.
+    pub fn holds(self, n: i128) -> bool {
+        if !self.is_int() {
+            return self.is_float() || n == 0 && self.is_char();
+        }
+        let bits = self.size() * 8;
+        if self.is_signed() {
+            // Upstream takes any constant into an `int64`.
+            bits == 64 || (n >= -(1i128 << (bits - 1)) && n < (1i128 << (bits - 1)))
+        } else {
+            n >= 0 && n < (1i128 << bits)
+        }
+    }
+}
+
+/// A type as the source says it.
+#[derive(Clone, PartialEq, Debug)]
+pub(super) enum Ty {
+    /// Not worked out. Nothing is said of a value of such a type.
+    Unknown,
+    Void,
+    Null,
+    Prim(Prim),
+    /// A declared type, with its own type arguments.
+    Named(usize, Rc<[Ty]>),
+    Ptr(Rc<Ty>),
+    Array(Rc<Ty>, u32),
+    Sized(Rc<Ty>),
+    Nullable(Rc<Ty>),
+    Tuple(Rc<[(Option<Rc<str>>, Ty)]>),
+    Fn { dlg: bool, ret: Rc<Ty>, params: Rc<[Ty]> },
+    /// A type parameter.
+    Param(Rc<str>),
+    /// A type itself, where an expression names one (`Foo.Bar`).
+    Meta(Rc<Ty>),
+}
+
+impl Ty {
+    pub fn is_unknown(&self) -> bool {
+        match self {
+            Ty::Unknown | Ty::Param(_) | Ty::Meta(_) => true,
+            Ty::Named(_, a) => a.iter().any(Ty::is_unknown),
+            Ty::Ptr(t) | Ty::Array(t, _) | Ty::Sized(t) | Ty::Nullable(t) => t.is_unknown(),
+            Ty::Tuple(e) => e.iter().any(|(_, t)| t.is_unknown()),
+            Ty::Fn { ret, params, .. } => ret.is_unknown() || params.iter().any(Ty::is_unknown),
+            _ => false,
+        }
+    }
+
+    /// Whether the type parameter `p` is in it.
+    pub fn names(&self, p: &str) -> bool {
+        match self {
+            Ty::Param(n) => **n == *p,
+            Ty::Named(_, a) => a.iter().any(|t| t.names(p)),
+            Ty::Ptr(t) | Ty::Array(t, _) | Ty::Sized(t) | Ty::Nullable(t) | Ty::Meta(t) => t.names(p),
+            Ty::Tuple(e) => e.iter().any(|(_, t)| t.names(p)),
+            Ty::Fn { ret, params, .. } => ret.names(p) || params.iter().any(|t| t.names(p)),
+            _ => false,
+        }
+    }
+
+    pub fn subst(&self, map: &[(&str, Ty)]) -> Ty {
+        if map.is_empty() {
+            return self.clone();
+        }
+        let sub = |t: &Rc<Ty>| Rc::new(t.subst(map));
+        match self {
+            Ty::Param(n) => map.iter().find(|(m, _)| *m == &**n).map_or_else(|| self.clone(), |(_, t)| t.clone()),
+            Ty::Named(id, a) => Ty::Named(*id, a.iter().map(|t| t.subst(map)).collect()),
+            Ty::Ptr(t) => Ty::Ptr(sub(t)),
+            Ty::Array(t, r) => Ty::Array(sub(t), *r),
+            Ty::Sized(t) => Ty::Sized(sub(t)),
+            Ty::Nullable(t) => Ty::Nullable(sub(t)),
+            Ty::Tuple(e) => Ty::Tuple(e.iter().map(|(n, t)| (n.clone(), t.subst(map))).collect()),
+            Ty::Fn { dlg, ret, params } => {
+                Ty::Fn { dlg: *dlg, ret: sub(ret), params: params.iter().map(|t| t.subst(map)).collect() }
+            }
+            _ => self.clone(),
+        }
+    }
+}
+
+pub(super) enum DeclKind<'a> {
+    Type(&'a TypeDecl),
+    Delegate { dlg: bool, ret: &'a Type, params: &'a [Param] },
+    Alias(&'a Type),
+}
+
+/// A part of a type: its declaration, or an extension of it.
+#[derive(Clone, Copy)]
+pub(super) struct Part<'a> {
+    pub td: &'a TypeDecl,
+    pub file: usize,
+}
+
+pub(super) struct Decl<'a> {
+    pub name: &'a str,
+    pub ns: Rc<str>,
+    pub outer: Option<usize>,
+    pub file: usize,
+    pub kind: DeclKind<'a>,
+    pub gps: Vec<&'a str>,
+    /// The declaration first, then the extensions.
+    pub parts: Vec<Part<'a>>,
+}
+
+impl<'a> Decl<'a> {
+    pub fn td(&self) -> Option<&'a TypeDecl> {
+        match self.kind {
+            DeclKind::Type(td) => Some(td),
+            _ => None,
+        }
+    }
+
+    pub fn is(&self, k: TypeKind) -> bool {
+        self.td().is_some_and(|t| t.kind == k)
+    }
+
+    /// A struct or an enum: its values are copied.
+    pub fn is_value(&self) -> bool {
+        self.is(TypeKind::Struct) || self.is(TypeKind::Enum)
+    }
+
+    pub fn is_ref(&self) -> bool {
+        self.is(TypeKind::Class) || self.is(TypeKind::Interface)
+    }
+}
+
+pub(super) struct File<'a> {
+    pub name: &'a str,
+    pub src: &'a str,
+    pub user: bool,
+    /// `using Ns;`
+    usings: Vec<String>,
+    /// `using static Type;`
+    statics: Vec<&'a Type>,
+}
+
+/// Where a type name is written.
+#[derive(Clone, Default)]
+pub(super) struct Place<'a> {
+    pub file: usize,
+    /// The type around it.
+    pub decl: Option<usize>,
+    pub ns: Rc<str>,
+    /// The type parameters of the method around it.
+    pub gps: Vec<&'a str>,
+}
+
+/// What a name stands for as a type.
+pub(super) enum Found {
+    Ty(Ty),
+    /// There may be one, but not one this pass can name.
+    Maybe,
+    /// No type of the program or of the corlib has that name.
+    Nothing,
+}
+
+#[derive(Default)]
+pub(super) struct Index<'a> {
+    pub files: Vec<File<'a>>,
+    pub decls: Vec<Decl<'a>>,
+    by_name: HashMap<&'a str, Vec<usize>>,
+    exts: Vec<(Part<'a>, Rc<str>, Option<usize>)>,
+    /// The names of extension methods (`this T x`), and of methods that never
+    /// come back (`[NoReturn]`).
+    pub ext_methods: crate::fxmap::HashSet<&'a str>,
+    pub no_return: crate::fxmap::HashSet<&'a str>,
+    /// The mixins that end with a `return` of the caller's.
+    pub leaving_mixins: crate::fxmap::HashSet<&'a str>,
+    /// Member positions by name, for each type met.
+    members: std::cell::RefCell<HashMap<usize, Rc<HashMap<&'a str, Vec<(usize, usize)>>>>>,
+}
+
+/// A member of a type, and the place its types are read in.
+#[derive(Clone)]
+pub(super) struct Mem<'a> {
+    pub m: &'a Member,
+    pub owner: usize,
+    pub part: Part<'a>,
+    /// What the owner's type parameters stand for.
+    pub map: Vec<(&'a str, Ty)>,
+}
+
+pub(super) fn has(mods: &[(Modifier, Span)], m: Modifier) -> bool {
+    mods.iter().any(|(x, _)| *x == m)
+}
+
+pub(super) fn attr_named(attrs: &[Attribute], src: &str, name: &str) -> bool {
+    attrs.iter().any(|a| {
+        let t = a.name.span().text(src);
+        let t = t.rsplit('.').next().unwrap_or(t).trim();
+        t == name || t.strip_suffix("Attribute") == Some(name)
+    })
+}
+
+/// The name a member is found under (the indexer: `this`).
+pub(super) fn member_name<'a>(m: &'a Member, src: &'a str) -> Option<&'a str> {
+    match m {
+        Member::Field { name, .. }
+        | Member::Method { name, .. }
+        | Member::Property { name, .. }
+        | Member::EnumCase { name, .. }
+        | Member::Mixin { name, .. } => Some(name.text(src)),
+        Member::Constructor { .. } => Some("$ctor"),
+        _ => None,
+    }
+}
+
+pub(super) fn modifiers(m: &Member) -> &[(Modifier, Span)] {
+    match m {
+        Member::Field { modifiers, .. }
+        | Member::Method { modifiers, .. }
+        | Member::Property { modifiers, .. }
+        | Member::Constructor { modifiers, .. }
+        | Member::Destructor { modifiers, .. }
+        | Member::Mixin { modifiers, .. }
+        | Member::TypeAlias { modifiers, .. } => modifiers,
+        _ => &[],
+    }
+}
+
+impl<'a> Index<'a> {
+    pub fn add_file(&mut self, name: &'a str, src: &'a str, unit: &'a CompUnit, user: bool) {
+        let file = self.files.len();
+        self.files.push(File { name, src, user, usings: Vec::new(), statics: Vec::new() });
+        self.items(&unit.items, "", file);
+    }
+
+    fn items(&mut self, items: &'a [Item], ns: &str, file: usize) {
+        let src = self.files[file].src;
+        let mut ns: Rc<str> = ns.into();
+        let join = |ns: &str, p: &str| {
+            let p: String = p.chars().filter(|c| !c.is_whitespace()).collect();
+            if ns.is_empty() { p } else { format!("{ns}.{p}") }
+        };
+        for it in items {
+            match it {
+                Item::Namespace { path, body, .. } => {
+                    let full = join(&ns, path.span().text(src));
+                    match body {
+                        Some(b) => self.items(b, &full, file),
+                        None => ns = full.into(),
+                    }
+                }
+                Item::Type(td) => self.type_decl(td, &ns, None, file),
+                Item::Delegate { return_ty, name, generic_params, params, .. } => {
+                    let kind = DeclKind::Delegate { dlg: true, ret: return_ty, params };
+                    self.push(name.text(src), &ns, None, file, kind, generic_params);
+                }
+                Item::TypeAlias { name, generic_params, target, .. } => {
+                    self.push(name.text(src), &ns, None, file, DeclKind::Alias(target), generic_params);
+                }
+                Item::Using { is_static, alias, target, .. } => match alias {
+                    Some(a) => self.push(a.text(src), &ns, None, file, DeclKind::Alias(target), &[]),
+                    None if *is_static => self.files[file].statics.push(target),
+                    None => self.files[file].usings.push(join("", target.span().text(src))),
+                },
+                Item::Error(_) => {}
+            }
+        }
+    }
+
+    fn push(&mut self, name: &'a str, ns: &Rc<str>, outer: Option<usize>, file: usize, kind: DeclKind<'a>, gps: &'a [GenericParam]) {
+        let src = self.files[file].src;
+        let id = self.decls.len();
+        let gps = gps.iter().map(|g| g.name.text(src)).collect();
+        let parts = match kind {
+            DeclKind::Type(td) => vec![Part { td, file }],
+            _ => Vec::new(),
+        };
+        self.decls.push(Decl { name, ns: ns.clone(), outer, file, kind, gps, parts });
+        self.by_name.entry(name).or_default().push(id);
+    }
+
+    fn type_decl(&mut self, td: &'a TypeDecl, ns: &Rc<str>, outer: Option<usize>, file: usize) {
+        let src = self.files[file].src;
+        let part = Part { td, file };
+        for m in &td.members {
+            if let Member::Mixin { name, body: newbf_parser::MethodBody::Block(b), .. } = m
+                && let newbf_parser::Stmt::Block { stmts, .. } = b
+                && matches!(stmts.last(), Some(newbf_parser::Stmt::Return { .. }))
+            {
+                self.leaving_mixins.insert(name.text(src));
+            }
+            if let Member::Method { attributes, name, params, .. } = m {
+                if params.first().is_some_and(|p| {
+                    matches!(p.modifier, Some((newbf_parser::ParamModifier::This | newbf_parser::ParamModifier::ThisRef, _)))
+                }) {
+                    self.ext_methods.insert(name.text(src));
+                }
+                if attr_named(attributes, src, "NoReturn") {
+                    self.no_return.insert(name.text(src));
+                }
+            }
+        }
+        let id = if td.kind == TypeKind::Extension {
+            self.exts.push((part, ns.clone(), outer));
+            None
+        } else {
+            let id = self.decls.len();
+            self.push(td.name.text(src), ns, outer, file, DeclKind::Type(td), &td.generic_params);
+            Some(id)
+        };
+        self.nested(td, ns, id, file);
+    }
+
+    fn nested(&mut self, td: &'a TypeDecl, ns: &Rc<str>, id: Option<usize>, file: usize) {
+        let src = self.files[file].src;
+        for m in &td.members {
+            match m {
+                Member::Nested(n) => self.type_decl(n, ns, id, file),
+                Member::TypeAlias { name, generic_params, target, .. } => {
+                    self.push(name.text(src), ns, id, file, DeclKind::Alias(target), generic_params);
+                }
+                // `function int Fn(int x);` is read as a method.
+                Member::Method {
+                    return_ty: Type::Function { is_delegate: false, return_ty, .. },
+                    name,
+                    generic_params,
+                    params,
+                    body: newbf_parser::MethodBody::None,
+                    ..
+                } => {
+                    let kind = DeclKind::Delegate { dlg: false, ret: return_ty, params };
+                    self.push(name.text(src), ns, id, file, kind, generic_params);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Give each extension to the type it extends.
+    pub fn finish(&mut self) {
+        self.no_return.extend(["FatalError", "NotImplemented", "ThrowUnimplemented"]);
+        for (part, ns, outer) in std::mem::take(&mut self.exts) {
+            let src = self.files[part.file].src;
+            let name = part.td.name.text(src);
+            let last = name.rsplit('.').next().unwrap_or(name).trim();
+            let last: &str = Prim::of(last).map_or(last, |p| p.struct_name());
+            let Some(ids) = self.by_name.get(last) else { continue };
+            let all: Vec<usize> = ids
+                .iter()
+                .copied()
+                .filter(|&i| self.decls[i].td().is_some() && self.decls[i].gps.len() == part.td.generic_params.len())
+                .collect();
+            // Of several types of that name: the one in the same place.
+            let here: Vec<usize> =
+                all.iter().copied().filter(|&i| self.decls[i].ns == ns && self.decls[i].outer == outer).collect();
+            for i in if here.is_empty() { all } else { here } {
+                self.decls[i].parts.push(part);
+            }
+        }
+    }
+
+    pub fn src(&self, file: usize) -> &'a str {
+        self.files[file].src
+    }
+
+    pub fn corlib(&self, name: &str) -> Option<usize> {
+        self.by_name.get(name)?.iter().copied().find(|&i| !self.files[self.decls[i].file].user && self.decls[i].outer.is_none())
+    }
+
+    /// Whether `t` is the corlib's `name`.
+    pub fn is_corlib(&self, t: &Ty, name: &str) -> bool {
+        matches!(t, Ty::Named(id, _) if self.decls[*id].name == name && !self.files[self.decls[*id].file].user)
+    }
+
+    pub fn corlib_ty(&self, name: &str) -> Ty {
+        self.corlib(name).map_or(Ty::Unknown, |i| Ty::Named(i, Rc::new([])))
+    }
+
+    /// The class `Array`'s members stand for; a value of a declared type.
+    pub fn named(&self, id: usize, args: Vec<Ty>) -> Ty {
+        Ty::Named(id, args.into())
+    }
+
+    /// The type around `id` and `id` itself, inside out.
+    pub fn chain(&self, id: Option<usize>) -> impl Iterator<Item = usize> + '_ {
+        std::iter::successors(id, |&i| self.decls[i].outer)
+    }
+
+    /// The type whose `name` with `n` arguments is meant at `at`.
+    fn lookup(&self, name: &str, n: usize, at: &Place<'a>) -> Result<usize, Found> {
+        let Some(ids) = self.by_name.get(name) else { return Err(Found::Nothing) };
+        let fits = |i: usize| self.decls[i].gps.len() == n;
+        for outer in self.chain(at.decl) {
+            if self.decls[outer].name == name && (fits(outer) || n == 0) {
+                return Ok(outer);
+            }
+            for b in self.bases_deep(outer) {
+                if let Some(&i) = ids.iter().find(|&&i| self.decls[i].outer == Some(b) && fits(i)) {
+                    return Ok(i);
+                }
+            }
+        }
+        let globals = |i: usize| self.decls[i].outer.is_none_or(|o| self.decls[o].name.starts_with('{'));
+        let tops: Vec<usize> = ids.iter().copied().filter(|&i| globals(i) && fits(i)).collect();
+        match tops[..] {
+            [i] => return Ok(i),
+            [] => return Err(Found::Maybe),
+            _ => {}
+        }
+        // Of several, the one in the nearest namespace around.
+        let mut ns: &str = &at.ns;
+        loop {
+            let here: Vec<usize> = tops.iter().copied().filter(|&i| *self.decls[i].ns == *ns).collect();
+            match here[..] {
+                [i] => return Ok(i),
+                [] => {}
+                _ => return Err(Found::Maybe),
+            }
+            match ns.rfind('.') {
+                Some(k) => ns = &ns[..k],
+                None if ns.is_empty() => break,
+                None => ns = "",
+            }
+        }
+        let used: Vec<usize> =
+            tops.into_iter().filter(|&i| self.files[at.file].usings.iter().any(|u| **u == *self.decls[i].ns)).collect();
+        if let [i] = used[..] { Ok(i) } else { Err(Found::Maybe) }
+    }
+
+    /// `id` and the classes it derives from.
+    pub fn bases_deep(&self, id: usize) -> Vec<usize> {
+        let mut out = vec![id];
+        let mut at = id;
+        while let Some(b) = self.base_class(at) {
+            let Ty::Named(b, _) = b else { break };
+            if out.contains(&b) || out.len() > 40 {
+                break;
+            }
+            out.push(b);
+            at = b;
+        }
+        out
+    }
+
+    pub fn place_of(&self, id: usize) -> Place<'a> {
+        let d = &self.decls[id];
+        Place { file: d.file, decl: Some(id), ns: d.ns.clone(), gps: Vec::new() }
+    }
+
+    /// The place a part's types are read in.
+    pub fn place_in(&self, owner: usize, part: Part<'a>) -> Place<'a> {
+        let src = self.files[part.file].src;
+        Place { file: part.file, gps: part.td.generic_params.iter().map(|g| g.name.text(src)).collect(), ..self.place_of(owner) }
+    }
+
+    /// Its base class (or base struct), with its own type parameters in it.
+    pub fn base_class(&self, id: usize) -> Option<Ty> {
+        let td = self.decls[id].td()?;
+        let at = Place { decl: self.decls[id].outer, ..self.place_of(id) };
+        let at = Place { gps: self.decls[id].gps.clone(), ..at };
+        td.bases.iter().find_map(|b| match self.resolve(b, &at) {
+            Found::Ty(Ty::Named(i, a)) if !self.decls[i].is(TypeKind::Interface) && self.decls[i].td().is_some() => {
+                Some(Ty::Named(i, a))
+            }
+            _ => None,
+        })
+    }
+
+    /// Each base written for `id` and its extensions; `None` for one that is
+    /// not known.
+    pub fn bases(&self, id: usize) -> Vec<Option<Ty>> {
+        let d = &self.decls[id];
+        let mut out = Vec::new();
+        for p in &d.parts {
+            let mut at = self.place_in(id, *p);
+            at.decl = d.outer;
+            at.gps.extend(d.gps.iter().copied());
+            for b in &p.td.bases {
+                out.push(match self.resolve(b, &at) {
+                    Found::Ty(t) => Some(t),
+                    _ => None,
+                });
+            }
+        }
+        out
+    }
+
+    pub fn resolve(&self, t: &'a Type, at: &Place<'a>) -> Found {
+        let src = self.files[at.file].src;
+        let sub = |t: &'a Type| match self.resolve(t, at) {
+            Found::Ty(t) => Rc::new(t),
+            _ => Rc::new(Ty::Unknown),
+        };
+        Found::Ty(match t {
+            Type::Path { segments, .. } => return self.path(segments, at),
+            Type::Pointer { inner, .. } => Ty::Ptr(sub(inner)),
+            Type::Nullable { inner, .. } => {
+                let t = sub(inner);
+                // `T?` of a class is the class.
+                match &*t {
+                    Ty::Unknown => Ty::Unknown,
+                    Ty::Named(i, _) if self.decls[*i].is_ref() => (*t).clone(),
+                    _ => Ty::Nullable(t),
+                }
+            }
+            Type::Array { inner, rank, .. } => Ty::Array(sub(inner), *rank),
+            Type::Sized { inner, .. } => Ty::Sized(sub(inner)),
+            Type::Tuple { elems, names, .. } => {
+                let name = |i: usize| names.get(i).copied().flatten().map(|s| Rc::from(s.text(src)));
+                Ty::Tuple(elems.iter().enumerate().map(|(i, e)| (name(i), (*sub(e)).clone())).collect())
+            }
+            Type::Function { is_delegate, return_ty, params, .. } => Ty::Fn {
+                dlg: *is_delegate,
+                ret: sub(return_ty),
+                // (A `ref` parameter is not told apart here.)
+                params: params.iter().map(|p| if self.by_ref(p, src) { Ty::Unknown } else { (*sub(p)).clone() }).collect(),
+            },
+            _ => return Found::Maybe,
+        })
+    }
+
+    fn by_ref(&self, p: &Type, src: &str) -> bool {
+        let s = p.span();
+        let before = src.get(..s.lo as usize).unwrap_or("").trim_end();
+        ["ref", "out", "mut", "in"].iter().any(|k| before.ends_with(k))
+    }
+
+    fn path(&self, segments: &'a [newbf_parser::TypeSeg], at: &Place<'a>) -> Found {
+        let src = self.files[at.file].src;
+        let args = |s: &'a newbf_parser::TypeSeg| -> Vec<Ty> {
+            s.args
+                .iter()
+                .map(|a| match self.resolve(a, at) {
+                    Found::Ty(t) => t,
+                    _ => Ty::Unknown,
+                })
+                .collect()
+        };
+        let Some(last) = segments.last() else { return Found::Maybe };
+        let name = last.name.text(src);
+        if let [one] = segments {
+            if one.args.is_empty() {
+                if at.gps.contains(&name) || self.chain(at.decl).any(|i| self.decls[i].gps.contains(&name)) {
+                    return Found::Ty(Ty::Param(name.into()));
+                }
+                if let Some(p) = Prim::of(name) {
+                    return Found::Ty(Ty::Prim(p));
+                }
+                match name {
+                    "void" => return Found::Ty(Ty::Void),
+                    "Self" => {
+                        let Some(id) = at.decl else { return Found::Maybe };
+                        if self.decls[id].is(TypeKind::Interface) {
+                            return Found::Maybe;
+                        }
+                        let a = self.decls[id].gps.iter().map(|g| Ty::Param((*g).into())).collect();
+                        return Found::Ty(Ty::Named(id, a));
+                    }
+                    "var" | "let" | "." | "SelfBase" | "SelfOuter" | "decltype" | "comptype" | "const" | "" => {
+                        return Found::Maybe;
+                    }
+                    _ => {}
+                }
+                if !name.starts_with(|c: char| c.is_alphabetic() || c == '_') {
+                    return Found::Maybe;
+                }
+            }
+            return match self.lookup(name, one.args.len(), at) {
+                Ok(id) => self.decl_ty(id, args(one)),
+                Err(f) => f,
+            };
+        }
+        // `A.B.C`: from the first that is a type, the rest are nested in it;
+        // what is before it is a namespace.
+        let first = (0..segments.len()).find_map(|k| {
+            let s = &segments[k];
+            self.lookup(s.name.text(src), s.args.len(), at).ok().map(|i| (k, i))
+        });
+        if let Some((k, mut id)) = first {
+            let mut ok = true;
+            for s in &segments[k + 1..] {
+                let n = s.name.text(src);
+                let inner = self.by_name.get(n).and_then(|ids| {
+                    let of = self.bases_deep(id);
+                    ids.iter().copied().find(|&i| {
+                        self.decls[i].outer.is_some_and(|o| of.contains(&o)) && self.decls[i].gps.len() == s.args.len()
+                    })
+                });
+                match inner {
+                    Some(i) => id = i,
+                    None => ok = false,
+                }
+            }
+            if ok {
+                return self.decl_ty(id, args(last));
+            }
+        }
+        if self.by_name.contains_key(name) { Found::Maybe } else { Found::Nothing }
+    }
+
+    /// The type an expression's names `A.B` mean, with the arguments of the
+    /// last.
+    pub fn generic_here(&self, path: &[&str], args: Vec<Ty>, at: &Place<'a>) -> Option<Ty> {
+        let (name, outer) = path.split_last()?;
+        let found = |id: usize, args: Vec<Ty>| match self.decl_ty(id, args) {
+            Found::Ty(t) => Some(t),
+            _ => None,
+        };
+        if outer.is_empty() {
+            return found(self.lookup(name, args.len(), at).ok()?, args);
+        }
+        // From the first that is a type, the rest are nested in it.
+        let (k, mut id) = (0..path.len()).find_map(|k| {
+            let n = if k + 1 == path.len() { args.len() } else { 0 };
+            self.lookup(path[k], n, at).ok().map(|i| (k, i))
+        })?;
+        for (j, n) in path.iter().enumerate().skip(k + 1) {
+            let arity = if j + 1 == path.len() { args.len() } else { 0 };
+            let of = self.bases_deep(id);
+            id = *self.by_name.get(n)?.iter().find(|&&i| {
+                self.decls[i].outer.is_some_and(|o| of.contains(&o)) && self.decls[i].gps.len() == arity
+            })?;
+        }
+        found(id, args)
+    }
+
+    /// The type a declaration is, with these arguments: an alias is what it
+    /// names.
+    pub fn decl_ty(&self, id: usize, args: Vec<Ty>) -> Found {
+        let d = &self.decls[id];
+        let map: Vec<(&str, Ty)> = d.gps.iter().copied().zip(args.iter().cloned()).collect();
+        let at = Place { gps: d.gps.clone(), decl: d.outer, ..self.place_of(id) };
+        match &d.kind {
+            DeclKind::Type(_) => Found::Ty(Ty::Named(id, args.into())),
+            DeclKind::Alias(t) => {
+                thread_local!(static DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) });
+                if DEPTH.get() > 20 {
+                    return Found::Maybe;
+                }
+                DEPTH.set(DEPTH.get() + 1);
+                let r = self.resolve(t, &at);
+                DEPTH.set(DEPTH.get() - 1);
+                match r {
+                    Found::Ty(t) => Found::Ty(t.subst(&map)),
+                    _ => Found::Maybe,
+                }
+            }
+            DeclKind::Delegate { dlg, ret, params } => {
+                let t = |t: &'a Type| match self.resolve(t, &at) {
+                    Found::Ty(t) => t.subst(&map),
+                    _ => Ty::Unknown,
+                };
+                Found::Ty(Ty::Fn {
+                    dlg: *dlg,
+                    ret: Rc::new(t(ret)),
+                    params: params.iter().map(|p| if p.modifier.is_some() { Ty::Unknown } else { t(&p.ty) }).collect(),
+                })
+            }
+        }
+    }
+
+    pub fn ty(&self, t: &'a Type, at: &Place<'a>) -> Ty {
+        match self.resolve(t, at) {
+            Found::Ty(t) => t,
+            _ => Ty::Unknown,
+        }
+    }
+
+    fn own_members(&self, id: usize) -> Rc<HashMap<&'a str, Vec<(usize, usize)>>> {
+        if let Some(m) = self.members.borrow().get(&id) {
+            return m.clone();
+        }
+        let mut map: HashMap<&'a str, Vec<(usize, usize)>> = HashMap::default();
+        for (pi, p) in self.decls[id].parts.iter().enumerate() {
+            let src = self.files[p.file].src;
+            let td: &'a TypeDecl = p.td;
+            for (mi, m) in td.members.iter().enumerate() {
+                if let Some(n) = member_name(m, src) {
+                    map.entry(n).or_default().push((pi, mi));
+                }
+            }
+        }
+        let map = Rc::new(map);
+        self.members.borrow_mut().insert(id, map.clone());
+        map
+    }
+
+    /// The members called `name` of `id` itself.
+    pub fn own(&self, id: usize, args: &[Ty], name: &str) -> Vec<Mem<'a>> {
+        let Some(at) = self.own_members(id).get(name).cloned() else { return Vec::new() };
+        let d = &self.decls[id];
+        at.into_iter()
+            .map(|(pi, mi)| {
+                let part = d.parts[pi];
+                let src = self.files[part.file].src;
+                let td: &'a TypeDecl = part.td;
+                let mut map: Vec<(&'a str, Ty)> = d.gps.iter().copied().zip(args.iter().cloned()).collect();
+                if part.td.kind == TypeKind::Extension {
+                    map = part.td.generic_params.iter().map(|g| g.name.text(src)).zip(args.iter().cloned()).collect();
+                }
+                Mem { m: &td.members[mi], owner: id, part, map }
+            })
+            .collect()
+    }
+
+    /// `m`, which the type `id` declares.
+    pub fn mem_of(&self, m: &'a Member, id: usize) -> Option<Mem<'a>> {
+        let part = *self.decls[id].parts.iter().find(|p| p.td.members.iter().any(|x| std::ptr::eq(x, m)))?;
+        Some(Mem { m, owner: id, part, map: Vec::new() })
+    }
+
+    /// The members called `name` of the first of `t` and its bases that has
+    /// any; the second says whether every base is known.
+    pub fn members(&self, t: &Ty, name: &str) -> (Vec<Mem<'a>>, bool) {
+        let mut known = true;
+        let mut at = t.clone();
+        for _ in 0..40 {
+            let Ty::Named(id, args) = &at else { break };
+            let found = self.own(*id, args, name);
+            if !found.is_empty() {
+                return (found, known);
+            }
+            if self.bases(*id).iter().any(Option::is_none) {
+                known = false;
+            }
+            let map: Vec<(&str, Ty)> = self.decls[*id].gps.iter().copied().zip(args.iter().cloned()).collect();
+            match self.base_class(*id) {
+                Some(b) => at = b.subst(&map),
+                None => break,
+            }
+        }
+        (Vec::new(), known)
+    }
+
+    /// Every method called `name` a value of type `t` has: those of `t`, its
+    /// bases, and the interfaces it is declared with.
+    pub fn methods(&self, t: &Ty, name: &str) -> Vec<Mem<'a>> {
+        let mut out: Vec<Mem<'a>> = Vec::new();
+        let mut todo = vec![t.clone()];
+        let mut seen: Vec<usize> = Vec::new();
+        while let Some(t) = todo.pop() {
+            let Ty::Named(id, args) = &t else { continue };
+            if seen.contains(id) {
+                continue;
+            }
+            seen.push(*id);
+            out.extend(self.own(*id, args, name));
+            let map: Vec<(&str, Ty)> = self.decls[*id].gps.iter().copied().zip(args.iter().cloned()).collect();
+            todo.extend(self.bases(*id).into_iter().flatten().map(|b| b.subst(&map)));
+        }
+        out
+    }
+
+    /// `using static` types of a file.
+    pub fn statics(&self, file: usize) -> Vec<Ty> {
+        let at = Place { file, ..Place::default() };
+        self.files[file].statics.iter().map(|t| self.ty(t, &at)).collect()
+    }
+
+    /// The `static { … }` blocks of a namespace hold its globals.
+    pub fn globals(&self) -> impl Iterator<Item = usize> + '_ {
+        (0..self.decls.len()).filter(|&i| self.decls[i].name.starts_with('{'))
+    }
+
+    /// How a type is written in a message.
+    pub fn show(&self, t: &Ty) -> String {
+        let list = |a: &[Ty]| a.iter().map(|t| self.show(t)).collect::<Vec<_>>().join(", ");
+        match t {
+            Ty::Unknown => "?".into(),
+            Ty::Void => "void".into(),
+            Ty::Null => "null".into(),
+            Ty::Prim(p) => p.name().into(),
+            Ty::Named(i, a) => {
+                let mut n = self.decls[*i].name.to_string();
+                for o in self.chain(self.decls[*i].outer) {
+                    n = format!("{}.{n}", self.decls[o].name);
+                }
+                if a.is_empty() { n } else { format!("{n}<{}>", list(a)) }
+            }
+            Ty::Ptr(t) => format!("{}*", self.show(t)),
+            Ty::Array(t, r) => format!("{}[{}]", self.show(t), ",".repeat(*r as usize - 1)),
+            Ty::Sized(t) => format!("{}[…]", self.show(t)),
+            Ty::Nullable(t) => format!("{}?", self.show(t)),
+            Ty::Tuple(e) => format!("({})", e.iter().map(|(_, t)| self.show(t)).collect::<Vec<_>>().join(", ")),
+            Ty::Fn { dlg, ret, params } => {
+                format!("{} {}({})", if *dlg { "delegate" } else { "function" }, self.show(ret), list(params))
+            }
+            Ty::Param(n) => n.to_string(),
+            Ty::Meta(t) => self.show(t),
+        }
+    }
+
+    pub fn has_payload(&self, id: usize) -> bool {
+        self.decls[id]
+            .parts
+            .iter()
+            .any(|p| p.td.members.iter().any(|m| matches!(m, Member::EnumCase { payload, .. } if !payload.is_empty())))
+    }
+
+    /// A type that is a number underneath: an enum without payloads, or
+    /// `struct X : int32`.
+    pub fn is_typed_prim(&self, id: usize) -> bool {
+        let d = &self.decls[id];
+        if d.is(TypeKind::Enum) {
+            return !self.has_payload(id);
+        }
+        d.is(TypeKind::Struct)
+            && self.bases(id).iter().flatten().any(|b| match b {
+                Ty::Prim(_) => true,
+                Ty::Named(i, _) => *i != id && self.decls[*i].is(TypeKind::Struct) && self.is_typed_prim(*i),
+                _ => false,
+            })
+    }
+}
+
+/// The parts of `A.B.C` where an expression is only names.
+pub(super) fn dotted<'a>(e: &Expr, src: &'a str, out: &mut Vec<&'a str>) -> bool {
+    match e {
+        Expr::Ident(s) => {
+            out.push(s.text(src));
+            true
+        }
+        Expr::Member { base, name, conditional: false, .. } => {
+            dotted(base, src, out) && {
+                out.push(name.text(src));
+                true
+            }
+        }
+        _ => false,
+    }
+}
