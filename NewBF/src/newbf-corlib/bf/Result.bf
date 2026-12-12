@@ -25,6 +25,17 @@ enum Result<T, E>
 	case Ok(T value);
 	case Err(E error);
 
+	// N26: upstream's conversions, as on `Result<T>`.
+	public static implicit operator Result<T, E>(T value)
+	{
+		return .Ok(value);
+	}
+
+	public static implicit operator T(Result<T, E> result)
+	{
+		return result.Unwrap();
+	}
+
 	// The `Ok` payload, or the zeroed `T` on `Err` (v1: no FatalError). A generic
 	// enum INSTANCE method that `switch (this)` and returns a payload — the shape
 	// MX-T4.5 proved monomorphizes + dispatches on a `this` `Ref`.

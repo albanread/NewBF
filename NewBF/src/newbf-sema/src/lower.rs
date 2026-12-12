@@ -3204,6 +3204,16 @@ fn collect_insts_items<'a>(
                 body: Some(body), ..
             } => collect_insts_items(body, src, generics, gmethods, t, seen, monos, env),
             Item::Type(td) => {
+                // N26: a generic template's signatures name its own type
+                // parameters; walked unbound, `Result<T, E>` resolved `E`
+                // to a user struct named `E` and instantiated
+                // `Result<ptr, E>`. Each monomorph walks the template with its
+                // env (`record_inst`).
+                if !td.generic_params.is_empty()
+                    && td.generic_params.iter().any(|g| !env.iter().any(|(n, _)| n == g.name.text(src)))
+                {
+                    continue;
+                }
                 // Owner identity for bare same-class generic-method calls inside
                 // this type's bodies: the registered id of the enclosing type
                 // (`None` for an unregistered type — e.g. a generic template).
@@ -3309,6 +3319,9 @@ fn collect_insts_type<'a>(
                     }
                 }
             }
+            Member::Nested(n)
+                if !n.generic_params.is_empty()
+                    && n.generic_params.iter().any(|g| !env.iter().any(|(nm, _)| nm == g.name.text(src))) => {}
             Member::Nested(n) => {
                 // A nested type is its own enclosing owner for its bodies.
                 let nested_owner = t.by_name.raw(&crate::scope::reg_name(n, src)).copied();
@@ -4574,7 +4587,10 @@ fn payload_disc_ty(cases: &[(String, i64, Vec<IrType>)]) -> IrType {
     }
 }
 
-fn payload_enum_slots(cases: &[(String, i64, Vec<IrType>)]) -> Option<Vec<IrType>> {
+fn payload_enum_slots(
+    cases: &[(String, i64, Vec<IrType>)],
+    st: Option<&StructTable>,
+) -> Option<Vec<IrType>> {
     let maxf = cases.iter().map(|(_, _, p)| p.len()).max().unwrap_or(0);
     let mut slots = Vec::with_capacity(maxf);
     for i in 0..maxf {
@@ -4595,6 +4611,19 @@ fn payload_enum_slots(cases: &[(String, i64, Vec<IrType>)]) -> Option<Vec<IrType
                     .max_by_key(|&t| scalar_size(t).unwrap())
                     .unwrap(),
             );
+        } else if let Some(t) = st {
+            // N26: a struct beside other types (`Result<int32, S>`): the
+            // largest member, when it is also the most aligned, holds them all
+            // (each case stores and loads its own type at the slot).
+            let lay: Vec<(IrType, (u64, u64))> =
+                tys.iter().map(|&ty| (ty, ty_layout(t, ty))).collect();
+            let max_align = lay.iter().map(|l| l.1.1).max().unwrap_or(1);
+            let &(big, (bsize, balign)) =
+                lay.iter().max_by_key(|l| (l.1.0, l.1.1)).unwrap();
+            if bsize == 0 || balign < max_align {
+                return None;
+            }
+            slots.push(big);
         } else {
             return None;
         }
@@ -4649,7 +4678,7 @@ fn register_payload_enum_type(td: &TypeDecl, src: &str, t: &mut StructTable) {
         // Payload slot layout (`payload_enum_slots`): each position is the agreed
         // type, or the widest scalar for a heterogeneous one. `None` ⇒ a
         // heterogeneous *struct* payload we can't size — keep the enum int-backed.
-        if let Some(slots) = payload_enum_slots(&cases) {
+        if let Some(slots) = payload_enum_slots(&cases, Some(t)) {
             let mut fields = vec![FieldDef {
                 name: "$disc".to_string(),
                 ty: payload_disc_ty(&cases),
@@ -4756,7 +4785,7 @@ fn register_payload_enum_mono(
     }
     // Union slot layout — each position the agreed type or the widest scalar (see
     // `payload_enum_slots`); `None` ⇒ a heterogeneous struct payload (kept int-backed).
-    let Some(slots) = payload_enum_slots(&cases) else {
+    let Some(slots) = payload_enum_slots(&cases, Some(t)) else {
         return;
     };
     let mut fields = vec![FieldDef {
