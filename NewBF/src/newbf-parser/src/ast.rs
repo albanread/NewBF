@@ -628,8 +628,9 @@ pub enum Type {
         inner: Box<Type>,
         size: Box<Expr>,
     },
-    /// `(A, B, …)` tuple type
-    Tuple { span: Span, elems: Vec<Type> },
+    /// `(A, B, …)` tuple type. `names` holds each element's optional name
+    /// (`(int x, int y)`), one per element (N30).
+    Tuple { span: Span, elems: Vec<Type>, names: Vec<Option<Span>> },
     /// `function Ret(params)` / `delegate Ret(params)` — a function-pointer
     /// or delegate type. Parameter names (if any) are dropped; only the
     /// parameter types are part of the type.

@@ -2394,7 +2394,7 @@ impl<'a> Parser<'a> {
         Some(Stmt::Local {
             span: self.finish(lo),
             is_let: false,
-            ty: Some(Type::Tuple { span: names, elems }),
+            ty: Some(Type::Tuple { span: names, names: vec![None; elems.len()], elems }),
             name: names,
             init: Some(init),
         })
@@ -2762,13 +2762,16 @@ impl<'a> Parser<'a> {
     fn tuple_type(&mut self, lo: u32) -> Type {
         self.bump(); // (
         let mut elems = Vec::new();
+        let mut names = Vec::new();
         while !self.at(TokenKind::RParen) && !self.at(TokenKind::Eof) {
             let before = self.pos;
             elems.push(self.ty());
-            // Named tuple element: `(K key, V value)` — consume the
-            // optional element name.
+            // Named tuple element: `(K key, V value)` — the optional
+            // element name (N30: kept, so `t.key` reads that element).
             if self.at(TokenKind::Ident) {
-                self.bump();
+                names.push(Some(self.bump().span));
+            } else {
+                names.push(None);
             }
             if !self.eat(TokenKind::Comma) {
                 break;
@@ -2781,6 +2784,7 @@ impl<'a> Parser<'a> {
         Type::Tuple {
             span: self.finish(lo),
             elems,
+            names,
         }
     }
 

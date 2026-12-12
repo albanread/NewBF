@@ -433,6 +433,10 @@ struct StructTable {
     /// everywhere is one struct, fields named "0", "1", …). A pre-pass over
     /// type positions registers them; `lower_ty_env` resolves a `Tuple` here.
     tuples: HashMap<String, StructId>,
+    /// N30: a named tuple shape's element names (`(int x, int y)`), by its
+    /// struct; a named shape is its own struct (key `codes|x,y`), so names
+    /// travel with the type. `t.x` reads the element `x` names.
+    tuple_names: HashMap<StructId, Vec<String>>,
     /// N11: fixed-size arrays `T[N]`: (element type codes, N) → a synthesized
     /// value struct of N fields of `T`, and back (element type, N).
     sized: HashMap<(String, u64), StructId>,
@@ -787,7 +791,7 @@ impl StructTable {
                 let ty = match e {
                     TupElem::Plain(t) => Some(*t),
                     TupElem::Struct(n) => t.defs.iter().position(|d| &d.name == n).map(|i| IrType::Struct(StructId(i as u32))),
-                    TupElem::Ref(_) => None,
+                    TupElem::Ref(_) | TupElem::Names(_) => None,
                 };
                 if let Some(ty) = ty {
                     record_inst_tys("Nullable", decl, decl_src, &[ty], &generics, &gmethods, &mut t, &mut seen, &mut monos);
@@ -925,6 +929,10 @@ impl StructTable {
         // N29: tuple shapes an earlier lowering round met (`lower_program`).
         let extra = EXTRA_TUPLES.with(|e| e.borrow().clone());
         for shape in &extra {
+            let (shape, names): (&[TupElem], &[String]) = match shape.split_last() {
+                Some((TupElem::Names(n), rest)) => (rest, n),
+                _ => (shape, &[]),
+            };
             let tys: Option<Vec<IrType>> = shape
                 .iter()
                 .map(|e| match e {
@@ -933,10 +941,11 @@ impl StructTable {
                         let id = StructId(t.defs.iter().position(|d| &d.name == n)? as u32);
                         Some(if matches!(e, TupElem::Struct(_)) { IrType::Struct(id) } else { IrType::Ref(id) })
                     }
+                    TupElem::Names(_) => None,
                 })
                 .collect();
             if let Some(tys) = tys {
-                register_tuple_shape(&tys, &mut t);
+                register_tuple_shape_named(&tys, names, &mut t);
             }
         }
         for (i, f) in files.iter().enumerate() {
@@ -1958,9 +1967,15 @@ fn register_literal_tuples(e: &Expr, src: &str, t: &mut StructTable) {
     };
     match e {
         Expr::Tuple { elems, .. } => {
-            let es: Vec<&Expr> = elems.iter().collect();
+            let es: Vec<&Expr> = elems
+                .iter()
+                .map(|e| match e {
+                    Expr::Named { value, .. } => &**value,
+                    e => e,
+                })
+                .collect();
             if let Some(tys) = lit_tys(&es, t) {
-                register_tuple_shape(&tys, t);
+                register_tuple_shape_named(&tys, &tuple_literal_names(elems, src), t);
             }
             for el in elems {
                 register_literal_tuples(el, src, t);
@@ -2010,9 +2025,47 @@ fn sized_ctor_type(callee: &Expr) -> Option<AstType> {
 }
 
 fn register_tuple_shape(etys: &[IrType], t: &mut StructTable) {
-    let key = type_codes(etys);
-    if t.tuples.contains_key(&key) {
-        return;
+    register_tuple_shape_named(etys, &[], t);
+}
+
+/// N30: the key of a tuple shape: its element type codes, then (if any
+/// element is named) `|` and the names, so `(int x, int y)` is its own
+/// struct beside `(int, int)`.
+fn tuple_key(etys: &[IrType], names: &[String]) -> String {
+    let mut key = type_codes(etys);
+    if names.iter().any(|n| !n.is_empty()) {
+        key.push('|');
+        key.push_str(&names.join(","));
+    }
+    key
+}
+
+/// N30: the element names of a tuple type (empty when none is named).
+fn tuple_type_names(names: &[Option<Span>], src: &str) -> Vec<String> {
+    if names.iter().all(|n| n.is_none()) {
+        return Vec::new();
+    }
+    names.iter().map(|n| n.map_or(String::new(), |s| s.text(src).to_string())).collect()
+}
+
+/// N30: the element names of a tuple literal (`(x: 3, y: 4)`).
+fn tuple_literal_names(elems: &[Expr], src: &str) -> Vec<String> {
+    if !elems.iter().any(|e| matches!(e, Expr::Named { .. })) {
+        return Vec::new();
+    }
+    elems
+        .iter()
+        .map(|e| match e {
+            Expr::Named { name, .. } => name.text(src).to_string(),
+            _ => String::new(),
+        })
+        .collect()
+}
+
+fn register_tuple_shape_named(etys: &[IrType], names: &[String], t: &mut StructTable) -> StructId {
+    let key = tuple_key(etys, names);
+    if let Some(&id) = t.tuples.get(&key) {
+        return id;
     }
     let id = register_mono(t, &format!("$tuple${key}"), StructKind::Value);
     for (i, ety) in etys.iter().enumerate() {
@@ -2020,6 +2073,20 @@ fn register_tuple_shape(etys: &[IrType], t: &mut StructTable) {
         t.field_elems[id.0 as usize].push(None);
     }
     t.tuples.insert(key, id);
+    if names.iter().any(|n| !n.is_empty()) {
+        t.tuple_names.insert(id, names.to_vec());
+    }
+    id
+}
+
+/// N30: the field index a member name selects on struct `id`: its own field
+/// of that name, or, on a named tuple, the element the name names.
+fn field_pos(t: &StructTable, id: StructId, name: &str) -> Option<usize> {
+    let def = &t.defs[id.0 as usize];
+    if let Some(i) = def.fields.iter().position(|f| f.name == name) {
+        return Some(i);
+    }
+    t.tuple_names.get(&id)?.iter().position(|n| n == name)
 }
 
 fn register_tuple_type(ty: &AstType, src: &str, t: &mut StructTable) {
@@ -2030,24 +2097,12 @@ fn register_tuple_type(ty: &AstType, src: &str, t: &mut StructTable) {
 /// alias use registers its target's shapes (N29).
 fn register_tuple_type_env(ty: &AstType, src: &str, t: &mut StructTable, env: TyEnv) {
     match ty {
-        AstType::Tuple { elems, .. } => {
+        AstType::Tuple { elems, names, .. } => {
             for e in elems {
                 register_tuple_type_env(e, src, t, env);
             }
             let etys: Vec<IrType> = elems.iter().map(|e| lower_ty_env(e, src, t, env)).collect();
-            let key = type_codes(&etys);
-            if t.tuples.contains_key(&key) {
-                return;
-            }
-            let id = register_mono(t, &format!("$tuple${key}"), StructKind::Value);
-            for (i, ety) in etys.iter().enumerate() {
-                t.defs[id.0 as usize].fields.push(FieldDef {
-                    name: i.to_string(),
-                    ty: *ety,
-                });
-                t.field_elems[id.0 as usize].push(None);
-            }
-            t.tuples.insert(key, id);
+            register_tuple_shape_named(&etys, &tuple_type_names(names, src), t);
         }
         AstType::Sized { .. } => {
             let Some((base, dims)) = sized_shape(ty, src) else { return };
@@ -4307,10 +4362,7 @@ fn instance_recv_owner(
         Expr::Member { base, name, .. } => {
             let owner = instance_recv_owner(base, src, lookup_local, this_owner, env, t)?;
             let fname = name.text(src);
-            let fidx = t.defs[owner.0 as usize]
-                .fields
-                .iter()
-                .position(|f| f.name == fname)?;
+            let fidx = field_pos(t, owner, fname)?;
             id_of(t.defs[owner.0 as usize].fields[fidx].ty)
         }
         // `new T()` / `new T<Args>()` — resolve the constructed class.
@@ -8961,6 +9013,8 @@ enum TupElem {
     Plain(IrType),
     Struct(String),
     Ref(String),
+    /// N30: the element names of a named shape, as the shape's last entry.
+    Names(Vec<String>),
 }
 
 thread_local! {
@@ -16260,6 +16314,14 @@ impl<'a> Lowerer<'a> {
                 {
                     return r;
                 }
+                if let AstType::Tuple { elems: tys, names, .. } = ty {
+                    // N30: a named shape met first here: the next round has it.
+                    let nm = tuple_type_names(names, src);
+                    let etys: Vec<IrType> = tys.iter().map(|e| lower_ty_env(e, src, self.structs, self.env)).collect();
+                    if !nm.is_empty() && !self.structs.tuples.contains_key(&tuple_key(&etys, &nm)) {
+                        self.note_missing_tuple_named(&etys, &nm);
+                    }
+                }
                 if let AstType::Tuple { elems: tys, .. } = ty
                     && !matches!(to, IrType::Struct(_))
                 {
@@ -17155,7 +17217,7 @@ impl<'a> Lowerer<'a> {
                         let b = format!("{fname}$prop");
                         def.fields.iter().position(|f| f.name == b)
                     };
-                    let i = def.fields.iter().position(|f| f.name == fname).or_else(backing)?;
+                    let i = field_pos(self.structs, id, fname).or_else(backing)?;
                     (i as u32, def.fields[i].ty)
                 };
                 Some((self.fb.field_addr(body_ptr, id, idx), fty))
@@ -19631,7 +19693,7 @@ impl<'a> Lowerer<'a> {
                 }
                 let owner = self.expr_struct_id(base, src)?;
                 let fname = name.text(src);
-                match self.structs.defs[owner.0 as usize].fields.iter().position(|f| f.name == fname) {
+                match field_pos(self.structs, owner, fname) {
                     Some(fidx) => self.structs.field_elems[owner.0 as usize][fidx],
                     // N25: a getter declared `T*` (`list.Ptr[i]`).
                     None => self.sigs_ptr_elem(owner, &format!("get_{fname}")),
@@ -19735,10 +19797,7 @@ impl<'a> Lowerer<'a> {
                 }
                 let owner = self.expr_struct_id(base, src)?;
                 let fname = name.text(src);
-                let fidx = self.structs.defs[owner.0 as usize]
-                    .fields
-                    .iter()
-                    .position(|f| f.name == fname)?;
+                let fidx = field_pos(self.structs, owner, fname)?;
                 let fty = self.structs.defs[owner.0 as usize].fields[fidx].ty;
                 // N29: a value read through `?.` is a `T?`.
                 if *conditional { self.qdot_result_ty(fty) } else { fty }
@@ -21358,10 +21417,14 @@ impl<'a> Lowerer<'a> {
     /// N29: record a tuple shape with no struct yet, for the next lowering
     /// round (`lower_program`).
     fn note_missing_tuple(&self, etys: &[IrType]) {
+        self.note_missing_tuple_named(etys, &[]);
+    }
+
+    fn note_missing_tuple_named(&self, etys: &[IrType], names: &[String]) {
         if etys.iter().any(|t| matches!(t, IrType::Void)) {
             return;
         }
-        let shape: Vec<TupElem> = etys
+        let mut shape: Vec<TupElem> = etys
             .iter()
             .map(|t| match t {
                 IrType::Struct(id) => TupElem::Struct(self.structs.defs[id.0 as usize].name.clone()),
@@ -21369,6 +21432,9 @@ impl<'a> Lowerer<'a> {
                 other => TupElem::Plain(*other),
             })
             .collect();
+        if names.iter().any(|n| !n.is_empty()) {
+            shape.push(TupElem::Names(names.to_vec()));
+        }
         MISSING_TUPLES.with(|m| {
             let mut m = m.borrow_mut();
             if !m.contains(&shape) {
@@ -21400,10 +21466,12 @@ impl<'a> Lowerer<'a> {
             Some(id) => id,
             None => {
                 let etys: Vec<IrType> = vals.iter().map(|(_, t)| *t).collect();
-                match self.structs.tuples.get(&type_codes(&etys)) {
+                // N30: `(x: 3, y: 4)` is a tuple of the named shape.
+                let names = tuple_literal_names(elems, src);
+                match self.structs.tuples.get(&tuple_key(&etys, &names)) {
                     Some(&id) => id,
                     None => {
-                        self.note_missing_tuple(&etys);
+                        self.note_missing_tuple_named(&etys, &names);
                         return None;
                     }
                 }
@@ -21982,10 +22050,7 @@ impl<'a> Lowerer<'a> {
             return self.member_field_on(bv, bt, name);
         };
         // Resolve the field's index + type from the reference's layout.
-        let field = self.structs.defs[id.0 as usize]
-            .fields
-            .iter()
-            .position(|f| f.name == name)
+        let field = field_pos(self.structs, id, name)
             .map(|i| (i as u32, self.structs.defs[id.0 as usize].fields[i].ty));
         let Some((idx, fty)) = field else {
             // N29: a property (`s?.Length`, `b?.Val`): null-guard the plain
@@ -22108,11 +22173,7 @@ impl<'a> Lowerer<'a> {
             // A struct value has no address here; defaulting keeps the IR valid.
             return (undef(IrType::I64), IrType::I64);
         };
-        match self.structs.defs[id.0 as usize]
-            .fields
-            .iter()
-            .position(|f| f.name == name)
-        {
+        match field_pos(self.structs, id, name) {
             Some(i) => {
                 let fty = self.structs.defs[id.0 as usize].fields[i].ty;
                 let fp = self.fb.field_addr(body, id, i as u32);
@@ -23711,6 +23772,28 @@ impl<'a> Lowerer<'a> {
             let (_, val) = self.nullable_parts(v, from);
             return self.coerce(val, inner, to);
         }
+        // N30: a tuple converts to another tuple of as many elements (named
+        // to unnamed, unnamed to named, or other element types), element by
+        // element.
+        if let (IrType::Struct(a), IrType::Struct(b)) = (from, to)
+            && self.is_tuple_struct(a)
+            && self.is_tuple_struct(b)
+            && self.structs.defs[a.0 as usize].fields.len() == self.structs.defs[b.0 as usize].fields.len()
+        {
+            let fa: Vec<IrType> = self.structs.defs[a.0 as usize].fields.iter().map(|f| f.ty).collect();
+            let fb: Vec<IrType> = self.structs.defs[b.0 as usize].fields.iter().map(|f| f.ty).collect();
+            let src_slot = self.fb.alloca(from);
+            self.fb.store(src_slot.clone(), v);
+            let dst = self.fb.alloca(to);
+            for i in 0..fa.len() {
+                let p = self.fb.field_addr(src_slot.clone(), a, i as u32);
+                let x = self.fb.load(p, fa[i]);
+                let cx = self.coerce(x, fa[i], fb[i]);
+                let q = self.fb.field_addr(dst.clone(), b, i as u32);
+                self.fb.store(q, cx);
+            }
+            return self.fb.load(dst, to);
+        }
         // N20: a derived value struct converts to its base: the base's
         // fields are its prefix.
         if let (IrType::Struct(a), IrType::Struct(b)) = (from, to) {
@@ -24823,14 +24906,18 @@ fn lower_ty_env(ty: &AstType, src: &str, structs: &StructTable, env: TyEnv) -> I
         // A tuple resolves to its synthetic value struct (registered by the
         // pre-pass under the element `type_codes`). Unregistered ⇒ a pointer-
         // sized fallback (only reached for tuples in positions the pass skips).
-        AstType::Tuple { elems, .. } => {
+        AstType::Tuple { elems, names, .. } => {
             let etys: Vec<IrType> = elems
                 .iter()
                 .map(|e| lower_ty_env(e, src, structs, env))
                 .collect();
+            // N30: a named shape is its own struct; an unregistered one
+            // falls back to the unnamed shape (its names then do not resolve,
+            // which is an error, never a wrong field).
             structs
                 .tuples
-                .get(&type_codes(&etys))
+                .get(&tuple_key(&etys, &tuple_type_names(names, src)))
+                .or_else(|| structs.tuples.get(&type_codes(&etys)))
                 .map(|&id| IrType::Struct(id))
                 .unwrap_or(IrType::Ptr)
         }

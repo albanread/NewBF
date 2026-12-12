@@ -609,7 +609,7 @@ impl Builder {
                 span: *span,
                 inner: Box::new(self.lower_type(inner, f)),
             },
-            Type::Tuple { span, elems } => TypeRef::Tuple {
+            Type::Tuple { span, elems, .. } => TypeRef::Tuple {
                 span: *span,
                 elems: elems.iter().map(|e| self.lower_type(e, f)).collect(),
             },
