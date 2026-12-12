@@ -143,6 +143,8 @@ mod tests {
             Expr::Cast { ty, operand, .. } => {
                 format!("(cast {} {})", sxt(src, ty), sx(src, operand))
             }
+            Expr::CondDecl { name, init, .. } => format!("(conddecl {} {})", name.text(src), sx(src, init)),
+            Expr::OffsetOf { ty, field, .. } => format!("(offsetof {} {})", sxt(src, ty), field.text(src)),
             Expr::SizeOf { ty, kw, .. } => format!("({} {})", kw.as_str(), sxt(src, ty)),
             Expr::TypeOf { ty, .. } => format!("(typeof {})", sxt(src, ty)),
             Expr::DotIdent { name, .. } => format!(".{}", name.text(src)),
@@ -469,12 +471,13 @@ mod tests {
         assert_eq!(ok("p->Length"), "(. p Length)");
         // Named tuple literal.
         assert_eq!(ok("(x: 3, y: 4)"), "(tuple (named x 3) (named y 4))");
-        // Declaration-condition `if (Type name = expr)` — prefix consumed,
-        // value becomes the condition.
+        // Declaration-condition `if (Type name = expr)` (N28: kept as a
+        // `CondDecl`, which binds the name), also `if (let v = e)`.
         assert_eq!(
             ok_stmt("if (int i = f()) g();"),
-            "(if (call f) (expr (call g)))"
+            "(if (conddecl i (call f)) (expr (call g)))"
         );
+        assert_eq!(ok_stmt("if (let v = f()) g();"), "(if (conddecl v (call f)) (expr (call g)))");
     }
 
     #[test]

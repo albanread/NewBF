@@ -3812,7 +3812,7 @@ fn collect_insts_expr<'a>(
             inner, src, generics, gmethods, t, seen, monos, env, cur_owner, locals,
         ),
         // `sizeof(List<int>)` instantiates the type it names.
-        Expr::SizeOf { ty, .. } => use_in_type(ty, src, generics, gmethods, t, seen, monos, env),
+        Expr::SizeOf { ty, .. } | Expr::OffsetOf { ty, .. } => use_in_type(ty, src, generics, gmethods, t, seen, monos, env),
         Expr::Unary { operand, .. }
         | Expr::PostInc { operand, .. }
         | Expr::PostDec { operand, .. }
@@ -6300,6 +6300,7 @@ fn collect_lambdas_expr<'a>(
         Expr::Unary { operand, .. }
         | Expr::Prefix { operand, .. }
         | Expr::Cast { operand, .. }
+        | Expr::CondDecl { init: operand, .. }
         | Expr::PostInc { operand, .. }
         | Expr::PostDec { operand, .. } => collect_lambdas_expr(operand, src, structs, inline),
         Expr::Binary { lhs, rhs, .. } => {
@@ -6443,6 +6444,7 @@ fn lambda_bodies_in<'a>(e: &'a Expr, out: &mut Vec<&'a Stmt>) {
         | Expr::Prefix { operand: x, .. }
         | Expr::Generic { base: x, .. }
         | Expr::Cast { operand: x, .. }
+        | Expr::CondDecl { init: x, .. }
         | Expr::Named { value: x, .. } => lambda_bodies_in(x, out),
         Expr::Binary { lhs, rhs, .. } => {
             lambda_bodies_in(lhs, out);
@@ -6816,6 +6818,7 @@ fn expr_has_lambda(e: &Expr) -> bool {
         Expr::Unary { operand, .. }
         | Expr::Prefix { operand, .. }
         | Expr::Cast { operand, .. }
+        | Expr::CondDecl { init: operand, .. }
         | Expr::PostInc { operand, .. }
         | Expr::PostDec { operand, .. } => expr_has_lambda(operand),
         Expr::Binary { lhs, rhs, .. } => expr_has_lambda(lhs) || expr_has_lambda(rhs),
@@ -7197,6 +7200,7 @@ fn expr_assigns_name(e: &Expr, name: &str, src: &str) -> bool {
         Expr::Unary { operand, .. }
         | Expr::Prefix { operand, .. }
         | Expr::Cast { operand, .. }
+        | Expr::CondDecl { init: operand, .. }
         | Expr::PostInc { operand, .. }
         | Expr::PostDec { operand, .. } => expr_assigns_name(operand, name, src),
         Expr::Binary { lhs, rhs, .. } => {
@@ -7434,6 +7438,7 @@ fn expr_has_free_name(e: &Expr, bound: &HashSet<String>, src: &str) -> bool {
         Expr::Unary { operand, .. }
         | Expr::Prefix { operand, .. }
         | Expr::Cast { operand, .. }
+        | Expr::CondDecl { init: operand, .. }
         | Expr::PostInc { operand, .. }
         | Expr::PostDec { operand, .. } => expr_has_free_name(operand, bound, src),
         Expr::Binary { lhs, rhs, .. } => {
@@ -7488,6 +7493,7 @@ fn collect_free_names(e: &Expr, bound: &HashSet<String>, src: &str, out: &mut Ve
         Expr::Unary { operand, .. }
         | Expr::Prefix { operand, .. }
         | Expr::Cast { operand, .. }
+        | Expr::CondDecl { init: operand, .. }
         | Expr::PostInc { operand, .. }
         | Expr::PostDec { operand, .. } => collect_free_names(operand, bound, src, out),
         Expr::Binary { lhs, rhs, .. } => {
@@ -7541,6 +7547,7 @@ fn expr_references_this(e: &Expr) -> bool {
         Expr::Unary { operand, .. }
         | Expr::Prefix { operand, .. }
         | Expr::Cast { operand, .. }
+        | Expr::CondDecl { init: operand, .. }
         | Expr::PostInc { operand, .. }
         | Expr::PostDec { operand, .. } => expr_references_this(operand),
         Expr::Binary { lhs, rhs, .. } => expr_references_this(lhs) || expr_references_this(rhs),
@@ -12265,6 +12272,91 @@ impl<'a> Lowerer<'a> {
                     self.bind(nm, local, fty, None);
                 }
             }
+            // N28: `(int64 x, int64? y) = (a, 3);` declares each element (the
+            // name span is the whole `(…)`).
+            Stmt::Local { ty: Some(tty @ AstType::Tuple { elems, .. }), name, init, .. } if name.text(src).starts_with('(') => {
+                let text = name.text(src);
+                let inner = &text[1..text.len().saturating_sub(1)];
+                let mut names = Vec::new();
+                let mut depth = 0i32;
+                let mut cur = String::new();
+                for ch in inner.chars().chain(std::iter::once(',')) {
+                    match ch {
+                        '(' | '<' | '[' => depth += 1,
+                        ')' | '>' | ']' => depth -= 1,
+                        ',' if depth == 0 => {
+                            let nm: String = cur
+                                .trim_end()
+                                .chars()
+                                .rev()
+                                .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '@')
+                                .collect::<Vec<_>>()
+                                .into_iter()
+                                .rev()
+                                .collect();
+                            names.push(nm);
+                            cur.clear();
+                            continue;
+                        }
+                        _ => {}
+                    }
+                    cur.push(ch);
+                }
+                let t = lower_value_ty(tty, src, self.structs, self.env);
+                let ety: Vec<IrType> = elems.iter().map(|e| lower_value_ty(e, src, self.structs, self.env)).collect();
+                if names.len() != ety.len() {
+                    self.diag_at(*name, src, "a tuple declaration names a different number of elements than its type has");
+                    return;
+                }
+                let vals: Vec<(Value, IrType)> = match init.as_ref().map(strip_parens) {
+                    Some(Expr::Tuple { elems: es, .. }) if es.len() == ety.len() => es
+                        .iter()
+                        .zip(&ety)
+                        .map(|(e, &et)| {
+                            let (v, vt) = if arg_is_pending(e, src) {
+                                self.lower_arg_targeted(et, e, src).unwrap_or_else(|| self.expr(e, src))
+                            } else {
+                                self.expr(e, src)
+                            };
+                            (self.coerce(v, vt, et), et)
+                        })
+                        .collect(),
+                    Some(e) => {
+                        let (v, vt) = if arg_is_pending(e, src) {
+                            self.lower_arg_targeted(t, e, src).unwrap_or_else(|| self.expr(e, src))
+                        } else {
+                            self.expr(e, src)
+                        };
+                        let IrType::Struct(vid) = vt else {
+                            self.diag_at(e.span(), src, "a tuple declaration needs a tuple value");
+                            return;
+                        };
+                        let fields: Vec<IrType> = self.structs.defs[vid.0 as usize].fields.iter().map(|f| f.ty).collect();
+                        if fields.len() != ety.len() {
+                            self.diag_at(e.span(), src, "the tuple value has a different number of elements than the declaration");
+                            return;
+                        }
+                        let slot = self.fb.alloca(vt);
+                        self.fb.store(slot.clone(), v);
+                        let mut out = Vec::new();
+                        for (i, (&ft, &et)) in fields.iter().zip(&ety).enumerate() {
+                            let a = self.fb.field_addr(slot.clone(), vid, i as u32);
+                            let fv = self.fb.load(a, ft);
+                            out.push((self.coerce(fv, ft, et), et));
+                        }
+                        out
+                    }
+                    None => ety.iter().map(|&et| (zero_of(et), et)).collect(),
+                };
+                for ((nm, (v, et)), ast) in names.iter().zip(vals).zip(elems) {
+                    let local = self.fb.alloca(et);
+                    self.fb.store(local.clone(), v);
+                    if nm != "_" && !nm.is_empty() {
+                        let pe = pointer_elem_env(ast, src, self.structs, self.env);
+                        self.bind(nm, local, et, pe);
+                    }
+                }
+            }
             Stmt::Local { ty, name, init, is_let, .. } => {
                 if *is_let {
                     self.let_locals.insert(name.text(src).to_string());
@@ -14107,6 +14199,11 @@ impl<'a> Lowerer<'a> {
                 self.caps_expr(els, src, bound, seen, caps);
             }
             Expr::Cast { operand, .. } => self.caps_expr(operand, src, bound, seen, caps),
+            // N28: the declared name is bound for what follows, not captured.
+            Expr::CondDecl { name, init, .. } => {
+                self.caps_expr(init, src, bound, seen, caps);
+                bound.insert(name.text(src).to_string());
+            }
             Expr::Call { callee, args, .. }
             | Expr::Index {
                 base: callee, args, ..
@@ -14655,6 +14752,26 @@ impl<'a> Lowerer<'a> {
             // reference is pointer-sized).
             // N20: upstream's `sizeof` leaves out tail padding (`strideof`
             // keeps it); `alignof` is the alignment.
+            // N28: `offsetof(T, f)`, from the same layout `sizeof` reads.
+            Expr::OffsetOf { ty, field, .. } => {
+                let it = lower_ty_env(ty, src, self.structs, self.env);
+                let name = field.text(src);
+                let off = match it {
+                    IrType::Struct(id) => self.structs.defs[id.0 as usize]
+                        .fields
+                        .iter()
+                        .position(|f| f.name == name)
+                        .and_then(|i| struct_layout(self.structs, id).offsets.get(i).copied()),
+                    _ => None,
+                };
+                match off {
+                    Some(o) => (Value::int(o as i128, IrType::I64), IrType::I64),
+                    None => {
+                        self.diag_at(*field, src, &format!("`offsetof`: the type has no field `{name}`"));
+                        (Value::int(0, IrType::I64), IrType::I64)
+                    }
+                }
+            }
             Expr::SizeOf { ty, kw, .. } => {
                 let it = lower_ty_env(ty, src, self.structs, self.env);
                 let sized = matches!(it, IrType::Struct(id) if self.structs.sized_info.contains_key(&id));
@@ -14792,6 +14909,7 @@ impl<'a> Lowerer<'a> {
                 rhs,
                 ..
             } => self.case_test(lhs, rhs, src),
+            Expr::CondDecl { ty, name, init, .. } => self.cond_decl(ty.as_ref(), *name, init, src),
             Expr::Binary {
                 op: AstBin::NullCoalesce,
                 lhs,
@@ -17874,6 +17992,36 @@ impl<'a> Lowerer<'a> {
     /// compare its discriminant against the named case, and bind each payload
     /// field to its `let`-name. A non-enum scrutinee or an unknown case evaluates
     /// to `false` and binds nothing.
+    /// N28: `if (let v = maybe)` / `if (T x = e)`: bind the name (in the
+    /// current scope, as a case test's names) to the value, unwrapped from a
+    /// nullable; the condition is that a nullable has a value or that a
+    /// reference is not null.
+    fn cond_decl(&mut self, ty: Option<&AstType>, name: Span, init: &Expr, src: &str) -> (Value, IrType) {
+        let want = ty.map(|t| lower_value_ty(t, src, self.structs, self.env));
+        let (v, vt) = self.expr(init, src);
+        let nm = name.text(src).to_string();
+        let (cond, val, et) = if let Some(inner) = nullable_inner(self.structs, vt) {
+            let (has, val) = self.nullable_parts(v, vt);
+            (has, val, inner)
+        } else if matches!(vt, IrType::Ptr | IrType::Ref(_)) {
+            let c = self.fb.cmp(CmpPred::Ne, v.clone(), Value::Const(Const::Null));
+            (c, v, vt)
+        } else {
+            self.diag_at(
+                init.span(),
+                src,
+                "a declaration as a condition needs a nullable value or a reference",
+            );
+            (Value::bool(false), v, vt)
+        };
+        let bt = want.filter(|w| nullable_inner(self.structs, *w).is_none()).unwrap_or(et);
+        let val = self.coerce(val, et, bt);
+        let slot = self.fb.alloca(bt);
+        self.fb.store(slot.clone(), val);
+        self.bind(&nm, slot, bt, None);
+        (cond, IrType::Bool)
+    }
+
     fn case_test(&mut self, lhs: &Expr, pat: &Expr, src: &str) -> (Value, IrType) {
         let defer = std::mem::replace(&mut self.case_out_defer, false);
         let (sv, st) = self.expr(lhs, src);

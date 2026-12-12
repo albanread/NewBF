@@ -315,6 +315,22 @@ pub enum Expr {
         ty: Type,
         operand: Box<Expr>,
     },
+    /// N28: a declaration as a condition, `if (let v = maybe)` / `if (T x =
+    /// e)`: true when the value is present (a nullable with a value, a
+    /// non-null reference), with `name` bound to it (unwrapped).
+    CondDecl {
+        span: Span,
+        ty: Option<Type>,
+        name: Span,
+        init: Box<Expr>,
+    },
+    /// N28: `offsetof(Type, field)` — a field's byte offset (a compile-time
+    /// `int`).
+    OffsetOf {
+        span: Span,
+        ty: Type,
+        field: Span,
+    },
     /// `sizeof(Type)` — the byte size of a type (a compile-time `int`).
     SizeOf {
         span: Span,
@@ -415,6 +431,8 @@ impl Expr {
             | Expr::Prefix { span, .. }
             | Expr::Generic { span, .. }
             | Expr::Cast { span, .. }
+            | Expr::OffsetOf { span, .. }
+            | Expr::CondDecl { span, .. }
             | Expr::SizeOf { span, .. }
             | Expr::TypeOf { span, .. }
             | Expr::DotIdent { span, .. }

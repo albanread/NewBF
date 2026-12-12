@@ -709,6 +709,7 @@ impl Cx<'_> {
             Expr::Prefix { operand, .. } => self.flow_use(operand, env),
             Expr::Generic { base, .. } => self.flow_use(base, env),
             Expr::Cast { operand, .. } => self.flow_use(operand, env),
+            Expr::CondDecl { init, .. } => self.flow_use(init, env),
             Expr::DotIdent { .. } => {}
             Expr::Tuple { elems, .. } => {
                 // A tuple literal aggregates its elements — a bare tracked
@@ -846,6 +847,7 @@ impl Cx<'_> {
             | Expr::PostInc { operand, .. }
             | Expr::PostDec { operand, .. }
             | Expr::Cast { operand, .. }
+            | Expr::CondDecl { init: operand, .. }
             | Expr::Prefix { operand, .. } => self.drop_all_idents(operand, env),
             Expr::Binary { lhs, rhs, .. } => {
                 self.drop_all_idents(lhs, env);

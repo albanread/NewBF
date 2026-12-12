@@ -32,9 +32,13 @@ impl Lexer<'_> {
             let start = self.pos;
             let kind = self.next_kind();
             debug_assert!(self.pos > start, "lexer failed to advance");
+            // N28: `@@y` names the `y` that a `@y` declaration shadows. NewBF
+            // keeps a `@y` local under the name `@y`, so the shadowed one is
+            // plain `y`: the token is the name after the `@@`.
+            let lo = if kind == TokenKind::Ident && self.b[start..].starts_with(b"@@") { start + 2 } else { start };
             self.out.push(Token {
                 kind,
-                span: Span::new(self.file, start as u32, self.pos as u32),
+                span: Span::new(self.file, lo as u32, self.pos as u32),
             });
         }
         let end = self.b.len() as u32;
@@ -91,6 +95,12 @@ impl Lexer<'_> {
             b'@' if self.at(1) == b'$' && self.at(2) == b'"' => {
                 self.pos += 2;
                 self.string(TokenKind::InterpStr)
+            }
+            // N28: `@@ident` — the identifier a `@ident` shadows (see `run`).
+            b'@' if self.at(1) == b'@' && is_ident_start(self.at(2)) => {
+                self.pos += 2;
+                self.ident_tail();
+                TokenKind::Ident
             }
             // `@ident` — a verbatim identifier (escapes a keyword).
             b'@' if is_ident_start(self.at(1)) => {

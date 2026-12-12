@@ -2,7 +2,7 @@
 
 | file | compiled? | passed / total | first diagnostic |
 |---|---|---|---|
-| Aliases.bf | no | 0 / 0 | Aliases.bf:95: parse error: expected an expression |
+| Aliases.bf | no | 0 / 0 | Aliases.bf:81: error: no method 'EmitTypeBody' matching these arguments on 'Compiler' (in 'Aliases.EmittedByAlias.Generate') |
 | Anonymous.bf | no | 0 / 0 | Anonymous.bf:19: error: no enum has a case named '.Right' (in 'Anonymous.StructA.GetDirection') |
 | Append.bf | no | 0 / 0 | Append.bf:92: error: the name 'Self' does not exist in the current context (in 'Append.ClassG.get_sValue') |
 | AppendDebugInfo.bf | no | 0 / 0 | AppendDebugInfo.bf:77: error: 'new:alloc': 'alloc' is not an allocator (its type has no 'AllocObject', 'AllocTyped', 'Alloc' or 'Free' method) (in 'AppendDebugI |
@@ -38,7 +38,7 @@
 | Interop.bf | no | 0 / 0 | Interop.bf:458: error: no method 'MethodA2' matching these arguments on 'sa0' (in 'Interop.TestBasics') |
 | Ints.bf | no | 0 / 0 | Ints.bf:74: error: no method 'Parse' matching these arguments on 'int64' (in 'Ints.Int64ParseTest') |
 | LambdaCaptureMarking.bf | no | 0 / 0 | LambdaCaptureMarking.bf:76: error: cannot resolve 'invoke = new () => { holder.mAction(); }': NewBF found no member, method or value for it (in 'LambdaCaptureMa |
-| Lambdas.bf | no | 0 / 0 | Lambdas.bf:157: parse error: expected an expression |
+| Lambdas.bf | no | 0 / 0 | Lambdas.bf:169: error: this initializer's object has no type NewBF can resolve here (in 'Lambdas.TestClosuresOfAnotherProjectsTypes') |
 | LocalFunctions.bf | yes | 13 / 13 |  |
 | Lookups.bf | no | 0 / 0 | Lookups.bf:16: error: the name 'global' does not exist in the current context (in '{.Main') |
 | Loops.bf | no | 0 / 0 | Loops.bf:115: error: operator '...' is not supported on these operands (in 'Loops.TestBasics') |
@@ -47,7 +47,7 @@
 | MethodCalls.bf | no | 0 / 0 | MethodCalls.bf:286: error: cannot infer the type arguments of generic method 'AddFloats' from these arguments; write them explicitly ('AddFloats<…>(…)') (in 'Me |
 | MethodSelection.bf | no | 0 / 0 | MethodSelection.bf:135: error: the name 'Handler' does not exist in the current context (in 'MethodSelection.TestBasics') |
 | Mixins.bf | no | 0 / 0 | Mixins.bf:182: error: no method 'MixA' matching these arguments on 'mc' (in 'Mixins.TestBasics') |
-| NullConditional.bf | no | 0 / 0 | NullConditional.bf:82: error: the name 'i' does not exist in the current context (in 'NullConditional.TestBasic') |
+| NullConditional.bf | no | 0 / 0 | NullConditional.bf:81: error: a declaration as a condition needs a nullable value or a reference (in 'NullConditional.TestBasic') |
 | Nullable.bf | yes | 3 / 3 |  |
 | Numerics.bf | no | 0 / 0 | Numerics.bf:18: error: the name 'bool4' does not exist in the current context (in 'Numerics.TestNativeVectors') |
 | Objects.bf | yes | 2 / 2 |  |
@@ -71,7 +71,7 @@
 | Switches.bf | yes | 2 / 2 |  |
 | Threads.bf | no | 0 / 0 | Threads.bf:13: error: no method 'Start' matching these arguments on 'thread' (in 'Threads.TestJoinAfterJoined') |
 | TrackedAlloc.bf | yes | 0 / 0 |  |
-| Tuples.bf | no | 0 / 0 | Tuples.bf:93: parse error: expected ':' in conditional expression |
+| Tuples.bf | no | 0 / 0 | Tuples.bf:103: parse error: expected ':' in conditional expression |
 | TypeLookup.bf | yes | 0 / 0 |  |
 | TypeNames.bf | no | 0 / 0 | TypeNames.bf:32: error: undefined value reaches code: cmp eq is undef:i64 (in 'TypeNames.TestNames') |
 | TypedAllocatorMixins.bf | no | 0 / 0 | TypedAllocatorMixins.bf:45: error: 'new:ScopedAllocTyped!': mixin allocators are not supported yet (in 'TypedAllocatorMixins.AllocateList') |

@@ -216,6 +216,19 @@ impl Printer<'_> {
                 self.line(d + 1, "ty:");
                 self.ty(ty, d + 2);
             }
+            Expr::CondDecl { ty, name, init, .. } => {
+                self.line(d, &format!("CondDecl {}", self.txt(*name)));
+                if let Some(ty) = ty {
+                    self.line(d + 1, "ty:");
+                    self.ty(ty, d + 2);
+                }
+                self.expr(init, d + 1);
+            }
+            Expr::OffsetOf { ty, field, .. } => {
+                self.line(d, &format!("OffsetOf .{}", self.txt(*field)));
+                self.line(d + 1, "ty:");
+                self.ty(ty, d + 2);
+            }
             Expr::TypeOf { ty, .. } => {
                 self.line(d, "TypeOf");
                 self.line(d + 1, "ty:");

@@ -301,10 +301,12 @@ impl<'a> Synth<'a> {
             | Expr::Bool(_)
             | Expr::Null(_)
             | Expr::SizeOf { .. }
+            | Expr::OffsetOf { .. }
             | Expr::TypeOf { .. }
             | Expr::DotIdent { .. } => {}
             Expr::This(s) if self.instance => out.push((s.lo as usize, s.hi as usize, "this.mThis".into())),
             Expr::This(_) | Expr::Base(_) => self.fail("`this`/`base` in a coroutine body"),
+            Expr::CondDecl { .. } => self.fail("a declaration in a condition in a coroutine body"),
             Expr::Paren { inner: x, .. }
             | Expr::Unary { operand: x, .. }
             | Expr::PostInc { operand: x, .. }

@@ -1063,7 +1063,15 @@ impl<'a> Parser<'a> {
             // unambiguous unary start. A *definite* type (pointer / generic
             // / array / tuple) also commits before `& * - + ~ ! ++ --`
             // (e.g. `(char8*)&mVal`, `(int)-1`).
-            let definite = Self::is_definite_type(&ty);
+            // N28: a primitive type name is a type, never a value:
+            // `(int32)*z` is a cast of `*z`, not `int32 * z`.
+            let definite = Self::is_definite_type(&ty)
+                || matches!(&ty, Type::Path { segments, .. } if segments.len() == 1
+                    && segments[0].args.is_empty()
+                    && matches!(segments[0].name.text(self.src),
+                        "int" | "uint" | "int8" | "int16" | "int32" | "int64" | "uint8" | "uint16"
+                        | "uint32" | "uint64" | "float" | "double" | "bool" | "char8" | "char16"
+                        | "char32" | "void"));
             let commit = Self::can_start_unary(self.kind())
                 || (definite
                     && matches!(
@@ -1217,6 +1225,18 @@ impl<'a> Parser<'a> {
                     let ty = self.ty();
                     self.expect(TokenKind::RParen, "`)` after type argument");
                     Expr::TypeOf { span, ty }
+                } else {
+                    Expr::Ident(span)
+                }
+            }
+            Keyword::OffsetOf => {
+                self.bump();
+                if self.eat(TokenKind::LParen) {
+                    let ty = self.ty();
+                    self.expect(TokenKind::Comma, "`,` after the type in `offsetof`");
+                    let field = self.expect_ident_span("a field name in `offsetof`");
+                    self.expect(TokenKind::RParen, "`)` after `offsetof`'s field");
+                    Expr::OffsetOf { span, ty, field }
                 } else {
                     Expr::Ident(span)
                 }
@@ -1417,6 +1437,12 @@ impl<'a> Parser<'a> {
         if self.at(TokenKind::LBracket) {
             let _ = self.attributes();
             return self.stmt();
+        }
+        // N28: `(int64 x, int64? y) = (a, 3);`
+        if self.at(TokenKind::LParen)
+            && let Some(s) = self.try_tuple_decl()
+        {
+            return s;
         }
         // Labeled statement: `label: stmt` (e.g. `outer: for (…)`).
         if self.at(TokenKind::Ident) && self.nth_kind(1) == TokenKind::Colon {
@@ -1832,15 +1858,28 @@ impl<'a> Parser<'a> {
     /// `var`/`let` binding primary, so this targets the typed form.
     fn cond_expr(&mut self) -> Expr {
         let save = self.save();
+        let lo = self.start();
+        // N28: `if (let v = maybe)` / `if (var o = obj)`.
+        if (self.at_kw(Keyword::Var) || self.at_kw(Keyword::Let))
+            && self.nth_kind(1) == TokenKind::Ident
+            && self.nth_kind(2) == TokenKind::Assign
+        {
+            self.bump(); // var / let
+            let name = self.bump().span;
+            self.bump(); // =
+            let init = Box::new(self.expr());
+            return Expr::CondDecl { span: self.finish(lo), ty: None, name, init };
+        }
         if self.at(TokenKind::Ident) {
-            let _ty = self.ty();
+            let ty = self.ty();
             if self.diagnostics.len() == save.diag_len
                 && self.at(TokenKind::Ident)
                 && self.nth_kind(1) == TokenKind::Assign
             {
-                self.bump(); // name
+                let name = self.bump().span; // name
                 self.bump(); // =
-                return self.expr();
+                let init = Box::new(self.expr());
+                return Expr::CondDecl { span: self.finish(lo), ty: Some(ty), name, init };
             }
             self.restore(save);
         }
@@ -2245,6 +2284,48 @@ impl<'a> Parser<'a> {
             span: self.finish(lo),
             body,
         }
+    }
+
+    /// N28: a typed tuple declaration, `(int64 x, int64? y) = (a, 3);`: every
+    /// element is a type and a name, and `=` follows the `)`. A `Local` whose
+    /// type is the tuple type and whose name span is the whole `(…)` (sema
+    /// reads the names from it). `None` (nothing consumed) otherwise.
+    fn try_tuple_decl(&mut self) -> Option<Stmt> {
+        let save = self.save();
+        let lo = self.start();
+        let open = self.cur().span;
+        self.bump(); // (
+        let mut elems = Vec::new();
+        loop {
+            let before = self.pos;
+            let t = self.ty();
+            if self.pos == before || !self.at(TokenKind::Ident) || self.diagnostics.len() != save.diag_len {
+                self.restore(save);
+                return None;
+            }
+            self.bump(); // the element's name
+            elems.push(t);
+            if self.eat(TokenKind::Comma) {
+                continue;
+            }
+            break;
+        }
+        let close = self.cur().span;
+        if elems.len() < 2 || !self.eat(TokenKind::RParen) || !self.at(TokenKind::Assign) {
+            self.restore(save);
+            return None;
+        }
+        self.bump(); // =
+        let init = self.expr();
+        self.expect(TokenKind::Semicolon, "`;` after local variable");
+        let names = Span::new(open.file, open.lo, close.hi);
+        Some(Stmt::Local {
+            span: self.finish(lo),
+            is_let: false,
+            ty: Some(Type::Tuple { span: names, elems }),
+            name: names,
+            init: Some(init),
+        })
     }
 
     fn local(&mut self, consume_semi: bool) -> Stmt {

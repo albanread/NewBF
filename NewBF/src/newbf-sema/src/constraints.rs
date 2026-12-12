@@ -752,6 +752,7 @@ impl InstCx<'_> {
             | Expr::PostDec { operand: inner, .. }
             | Expr::Prefix { operand: inner, .. }
             | Expr::Cast { operand: inner, .. }
+            | Expr::CondDecl { init: inner, .. }
             | Expr::Member { base: inner, .. }
             | Expr::Generic { base: inner, .. } => self.walk_expr(inner, src),
             Expr::Binary { lhs, rhs, .. } => {
