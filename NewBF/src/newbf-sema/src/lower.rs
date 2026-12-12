@@ -1591,6 +1591,11 @@ fn register_tuples_in_type(td: &TypeDecl, src: &str, t: &mut StructTable) {
                 }
                 if let MethodBody::Block(s) = body {
                     register_tuples_in_stmt(s, src, t);
+                    let mut es = Vec::new();
+                    collect_stmt_exprs(s, &mut es);
+                    for e in es {
+                        register_literal_tuples(e, src, t);
+                    }
                 }
             }
             // N18: a generic method's signature tuple that names none of its
@@ -1739,6 +1744,69 @@ fn sized_len(size: &Expr, src: &str) -> Option<u64> {
     };
     // N23: `int[0]` is an empty sized array (a struct with no fields).
     (n <= 1 << 20).then_some(n)
+}
+
+/// N26: the tuple shapes an untyped literal needs: `(12, 2.3f)` and a call
+/// with several `..` arguments (`M(.. 12, .. 2.3f)` yields a tuple), when
+/// every element is a literal whose type is known before lowering.
+fn register_literal_tuples(e: &Expr, src: &str, t: &mut StructTable) {
+    let lit_tys = |es: &[&Expr], t: &StructTable| -> Option<Vec<IrType>> {
+        es.iter()
+            .map(|e| match strip_parens(e) {
+                Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Char(_) => {
+                    infer_arg_ty(e, src, t, &[], &|_| None)
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    match e {
+        Expr::Tuple { elems, .. } => {
+            let es: Vec<&Expr> = elems.iter().collect();
+            if let Some(tys) = lit_tys(&es, t) {
+                register_tuple_shape(&tys, t);
+            }
+            for el in elems {
+                register_literal_tuples(el, src, t);
+            }
+        }
+        Expr::Call { callee, args, .. } => {
+            let es: Vec<&Expr> = args.iter().filter(|a| cascade_arg(a, src)).collect();
+            if es.len() > 1
+                && let Some(tys) = lit_tys(&es, t)
+            {
+                register_tuple_shape(&tys, t);
+            }
+            register_literal_tuples(callee, src, t);
+            for a in args {
+                register_literal_tuples(a, src, t);
+            }
+        }
+        Expr::Paren { inner, .. } => register_literal_tuples(inner, src, t),
+        Expr::Unary { operand, .. } => register_literal_tuples(operand, src, t),
+        Expr::Binary { lhs, rhs, .. } => {
+            register_literal_tuples(lhs, src, t);
+            register_literal_tuples(rhs, src, t);
+        }
+        Expr::Assign { target, value, .. } => {
+            register_literal_tuples(target, src, t);
+            register_literal_tuples(value, src, t);
+        }
+        _ => {}
+    }
+}
+
+fn register_tuple_shape(etys: &[IrType], t: &mut StructTable) {
+    let key = type_codes(etys);
+    if t.tuples.contains_key(&key) {
+        return;
+    }
+    let id = register_mono(t, &format!("$tuple${key}"), StructKind::Value);
+    for (i, ety) in etys.iter().enumerate() {
+        t.defs[id.0 as usize].fields.push(FieldDef { name: i.to_string(), ty: *ety });
+        t.field_elems[id.0 as usize].push(None);
+    }
+    t.tuples.insert(key, id);
 }
 
 fn register_tuple_type(ty: &AstType, src: &str, t: &mut StructTable) {
@@ -5907,6 +5975,10 @@ fn local_fn_bodies<'a>(stmt: &'a Stmt, out: &mut Vec<&'a Stmt>) {
         | Stmt::Defer { body, .. } => local_fn_bodies(body, out),
         _ => {}
     }
+}
+
+fn collect_stmt_exprs<'a>(stmt: &'a Stmt, out: &mut Vec<&'a Expr>) {
+    for_each_stmt_expr(stmt, &mut |e| out.push(e));
 }
 
 fn for_each_stmt_expr<'a>(stmt: &'a Stmt, f: &mut dyn FnMut(&'a Expr)) {
@@ -11964,6 +12036,37 @@ impl<'a> Lowerer<'a> {
                     }
                 }
             }
+            // N26: `var (a, b) = tuple;` binds each element (the parser
+            // keeps only the `(` as the name).
+            Stmt::Local { ty: None, name, init: Some(init), .. } if name.text(src) == "(" => {
+                let rest = src.get(name.hi as usize..).unwrap_or("");
+                let names: Vec<String> = rest[..rest.find(')').unwrap_or(0)]
+                    .split(',')
+                    .map(|n| n.trim().to_string())
+                    .collect();
+                let (v, t) = self.expr(init, src);
+                let IrType::Struct(id) = t else {
+                    self.diag_at(init.span(), src, "a destructuring `var (…)` needs a tuple value");
+                    return;
+                };
+                let slot = self.fb.alloca(t);
+                self.fb.store(slot.clone(), v);
+                let ftys: Vec<IrType> = self.structs.defs[id.0 as usize].fields.iter().map(|f| f.ty).collect();
+                if ftys.len() != names.len() {
+                    self.diag_at(init.span(), src, "a destructuring `var (…)` names a different number of elements than the tuple has");
+                    return;
+                }
+                for (i, (nm, fty)) in names.iter().zip(ftys).enumerate() {
+                    if nm == "_" || nm.is_empty() {
+                        continue;
+                    }
+                    let addr = self.fb.field_addr(slot.clone(), id, i as u32);
+                    let ev = self.fb.load(addr, fty);
+                    let local = self.fb.alloca(fty);
+                    self.fb.store(local.clone(), ev);
+                    self.bind(nm, local, fty, None);
+                }
+            }
             Stmt::Local { ty, name, init, is_let, .. } => {
                 if *is_let {
                     self.let_locals.insert(name.text(src).to_string());
@@ -13926,6 +14029,19 @@ impl<'a> Lowerer<'a> {
     fn expr_discarded(&mut self, e: &Expr, src: &str) -> (Value, IrType) {
         let before = LOWER_DIAGS.with(|d| d.borrow().len());
         let r = self.expr(e, src);
+        // N26: upstream calls a struct's `ReturnValueDiscarded()` when a
+        // call's result of that type is thrown away.
+        if let IrType::Struct(id) = r.1
+            && matches!(strip_parens(e), Expr::Call { .. })
+            && let Some(sig) = self.structs.methods[id.0 as usize]
+                .get("ReturnValueDiscarded")
+                .and_then(|v| v.iter().find(|s| s.is_instance && s.params.len() == 1))
+                .cloned()
+        {
+            let slot = self.fb.alloca(r.1);
+            self.fb.store(slot.clone(), r.0.clone());
+            self.fb.call(sig.full_name.clone(), vec![slot], sig.ret);
+        }
         if let Value::Const(Const::Undef(t)) = &r.0
             && *t != IrType::Void
             && !matches!(e, Expr::Ident(q) if q.text(src) == "?")
@@ -13948,6 +14064,14 @@ impl<'a> Lowerer<'a> {
     fn cascade_parts<'e>(&self, e: &'e Expr, src: &str) -> Option<(&'e Expr, Vec<&'e Expr>)> {
         let mut calls = Vec::new();
         let mut cur = e;
+        // N26: `x..mF = 1` (a cascaded assignment to a field) is the last step.
+        if let Expr::Assign { target, .. } = e
+            && let Expr::Member { base, name, .. } = &**target
+            && cascade_dots(base, *name, src).is_some()
+        {
+            calls.push(e);
+            cur = base;
+        }
         while let Expr::Call { callee, .. } = cur
             && let Expr::Member { base, name, .. } = &**callee
             && cascade_dots(base, *name, src).is_some()
@@ -13966,11 +14090,56 @@ impl<'a> Lowerer<'a> {
     /// discarded) and yield `root`'s value. The receiver is bound to a hidden
     /// local named `..` (no Beef name can collide with it).
     fn lower_cascade(&mut self, root: &Expr, calls: &[&Expr], src: &str) -> (Value, IrType) {
+        // N26: a struct place (`p..mX = 3`) cascades on itself, not a copy.
+        if matches!(strip_parens(root), Expr::Ident(_) | Expr::Member { .. })
+            && let Some((place, t @ IrType::Struct(_))) = self.lvalue(strip_parens(root), src)
+        {
+            return self.cascade_steps(place, t, None, calls, src);
+        }
         let (v, t) = self.expr(root, src);
         let slot = self.fb.alloca(t);
         self.fb.store(slot.clone(), v.clone());
         let elem = self.value_ptr_elem(&v).or_else(|| self.last_addr_elem);
+        self.cascade_steps(slot, t, elem, calls, src)
+    }
+
+    fn cascade_steps(
+        &mut self,
+        slot: Value,
+        t: IrType,
+        elem: Option<IrType>,
+        calls: &[&Expr],
+        src: &str,
+    ) -> (Value, IrType) {
         for call in calls {
+            if let Expr::Assign { span, op, target, value } = call
+                && let Expr::Member { span: mspan, base, name, conditional } = &**target
+                && let Some(dots) = cascade_dots(base, *name, src)
+            {
+                let saved = self.scopes.last().and_then(|m| m.get("..").cloned());
+                self.bind("..", slot.clone(), t, elem);
+                let synth = Expr::Assign {
+                    span: *span,
+                    op: *op,
+                    target: Box::new(Expr::Member {
+                        span: *mspan,
+                        base: Box::new(Expr::Ident(dots)),
+                        name: *name,
+                        conditional: *conditional,
+                    }),
+                    value: value.clone(),
+                };
+                self.expr_discarded(&synth, src);
+                match saved {
+                    Some(b) => {
+                        self.scopes.last_mut().unwrap().insert("..".to_string(), b);
+                    }
+                    None => {
+                        self.scopes.last_mut().unwrap().remove("..");
+                    }
+                }
+                continue;
+            }
             let Expr::Call { span, callee, args } = call else { continue };
             let Expr::Member { span: mspan, base, name, conditional } = &**callee else { continue };
             let Some(dots) = cascade_dots(base, *name, src) else { continue };
@@ -14026,9 +14195,93 @@ impl<'a> Lowerer<'a> {
             let alloc = Expr::Prefix { span: *span, kw: *kw, qualifier: *qualifier, operand: Box::new(root.clone()) };
             return self.lower_cascade(&alloc, &calls, src);
         }
-        if let Expr::Call { .. } = e
+        // N26: `scope Foo()..mA = 4` parses as an assignment to `scope
+        // (Foo()..mA)`: re-root it on the allocation.
+        if let Expr::Assign { span, op, target, value } = e
+            && let Expr::Prefix { span: pspan, kw: kw @ (PrefixKw::New | PrefixKw::Scope), qualifier, operand } = &**target
+            && let Expr::Member { span: mspan, base, name, conditional } = &**operand
+            && cascade_dots(base, *name, src).is_some()
+        {
+            let alloc = Expr::Prefix {
+                span: Span { file: pspan.file, lo: pspan.lo, hi: base.span().hi },
+                kw: *kw,
+                qualifier: *qualifier,
+                operand: base.clone(),
+            };
+            let synth = Expr::Assign {
+                span: *span,
+                op: *op,
+                target: Box::new(Expr::Member { span: *mspan, base: Box::new(alloc), name: *name, conditional: *conditional }),
+                value: value.clone(),
+            };
+            return self.expr(&synth, src);
+        }
+        // N26: `M(.. a, b)` calls M, drops its result and yields `a`; with
+        // several `..` arguments, a tuple of them.
+        if let Expr::Call { span, callee, args } = e
+            && args.iter().any(|a| cascade_arg(a, src))
+        {
+            let mut saved = Vec::new();
+            let mut picked = Vec::new();
+            let mut new_args = Vec::with_capacity(args.len());
+            for a in args {
+                if !cascade_arg(a, src) {
+                    new_args.push(a.clone());
+                    continue;
+                }
+                let (v, t) = self.expr(a, src);
+                // `.. 2.3f` is a `float` (a bare literal lowers as `double`).
+                let (v, t) = match strip_parens(a) {
+                    Expr::Float(_) => match infer_arg_ty(a, src, self.structs, &[], &|_| None) {
+                        Some(ft) if ft != t => (self.coerce(v, t, ft), ft),
+                        _ => (v, t),
+                    },
+                    _ => (v, t),
+                };
+                let elem = self.value_ptr_elem(&v).or(self.last_addr_elem);
+                let slot = self.fb.alloca(t);
+                self.fb.store(slot.clone(), v);
+                // Bound under the argument's own text: no Beef name is `12`,
+                // and an identifier argument names the same value.
+                let name = a.span().text(src).to_string();
+                saved.push((name.clone(), self.scopes.last().and_then(|m| m.get(&name).cloned())));
+                self.bind(&name, slot, t, elem);
+                let id = Expr::Ident(a.span());
+                picked.push(id.clone());
+                // Wrapped so the rewritten call does not see a `..` again.
+                let hi = a.span().hi;
+                new_args.push(Expr::Paren { span: Span { file: a.span().file, lo: hi, hi }, inner: Box::new(id) });
+            }
+            let call = Expr::Call { span: *span, callee: callee.clone(), args: new_args };
+            self.expr_discarded(&call, src);
+            let r = if picked.len() == 1 {
+                self.expr(&picked[0], src)
+            } else {
+                self.expr(&Expr::Tuple { span: *span, elems: picked }, src)
+            };
+            for (name, b) in saved.into_iter().rev() {
+                match b {
+                    Some(b) => {
+                        self.scopes.last_mut().unwrap().insert(name, b);
+                    }
+                    None => {
+                        self.scopes.last_mut().unwrap().remove(&name);
+                    }
+                }
+            }
+            return r;
+        }
+        if let Expr::Call { .. } | Expr::Assign { .. } = e
             && let Some((root, calls)) = self.cascade_parts(e, src)
         {
+            if let Expr::Prefix { span, kw: kw @ (PrefixKw::New | PrefixKw::Scope), qualifier, operand } = root
+                && let Some((r2, mut c2)) = self.cascade_parts(operand, src)
+            {
+                // `new Foo()..M()..mF = 1`: the assignment wrapped the `new`.
+                c2.extend(calls);
+                let alloc = Expr::Prefix { span: *span, kw: *kw, qualifier: *qualifier, operand: Box::new(r2.clone()) };
+                return self.lower_cascade(&alloc, &c2, src);
+            }
             let root = root.clone();
             return self.lower_cascade(&root, &calls, src);
         }
@@ -20717,7 +20970,10 @@ impl<'a> Lowerer<'a> {
         // index the slot, and `call_indirect`. The whole sequence is emitted
         // inline in the current block (like the existing virtual call), so every
         // value dominates its use trivially (no new block, no phi — R8-safe).
-        if let Some((body_ptr, owner_id)) = self.struct_base(base, src)
+        // N26: the receiver is lowered once for both branches: a struct
+        // returned by a call (`sa.Method0(1).HandleResult()`) ran twice.
+        let recv = self.struct_base(base, src);
+        if let Some((body_ptr, owner_id)) = recv.clone()
             && matches!(self.structs.kinds[owner_id.0 as usize], StructKind::Interface)
             && let Some(r) = self.emit_iface_dispatch(body_ptr, owner_id, mname, arg_vals.clone())
         {
@@ -20725,7 +20981,7 @@ impl<'a> Lowerer<'a> {
         }
         // Instance call `obj.Method(args)` / `this.Method(args)`. `members: true`
         // admits instance overloads (matched past `this`) and statics.
-        if let Some((body_ptr, owner_id)) = self.struct_base(base, src)
+        if let Some((body_ptr, owner_id)) = recv
             && let Some(sig) = self.structs.methods[owner_id.0 as usize]
                 .get(&self.mut_bucket(owner_id, mname, base, src))
                 .and_then(|cands| pick_overload_dflt(cands, &arg_tys, true))
@@ -22315,6 +22571,20 @@ fn params_elem_env(ty: &AstType, src: &str, structs: &StructTable, env: TyEnv) -
 
 /// N25: the span of the `..` in a cascade `base..name`, or `None` for a
 /// plain member access.
+/// N26: an argument written `.. a` (the parser drops the `..`).
+fn cascade_arg(a: &Expr, src: &str) -> bool {
+    if matches!(a, Expr::Prefix { .. }) {
+        return false;
+    }
+    let lo = a.span().lo as usize;
+    let Some(before) = src.get(..lo) else { return false };
+    let b = before.trim_end();
+    b.ends_with("..") && !b.ends_with("...") && {
+        let rest = b[..b.len() - 2].trim_end();
+        rest.ends_with('(') || rest.ends_with(',')
+    }
+}
+
 fn cascade_dots(base: &Expr, name: Span, src: &str) -> Option<Span> {
     let b = base.span();
     let gap = src.get(b.hi as usize..name.lo as usize)?;
