@@ -18,6 +18,7 @@
 //! `BfSystem.cpp`, `BfModule.cpp`.
 
 mod fxmap;
+mod globals;
 mod api;
 mod bitfield;
 mod build;

@@ -12,6 +12,10 @@
 //!     /path/to/beef-upstream/IDEHelper/Tests/src docs/UPSTREAM-TESTS.md
 //! ```
 //!
+//! N38: as upstream's workspace does, a file is compiled together with the
+//! projects its `BeefProj.toml` depends on (LibA, LibB, LibC), and the suite's
+//! other test project, TestsB, is a row of its own.
+//!
 //! (or set `NEWBF_UPSTREAM` to the directory and omit the first argument).
 //! Each file runs in a child process (`--one FILE --skip N`), so a crash or a
 //! hang in one test costs that test only: the parent records it as failed and
@@ -83,6 +87,11 @@ fn parent(dir: &Path, out: Option<&str>) {
         .filter(|p| p.extension().and_then(|x| x.to_str()) == Some("bf"))
         .collect();
     files.sort();
+    if let Some(root) = dir.parent()
+        && root.join("TestsB/src").is_dir()
+    {
+        files.push(root.join("TestsB"));
+    }
     let exe = std::env::current_exe().expect("current exe");
     let mut rows = Vec::new();
     for f in &files {
@@ -251,29 +260,80 @@ fn find_tests(items: &[Item], src: &str, ns: &str, out: &mut Vec<(Vec<String>, S
     }
 }
 
+/// The `.bf` files under `dir`, in order.
+fn bf_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let mut all: Vec<PathBuf> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).collect();
+    all.sort();
+    for p in all {
+        if p.is_dir() {
+            bf_files(&p, out);
+        } else if p.extension().is_some_and(|x| x == "bf") {
+            out.push(p);
+        }
+    }
+}
+
+/// The projects the one in `dir` depends on, each before what needs it.
+fn dependencies(dir: &Path, root: &Path, out: &mut Vec<PathBuf>) {
+    let toml = std::fs::read_to_string(dir.join("BeefProj.toml")).unwrap_or_default();
+    let Some(line) = toml.lines().find_map(|l| l.trim().strip_prefix("Dependencies")) else { return };
+    let names = line.trim_start_matches([' ', '=', '{']).split(',').filter_map(|d| d.split('=').next());
+    for n in names {
+        let dep = root.join(n.trim());
+        if dep != dir && dep.join("src").is_dir() && !out.contains(&dep) {
+            dependencies(&dep, root, out);
+            out.push(dep);
+        }
+    }
+}
+
 fn child(path: &Path, skip: usize) {
     newbf_llvm::install_crash_handler();
     newbf_llvm::set_guard_mode(GuardMode::Thunk);
-    let src = std::fs::read_to_string(path).expect("read test file");
-    let name = path.file_name().unwrap().to_string_lossy().into_owned();
-    let (unit, pdiags) = parse_file(&src, FileId(0));
     let say = |s: String| {
         use std::io::Write;
         println!("{s}");
         let _ = std::io::stdout().flush();
     };
-    if let Some(d) = pdiags.first() {
-        let line = src[..d.span.lo as usize].matches('\n').count() + 1;
-        say(format!("DIAG {name}:{line}: parse error: {}", d.message));
-        return;
+    // The file (or the project's files), the shim, the projects it needs.
+    let mut paths = Vec::new();
+    let (project, root) = if path.is_dir() {
+        bf_files(&path.join("src"), &mut paths);
+        (path.to_path_buf(), path.parent().map(Path::to_path_buf))
+    } else {
+        paths.push(path.to_path_buf());
+        let p = path.parent().and_then(Path::parent).unwrap_or(Path::new("")).to_path_buf();
+        (p.clone(), Some(p))
+    };
+    let own = paths.len();
+    let mut deps = Vec::new();
+    dependencies(&project, &root.unwrap_or_default(), &mut deps);
+    deps.iter().for_each(|d| bf_files(&d.join("src"), &mut paths));
+    let mut texts: Vec<(String, String)> = Vec::new();
+    for p in &paths {
+        let name = p.file_name().unwrap().to_string_lossy().into_owned();
+        texts.push((name, std::fs::read_to_string(p).expect("read test file")));
     }
-    let (shim_unit, _) = parse_file(SHIM, FileId(1));
-    let files = [
-        SourceFile { file: FileId(0), src: &src, unit: &unit, name: &name },
-        SourceFile { file: FileId(1), src: SHIM, unit: &shim_unit, name: "TestShim.bf" },
-    ];
+    texts.push(("TestShim.bf".into(), SHIM.into()));
+    let mut units = Vec::new();
+    for (i, (name, src)) in texts.iter().enumerate() {
+        let (unit, pdiags) = parse_file(src, FileId(i as u32));
+        if let Some(d) = pdiags.first() {
+            let line = src[..d.span.lo as usize].matches('\n').count() + 1;
+            say(format!("DIAG {name}:{line}: parse error: {}", d.message));
+            return;
+        }
+        units.push(unit);
+    }
+    let files: Vec<SourceFile> = texts
+        .iter()
+        .zip(&units)
+        .enumerate()
+        .map(|(i, ((name, src), unit))| SourceFile { file: FileId(i as u32), src, unit, name })
+        .collect();
     let program = newbf_sema::analyze(&files);
     if let Some(d) = program.diagnostics.first() {
+        let (name, src) = texts.get(d.span.file.0 as usize).cloned().unwrap_or_default();
         let line = src.get(..d.span.lo as usize).map_or(0, |p| p.matches('\n').count() + 1);
         say(format!("DIAG {name}:{line}: {}", d.message));
         return;
@@ -285,6 +345,10 @@ fn child(path: &Path, skip: usize) {
             return;
         }
     };
+    // `--one FILE --all`: every diagnostic, for work on one file.
+    if std::env::args().any(|a| a == "--all") {
+        emit.diagnostics.iter().for_each(|d| eprintln!("{d}"));
+    }
     if let Some(d) = emit.diagnostics.first() {
         say(format!("DIAG {d}"));
         return;
@@ -324,7 +388,9 @@ fn child(path: &Path, skip: usize) {
         }
     }
     let mut tests = Vec::new();
-    find_tests(&unit.items, &src, "", &mut tests);
+    for f in &files[..own] {
+        find_tests(&f.unit.items, f.src, "", &mut tests);
+    }
     say(format!("TOTAL {}", tests.len()));
     let take: extern "C" fn() -> i32 = match jit.lookup("System.Test.TakeFails").or_else(|| jit.lookup("Test.TakeFails")) {
         // SAFETY: the shim's `static int32 TakeFails()` — a nullary `i32` fn.

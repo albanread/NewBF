@@ -109,8 +109,9 @@ impl Builder {
         let empty = self.interner.empty();
         for t in &self.types {
             // Extensions reopen an existing type; anonymous types (empty
-            // name) have no name to collide on — both are exempt.
-            if t.kind == TypeKindD::Extension || t.name == empty {
+            // name) have no name to collide on — both are exempt. (N38: and a
+            // namespace's `static { }` blocks, which are one type `{`.)
+            if t.kind == TypeKindD::Extension || t.name == empty || self.interner.resolve(t.name) == "{" {
                 continue;
             }
             let (ck, cid) = match t.enclosing_type {

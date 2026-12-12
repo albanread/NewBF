@@ -5182,6 +5182,11 @@ fn qualified_gen_owner(base: &Expr, src: &str, env: TyEnv, t: &StructTable) -> O
                 _ => None,
             }
         }
+        // N38: `Ns.Type.M(3)`, `Outer.Inner.M<int>()`.
+        Expr::Member { .. } => match ctor_class_path_ty(base, src, t)? {
+            IrType::Struct(id) | IrType::Ref(id) => Some(id),
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -5224,11 +5229,16 @@ fn instance_recv_owner(
         Expr::Ident(s) => id_of(lookup_local(s.text(src))?),
         // A simple field of a resolvable receiver (`this.f`, `local.f`, …).
         Expr::Member { base, name, .. } => {
-            let owner = instance_recv_owner(base, src, lookup_local, this_owner, env, t)?;
-            let fname = name.text(src);
-            let fidx = field_pos(t, owner, fname)?;
-            id_of(t.defs[owner.0 as usize].fields[fidx].ty)
+            let field = instance_recv_owner(base, src, lookup_local, this_owner, env, t)
+                .and_then(|o| Some(t.defs[o.0 as usize].fields[field_pos(t, o, name.text(src))?].ty));
+            // N38: a static or a property (`Type.Instance.M<int>()`).
+            match field {
+                Some(ty) => id_of(ty),
+                None => id_of(infer_arg_ty(recv, src, t, env, lookup_local)?),
+            }
         }
+        // N38: what a call returns.
+        Expr::Call { .. } => id_of(infer_arg_ty(recv, src, t, env, lookup_local)?),
         // `new T()` / `new T<Args>()` — resolve the constructed class.
         Expr::Prefix {
             kw: PrefixKw::New | PrefixKw::Scope,
@@ -10812,6 +10822,17 @@ pub fn lower_program(files: &[SourceFile<'_>], _program: &Program) -> Module {
         .map(|(i, ns)| {
             let left_out = (!use_numerics && ns.0 == "Numerics.bf") || (!use_counted && ns.0 == "RefCounted.bf");
             parse_file(if left_out { "" } else { ns.1 }, FileId(10_000u32 + i as u32)).0
+        })
+        .collect();
+    // N38: a namespace's `static { }` blocks are one.
+    let user: Vec<(&str, &CompUnit, FileId)> = files.iter().map(|f| (f.src, f.unit, f.file)).collect();
+    let merged = crate::globals::merge(&user);
+    let files: Vec<SourceFile<'_>> = files
+        .iter()
+        .zip(&merged)
+        .map(|(f, m)| match m {
+            Some((src, unit)) => SourceFile { file: f.file, src, unit, name: f.name },
+            None => SourceFile { file: f.file, src: f.src, unit: f.unit, name: f.name },
         })
         .collect();
     // N36: the program's types named like corlib ones get names of their own.
@@ -19986,6 +20007,14 @@ impl<'a> Lowerer<'a> {
                         self.append_defaults(&sig, given, &mut coerced);
                         let r = self.fb.call(sig.full_name, coerced, sig.ret);
                         (r, sig.ret)
+                    } else if name == "PrintF"
+                        && let [Expr::Str(_)] = args.as_slice()
+                        && let (v @ Value::Const(Const::Str(_)), _) = self.expr(&args[0], src)
+                        && !matches!(&v, Value::Const(Const::Str(t)) if t.contains('%'))
+                    {
+                        // N38: upstream's built-in `PrintF`, of plain text.
+                        let text = self.construct_string(v);
+                        (self.fb.call("Console.Write", vec![text], IrType::Void), IrType::Void)
                     } else {
                         // N12: an unresolved / arity-mismatched bare name is a
                         // diagnostic. It used to become a call to an external
