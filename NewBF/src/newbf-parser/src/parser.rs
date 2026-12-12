@@ -1310,7 +1310,8 @@ impl<'a> Parser<'a> {
                 if self.eat(TokenKind::LParen) {
                     let ty = self.ty();
                     self.expect(TokenKind::RParen, "`)` after type argument");
-                    Expr::TypeOf { span, ty }
+                    // N31: the span covers `typeof(T)` (re-used as text).
+                    Expr::TypeOf { span: self.finish(span.lo), ty }
                 } else {
                     Expr::Ident(span)
                 }
@@ -1322,7 +1323,7 @@ impl<'a> Parser<'a> {
                     self.expect(TokenKind::Comma, "`,` after the type in `offsetof`");
                     let field = self.expect_ident_span("a field name in `offsetof`");
                     self.expect(TokenKind::RParen, "`)` after `offsetof`'s field");
-                    Expr::OffsetOf { span, ty, field }
+                    Expr::OffsetOf { span: self.finish(span.lo), ty, field }
                 } else {
                     Expr::Ident(span)
                 }

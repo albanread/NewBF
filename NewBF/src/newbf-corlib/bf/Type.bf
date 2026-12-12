@@ -46,6 +46,8 @@ struct Type {
 	// The type's simple name (a NUL-terminated `char8*` into .rodata). Compare
 	// it with `Internal.StrEq` (a char8*-vs-char8* compare), not String.Equals.
 	public char8* GetName() { return this.mName; }
+	// N31: a Type formats as its simple name (`{obj.GetType()}`).
+	public void ToString(String str) { str.Append(this.mName); }
 	// The object instance size in bytes (the backend's `get_size`).
 	public int32 GetSize() { return this.mSize; }
 	// N22: the byte size of an instance (a class: its whole object, header

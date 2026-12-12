@@ -6607,7 +6607,7 @@ fn collect_stmt_exprs<'a>(stmt: &'a Stmt, out: &mut Vec<&'a Expr>) {
     for_each_stmt_expr(stmt, &mut |e| out.push(e));
 }
 
-fn for_each_stmt_expr<'a>(stmt: &'a Stmt, f: &mut dyn FnMut(&'a Expr)) {
+pub(crate) fn for_each_stmt_expr<'a>(stmt: &'a Stmt, f: &mut dyn FnMut(&'a Expr)) {
     match stmt {
         Stmt::Block { stmts, .. } => {
             for s in stmts {
@@ -8617,7 +8617,7 @@ fn collect_apply_edits(td: &TypeDecl, src: &str, cx: &mut GenCx, edits: &mut Vec
 
 /// N30: visit `e` and its subexpressions (into lambda and block-expression
 /// bodies), pre-order; `f` returns whether to descend into a node.
-fn walk_exprs<'a>(e: &'a Expr, f: &mut dyn FnMut(&'a Expr) -> bool) {
+pub(crate) fn walk_exprs<'a>(e: &'a Expr, f: &mut dyn FnMut(&'a Expr) -> bool) {
     if !f(e) {
         return;
     }
@@ -8633,7 +8633,8 @@ fn walk_exprs<'a>(e: &'a Expr, f: &mut dyn FnMut(&'a Expr) -> bool) {
         | Expr::Member { base: x, .. }
         | Expr::PostInc { operand: x, .. }
         | Expr::PostDec { operand: x, .. }
-        | Expr::Named { value: x, .. } => walk_exprs(x, f),
+        | Expr::Named { value: x, .. }
+        | Expr::CondDecl { init: x, .. } => walk_exprs(x, f),
         Expr::Assign { target, value, .. } => {
             walk_exprs(target, f);
             walk_exprs(value, f);
@@ -9311,6 +9312,7 @@ fn rewrite_generators(inputs: &[(&str, &CompUnit)]) -> Vec<(usize, String, CompU
     for (i, (src, unit)) in inputs.iter().enumerate() {
         let mut edits: Vec<SrcEdit> = Vec::new();
         edits.extend(using_rw.edits(&unit.items, src, i).into_iter().map(|(lo, hi, text)| SrcEdit { lo, hi, text }));
+        edits.extend(crate::attr_fold::attr_edits(&unit.items, src, i, &using_ix).into_iter().map(|(lo, hi, text)| SrcEdit { lo, hi, text }));
         let mut bf: Vec<(usize, String)> = Vec::new();
         crate::bitfield::bitfield_edits(&unit.items, src, &enum_ranges, &mut bf);
         edits.extend(bf.into_iter().map(|(at, text)| SrcEdit { lo: at, hi: at, text }));
@@ -17290,6 +17292,16 @@ impl<'a> Lowerer<'a> {
                     None if PRIMS.contains(&first) => first.to_string(),
                     None => return None,
                 };
+                // N31: corlib types report upstream's namespace.
+                let full = if !full.contains('.') && crate::scope::declared_in_corlib(&full) {
+                    let ns = match full.as_str() {
+                        "List" | "Dictionary" | "HashSet" | "Queue" | "Stack" => "System.Collections.",
+                        _ => "System.",
+                    };
+                    format!("{ns}{full}")
+                } else {
+                    full
+                };
                 let mut out = full;
                 for (k, seg) in segments.iter().enumerate() {
                     if k > 0 {
@@ -19554,6 +19566,20 @@ impl<'a> Lowerer<'a> {
     /// current scope, as a case test's names) to the value, unwrapped from a
     /// nullable; the condition is that a nullable has a value or that a
     /// reference is not null.
+    /// N31: the `Ok` case of a `Result`-shaped payload enum (`Ok(T)` and a
+    /// payload-less `Err`): its discriminant and payload type.
+    fn result_ok_case(&self, rid: StructId) -> Option<(i64, IrType)> {
+        let cs = self.structs.enum_cases.get(&rid)?;
+        if cs.len() != 2 || !cs.iter().any(|(n, _, p)| n == "Err" && p.len() <= 1) {
+            return None;
+        }
+        let (_, d, p) = cs.iter().find(|(n, _, _)| n == "Ok")?;
+        match p.as_slice() {
+            [t] => Some((*d, *t)),
+            _ => None,
+        }
+    }
+
     fn cond_decl(&mut self, ty: Option<&AstType>, name: Span, init: &Expr, src: &str) -> (Value, IrType) {
         let want = ty.map(|t| lower_value_ty(t, src, self.structs, self.env));
         let (v, vt) = self.expr(init, src);
@@ -19564,11 +19590,25 @@ impl<'a> Lowerer<'a> {
         } else if matches!(vt, IrType::Ptr | IrType::Ref(_)) {
             let c = self.fb.cmp(CmpPred::Ne, v.clone(), Value::Const(Const::Null));
             (c, v, vt)
+        } else if let IrType::Struct(rid) = vt
+            && let Some((ok_disc, pt)) = self.result_ok_case(rid)
+        {
+            // N31: a `Result<T>` (upstream's `operator?`): present when it
+            // is `.Ok`, bound to the payload.
+            let slot = self.fb.alloca(vt);
+            self.fb.store(slot.clone(), v);
+            let dt = self.structs.disc_ty(rid);
+            let da = self.fb.field_addr(slot.clone(), rid, 0);
+            let disc = self.fb.load(da, dt);
+            let c = self.fb.cmp(CmpPred::Eq, disc, Value::int(ok_disc as i128, dt));
+            let pa = self.fb.field_addr(slot, rid, 1);
+            let pv = self.fb.load(pa, pt);
+            (c, pv, pt)
         } else {
             self.diag_at(
                 init.span(),
                 src,
-                "a declaration as a condition needs a nullable value or a reference",
+                "a declaration as a condition needs a nullable value, a reference or a `Result`",
             );
             (Value::bool(false), v, vt)
         };

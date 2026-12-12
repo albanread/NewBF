@@ -369,6 +369,18 @@ pub(crate) fn full_by_reg(reg: &str, owner: Option<&str>) -> Option<String> {
     })
 }
 
+/// N31: whether the type whose full name is `full` is declared in a corlib
+/// (prelude) file: those keep no namespace in NewBF, where upstream's are in
+/// `System` (or `System.Collections`).
+pub(crate) fn declared_in_corlib(full: &str) -> bool {
+    let n = newbf_corlib::prelude().len() as u32;
+    SCOPES.with(|c| {
+        c.borrow().decls.iter().any(|((file, _), f)| {
+            f == full && ((10_000..10_000 + n).contains(file) || (50_000..50_000 + n).contains(file))
+        })
+    })
+}
+
 /// The name `td` is registered under (its simple name unless that clashes).
 pub(crate) fn reg_name(td: &TypeDecl, src: &str) -> String {
     SCOPES.with(|c| {

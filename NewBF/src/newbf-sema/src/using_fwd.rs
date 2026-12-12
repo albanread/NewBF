@@ -59,7 +59,7 @@ struct UsingDecl {
 }
 
 #[derive(Default, Debug)]
-struct TInfo {
+pub(crate) struct TInfo {
     kind: Option<TypeKind>,
     generic: bool,
     own: Vec<Offer>,
@@ -68,6 +68,16 @@ struct TInfo {
     usings: Vec<UsingDecl>,
     bases: Vec<String>,
     underlying: Option<String>,
+    /// N31: the type's attributes: simple name, positional argument texts,
+    /// named `(member, value)` texts.
+    pub(crate) attrs: Vec<AttrText>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct AttrText {
+    pub(crate) name: String,
+    pub(crate) pos: Vec<String>,
+    pub(crate) named: Vec<(String, String)>,
 }
 
 /// The program's types by nested path (`Outer.Inner`, namespaces left out).
@@ -106,7 +116,7 @@ fn written_using(src: &str, lo: u32, ty_lo: u32) -> bool {
         .is_some_and(|t| t.split(|c: char| !c.is_alphanumeric() && c != '_').any(|w| w == "using"))
 }
 
-fn join(prefix: &str, name: &str) -> String {
+pub(crate) fn join(prefix: &str, name: &str) -> String {
     if prefix.is_empty() { name.to_string() } else { format!("{prefix}.{name}") }
 }
 
@@ -149,6 +159,20 @@ impl UsingIndex {
         if !enum_getters(td, src).is_empty() {
             self.any = true;
         }
+        for a in &td.attributes {
+            let AstType::Path { segments, .. } = &a.name else { continue };
+            let Some(last) = segments.last() else { continue };
+            let mut at = AttrText { name: last.name.text(src).to_string(), pos: Vec::new(), named: Vec::new() };
+            for x in &a.args {
+                match x {
+                    newbf_parser::Expr::Assign { target, value, .. } => {
+                        at.named.push((target.span().text(src).to_string(), value.span().text(src).to_string()))
+                    }
+                    _ => at.pos.push(x.span().text(src).to_string()),
+                }
+            }
+            info.attrs.push(at);
+        }
         let e = self.types.entry(path).or_default();
         if info.kind.is_some() {
             e.kind = info.kind;
@@ -157,6 +181,7 @@ impl UsingIndex {
             e.underlying = info.underlying;
         }
         e.own.extend(info.own);
+        e.attrs.extend(info.attrs);
         e.names.extend(info.names);
         e.usings.extend(info.usings);
     }
@@ -268,8 +293,16 @@ impl UsingIndex {
         }
     }
 
+    pub(crate) fn info(&self, key: &str) -> Option<&TInfo> {
+        self.types.get(key)
+    }
+
+    pub(crate) fn is_class(&self, key: &str) -> bool {
+        self.types.get(key).is_some_and(|i| i.kind == Some(TypeKind::Class))
+    }
+
     /// The index key a type text written in `from` names.
-    fn resolve(&self, from: &str, ty: &str) -> Option<String> {
+    pub(crate) fn resolve(&self, from: &str, ty: &str) -> Option<String> {
         let t = squash(ty);
         if t.is_empty() || t.contains(['<', '*', '[', '?', '(']) {
             return None;
