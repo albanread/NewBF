@@ -2005,9 +2005,8 @@ impl<'a> Parser<'a> {
                 }
                 if self.at_kw(Keyword::Var) || self.at_kw(Keyword::Let) {
                     self.local(true)
-                } else if let Some(s) = self.try_typed_local() {
-                    s
                 } else {
+                    let at = self.save();
                     let ty = self.ty();
                     let name = self.expect_ident_span("variable name");
                     let init = if self.eat(TokenKind::Assign) {
@@ -2015,6 +2014,13 @@ impl<'a> Parser<'a> {
                     } else {
                         None
                     };
+                    // N40: `const int A = 1, B = 2;`
+                    if self.at(TokenKind::Comma) {
+                        self.restore(at);
+                        if let Some(s) = self.try_typed_local() {
+                            return s;
+                        }
+                    }
                     self.expect(TokenKind::Semicolon, "`;` after local variable");
                     Stmt::Local {
                         span: self.finish(lo),
