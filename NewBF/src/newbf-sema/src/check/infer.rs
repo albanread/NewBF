@@ -1629,7 +1629,9 @@ impl<'a, 'x> Checker<'a, 'x> {
             }
             Expr::Prefix { kw, operand, qualifier, .. } => {
                 let _ = qualifier;
-                self.prefix(*kw, operand, want)
+                let v = self.prefix(*kw, operand, want);
+                self.fill(e.span(), operand, &v.ty);
+                v
             }
             Expr::Generic { .. } => self.type_expr(e).map_or_else(Val::unknown, |t| Val::of(Ty::Meta(Rc::new(t)))),
             Expr::Cast { ty, operand, span } => {
@@ -2132,7 +2134,8 @@ impl<'a, 'x> Checker<'a, 'x> {
         }
         let bin = match op {
             AssignOp::Assign => {
-                if matches!(target, Expr::Index { .. }) || matches!(t.ty, Ty::Fn { .. }) && self.is_property(target) {
+                let bare = matches!(crate::lower::lambda_core(value), Expr::Lambda { params, .. } if params.is_empty());
+                if bare || matches!(target, Expr::Index { .. }) || matches!(t.ty, Ty::Fn { .. }) && self.is_property(target) {
                     self.note_lambda(value, &t.ty);
                 }
                 // `a = b = 0`: still the constant, for `a`.
@@ -2314,6 +2317,36 @@ impl<'a, 'x> Checker<'a, 'x> {
             }
             _ => Val::unknown(),
         }
+    }
+
+    /// N42: `new T[n]*(a, b)`: `__NewBFFill.Of<T>(new T[n]*, new T[](a, b))`.
+    fn fill(&mut self, whole: Span, made: &'a Expr, t: &Ty) {
+        let Expr::Call { callee, args, span } = made else { return };
+        let Expr::Index { span: at, args: dims, .. } = &**callee else { return };
+        if !self.text(*at).ends_with('*') {
+            return;
+        }
+        let (args, rest) = match args.split_last() {
+            Some((Expr::Ident(s), rest)) if self.text(*s) == "?" => (rest, true),
+            _ => (&args[..], self.text(*span).trim_end_matches(')').trim_end().ends_with(',')),
+        };
+        if let [n] = &dims[..]
+            && let Some(n) = self.const_int(n)
+        {
+            let given = args.len() as i128;
+            if given > n {
+                self.refuse(args[n.max(0) as usize].span(), format!("too many elements, {} more than there is room for", given - n));
+            } else if given < n && !rest {
+                self.refuse(*span, format!("too few elements, {} more are expected: end with `, ?)` to leave the rest", n - given));
+            }
+        }
+        let Some(w) = (if let Ty::Ptr(t) = t { self.written(t) } else { None }) else {
+            return self.refuse(*at, "NewBF does not tell the type of these elements".to_string());
+        };
+        let (Some(first), Some(last)) = (args.first(), args.last()) else { return };
+        self.edit(whole.lo, format!("__NewBFFill.Of<{w}>("));
+        self.put(Span { lo: at.hi, hi: first.span().lo, ..*at }, format!(", new {w}[]("));
+        self.put(Span { lo: last.span().hi, ..*span }, "))".into());
     }
 
     fn prefix(&mut self, kw: PrefixKw, operand: &'a Expr, want: &Ty) -> Val {
@@ -2603,8 +2636,10 @@ impl<'a, 'x> Checker<'a, 'x> {
                     }
                     for a in args {
                         match &t {
-                            Ty::Array(e, 1) => self.want(a, e),
-                            _ => self.expr(a, &Ty::Unknown),
+                            Ty::Array(e, 1) => self.want_item(a, e),
+                            _ => {
+                                self.expr(a, &Ty::Unknown);
+                            }
                         };
                     }
                     return if matches!(t, Ty::Array(..)) { Val::of(t) } else { Val::unknown() };
@@ -2613,13 +2648,7 @@ impl<'a, 'x> Checker<'a, 'x> {
                 self.construct(&t, args, *span);
                 self.made(t)
             }
-            Expr::Index { base, args, span } => {
-                let after = self.src[span.hi as usize..].trim_start().strip_prefix('*').map(str::trim_start);
-                if let Some(r) = after.and_then(|r| r.strip_prefix('('))
-                    && !r.trim_start().starts_with(['?', ')'])
-                {
-                    self.refuse(*span, "`new T[n]*` cannot be given its elements here: set them afterwards".to_string());
-                }
+            Expr::Index { base, args, .. } => {
                 let t = self.made_elem(base, want);
                 for d in args {
                     self.want(d, &Ty::Prim(Prim::Int));
@@ -2742,11 +2771,13 @@ impl<'a, 'x> Checker<'a, 'x> {
 
     /// Where lowering does not see what type a lambda is wanted as.
     fn note_lambda(&mut self, e: &'a Expr, elem: &Ty) {
+        let elem = if let Ty::Nullable(t) = elem { t } else { elem };
         let mut core = e;
         while let Expr::Paren { inner: i, .. } | Expr::Prefix { kw: PrefixKw::New | PrefixKw::Scope, operand: i, .. } = core {
             core = i;
         }
-        if matches!(core, Expr::Lambda { params, .. } if !params.is_empty())
+        // (N42: `() => 3` as well: it gave nothing where a 3 was wanted.)
+        if matches!(core, Expr::Lambda { span, .. } if !self.text(*span).starts_with("=>"))
             && matches!(elem, Ty::Fn { .. })
             && let Some(t) = self.written(elem)
         {
@@ -4155,6 +4186,21 @@ impl<'a, 'x> Checker<'a, 'x> {
                 {
                     w = (*of).clone();
                     self.write_enum(*span, *name, &w);
+                }
+                // N42: one of `params function int()[] all`.
+                if last
+                    && w.is_unknown()
+                    && let [i] = fit[..]
+                    && Self::variadic(&cands[i])
+                    && k + 1 >= cands[i].tys.len()
+                    && let Some(Ty::Array(of, 1)) = cands[i].tys.last().map(|t| self.gone_over_span(t))
+                    && matches!(&*of, Ty::Fn { .. })
+                {
+                    w = (*of).clone();
+                }
+                // N42: `list.Add(() => 3)` of functions.
+                if last && !w.is_unknown() && matches!(crate::lower::lambda_core(v), Expr::Lambda { params, .. } if params.is_empty()) {
+                    self.note_lambda(v, &w);
                 }
                 vals[k] = self.expr(v, &w);
                 // (`=> M` is read as `M`.)

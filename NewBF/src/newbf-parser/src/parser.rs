@@ -573,7 +573,7 @@ impl<'a> Parser<'a> {
             } else {
                 None
             };
-            let operand = if matches!(kw, PrefixKw::New | PrefixKw::Scope | PrefixKw::Append)
+            let mut operand = if matches!(kw, PrefixKw::New | PrefixKw::Scope | PrefixKw::Append)
                 && let Some(elem) = self.try_elem_type()
             {
                 self.postfix(elem)
@@ -592,10 +592,20 @@ impl<'a> Parser<'a> {
                 }
                 // Constructor args after a pointer-suffixed allocation
                 // type: `append uint8[size]*(?)`.
+                // N42: elements are kept: a call of the `T[n]*`, whose span
+                // has the star.
                 if self.at(TokenKind::LParen) {
+                    let star = self.finish(lo);
                     self.bump();
-                    let _ = self.arg_list(TokenKind::RParen);
+                    let args = self.arg_list(TokenKind::RParen);
                     self.expect(TokenKind::RParen, "`)` to close allocation args");
+                    if !matches!(&args[..], [] | [Expr::Ident(_)]) || matches!(&args[..], [Expr::Ident(s)] if s.text(self.src) != "?") {
+                        if let Expr::Index { span, .. } = &mut operand {
+                            span.hi = star.hi;
+                            let span = Span { hi: self.finish(lo).hi, ..*span };
+                            operand = Expr::Call { span, callee: Box::new(operand), args };
+                        }
+                    }
                 }
                 // Object/collection initializer: `new T() { a = 1, b }`.
                 if self.at(TokenKind::LBrace) {
@@ -1482,7 +1492,9 @@ impl<'a> Parser<'a> {
                         "int" | "uint" | "int8" | "int16" | "int32" | "int64" | "uint8" | "uint16"
                         | "uint32" | "uint64" | "float" | "double" | "bool" | "char8" | "char16"
                         | "char32" | "void"));
-            let commit = Self::can_start_unary(self.kind())
+            // (N42: `(f[1])()` is a call; nothing is cast.)
+            let called = self.at(TokenKind::LParen) && self.nth_kind(1) == TokenKind::RParen && self.nth_kind(2) != TokenKind::FatArrow;
+            let commit = !called && Self::can_start_unary(self.kind())
                 || (definite
                     && matches!(
                         self.kind(),
@@ -1507,6 +1519,19 @@ impl<'a> Parser<'a> {
             }
         }
         self.restore(save);
+        if matches!(ty, Type::Path { .. }) && could_be_cast {
+            // N42: `(f)()` calls `f`.
+            self.bump(); // (
+            let inner = self.expr();
+            if matches!(inner, Expr::Ident(_) | Expr::Member { .. })
+                && self.eat(TokenKind::RParen)
+                && self.at(TokenKind::LParen)
+                && self.nth_kind(1) == TokenKind::RParen
+            {
+                return inner;
+            }
+            self.restore(save);
+        }
         // N29: `(int32 a, float b)(2, 3.0f)` — a tuple type (names allowed)
         // applied to a tuple of values: a cast that builds the tuple.
         {
@@ -1574,6 +1599,10 @@ impl<'a> Parser<'a> {
         // `(x) => …` — single-param lambda.
         if self.at(TokenKind::FatArrow) {
             return self.lambda_body(lo, Self::lambda_param_names(std::slice::from_ref(&inner)));
+        }
+        // (N42: `((f))()`, which the check pass may make of `(f)()`.)
+        if self.at(TokenKind::LParen) && matches!(inner, Expr::Paren { .. }) {
+            return inner;
         }
         Expr::Paren {
             span: self.finish(lo),

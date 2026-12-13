@@ -5066,8 +5066,12 @@ fn collect_insts_type<'a>(
     let _sg = crate::scope::enter_decl(td);
     for m in &td.members {
         match m {
-            Member::Field { ty, .. } => {
-                use_in_type(ty, src, generics, gmethods, t, seen, monos, env)
+            Member::Field { ty, init, .. } => {
+                use_in_type(ty, src, generics, gmethods, t, seen, monos, env);
+                // N42: `int* mP = Make<int>(3);`
+                if let Some(e) = init {
+                    collect_insts_expr(e, src, generics, gmethods, t, seen, monos, env, cur_owner, &mut Vec::new());
+                }
             }
             Member::EnumCase { payload, .. } => {
                 for p in payload {
@@ -27313,6 +27317,10 @@ impl<'a> Lowerer<'a> {
     fn lower_sized_init(&mut self, target: IrType, args: &[Expr], at: &Expr, src: &str) -> (Value, IrType) {
         let IrType::Struct(id) = target else { return (zero_of(target), target) };
         let (elem, n) = self.structs.sized_info[&id];
+        let args = match args.split_last() {
+            Some((Expr::Ident(s), v)) if s.text(src) == "?" => v,
+            _ => args,
+        };
         if args.len() as u64 > n {
             self.diag_at(at.span(), src, "too many elements for this fixed-size array");
         }
@@ -28698,6 +28706,8 @@ impl<'a> Lowerer<'a> {
                 }
             }
             // N40: `new char8*[n]` (see the parser's `try_elem_type`).
+            // (N42: a delegate in an array is its code and its target.)
+            Expr::TypeOf { ty: ty @ AstType::Function { is_delegate: true, .. }, .. } => Some(lower_value_ty(ty, src, self.structs, self.env)),
             Expr::TypeOf { ty, .. } => Some(lower_ty_env(ty, src, self.structs, self.env)),
             // N38: `new List<String>[n]`, N40: `new Outer.Inner[n]`.
             Expr::Generic { .. } | Expr::Member { .. } => {
@@ -29450,6 +29460,7 @@ impl<'a> Lowerer<'a> {
             .map(|e| e.span())
             .or_else(|| values.first().map(|e| e.span()))
             .map(|sp| (sp, src));
+        let values = self.given_elems(values, &count, src);
         let elems = self.alloc_array(count, elem, site);
         for (i, val) in values.iter().enumerate() {
             // N13: an element is target-typed by the element type (`.()`).
@@ -29461,6 +29472,26 @@ impl<'a> Lowerer<'a> {
             self.fb.store(ep, cv);
         }
         (elems, IrType::Ptr)
+    }
+
+    /// N42: the elements written of an array of `count`, without the `?` that
+    /// stands for the rest. As upstream, as many as there are, or `, ?)` or
+    /// `,)` at the end; more wrote past the array.
+    fn given_elems<'e>(&mut self, values: &'e [Expr], count: &Value, src: &str) -> &'e [Expr] {
+        let (values, rest) = match values.split_last() {
+            Some((Expr::Ident(s), v)) if s.text(src) == "?" => (v, true),
+            _ => (values, false),
+        };
+        if let (Value::Const(Const::Int(n, _)), Some(last)) = (count, values.last()) {
+            let given = values.len() as i128;
+            let end = src.get(last.span().hi as usize..).unwrap_or("").trim_start();
+            if given > *n {
+                self.diag_at(values[(*n).max(0) as usize].span(), src, &format!("too many elements, {} more than the array has", given - n));
+            } else if given < *n && !rest && end.starts_with(')') {
+                self.diag_at(last.span(), src, &format!("too few elements, {} more are expected: end with `, ?)` to leave the rest", n - given));
+            }
+        }
+        values
     }
 
     /// CB-T3 / CR-T0: inside a `[Comptime, EmitGenerator]` body, rewrite a

@@ -895,7 +895,7 @@ impl Lowerer<'_> {
                 }
             }
             Expr::Index { base, .. } => match self.expr_struct_id(base, src) {
-                Some(id) if !self.structs.sized_info.contains_key(&id) => self.member_name_of(id, "this", Some(base), src),
+                Some(id) if !self.structs.sized_info.contains_key(&id) && !self.is_tuple_struct(id) => self.member_name_of(id, "this", Some(base), src),
                 _ => self.targs_of_expr(base, src)?.first().cloned().flatten(),
             },
             Expr::Unary { op: UnOp::Deref, operand, .. } => self.targs_of_expr(operand, src)?.first().cloned().flatten(),

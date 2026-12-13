@@ -67,6 +67,15 @@ class Object {
 	public int GetHashCode() { return 0; }
 }
 
+// N42: the elements of `new T[n]*(a, b)`.
+static class __NewBFFill {
+	public static T* Of<T>(T* p, T[] v) {
+		for (int i < v.Count) p[i] = v[i];
+		delete v;
+		return p;
+	}
+}
+
 // N30: `append T[n]*` in a constructor. Upstream puts the block inside the
 // object; NewBF allocates it zeroed, links it to the class's hidden chain
 // field (`head`), and that field's destructor frees the chain with the
