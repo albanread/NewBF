@@ -6773,6 +6773,16 @@ fn register_payload_enum_mono(
             if sigs.iter().any(Option::is_some) {
                 fn_sigs.push((disc, sigs));
             }
+            // As `register_payload_enum_type` does; a type parameter `E` is
+            // `'E` (`note_payload_name`).
+            let tys = payload
+                .iter()
+                .map(|p| {
+                    let n = p.ty.span().text(src);
+                    if env.iter().any(|(e, _)| e == n) { format!("'{n}") } else { n.to_string() }
+                })
+                .collect();
+            t.case_payload_tys.insert((id, disc), tys);
             cases.push((name.text(src).to_string(), disc, ptys));
         }
     }
@@ -26040,6 +26050,7 @@ impl<'a> Lowerer<'a> {
                     self.bind(bspan.text(src), fa, fty, None);
                     self.note_payload_cands(bspan.text(src), self.scrut_cands.clone());
                     self.note_payload_fn_sig(id, &case, j, bspan.text(src));
+                    self.note_payload_name(id, &case, j, bspan.text(src));
                 }
                 PatArg::Value(e) if is_case_shape(e) || matches!(strip_parens(e), Expr::Tuple { .. }) => {
                     let fa = self.fb.field_addr(slot.clone(), id, (1 + j) as u32);
@@ -26796,6 +26807,7 @@ impl<'a> Lowerer<'a> {
             self.bind(bspan.text(src), slot, fty, None);
             self.note_payload_cands(bspan.text(src), cands.clone());
             self.note_payload_fn_sig(id, &case, j, bspan.text(src));
+            self.note_payload_name(id, &case, j, bspan.text(src));
             // N13: a payload declared as an int-backed enum keeps it.
             let declared = self
                 .structs

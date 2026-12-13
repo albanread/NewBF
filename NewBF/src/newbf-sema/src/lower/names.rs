@@ -745,6 +745,25 @@ impl Lowerer<'_> {
         self.local_targs.insert(name.to_string(), self.ty_targs(ty, src));
     }
 
+    /// The local `local` is the `j`th value of the case `case` of `id`. In a
+    /// method of a generic enum itself a type parameter is what the users of
+    /// that enum call it, where they agree.
+    pub(super) fn note_payload_name(&mut self, id: StructId, case: &str, j: usize, local: &str) {
+        let Some(d) = self.structs.enum_cases.get(&id).and_then(|cs| cs.iter().find(|(n, _, _)| n == case)).map(|(_, d, _)| *d) else { return };
+        let Some(n) = self.structs.case_payload_tys.get(&(id, d)).and_then(|v| v.get(j)).cloned() else { return };
+        let n = if n.starts_with('\'') {
+            if self.cur_type != Some(id) {
+                return;
+            }
+            self.told(Some(n), None)
+        } else {
+            Some(n).filter(|n| name_told(n, self.structs))
+        };
+        if let Some(n) = n {
+            self.local_names.insert(local.to_string(), n);
+        }
+    }
+
     pub(super) fn note_init_names(&mut self, name: &str, init: &Expr, src: &str) {
         if let Some(n) = self.raw_name(init, src) {
             self.local_names.insert(name.to_string(), n);
