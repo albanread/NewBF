@@ -14706,6 +14706,11 @@ fn lower_type_at(
                 // indexer's bracket params (`this[i]`) are the accessor's explicit
                 // params — bound in the body just like a method's.
                 let nm = prop_nm(td, member, src);
+                // N40: a nested payload enum is known by its own name.
+                let new_prefix = match owner_id {
+                    Some(id) if env.is_empty() && td.kind == TypeKind::Enum => structs.prefixes[id.0 as usize].as_str(),
+                    _ => new_prefix,
+                };
                 let is_static = modifiers
                     .iter()
                     .any(|(mo, _)| matches!(mo, Modifier::Static));
@@ -16126,6 +16131,8 @@ impl<'a> Lowerer<'a> {
                 let n = s.text(src);
                 if self.lookup(n).is_some() {
                     self.enum_locals.get(n).cloned()
+                } else if let Some(id) = self.cur_type {
+                    self.member_enum_of(id, n)
                 } else {
                     self.structs.member_enums.get(n).cloned().flatten()
                 }
@@ -16165,7 +16172,10 @@ impl<'a> Lowerer<'a> {
                 {
                     Some(en)
                 }
-                _ => self.structs.member_enums.get(name.text(src)).cloned().flatten(),
+                _ => match self.expr_struct_id(base, src) {
+                    Some(id) => self.member_enum_of(id, name.text(src)),
+                    None => self.structs.member_enums.get(name.text(src)).cloned().flatten(),
+                },
             },
             _ => None,
         }
@@ -16378,6 +16388,21 @@ impl<'a> Lowerer<'a> {
         let id = self.cur_type?;
         let n = &self.structs.defs[id.0 as usize].name;
         Some(n.rsplit('.').next().unwrap_or(n).to_string())
+    }
+
+    /// N40: the same of a member of `id` or of a base: another type's member
+    /// of the name does not count.
+    fn member_enum_of(&self, id: StructId, name: &str) -> Option<String> {
+        let mut cur = Some(id);
+        while let Some(id) = cur {
+            let n = &self.structs.defs[id.0 as usize].name;
+            let n = n.split('$').next().unwrap_or(n);
+            if let Some(e) = self.structs.member_enums.get(&format!("{}.{name}", n.rsplit('.').next().unwrap_or(n))) {
+                return e.clone();
+            }
+            cur = self.structs.bases[id.0 as usize];
+        }
+        self.structs.member_enums.get(name).cloned().flatten()
     }
 
     /// N8: the int-backed enum type of member `name` — of `owner` when given

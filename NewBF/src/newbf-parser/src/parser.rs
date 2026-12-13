@@ -1982,8 +1982,16 @@ impl<'a> Parser<'a> {
                 if matches!(
                     self.nth_kind(1),
                     TokenKind::Ident
-                        | TokenKind::Keyword(Keyword::Var)
-                        | TokenKind::Keyword(Keyword::Let)
+                        | TokenKind::LParen
+                        | TokenKind::Keyword(
+                            Keyword::Var
+                                | Keyword::Let
+                                | Keyword::Const
+                                | Keyword::ReadOnly
+                                | Keyword::Static
+                                | Keyword::Function
+                                | Keyword::Delegate
+                        )
                 ) =>
             {
                 let lo = self.start();
@@ -1997,6 +2005,8 @@ impl<'a> Parser<'a> {
                 }
                 if self.at_kw(Keyword::Var) || self.at_kw(Keyword::Let) {
                     self.local(true)
+                } else if let Some(s) = self.try_typed_local() {
+                    s
                 } else {
                     let ty = self.ty();
                     let name = self.expect_ident_span("variable name");

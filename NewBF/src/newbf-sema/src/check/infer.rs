@@ -466,7 +466,7 @@ impl<'a, 'x> Checker<'a, 'x> {
                 }
                 format!("{}{dims}", self.written(of)?)
             }
-            Ty::Fn { dlg, ret, params } => {
+            Ty::Fn { dlg, ret, params, .. } => {
                 let ret = if **ret == Ty::Void { "void".into() } else { self.written(ret)? };
                 format!("{} {ret}({})", if *dlg { "delegate" } else { "function" }, list(params)?)
             }
@@ -2545,8 +2545,8 @@ impl<'a, 'x> Checker<'a, 'x> {
         self.locals.truncate(n);
         match want {
             // What it returns is the method's to find.
-            Ty::Fn { dlg, params, .. } if ret.is_unknown() && !gives.is_unknown() => {
-                Val::of(Ty::Fn { dlg: *dlg, ret: Rc::new(gives), params: params.clone() })
+            Ty::Fn { dlg, params, outs, .. } if ret.is_unknown() && !gives.is_unknown() => {
+                Val::of(Ty::Fn { dlg: *dlg, ret: Rc::new(gives), params: params.clone(), outs: outs.clone() })
             }
             Ty::Fn { .. } => Val::of(want.clone()),
             _ => Val::unknown(),
@@ -3511,6 +3511,18 @@ impl<'a, 'x> Checker<'a, 'x> {
         {
             self.edit(args[fixed].span().lo, "params ".into());
         }
+        // `F(b)` of an `int[3]`, beside `F(int[])` and `F(Span<int>)`.
+        if cands.len() > 1 {
+            for (k, a) in args.iter().enumerate() {
+                if matches!(vals[k].ty, Ty::Sized(..))
+                    && let Some(to @ Ty::Named(id, _)) = self.param_at(&cands[i], args, k)
+                    && self.ix.decls[id].name == "Span"
+                    && let Some(t) = self.written(&to)
+                {
+                    self.wrap(a.span(), format!("(({t})("), "))");
+                }
+            }
+        }
         self.accessible(&m, name, &on);
         let twin = self.twin(&cands[i].mem);
         if self.quiet == 0 && self.ix.same_names.contains(n) {
@@ -3542,28 +3554,34 @@ impl<'a, 'x> Checker<'a, 'x> {
         let ret = self.ret_with(c, &map);
         // `out var x` has the parameter's type.
         for (k, a) in args.iter().enumerate() {
-            let a = if let Expr::Named { value, .. } = a { value } else { a };
-            let a = if let Expr::Prefix { kw: PrefixKw::Out, operand, .. } = a { operand } else { a };
-            if let Expr::Ident(s) = a
-                && self.declares(a)
-                && let Some(t) = c.tys.get(k)
-                && let t = t.subst(&map)
-                && let name = s.text(self.src)
-            {
-                if self.find_local(name).is_none() {
-                    let kind = if self.after_word(*s, "let") { LocalKind::Let } else { LocalKind::Var };
-                    self.bind(name, Val::unknown(), kind);
-                }
+            if let Some(t) = c.tys.get(k) {
                 // (Of overloads that differ here, lowering is told the type.)
                 let others = cands.iter().filter(|o| o.tys.len() == c.tys.len()).any(|o| o.tys.get(k) != c.tys.get(k));
-                if (others || !c.gps.is_empty() || matches!(t, Ty::Array(..) | Ty::Ptr(_))) && let Some(w) = self.written(&t) {
-                    self.edit(s.lo, format!("/*:{w}*/"));
-                }
-                let Some(l) = self.locals.iter_mut().rev().find(|l| l.name == name) else { continue };
-                l.val = Val::of(if matches!(t, Ty::Param(_)) { Ty::Unknown } else { t });
+                self.declare_out(a, t.subst(&map), others || !c.gps.is_empty());
             }
         }
         Val::of(ret)
+    }
+
+    /// `out var x`, given to a parameter of type `t`. `tell`: lowering is told
+    /// the type.
+    fn declare_out(&mut self, a: &'a Expr, t: Ty, tell: bool) {
+        let a = if let Expr::Named { value, .. } = a { value } else { a };
+        let a = if let Expr::Prefix { kw: PrefixKw::Out, operand, .. } = a { operand } else { a };
+        let Expr::Ident(s) = a else { return };
+        if !self.declares(a) {
+            return;
+        }
+        let name = s.text(self.src);
+        if self.find_local(name).is_none() {
+            let kind = if self.after_word(*s, "let") { LocalKind::Let } else { LocalKind::Var };
+            self.bind(name, Val::unknown(), kind);
+        }
+        if (tell || matches!(t, Ty::Array(..) | Ty::Ptr(_))) && let Some(w) = self.written(&t) {
+            self.edit(s.lo, format!("/*:{w}*/"));
+        }
+        let Some(l) = self.locals.iter_mut().rev().find(|l| l.name == name) else { return };
+        l.val = Val::of(if matches!(t, Ty::Param(_)) { Ty::Unknown } else { t });
     }
 
     fn case_of(&mut self, t: &Ty, name: &str, args: &'a [Expr]) -> Val {
@@ -3588,7 +3606,7 @@ impl<'a, 'x> Checker<'a, 'x> {
             self.args(args);
             return Val::unknown();
         }
-        let Ty::Fn { ret, params, dlg } = t else {
+        let Ty::Fn { ret, params, dlg, outs } = t else {
             self.args(args);
             return Val::unknown();
         };
@@ -3625,6 +3643,9 @@ impl<'a, 'x> Checker<'a, 'x> {
         for (i, a) in args.iter().enumerate() {
             let w = if fits && !self.by_ref_arg(a) { params[i].clone() } else { Ty::Unknown };
             self.want(a, &w);
+            if fits {
+                self.declare_out(a, outs.0.get(i).cloned().unwrap_or(Ty::Unknown), true);
+            }
         }
         Val::of((**ret).clone())
     }

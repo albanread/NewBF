@@ -135,6 +135,23 @@ impl Prim {
     }
 }
 
+/// The types of all the parameters of a function type that has a `ref` or an
+/// `out` one, for what `out var x` declares. It does not tell two types apart.
+#[derive(Clone, Debug)]
+pub struct Outs(pub Rc<[Ty]>);
+
+impl Default for Outs {
+    fn default() -> Self {
+        Outs(Rc::new([]))
+    }
+}
+
+impl PartialEq for Outs {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
 /// A type as the source says it.
 #[derive(Clone, PartialEq, Debug)]
 pub(super) enum Ty {
@@ -151,7 +168,8 @@ pub(super) enum Ty {
     Sized(Rc<Ty>, Option<u32>),
     Nullable(Rc<Ty>),
     Tuple(Rc<[(Option<Rc<str>>, Ty)]>),
-    Fn { dlg: bool, ret: Rc<Ty>, params: Rc<[Ty]> },
+    /// (A `ref` or `out` parameter is unknown in `params`.)
+    Fn { dlg: bool, ret: Rc<Ty>, params: Rc<[Ty]>, outs: Outs },
     /// A type parameter.
     Param(Rc<str>),
     /// A type itself, where an expression names one (`Foo.Bar`).
@@ -198,8 +216,9 @@ impl Ty {
             Ty::Sized(t, n) => Ty::Sized(sub(t), *n),
             Ty::Nullable(t) => Ty::Nullable(sub(t)),
             Ty::Tuple(e) => Ty::Tuple(e.iter().map(|(n, t)| (n.clone(), t.subst(map))).collect()),
-            Ty::Fn { dlg, ret, params } => {
-                Ty::Fn { dlg: *dlg, ret: sub(ret), params: params.iter().map(|t| t.subst(map)).collect() }
+            Ty::Fn { dlg, ret, params, outs } => {
+                let all = |l: &[Ty]| l.iter().map(|t| t.subst(map)).collect();
+                Ty::Fn { dlg: *dlg, ret: sub(ret), params: all(params), outs: Outs(all(&outs.0)) }
             }
             _ => self.clone(),
         }
@@ -856,6 +875,7 @@ impl<'a> Index<'a> {
                 ret: sub(return_ty),
                 // (A `ref` parameter is not told apart here.)
                 params: params.iter().map(|p| if self.by_ref(p, src) { Ty::Unknown } else { (*sub(p)).clone() }).collect(),
+                outs: if params.iter().any(|p| self.by_ref(p, src)) { Outs(params.iter().map(|p| (*sub(p)).clone()).collect()) } else { Outs::default() },
             },
             Type::Computed { kind: newbf_parser::ComputedKind::Decltype, expr, .. } => return self.given_by_default(expr, src),
             _ => return Found::Maybe,
@@ -1055,6 +1075,7 @@ impl<'a> Index<'a> {
                     dlg: *dlg,
                     ret: Rc::new(t(ret)),
                     params: params.iter().map(|p| if p.modifier.is_some() { Ty::Unknown } else { t(&p.ty) }).collect(),
+                    outs: if params.iter().any(|p| p.modifier.is_some()) { Outs(params.iter().map(|p| t(&p.ty)).collect()) } else { Outs::default() },
                 })
             }
         }
@@ -1321,7 +1342,7 @@ impl<'a> Index<'a> {
             }
             Ty::Nullable(t) => format!("{}?", self.show(t)),
             Ty::Tuple(e) => format!("({})", e.iter().map(|(_, t)| self.show(t)).collect::<Vec<_>>().join(", ")),
-            Ty::Fn { dlg, ret, params } => {
+            Ty::Fn { dlg, ret, params, .. } => {
                 format!("{} {}({})", if *dlg { "delegate" } else { "function" }, self.show(ret), list(params))
             }
             Ty::Param(n) => n.to_string(),

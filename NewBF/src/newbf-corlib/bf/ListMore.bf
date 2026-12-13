@@ -58,6 +58,16 @@ extension List<T> {
 		Runtime.Assert(index >= 0 && index + count <= this.mCount && arrayIndex >= 0 && arrayIndex + count <= array.Count, "List.CopyTo: no room");
 		for (int i = 0; i < count; i++) { array[arrayIndex + i] = this.mItems[index + i]; }
 	}
+	public void CopyTo(Span<T> to) { this.CopyTo(0, to, 0, this.mCount); }
+	public void CopyTo(Span<T> to, int at) { this.CopyTo(0, to, at, this.mCount); }
+	public void CopyTo(int index, Span<T> to, int at, int count) {
+		Runtime.Assert(index >= 0 && count >= 0 && index + count <= this.mCount && at >= 0 && at + count <= to.Length, "CopyTo: no room");
+		for (int i = 0; i < count; i++) { to.Ptr[at + i] = this.mItems[index + i]; }
+	}
+	public int IndexOf(T item, int index, int count) {
+		for (int i = index; i < index + count; i++) { if (this.mItems[i] == item) { return i; } }
+		return -1;
+	}
 	public void CopyTo(List<T> other) {
 		for (int i = 0; i < this.mCount; i++) { other.Add(this.mItems[i]); }
 	}
