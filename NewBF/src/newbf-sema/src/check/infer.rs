@@ -1432,9 +1432,18 @@ impl<'a, 'x> Checker<'a, 'x> {
                 if let Some((of, call, ..)) = self.ix.enum_operator(op, &[&v.ty])
                     && let Some(of) = self.written(&of)
                 {
+                    // (The place is written twice.)
+                    if self.text(operand.span()).contains(['(', '=']) || self.text(operand.span()).contains("++") || self.text(operand.span()).contains("--") {
+                        self.refuse(e.span(), format!("NewBF takes the enum's own `{op}` only after a plain place: put what it calls or changes in a variable first"));
+                        return Val::of(v.ty);
+                    }
                     let before = self.before(e.span());
                     if !(before.is_empty() || before.ends_with([';', '{', '}', ')', ':']) || before.ends_with("else")) {
-                        self.refuse(e.span(), format!("NewBF takes the enum's own `{op}` after a name only as a statement: write `{op}` before it, or on a line of its own"));
+                        // Its value is what the variable was.
+                        let (Some(t), text) = (self.written(&v.ty), self.text(operand.span())) else { return v };
+                        self.wrap(e.span(), format!("Internal.PutAfter<{t}>(ref "), "");
+                        self.put(Span { lo: operand.span().hi, ..e.span() }, format!(", {of}.{call}({text}))"));
+                        return Val::of(v.ty);
                     }
                     let text = self.text(operand.span());
                     self.edit(e.span().lo, format!("{text} = {of}.{call}("));
@@ -1495,7 +1504,10 @@ impl<'a, 'x> Checker<'a, 'x> {
                 let vals: Vec<Val> = args.iter().map(|a| self.expr(a, &Ty::Unknown)).collect();
                 self.mixin_gives(callee, type_args, args, &vals, span.hi)
             }
-            Expr::Index { base, args, .. } => self.index(base, args),
+            Expr::Index { base, args, .. } => {
+                let v = self.index(base, args);
+                self.maybe_null(e, v)
+            }
             Expr::Member { base, name, conditional, .. } => {
                 let b = self.base_expr(base);
                 self.stays_null(base, *name, *conditional);
@@ -2085,10 +2097,17 @@ impl<'a, 'x> Checker<'a, 'x> {
     }
 
     fn index(&mut self, base: &'a Expr, args: &'a [Expr]) -> Val {
+        // `a?[i]`, and `a?.b[i]`, which lowering reads as `a?.b?[i]`.
+        let base = match base {
+            Expr::Member { base: of, name, conditional: true, .. } if self.text(*name) == "?" => &**of,
+            _ => {
+                if asks_null(base) {
+                    self.edit(base.span().hi, "?".into());
+                }
+                base
+            }
+        };
         let b = self.base_expr(base);
-        if asks_null(base) {
-            self.refuse(base.span(), "NewBF cannot index what a `?.` gives: put it in a variable first".to_string());
-        }
         self.note(base, &b.ty);
         let mut cands: Vec<Cand<'a>> = Vec::new();
         if let Ty::Named(..) = &b.ty {
@@ -3645,6 +3664,7 @@ impl<'a, 'x> Checker<'a, 'x> {
             }
         }
         self.accessible(&m, name, &on);
+        self.left_before_params(&cands[i], args, span);
         let twin = self.twin(&cands[i].mem);
         if self.quiet == 0 && self.ix.same_names.contains(n) {
             self.same_read.insert((self.place.file, name.lo));
@@ -4844,6 +4864,29 @@ impl<'a, 'x> Checker<'a, 'x> {
             self.twin_edits.push((from_edit..self.edits.len(), (of, n)));
         }
         Some(ret)
+    }
+
+    /// N41: `F(1)` of `F(int a, int b = 5, params int[] c)`: lowering takes
+    /// the arguments before the `params` as they are, so the 5 is written.
+    fn left_before_params(&mut self, c: &Cand<'a>, args: &[Expr], span: Span) {
+        let fixed = c.params.len().saturating_sub(1);
+        if !Self::variadic(c) || args.len() >= fixed || args.iter().any(|a| matches!(a, Expr::Named { .. })) {
+            return;
+        }
+        let src = self.ix.src(c.mem.part.file);
+        let plain = |e: &Expr| match e {
+            Expr::Unary { op: UnOp::Neg, operand, .. } => matches!(**operand, Expr::Int(_) | Expr::Float(_)),
+            e => matches!(e, Expr::Int(_) | Expr::Float(_) | Expr::Char(_) | Expr::Str(_) | Expr::Bool(_) | Expr::Null(_)),
+        };
+        let given: Option<Vec<&str>> = c.params[args.len()..fixed]
+            .iter()
+            .map(|p| p.default.as_ref().filter(|d| plain(d)).map(|d| d.span().text(src)))
+            .collect();
+        if let Some(given) = given
+            && self.text(span).ends_with(')')
+        {
+            self.edit(span.hi - 1, format!("{}{}", if args.is_empty() { "" } else { ", " }, given.join(", ")));
+        }
     }
 
     /// `F(x)` of a generic `F`, where lowering would choose or infer

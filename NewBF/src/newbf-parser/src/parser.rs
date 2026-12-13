@@ -777,6 +777,17 @@ impl<'a> Parser<'a> {
                         conditional: true,
                     };
                 }
+                // N41: `a?[i]` (written together, as upstream's `?[` is): the
+                // index of a member `?` of `a`, which only an index follows.
+                TokenKind::Question if self.nth_kind(1) == TokenKind::LBracket && self.toks[self.pos + 1].span.lo == self.toks[self.pos].span.hi => {
+                    let name = self.bump().span;
+                    e = Expr::Member {
+                        span: self.finish(lo),
+                        base: Box::new(e),
+                        name,
+                        conditional: true,
+                    };
+                }
                 // `global::Foo` / `A::B` — `::` namespace qualifier,
                 // treated like `.` for parsing.
                 TokenKind::ColonColon => {

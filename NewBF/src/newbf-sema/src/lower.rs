@@ -21841,6 +21841,13 @@ impl<'a> Lowerer<'a> {
                     }
                 }
             }
+            // N41: `a?[i]`.
+            Expr::Index { base, args, .. }
+                if let Expr::Member { base: of, name, conditional: true, .. } = &**base
+                    && name.text(src) == "?" =>
+            {
+                self.lower_conditional_index(of, args, src)
+            }
             // Index read (`p[i]`): load the element at the computed address for a
             // pointer/array; otherwise a user indexer (`obj[i]` → `get_this`).
             // N32: `a[1...]`, `list[...^2]`: a slice through an `IndexRange`.
@@ -31250,6 +31257,41 @@ impl<'a> Lowerer<'a> {
             return self.lower_method_call(base, mname, args, src);
         };
         self.on_non_null(base, bv, id, call)
+    }
+
+    /// N41: `a?[i]`: the index where `a` is not null, and else nothing.
+    fn lower_conditional_index(&mut self, base: &Expr, args: &[Expr], src: &str) -> (Value, IrType) {
+        fn sure(e: &Expr) -> Expr {
+            match e {
+                Expr::Member { span, base, name, .. } => {
+                    Expr::Member { span: *span, base: Box::new(sure(base)), name: *name, conditional: false }
+                }
+                e => e.clone(),
+            }
+        }
+        // (An array is looked at again behind the test, by its name.)
+        fn names(e: &Expr) -> bool {
+            match e {
+                Expr::Ident(_) | Expr::This(_) => true,
+                Expr::Member { base, .. } | Expr::Paren { inner: base, .. } => names(base),
+                _ => false,
+            }
+        }
+        let (bv, bt) = self.expr(base, src);
+        let plain = sure(base);
+        let item = Expr::Index { span: base.span(), base: Box::new(plain.clone()), args: args.to_vec() };
+        match bt {
+            IrType::Ref(id) => self.on_non_null(&plain, bv, id, &mut |lw| lw.expr(&item, src)),
+            IrType::Ptr if names(base) => {
+                let none = self.fb.cmp(CmpPred::Eq, bv, Value::Const(Const::Null));
+                self.on_some(&plain, none, None, &mut |lw| lw.expr(&item, src))
+            }
+            IrType::Ptr => {
+                self.diag_at(base.span(), src, "NewBF cannot index what this gives with `?[`: put it in a variable first");
+                (undef(IrType::I64), IrType::I64)
+            }
+            _ => self.expr(&item, src),
+        }
     }
 
     /// N40: `n?.X` of a nullable struct.
