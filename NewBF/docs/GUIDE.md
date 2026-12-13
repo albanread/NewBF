@@ -613,7 +613,7 @@ upstream's, but as text it has the invariant form alone (`1.02:03:04.0050000`).
 
 - **A character and a number give a character** (`'a' + 1` is a `char8`), so
   `int n = c + 1` and `sum + s[i]` need a cast: `(int)c`, `s[i] - '0'` (two
-  characters give a number). `IndexOf`, `Count` and `Length` are `int`: an
+  characters give a number, and can be neither added nor multiplied). `IndexOf`, `Count` and `Length` are `int`: an
   `int32` takes one with a cast.
 - **A type out of sight is refused**: one in a namespace needs the `using` or
   the full name. (The corlib's own are found without.)

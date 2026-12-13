@@ -9,7 +9,7 @@ class Program {
 		a[0] = (char8)65;
 		a[1] = (char8)66;
 		Internal.MemCpy(b, a, 2);
-		int32 r = b[0] + b[1];
+		int32 r = (int32)b[0] + (int32)b[1];
 		Internal.Free(a);
 		Internal.Free(b);
 		return r;

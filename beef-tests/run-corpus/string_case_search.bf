@@ -14,7 +14,7 @@ class Program {
 		up.ToUpper();
 		String lo = scope String(s);
 		lo.ToLower();
-		int32 r = idx * 100 + (miss + 1) + up[0] + lo[0];
+		int32 r = idx * 100 + (miss + 1) + (int32)up[0] + (int32)lo[0];
 		if (up != "HELLO, WORLD" || lo != "hello, world") { r = 1; }
 		delete s;
 		return r; // 876

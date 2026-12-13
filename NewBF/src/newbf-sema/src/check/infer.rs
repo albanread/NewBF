@@ -1874,6 +1874,16 @@ impl<'a, 'x> Checker<'a, 'x> {
             v.k = None;
             v.constant = true;
         }
+        // N41: two characters are compared or subtracted, not added (`n + c + c`
+        // was the number and the characters, less 256 until it fitted).
+        if let (Ty::Prim(a), Ty::Prim(b)) = (&l.ty, &r.ty)
+            && a.is_char()
+            && b.is_char()
+            && matches!(op, BinOp::Add | BinOp::Mul | BinOp::Div | BinOp::Mod | BinOp::BitXor)
+        {
+            let t = self.ix.show(&l.ty);
+            self.refuse(lhs.span(), format!("`{}` takes no two characters (`{t}`): write `(int)` before one that is meant as a number", op.as_str()));
+        }
         // (Lowering has `n + c` as a number.)
         if let (Ty::Prim(t), Ty::Prim(a)) = (&v.ty, &l.ty)
             && t.is_char()
