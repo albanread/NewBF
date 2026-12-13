@@ -12091,9 +12091,10 @@ pub fn lower_program(files: &[SourceFile<'_>], _program: &Program) -> Module {
     // `Outer<int>.Cursor` from `Outer<float>.Cursor` (no line moves).
     let mut lifted: Vec<Option<(String, CompUnit)>> = files.iter().map(|_| None).collect();
     let user: Vec<(&str, &CompUnit)> = files.iter().map(|f| (f.src, f.unit)).collect();
-    for k in 0..3 {
+    for k in 0..4 {
         let edits = match k {
             0 => crate::user_types::rooted_edits(&user),
+            1 => crate::iface_ext::static_default_edits(&stage_inputs(&user, &lifted)),
             _ => crate::nested_lift::lift_edits(&stage_inputs(&user, &lifted)),
         };
         for (i, e) in edits.into_iter().enumerate().filter(|(_, e)| !e.is_empty()) {
@@ -18034,527 +18035,6 @@ impl<'a> Lowerer<'a> {
                 }
             }
             Stmt::Empty(_) => {}
-            // A multi-declarator group `int a = 1, b = 2;` — lower each in the
-            // *current* scope (it's scope-transparent, unlike a block).
-            Stmt::Locals { decls, .. } => {
-                for d in decls {
-                    self.stmt(d, src);
-                    if self.terminated {
-                        break;
-                    }
-                }
-            }
-            // N26: `var (a, b) = tuple;` binds each element (the parser
-            // keeps only the `(` as the name).
-            Stmt::Local { ty: None, name, init: Some(init), .. } if name.text(src) == "(" => {
-                let rest = src.get(name.hi as usize..).unwrap_or("");
-                let names: Vec<String> = rest[..rest.find(')').unwrap_or(0)]
-                    .split(',')
-                    .map(|n| n.trim().to_string())
-                    .collect();
-                let (v, t) = self.expr(init, src);
-                let IrType::Struct(id) = t else {
-                    self.diag_at(init.span(), src, "a destructuring `var (…)` needs a tuple value");
-                    return;
-                };
-                let slot = self.fb.alloca(t);
-                self.fb.store(slot.clone(), v);
-                let ftys: Vec<IrType> = self.structs.defs[id.0 as usize].fields.iter().map(|f| f.ty).collect();
-                if ftys.len() != names.len() {
-                    self.diag_at(init.span(), src, "a destructuring `var (…)` names a different number of elements than the tuple has");
-                    return;
-                }
-                for (i, (nm, fty)) in names.iter().zip(ftys).enumerate() {
-                    if nm == "_" || nm.is_empty() {
-                        continue;
-                    }
-                    let addr = self.fb.field_addr(slot.clone(), id, i as u32);
-                    let ev = self.fb.load(addr, fty);
-                    let local = self.fb.alloca(fty);
-                    self.fb.store(local.clone(), ev);
-                    self.bind(nm, local, fty, None);
-                }
-            }
-            // N28: `(int64 x, int64? y) = (a, 3);` declares each element (the
-            // name span is the whole `(…)`).
-            Stmt::Local { ty: Some(tty @ AstType::Tuple { elems, .. }), name, init, .. } if name.text(src).starts_with('(') => {
-                let text = name.text(src);
-                let names = tuple_decl_names(text);
-                let t = lower_value_ty(tty, src, self.structs, self.env);
-                let ety: Vec<IrType> = elems.iter().map(|e| lower_value_ty(e, src, self.structs, self.env)).collect();
-                if names.len() != ety.len() {
-                    self.diag_at(*name, src, "a tuple declaration names a different number of elements than its type has");
-                    return;
-                }
-                let vals: Vec<(Value, IrType)> = match init.as_ref().map(strip_parens) {
-                    Some(Expr::Tuple { elems: es, .. }) if es.len() == ety.len() => es
-                        .iter()
-                        .zip(&ety)
-                        .zip(elems)
-                        .map(|((e, &et), ast)| {
-                            let (v, vt) = if arg_is_pending(e, src) {
-                                self.lower_arg_targeted(et, e, src).unwrap_or_else(|| self.expr(e, src))
-                            } else {
-                                self.expr(e, src)
-                            };
-                            // `let a`: the value's own type.
-                            let et = if matches!(ast, AstType::Var(_)) { vt } else { et };
-                            (self.coerce(v, vt, et), et)
-                        })
-                        .collect(),
-                    Some(e) => {
-                        let (v, vt) = if arg_is_pending(e, src) {
-                            self.lower_arg_targeted(t, e, src).unwrap_or_else(|| self.expr(e, src))
-                        } else {
-                            self.expr(e, src)
-                        };
-                        let IrType::Struct(vid) = vt else {
-                            self.diag_at(e.span(), src, "a tuple declaration needs a tuple value");
-                            return;
-                        };
-                        let fields: Vec<IrType> = self.structs.defs[vid.0 as usize].fields.iter().map(|f| f.ty).collect();
-                        if fields.len() != ety.len() {
-                            self.diag_at(e.span(), src, "the tuple value has a different number of elements than the declaration");
-                            return;
-                        }
-                        let slot = self.fb.alloca(vt);
-                        self.fb.store(slot.clone(), v);
-                        let mut out = Vec::new();
-                        for (i, (&ft, &et)) in fields.iter().zip(&ety).enumerate() {
-                            let a = self.fb.field_addr(slot.clone(), vid, i as u32);
-                            let fv = self.fb.load(a, ft);
-                            let et = if matches!(elems[i], AstType::Var(_)) { ft } else { et };
-                            out.push((self.coerce(fv, ft, et), et));
-                        }
-                        out
-                    }
-                    None => ety.iter().map(|&et| (zero_of(et), et)).collect(),
-                };
-                for ((nm, (v, et)), ast) in names.iter().zip(vals).zip(elems) {
-                    let local = self.fb.alloca(et);
-                    self.fb.store(local.clone(), v);
-                    if nm != "_" && !nm.is_empty() {
-                        let pe = pointer_elem_env(ast, src, self.structs, self.env);
-                        self.bind(nm, local, et, pe);
-                    }
-                }
-            }
-            // N37: `var n;` where `n` is a parameter or a local is a copy of
-            // it that can be changed.
-            Stmt::Local { span, ty: ty @ (None | Some(AstType::Var(_))), name, init: None, is_let: false }
-                if self.lookup(name.text(src)).is_some() =>
-            {
-                let init = Some(Expr::Ident(*name));
-                self.stmt(&Stmt::Local { span: *span, ty: ty.clone(), name: *name, init, is_let: false }, src);
-            }
-            Stmt::Local { ty, name, init, is_let, .. } => {
-                // (Not that of a `&x` before it.)
-                self.last_addr_elem = None;
-                if let (Some(ty), Some(e)) = (ty, init) {
-                    self.cast_name = Some((strip_parens(e).span(), names::name_of_ty(ty, src, self.structs)));
-                }
-                if *is_let {
-                    self.let_locals.insert(name.text(src).to_string());
-                } else {
-                    self.let_locals.remove(name.text(src));
-                }
-                // N16: `function int(B this, float) m = => GetA;`: the target
-                // type decides what an instance method name means.
-                // N18: also a named function type (a member `function R
-                // Func(S this, …);`) and a dotted `=> S.M`.
-                self.want_fn = None;
-                self.want_fn_any = false;
-                let at = init.as_ref().and_then(method_name_in);
-                if let Some(n) = at {
-                    match ty {
-                        Some(AstType::Function { params, is_delegate, .. }) => {
-                            let ptys = params.iter().map(|p| fn_param_ty(p, src, self.structs, self.env)).collect();
-                            self.want_fn = Some((n, ptys, *is_delegate));
-                        }
-                        Some(t) => {
-                            if let Some((_, ptys)) = delegate_sig_of(t, src, self.structs, self.env) {
-                                let is_delegate = !self.structs.is_fn_typedef(t, src);
-                                self.want_fn = Some((n, ptys, is_delegate));
-                            }
-                        }
-                        None => {}
-                    }
-                }
-                // N14: `ref T x = ref place;` binds `x` to the place's address
-                // (no copy): reads and writes go through to `place`.
-                // N42: so does `var x = { ref b };`.
-                let of = match init {
-                    Some(Expr::Prefix { kw: PrefixKw::Ref, operand, .. }) => Some(&**operand),
-                    Some(e) if ty.is_none() && self.ends_with_place(e, src) => Some(e),
-                    _ => None,
-                };
-                if let Some(operand) = of
-                    && let Some((addr, pty)) = self.lvalue(operand, src)
-                {
-                    let ety = ty.as_ref().map(|t| lower_value_ty(t, src, self.structs, self.env)).unwrap_or(pty);
-                    let elem = ty.as_ref().and_then(|t| pointer_elem_env(t, src, self.structs, self.env));
-                    self.bind(name.text(src), addr, ety, elem);
-                    return;
-                }
-                // Resolve the declared slot type up front so a target-typed enum
-                // initializer (`Option<int32> a = .Some(40);`) can pick the right
-                // monomorph — `.Some` alone is ambiguous across `Option`'s monos.
-                // FV-T3: a `function R(P)` *local* is a closure-carrying position,
-                // so its slot is the `$Func` value-struct (via `lower_value_ty`).
-                // The lambda/method-ref initializer's value (`Func$` or bare
-                // `Ptr`) is coerced into it below (`coerce` auto-wraps a `Ptr`).
-                let declared = ty.as_ref().map(|t| match t {
-                    // N31: `decltype(e) x` declares `x` with `e`'s type.
-                    AstType::Computed { kind: ComputedKind::Decltype, expr, .. } => self.expr(expr, src).1,
-                    _ => lower_value_ty(t, src, self.structs, self.env),
-                });
-                // MS-T4: remember whether this local is initialized directly from a
-                // `scope T()` so we can tag the just-pushed scope-alloc entry with
-                // this local's storage slot — letting `lower_delete` de-register an
-                // explicit `delete x` of a `scope`-bound local (no double-free).
-                let init_is_scope = matches!(
-                    init,
-                    Some(Expr::Prefix {
-                        kw: PrefixKw::Scope,
-                        ..
-                    })
-                );
-                // The number of scope-alloc entries on the top frame BEFORE the
-                // initializer runs — so we can spot the entry the `scope` push adds.
-                let scope_top_len_before = self.scope_allocs.last().map_or(0, |(_, f)| f.len());
-                let (init_val, init_ty) = match init {
-                    Some(e) => {
-                        let hint = ty.as_ref().and_then(|t| self.enum_name_of_ty(t, src));
-                        let arr_el = match ty {
-                            Some(t @ AstType::Array { .. }) => pointer_elem_env(t, src, self.structs, self.env),
-                            _ => None,
-                        };
-                        let saved_arr = std::mem::replace(&mut self.arr_target, arr_el);
-                        let ptr_el = match ty {
-                            Some(t @ AstType::Pointer { .. }) => pointer_elem_env(t, src, self.structs, self.env),
-                            _ => None,
-                        };
-                        let fn_sig = ty.as_ref().and_then(|t| {
-                            let d = self.fn_ty_is_delegate(t, src)?;
-                            Some((local_fn_sig_ty(t, src, self.structs, self.env)?.1, d))
-                        });
-                        let (v, t) = self
-                            .value_struct_alloc_dot(ptr_el, e, src)
-                            .or_else(|| fn_sig.and_then(|(p, d)| self.fn_targeted(&p, Some(d), false, e, src)))
-                            .or_else(|| declared.and_then(|target| self.lower_arg_targeted(target, e, src)))
-                            .unwrap_or_else(|| self.expr_enum_hinted(e, hint.as_deref(), src));
-                        self.arr_target = saved_arr;
-                        (Some(v), Some(t))
-                    }
-                    None => (None, None),
-                };
-                // N35: `var x = a + 2` has `a`'s type when the literal fits it.
-                let natural = match (declared, init_ty, init) {
-                    (None, Some(IrType::I64), Some(e @ Expr::Binary { .. })) => self.natural_int_ty(e, src),
-                    _ => None,
-                };
-                let slot_ty = declared.or(natural).unwrap_or_else(|| init_ty.unwrap_or(IrType::I64));
-                // N37: `var p = this;` in a struct's method is a copy (it was
-                // `this` itself).
-                let slot_ty = match slot_ty {
-                    IrType::Ref(id)
-                        if declared.is_none()
-                            && matches!(self.structs.kinds[id.0 as usize], StructKind::Value)
-                            && !matches!(init.as_ref().map(strip_parens), Some(Expr::Prefix { .. })) =>
-                    {
-                        IrType::Struct(id)
-                    }
-                    t => t,
-                };
-                // N25: `var p = obj.Ptr;` points where the getter says.
-                let init_elem = match (&init_val, init) {
-                    (Some(v), Some(e)) if slot_ty == IrType::Ptr => {
-                        // (`(int*)Take(8)` is what the cast says.)
-                        let cast = matches!(strip_parens(e), Expr::Cast { .. }).then(|| self.ptr_elem_of(e, src)).flatten();
-                        cast.or_else(|| self.value_ptr_elem(v)).or_else(|| self.ptr_elem_of(e, src))
-                    }
-                    _ => None,
-                };
-                let slot = self.fb.alloca(slot_ty);
-                // Coerce the initializer to the slot's type before storing —
-                // otherwise e.g. `int32 x = 0` stores an i64 literal into a
-                // 4-byte slot, overrunning the stack (a store's width follows
-                // the value type under opaque pointers).
-                // N10: `T x = ?;` asks for an uninitialized slot: store nothing
-                // (storing `undef` would be an undef that reaches a value).
-                let explicit_uninit =
-                    matches!(init, Some(Expr::Ident(q)) if q.text(src) == "?");
-                if let (Some(v), Some(t)) = (init_val, init_ty)
-                    && !explicit_uninit
-                {
-                    let v = self.coerce(v, t, slot_ty);
-                    self.fb.store(slot.clone(), v);
-                }
-                // Record the element type for a typed-pointer local (`T* p`),
-                // resolving `T` through the monomorph env.
-                let elem = ty
-                    .as_ref()
-                    .and_then(|t| match t {
-                        // N20: `S*[N] a`: the elements point at `S` (`a[i].P`).
-                        AstType::Sized { inner, .. } if matches!(&**inner, AstType::Pointer { .. }) => {
-                            pointer_elem_env(inner, src, self.structs, self.env)
-                        }
-                        _ => pointer_elem_env(t, src, self.structs, self.env),
-                    })
-                    .or_else(|| match init {
-                        Some(Expr::Unary { op: UnOp::AddrOf, .. }) if ty.as_ref().is_none_or(|t| matches!(t, AstType::Var(_))) => {
-                            self.last_addr_elem.take()
-                        }
-                        // N12: `var p = scope S();` for a value struct is an `S*`.
-                        Some(Expr::Prefix { kw: PrefixKw::New | PrefixKw::Scope, .. }) if slot_ty == IrType::Ptr => {
-                            self.last_addr_elem.take()
-                        }
-                        _ => None,
-                    })
-                    .or(init_elem);
-                // N37: `var a = new int[4];` is an `int[]`.
-                let new_elem = match (ty, init) {
-                    (None | Some(AstType::Var(_)), Some(Expr::Prefix { kw: PrefixKw::New | PrefixKw::Scope, operand, .. })) => {
-                        let of = match &**operand {
-                            Expr::Call { callee, .. } => &**callee,
-                            e => e,
-                        };
-                        match of {
-                            Expr::Index { base, args, .. } if args.len() <= 1 => self.array_elem_ty(base, src),
-                            _ => None,
-                        }
-                    }
-                    _ => None,
-                };
-                let elem = new_elem.or(elem);
-                let text = match (ty, init) {
-                    (Some(t), Some(e))
-                        if src.get(..t.span().lo as usize).is_some_and(|b| b.trim_end().ends_with("const")) =>
-                    {
-                        self.const_text_of(e, src)
-                    }
-                    _ => None,
-                };
-                self.bind(name.text(src), slot.clone(), slot_ty, elem);
-                if let Some(s) = text {
-                    self.const_texts.insert(name.text(src).to_string(), (slot.clone(), s));
-                }
-                // MS-T4: if this local was initialized from a `scope T()` and the
-                // scope lowering pushed a new tracking entry onto the top frame,
-                // tag that entry with this local's storage slot so an explicit
-                // `delete x` later can de-register it (preventing a double-free
-                // between the manual delete and the frame's scope cleanup).
-                if init_is_scope
-                    && let Some((_, frame)) = self.scope_allocs.last_mut()
-                    && frame.len() > scope_top_len_before
-                    && let Some(last) = frame.last_mut()
-                {
-                    match last {
-                        ScopeAlloc::Direct { bind_slot, .. }
-                        | ScopeAlloc::Slot { bind_slot, .. }
-                        | ScopeAlloc::RawSlot { bind_slot, .. } => *bind_slot = Some(slot.clone()),
-                        // A `foreach` Dispose hook is never produced by a `scope
-                        // T()` initializer, so this arm is unreachable on this
-                        // path; leave it untouched (no bind_slot to tag).
-                        ScopeAlloc::DisposeHook { .. } | ScopeAlloc::StructDtor { .. } | ScopeAlloc::Chain { .. } => {}
-                    }
-                }
-                // N5: a value-struct local with a destructor (or fields that need
-                // one) is destroyed at the end of its block, on every exit edge.
-                if init.is_some()
-                    && let IrType::Struct(sid) = slot_ty
-                    && self.value_struct_needs_dtor(sid)
-                    && let Some((_, frame)) = self.scope_allocs.last_mut()
-                {
-                    frame.push(ScopeAlloc::StructDtor { addr: slot.clone(), id: sid });
-                }
-                if matches!(ty, None | Some(AstType::Var(_)))
-                    && let Some(e) = init
-                {
-                    self.note_init_names(name.text(src), e, src);
-                }
-                // N14: `var x = <enum-typed expr>;` keeps the enum, so a bare
-                // `.Case` compared with `x` resolves.
-                if matches!(ty, None | Some(AstType::Var(_)))
-                    && let Some(e) = init
-                    && let Some(en) = self.enum_of_expr(e, src)
-                {
-                    self.enum_locals.insert(name.text(src).to_string(), en);
-                }
-                if let Some(t) = ty.as_ref().filter(|t| !matches!(t, AstType::Var(_))) {
-                    self.note_enum_local(name.text(src), t, src);
-                } else if let Some(e) = init {
-                    // N9: `var r = Get();` keeps `Get`'s generic-arg enums.
-                    let args = self.arg_enums_of_expr(e, src);
-                    if args.is_empty() {
-                        self.enum_arg_locals.remove(name.text(src));
-                    } else {
-                        self.enum_arg_locals.insert(name.text(src).to_string(), args);
-                    }
-                }
-                // A heap-array local (`T[] a`): remember it's an array so `a.Count`
-                // reads the length header and `delete a` frees the real block base.
-                // N37: or a `var b = a;` of one.
-                let copied = matches!(ty, None | Some(AstType::Var(_)))
-                    && init.as_ref().is_some_and(|e| self.is_array_expr(e, src));
-                // N40: `let c = new int[2, 50];` as well.
-                let copied = copied
-                    || (matches!(ty, None | Some(AstType::Var(_)))
-                        && matches!(init, Some(Expr::Prefix { kw: PrefixKw::New | PrefixKw::Scope, operand, .. })
-                            if matches!(match &**operand { Expr::Call { callee, .. } | Expr::Initializer { base: callee, .. } => &**callee, e => e },
-                                Expr::Index { base, args, .. }
-                                    if (args.len() > 1 || matches!(args.first(), Some(Expr::Ident(s)) if s.text(src).trim() == ",")) && self.array_elem_ty(base, src).is_some())));
-                let raw = init.as_ref().is_some_and(|e| is_raw_alloc(e, src));
-                if matches!(ty, Some(AstType::Array { .. })) || (new_elem.is_some() && !raw) || copied {
-                    self.array_locals.insert(name.text(src).to_string());
-                } else {
-                    self.array_locals.remove(name.text(src));
-                }
-                // A `function R(P)` local holds a `$Func` value (slot type set
-                // above via `lower_value_ty`); record its signature so a later
-                // `name(args)` lowers to the uniform indirect call (load
-                // `code`/`target`, §5.3). A `delegate`-typed local stays bare
-                // `Ptr` and is not callable through this path (gated).
-                if let Some(AstType::Function {
-                    return_ty,
-                    params,
-                    is_delegate: _,
-                    ..
-                }) = ty
-                {
-                    let ret = lower_value_ty(return_ty, src, self.structs, self.env);
-                    let ptys = fn_param_tys(ret, params, src, self.structs, self.env);
-                    if let Some(Expr::Lambda { span, .. }) = init
-                        && let Some(sym) = self.lambda_sym(span)
-                    {
-                        self.structs.inline_lambda_sigs.borrow_mut().insert(sym, (ret, ptys.clone()));
-                    }
-                    self.fn_sigs.insert(name.text(src).to_string(), (ret, ptys));
-                    // N13: a lambda behind it binds its `ref` params by address.
-                    if let Some(Expr::Lambda { span, .. }) = init.as_ref().map(lambda_core)
-                        && let Some(sym) = self.lambda_sym(span)
-                    {
-                        let elems: Vec<Option<IrType>> = params
-                            .iter()
-                            .map(|p| is_ref_fn_param(p, src).then(|| lower_value_ty(p, src, self.structs, self.env)))
-                            .collect();
-                        self.structs.lambda_ref_params.borrow_mut().insert(sym.clone(), elems);
-                    }
-                } else if let Some(sig) = ty.as_ref().and_then(|t| delegate_sig_of(t, src, self.structs, self.env)) {
-                    // N4/DE-T1: a named-delegate local is callable like `function`.
-                    if let Some(Expr::Lambda { span, .. }) = init
-                        && let Some(sym) = self.lambda_sym(span)
-                    {
-                        self.structs.inline_lambda_sigs.borrow_mut().insert(sym, sig.clone());
-                    }
-                    self.fn_sigs.insert(name.text(src).to_string(), sig);
-                    if let Some(Expr::Lambda { span, .. }) = init.as_ref().map(lambda_core)
-                        && let Some(sym) = self.lambda_sym(span)
-                        && let Some(refs) = ty.as_ref().and_then(|t| fn_ty_refs(t, src, self.structs, self.env))
-                    {
-                        self.structs.lambda_ref_params.borrow_mut().insert(sym.clone(), refs);
-                    }
-                } else if ty.is_none()
-                    && let Some(Expr::Cast { ty: to, .. }) = init.as_ref().map(strip_parens)
-                    && let Some(sig) = local_fn_sig_ty(to, src, self.structs, self.env)
-                {
-                    // N36: `let d = (delegate int(int))obj;`.
-                    self.fn_sigs.insert(name.text(src).to_string(), sig);
-                } else if let Some(Expr::Ident(n)) = init.as_ref().map(strip_parens)
-                    && let Some(sig) = self.fn_sigs.get(n.text(src)).cloned()
-                    && ty.as_ref().is_none_or(|t| {
-                        self.env.iter().any(|(g, _)| g == t.span().text(src))
-                    })
-                {
-                    // N34: `T copy = val;` / `var copy = val;` of a delegate.
-                    self.fn_sigs.insert(name.text(src).to_string(), sig);
-                } else if ty.is_none()
-                    && let Some(Expr::Call { callee, .. }) = init.as_ref()
-                    && let Some(sig) = self.call_ret_dlg_sig(callee, src)
-                {
-                    self.fn_sigs.insert(name.text(src).to_string(), sig);
-                } else if ty.is_none()
-                    && let Some(Expr::Call { callee, .. }) = init.as_ref()
-                    && let Expr::Ident(cs) = &**callee
-                    && let Some(sig) = self.local_fn_ret_sigs.get(cs.text(src)).cloned()
-                {
-                    // N13: `var act = Outer();` where the local function
-                    // `Outer` returns a delegate or `function`: `act()` calls it.
-                    self.fn_sigs.insert(name.text(src).to_string(), sig);
-                }
-                // N34: the delegates in a tuple, `(int, Action) pair`:
-                // `pair.1()` (under the key `pair.1`).
-                if let Some(AstType::Tuple { elems, names, .. }) = ty {
-                    for (k, et) in elems.iter().enumerate() {
-                        if let Some(sig) = local_fn_sig_ty(et, src, self.structs, self.env) {
-                            let v = name.text(src);
-                            if let Some(Some(n)) = names.get(k) {
-                                self.fn_sigs.insert(format!("{v}.{}", n.text(src)), sig.clone());
-                            }
-                            self.fn_sigs.insert(format!("{v}.{k}"), sig);
-                        }
-                    }
-                }
-                // N13: a lambda behind `scope`/`new` (`delegate int(int a) d =
-                // scope [&] (a) => …;`) takes its param types from the local.
-                if let Some(e) = init.as_ref()
-                    && !matches!(e, Expr::Lambda { .. })
-                    && let Some(sig) = self.fn_sigs.get(name.text(src)).cloned()
-                {
-                    self.record_inline_lambda_sigs("", &[Some(sig)], std::slice::from_ref(e));
-                }
-            }
-            Stmt::Return { value, .. } => {
-                // Coerce the returned value to the function's return type so
-                // the IR's `ret` always matches the signature (a void function
-                // discards any value).
-                let v = if self.ret_ty == IrType::Void {
-                    None
-                } else {
-                    value.as_ref().map(|e| {
-                        // FV-T7: a lambda written directly in a `return` position
-                        // (`return x => x + n;`) is collected as an INLINE lambda
-                        // (T6a) but has no call-arg target to type its params from.
-                        // Seed its `(ret, ptys)` from the method's declared return
-                        // function signature (`ret_fn_sig`) so the emit pass binds
-                        // the lambda body's params at the right IR types — the
-                        // return-position analogue of T6b's call-arg target-typing.
-                        self.record_return_lambda_sig(e);
-                        // Target-type a `.Some(x)` / `.(args)` / `(a,b)` / `.{ }`
-                        // return against the function's return type before falling
-                        // back to a plain eval — via the one canonical try-order.
-                        let ret_ty = self.ret_ty;
-                        let hint = self.ret_enum.clone();
-                        self.cast_name = Some((strip_parens(e).span(), hint.clone()));
-                        self.payload_hint_cands = self.ret_arg_enums.clone();
-                        let r = self.lower_arg_targeted(ret_ty, e, src);
-                        self.payload_hint_cands.clear();
-                        let (v, t) = r.unwrap_or_else(|| self.expr_enum_hinted(e, hint.as_deref(), src));
-                        let v = self.coerce(v, t, ret_ty);
-                        self.check_box_escape(&v, e.span(), src);
-                        v
-                    })
-                };
-                // The return value is captured (above) *before* `defer`s run, so a
-                // deferred mutation can't change it — then unwind every pending
-                // defer (LIFO) and free every open scope allocation before `ret`.
-                self.emit_dtor_exit();
-                let defs: Vec<_> = self.defers.iter().flatten().cloned().collect();
-                self.left_early |= !self.loops.is_empty();
-                // N37: the value waits in a slot: the drain's blocks come
-                // between.
-                let kept = match &v {
-                    Some(v) if !self.defer_lists.is_empty() => {
-                        let slot = self.fb.alloca(self.ret_ty);
-                        self.fb.store(slot.clone(), v.clone());
-                        Some(slot)
-                    }
-                    _ => None,
-                };
-                self.run_cleanups(defs, 0, src);
-                let v = kept.map(|slot| self.fb.load(slot, self.ret_ty)).or(v);
-                self.ret(v);
-            }
             // N25: a `scope` allocation in an `if` condition lives until the
             // end of the `if` statement, as upstream (it lived to the end of
             // the enclosing block, so its destructor ran late).
@@ -18677,61 +18157,15 @@ impl<'a> Lowerer<'a> {
                 self.terminated = true;
                 self.switch(exit);
             }
-            Stmt::For {
-                init,
-                init_extra,
-                cond,
-                update,
-                update_extra,
-                body,
-                ..
-            } => {
-                // C-style `for (init; cond; update) body`. The loop variable
-                // lives in its own scope; `continue` runs `update` then re-tests.
-                self.scopes.push(HashMap::default());
-                if let Some(init) = init {
-                    self.stmt(init, src);
-                }
-                for s in init_extra {
-                    self.stmt(s, src);
-                }
-                let head = self.fb.create_block("for.head");
-                let body_b = self.fb.create_block("for.body");
-                let cont = self.fb.create_block("for.cont");
-                let exit = self.fb.create_block("for.exit");
-                self.fb.br(head);
-                // head: test the cond (an absent cond loops unconditionally).
-                self.switch(head);
-                let cond_v = match cond {
-                    Some(c) => {
-                        self.expect(c, IrType::Bool);
-                        let (cv, ct) = self.expr(c, src);
-                        self.coerce_bool(cv, ct)
-                    }
-                    None => Value::bool(true),
-                };
-                self.fb.cond_br(cond_v, body_b, exit);
-                self.terminated = true;
-                // body → cont
-                self.switch(body_b);
-                self.loops.push((cont, exit, self.scope_allocs.len()));
-                self.embedded(body, src);
-                self.loops.pop();
-                if !self.terminated {
-                    self.fb.br(cont);
-                }
-                // cont: run the update(s), then back to the head.
-                self.switch(cont);
-                if let Some(u) = update {
-                    self.expr(u, src);
-                }
-                for u in update_extra {
-                    self.expr(u, src);
-                }
-                self.fb.br(head);
-                self.switch(exit);
-                self.scopes.pop();
-            }
+            Stmt::ForEach { .. } => self.for_each_stmt(s, src),
+            Stmt::Local { .. } => self.local_stmt(s, src),
+            _ => self.stmt_rest(s, src),
+        }
+    }
+
+    #[inline(never)]
+    fn for_each_stmt(&mut self, s: &Stmt, src: &str) {
+        match s {
             Stmt::ForEach {
                 ty: var_ty, name, iter, body, ..
             } => {
@@ -19506,6 +18940,596 @@ impl<'a> Lowerer<'a> {
                     src,
                     &format!("cannot iterate over `{}`: NewBF knows no enumerator for its type", iter.span().text(src)),
                 );
+            }
+            _ => {}
+        }
+    }
+
+    #[inline(never)]
+    fn local_stmt(&mut self, s: &Stmt, src: &str) {
+        match s {
+            // N26: `var (a, b) = tuple;` binds each element (the parser
+            // keeps only the `(` as the name).
+            Stmt::Local { ty: None, name, init: Some(init), .. } if name.text(src) == "(" => {
+                let rest = src.get(name.hi as usize..).unwrap_or("");
+                let names: Vec<String> = rest[..rest.find(')').unwrap_or(0)]
+                    .split(',')
+                    .map(|n| n.trim().to_string())
+                    .collect();
+                let (v, t) = self.expr(init, src);
+                let IrType::Struct(id) = t else {
+                    self.diag_at(init.span(), src, "a destructuring `var (…)` needs a tuple value");
+                    return;
+                };
+                let slot = self.fb.alloca(t);
+                self.fb.store(slot.clone(), v);
+                let ftys: Vec<IrType> = self.structs.defs[id.0 as usize].fields.iter().map(|f| f.ty).collect();
+                if ftys.len() != names.len() {
+                    self.diag_at(init.span(), src, "a destructuring `var (…)` names a different number of elements than the tuple has");
+                    return;
+                }
+                for (i, (nm, fty)) in names.iter().zip(ftys).enumerate() {
+                    if nm == "_" || nm.is_empty() {
+                        continue;
+                    }
+                    let addr = self.fb.field_addr(slot.clone(), id, i as u32);
+                    let ev = self.fb.load(addr, fty);
+                    let local = self.fb.alloca(fty);
+                    self.fb.store(local.clone(), ev);
+                    self.bind(nm, local, fty, None);
+                }
+            }
+            // N28: `(int64 x, int64? y) = (a, 3);` declares each element (the
+            // name span is the whole `(…)`).
+            Stmt::Local { ty: Some(tty @ AstType::Tuple { elems, .. }), name, init, .. } if name.text(src).starts_with('(') => {
+                let text = name.text(src);
+                let names = tuple_decl_names(text);
+                let t = lower_value_ty(tty, src, self.structs, self.env);
+                let ety: Vec<IrType> = elems.iter().map(|e| lower_value_ty(e, src, self.structs, self.env)).collect();
+                if names.len() != ety.len() {
+                    self.diag_at(*name, src, "a tuple declaration names a different number of elements than its type has");
+                    return;
+                }
+                let vals: Vec<(Value, IrType)> = match init.as_ref().map(strip_parens) {
+                    Some(Expr::Tuple { elems: es, .. }) if es.len() == ety.len() => es
+                        .iter()
+                        .zip(&ety)
+                        .zip(elems)
+                        .map(|((e, &et), ast)| {
+                            let (v, vt) = if arg_is_pending(e, src) {
+                                self.lower_arg_targeted(et, e, src).unwrap_or_else(|| self.expr(e, src))
+                            } else {
+                                self.expr(e, src)
+                            };
+                            // `let a`: the value's own type.
+                            let et = if matches!(ast, AstType::Var(_)) { vt } else { et };
+                            (self.coerce(v, vt, et), et)
+                        })
+                        .collect(),
+                    Some(e) => {
+                        let (v, vt) = if arg_is_pending(e, src) {
+                            self.lower_arg_targeted(t, e, src).unwrap_or_else(|| self.expr(e, src))
+                        } else {
+                            self.expr(e, src)
+                        };
+                        let IrType::Struct(vid) = vt else {
+                            self.diag_at(e.span(), src, "a tuple declaration needs a tuple value");
+                            return;
+                        };
+                        let fields: Vec<IrType> = self.structs.defs[vid.0 as usize].fields.iter().map(|f| f.ty).collect();
+                        if fields.len() != ety.len() {
+                            self.diag_at(e.span(), src, "the tuple value has a different number of elements than the declaration");
+                            return;
+                        }
+                        let slot = self.fb.alloca(vt);
+                        self.fb.store(slot.clone(), v);
+                        let mut out = Vec::new();
+                        for (i, (&ft, &et)) in fields.iter().zip(&ety).enumerate() {
+                            let a = self.fb.field_addr(slot.clone(), vid, i as u32);
+                            let fv = self.fb.load(a, ft);
+                            let et = if matches!(elems[i], AstType::Var(_)) { ft } else { et };
+                            out.push((self.coerce(fv, ft, et), et));
+                        }
+                        out
+                    }
+                    None => ety.iter().map(|&et| (zero_of(et), et)).collect(),
+                };
+                for ((nm, (v, et)), ast) in names.iter().zip(vals).zip(elems) {
+                    let local = self.fb.alloca(et);
+                    self.fb.store(local.clone(), v);
+                    if nm != "_" && !nm.is_empty() {
+                        let pe = pointer_elem_env(ast, src, self.structs, self.env);
+                        self.bind(nm, local, et, pe);
+                    }
+                }
+            }
+            // N37: `var n;` where `n` is a parameter or a local is a copy of
+            // it that can be changed.
+            Stmt::Local { span, ty: ty @ (None | Some(AstType::Var(_))), name, init: None, is_let: false }
+                if self.lookup(name.text(src)).is_some() =>
+            {
+                let init = Some(Expr::Ident(*name));
+                self.stmt(&Stmt::Local { span: *span, ty: ty.clone(), name: *name, init, is_let: false }, src);
+            }
+            Stmt::Local { ty, name, init, is_let, .. } => {
+                // (Not that of a `&x` before it.)
+                self.last_addr_elem = None;
+                if let (Some(ty), Some(e)) = (ty, init) {
+                    self.cast_name = Some((strip_parens(e).span(), names::name_of_ty(ty, src, self.structs)));
+                }
+                if *is_let {
+                    self.let_locals.insert(name.text(src).to_string());
+                } else {
+                    self.let_locals.remove(name.text(src));
+                }
+                // N16: `function int(B this, float) m = => GetA;`: the target
+                // type decides what an instance method name means.
+                // N18: also a named function type (a member `function R
+                // Func(S this, …);`) and a dotted `=> S.M`.
+                self.want_fn = None;
+                self.want_fn_any = false;
+                let at = init.as_ref().and_then(method_name_in);
+                if let Some(n) = at {
+                    match ty {
+                        Some(AstType::Function { params, is_delegate, .. }) => {
+                            let ptys = params.iter().map(|p| fn_param_ty(p, src, self.structs, self.env)).collect();
+                            self.want_fn = Some((n, ptys, *is_delegate));
+                        }
+                        Some(t) => {
+                            if let Some((_, ptys)) = delegate_sig_of(t, src, self.structs, self.env) {
+                                let is_delegate = !self.structs.is_fn_typedef(t, src);
+                                self.want_fn = Some((n, ptys, is_delegate));
+                            }
+                        }
+                        None => {}
+                    }
+                }
+                // N14: `ref T x = ref place;` binds `x` to the place's address
+                // (no copy): reads and writes go through to `place`.
+                // N42: so does `var x = { ref b };`.
+                let of = match init {
+                    Some(Expr::Prefix { kw: PrefixKw::Ref, operand, .. }) => Some(&**operand),
+                    Some(e) if ty.is_none() && self.ends_with_place(e, src) => Some(e),
+                    _ => None,
+                };
+                if let Some(operand) = of
+                    && let Some((addr, pty)) = self.lvalue(operand, src)
+                {
+                    let ety = ty.as_ref().map(|t| lower_value_ty(t, src, self.structs, self.env)).unwrap_or(pty);
+                    let elem = ty.as_ref().and_then(|t| pointer_elem_env(t, src, self.structs, self.env));
+                    self.bind(name.text(src), addr, ety, elem);
+                    return;
+                }
+                // Resolve the declared slot type up front so a target-typed enum
+                // initializer (`Option<int32> a = .Some(40);`) can pick the right
+                // monomorph — `.Some` alone is ambiguous across `Option`'s monos.
+                // FV-T3: a `function R(P)` *local* is a closure-carrying position,
+                // so its slot is the `$Func` value-struct (via `lower_value_ty`).
+                // The lambda/method-ref initializer's value (`Func$` or bare
+                // `Ptr`) is coerced into it below (`coerce` auto-wraps a `Ptr`).
+                let declared = ty.as_ref().map(|t| match t {
+                    // N31: `decltype(e) x` declares `x` with `e`'s type.
+                    AstType::Computed { kind: ComputedKind::Decltype, expr, .. } => self.expr(expr, src).1,
+                    _ => lower_value_ty(t, src, self.structs, self.env),
+                });
+                // MS-T4: remember whether this local is initialized directly from a
+                // `scope T()` so we can tag the just-pushed scope-alloc entry with
+                // this local's storage slot — letting `lower_delete` de-register an
+                // explicit `delete x` of a `scope`-bound local (no double-free).
+                let init_is_scope = matches!(
+                    init,
+                    Some(Expr::Prefix {
+                        kw: PrefixKw::Scope,
+                        ..
+                    })
+                );
+                // The number of scope-alloc entries on the top frame BEFORE the
+                // initializer runs — so we can spot the entry the `scope` push adds.
+                let scope_top_len_before = self.scope_allocs.last().map_or(0, |(_, f)| f.len());
+                let (init_val, init_ty) = match init {
+                    Some(e) => {
+                        let hint = ty.as_ref().and_then(|t| self.enum_name_of_ty(t, src));
+                        let arr_el = match ty {
+                            Some(t @ AstType::Array { .. }) => pointer_elem_env(t, src, self.structs, self.env),
+                            _ => None,
+                        };
+                        let saved_arr = std::mem::replace(&mut self.arr_target, arr_el);
+                        let ptr_el = match ty {
+                            Some(t @ AstType::Pointer { .. }) => pointer_elem_env(t, src, self.structs, self.env),
+                            _ => None,
+                        };
+                        let fn_sig = ty.as_ref().and_then(|t| {
+                            let d = self.fn_ty_is_delegate(t, src)?;
+                            Some((local_fn_sig_ty(t, src, self.structs, self.env)?.1, d))
+                        });
+                        let (v, t) = self
+                            .value_struct_alloc_dot(ptr_el, e, src)
+                            .or_else(|| fn_sig.and_then(|(p, d)| self.fn_targeted(&p, Some(d), false, e, src)))
+                            .or_else(|| declared.and_then(|target| self.lower_arg_targeted(target, e, src)))
+                            .unwrap_or_else(|| self.expr_enum_hinted(e, hint.as_deref(), src));
+                        self.arr_target = saved_arr;
+                        (Some(v), Some(t))
+                    }
+                    None => (None, None),
+                };
+                // N35: `var x = a + 2` has `a`'s type when the literal fits it.
+                let natural = match (declared, init_ty, init) {
+                    (None, Some(IrType::I64), Some(e @ Expr::Binary { .. })) => self.natural_int_ty(e, src),
+                    _ => None,
+                };
+                let slot_ty = declared.or(natural).unwrap_or_else(|| init_ty.unwrap_or(IrType::I64));
+                // N37: `var p = this;` in a struct's method is a copy (it was
+                // `this` itself).
+                let slot_ty = match slot_ty {
+                    IrType::Ref(id)
+                        if declared.is_none()
+                            && matches!(self.structs.kinds[id.0 as usize], StructKind::Value)
+                            && !matches!(init.as_ref().map(strip_parens), Some(Expr::Prefix { .. })) =>
+                    {
+                        IrType::Struct(id)
+                    }
+                    t => t,
+                };
+                // N25: `var p = obj.Ptr;` points where the getter says.
+                let init_elem = match (&init_val, init) {
+                    (Some(v), Some(e)) if slot_ty == IrType::Ptr => {
+                        // (`(int*)Take(8)` is what the cast says.)
+                        let cast = matches!(strip_parens(e), Expr::Cast { .. }).then(|| self.ptr_elem_of(e, src)).flatten();
+                        cast.or_else(|| self.value_ptr_elem(v)).or_else(|| self.ptr_elem_of(e, src))
+                    }
+                    _ => None,
+                };
+                let slot = self.fb.alloca(slot_ty);
+                // Coerce the initializer to the slot's type before storing —
+                // otherwise e.g. `int32 x = 0` stores an i64 literal into a
+                // 4-byte slot, overrunning the stack (a store's width follows
+                // the value type under opaque pointers).
+                // N10: `T x = ?;` asks for an uninitialized slot: store nothing
+                // (storing `undef` would be an undef that reaches a value).
+                let explicit_uninit =
+                    matches!(init, Some(Expr::Ident(q)) if q.text(src) == "?");
+                if let (Some(v), Some(t)) = (init_val, init_ty)
+                    && !explicit_uninit
+                {
+                    let v = self.coerce(v, t, slot_ty);
+                    self.fb.store(slot.clone(), v);
+                }
+                // Record the element type for a typed-pointer local (`T* p`),
+                // resolving `T` through the monomorph env.
+                let elem = ty
+                    .as_ref()
+                    .and_then(|t| match t {
+                        // N20: `S*[N] a`: the elements point at `S` (`a[i].P`).
+                        AstType::Sized { inner, .. } if matches!(&**inner, AstType::Pointer { .. }) => {
+                            pointer_elem_env(inner, src, self.structs, self.env)
+                        }
+                        _ => pointer_elem_env(t, src, self.structs, self.env),
+                    })
+                    .or_else(|| match init {
+                        Some(Expr::Unary { op: UnOp::AddrOf, .. }) if ty.as_ref().is_none_or(|t| matches!(t, AstType::Var(_))) => {
+                            self.last_addr_elem.take()
+                        }
+                        // N12: `var p = scope S();` for a value struct is an `S*`.
+                        Some(Expr::Prefix { kw: PrefixKw::New | PrefixKw::Scope, .. }) if slot_ty == IrType::Ptr => {
+                            self.last_addr_elem.take()
+                        }
+                        _ => None,
+                    })
+                    .or(init_elem);
+                // N37: `var a = new int[4];` is an `int[]`.
+                let new_elem = match (ty, init) {
+                    (None | Some(AstType::Var(_)), Some(Expr::Prefix { kw: PrefixKw::New | PrefixKw::Scope, operand, .. })) => {
+                        let of = match &**operand {
+                            Expr::Call { callee, .. } => &**callee,
+                            e => e,
+                        };
+                        match of {
+                            Expr::Index { base, args, .. } if args.len() <= 1 => self.array_elem_ty(base, src),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                };
+                let elem = new_elem.or(elem);
+                let text = match (ty, init) {
+                    (Some(t), Some(e))
+                        if src.get(..t.span().lo as usize).is_some_and(|b| b.trim_end().ends_with("const")) =>
+                    {
+                        self.const_text_of(e, src)
+                    }
+                    _ => None,
+                };
+                self.bind(name.text(src), slot.clone(), slot_ty, elem);
+                if let Some(s) = text {
+                    self.const_texts.insert(name.text(src).to_string(), (slot.clone(), s));
+                }
+                // MS-T4: if this local was initialized from a `scope T()` and the
+                // scope lowering pushed a new tracking entry onto the top frame,
+                // tag that entry with this local's storage slot so an explicit
+                // `delete x` later can de-register it (preventing a double-free
+                // between the manual delete and the frame's scope cleanup).
+                if init_is_scope
+                    && let Some((_, frame)) = self.scope_allocs.last_mut()
+                    && frame.len() > scope_top_len_before
+                    && let Some(last) = frame.last_mut()
+                {
+                    match last {
+                        ScopeAlloc::Direct { bind_slot, .. }
+                        | ScopeAlloc::Slot { bind_slot, .. }
+                        | ScopeAlloc::RawSlot { bind_slot, .. } => *bind_slot = Some(slot.clone()),
+                        // A `foreach` Dispose hook is never produced by a `scope
+                        // T()` initializer, so this arm is unreachable on this
+                        // path; leave it untouched (no bind_slot to tag).
+                        ScopeAlloc::DisposeHook { .. } | ScopeAlloc::StructDtor { .. } | ScopeAlloc::Chain { .. } => {}
+                    }
+                }
+                // N5: a value-struct local with a destructor (or fields that need
+                // one) is destroyed at the end of its block, on every exit edge.
+                if init.is_some()
+                    && let IrType::Struct(sid) = slot_ty
+                    && self.value_struct_needs_dtor(sid)
+                    && let Some((_, frame)) = self.scope_allocs.last_mut()
+                {
+                    frame.push(ScopeAlloc::StructDtor { addr: slot.clone(), id: sid });
+                }
+                if matches!(ty, None | Some(AstType::Var(_)))
+                    && let Some(e) = init
+                {
+                    self.note_init_names(name.text(src), e, src);
+                }
+                // N14: `var x = <enum-typed expr>;` keeps the enum, so a bare
+                // `.Case` compared with `x` resolves.
+                if matches!(ty, None | Some(AstType::Var(_)))
+                    && let Some(e) = init
+                    && let Some(en) = self.enum_of_expr(e, src)
+                {
+                    self.enum_locals.insert(name.text(src).to_string(), en);
+                }
+                if let Some(t) = ty.as_ref().filter(|t| !matches!(t, AstType::Var(_))) {
+                    self.note_enum_local(name.text(src), t, src);
+                } else if let Some(e) = init {
+                    // N9: `var r = Get();` keeps `Get`'s generic-arg enums.
+                    let args = self.arg_enums_of_expr(e, src);
+                    if args.is_empty() {
+                        self.enum_arg_locals.remove(name.text(src));
+                    } else {
+                        self.enum_arg_locals.insert(name.text(src).to_string(), args);
+                    }
+                }
+                // A heap-array local (`T[] a`): remember it's an array so `a.Count`
+                // reads the length header and `delete a` frees the real block base.
+                // N37: or a `var b = a;` of one.
+                let copied = matches!(ty, None | Some(AstType::Var(_)))
+                    && init.as_ref().is_some_and(|e| self.is_array_expr(e, src));
+                // N40: `let c = new int[2, 50];` as well.
+                let copied = copied
+                    || (matches!(ty, None | Some(AstType::Var(_)))
+                        && matches!(init, Some(Expr::Prefix { kw: PrefixKw::New | PrefixKw::Scope, operand, .. })
+                            if matches!(match &**operand { Expr::Call { callee, .. } | Expr::Initializer { base: callee, .. } => &**callee, e => e },
+                                Expr::Index { base, args, .. }
+                                    if (args.len() > 1 || matches!(args.first(), Some(Expr::Ident(s)) if s.text(src).trim() == ",")) && self.array_elem_ty(base, src).is_some())));
+                let raw = init.as_ref().is_some_and(|e| is_raw_alloc(e, src));
+                if matches!(ty, Some(AstType::Array { .. })) || (new_elem.is_some() && !raw) || copied {
+                    self.array_locals.insert(name.text(src).to_string());
+                } else {
+                    self.array_locals.remove(name.text(src));
+                }
+                // A `function R(P)` local holds a `$Func` value (slot type set
+                // above via `lower_value_ty`); record its signature so a later
+                // `name(args)` lowers to the uniform indirect call (load
+                // `code`/`target`, §5.3). A `delegate`-typed local stays bare
+                // `Ptr` and is not callable through this path (gated).
+                if let Some(AstType::Function {
+                    return_ty,
+                    params,
+                    is_delegate: _,
+                    ..
+                }) = ty
+                {
+                    let ret = lower_value_ty(return_ty, src, self.structs, self.env);
+                    let ptys = fn_param_tys(ret, params, src, self.structs, self.env);
+                    if let Some(Expr::Lambda { span, .. }) = init
+                        && let Some(sym) = self.lambda_sym(span)
+                    {
+                        self.structs.inline_lambda_sigs.borrow_mut().insert(sym, (ret, ptys.clone()));
+                    }
+                    self.fn_sigs.insert(name.text(src).to_string(), (ret, ptys));
+                    // N13: a lambda behind it binds its `ref` params by address.
+                    if let Some(Expr::Lambda { span, .. }) = init.as_ref().map(lambda_core)
+                        && let Some(sym) = self.lambda_sym(span)
+                    {
+                        let elems: Vec<Option<IrType>> = params
+                            .iter()
+                            .map(|p| is_ref_fn_param(p, src).then(|| lower_value_ty(p, src, self.structs, self.env)))
+                            .collect();
+                        self.structs.lambda_ref_params.borrow_mut().insert(sym.clone(), elems);
+                    }
+                } else if let Some(sig) = ty.as_ref().and_then(|t| delegate_sig_of(t, src, self.structs, self.env)) {
+                    // N4/DE-T1: a named-delegate local is callable like `function`.
+                    if let Some(Expr::Lambda { span, .. }) = init
+                        && let Some(sym) = self.lambda_sym(span)
+                    {
+                        self.structs.inline_lambda_sigs.borrow_mut().insert(sym, sig.clone());
+                    }
+                    self.fn_sigs.insert(name.text(src).to_string(), sig);
+                    if let Some(Expr::Lambda { span, .. }) = init.as_ref().map(lambda_core)
+                        && let Some(sym) = self.lambda_sym(span)
+                        && let Some(refs) = ty.as_ref().and_then(|t| fn_ty_refs(t, src, self.structs, self.env))
+                    {
+                        self.structs.lambda_ref_params.borrow_mut().insert(sym.clone(), refs);
+                    }
+                } else if ty.is_none()
+                    && let Some(Expr::Cast { ty: to, .. }) = init.as_ref().map(strip_parens)
+                    && let Some(sig) = local_fn_sig_ty(to, src, self.structs, self.env)
+                {
+                    // N36: `let d = (delegate int(int))obj;`.
+                    self.fn_sigs.insert(name.text(src).to_string(), sig);
+                } else if let Some(Expr::Ident(n)) = init.as_ref().map(strip_parens)
+                    && let Some(sig) = self.fn_sigs.get(n.text(src)).cloned()
+                    && ty.as_ref().is_none_or(|t| {
+                        self.env.iter().any(|(g, _)| g == t.span().text(src))
+                    })
+                {
+                    // N34: `T copy = val;` / `var copy = val;` of a delegate.
+                    self.fn_sigs.insert(name.text(src).to_string(), sig);
+                } else if ty.is_none()
+                    && let Some(Expr::Call { callee, .. }) = init.as_ref()
+                    && let Some(sig) = self.call_ret_dlg_sig(callee, src)
+                {
+                    self.fn_sigs.insert(name.text(src).to_string(), sig);
+                } else if ty.is_none()
+                    && let Some(Expr::Call { callee, .. }) = init.as_ref()
+                    && let Expr::Ident(cs) = &**callee
+                    && let Some(sig) = self.local_fn_ret_sigs.get(cs.text(src)).cloned()
+                {
+                    // N13: `var act = Outer();` where the local function
+                    // `Outer` returns a delegate or `function`: `act()` calls it.
+                    self.fn_sigs.insert(name.text(src).to_string(), sig);
+                }
+                // N34: the delegates in a tuple, `(int, Action) pair`:
+                // `pair.1()` (under the key `pair.1`).
+                if let Some(AstType::Tuple { elems, names, .. }) = ty {
+                    for (k, et) in elems.iter().enumerate() {
+                        if let Some(sig) = local_fn_sig_ty(et, src, self.structs, self.env) {
+                            let v = name.text(src);
+                            if let Some(Some(n)) = names.get(k) {
+                                self.fn_sigs.insert(format!("{v}.{}", n.text(src)), sig.clone());
+                            }
+                            self.fn_sigs.insert(format!("{v}.{k}"), sig);
+                        }
+                    }
+                }
+                // N13: a lambda behind `scope`/`new` (`delegate int(int a) d =
+                // scope [&] (a) => …;`) takes its param types from the local.
+                if let Some(e) = init.as_ref()
+                    && !matches!(e, Expr::Lambda { .. })
+                    && let Some(sig) = self.fn_sigs.get(name.text(src)).cloned()
+                {
+                    self.record_inline_lambda_sigs("", &[Some(sig)], std::slice::from_ref(e));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[inline(never)]
+    fn stmt_rest(&mut self, s: &Stmt, src: &str) {
+        match s {
+            // A multi-declarator group `int a = 1, b = 2;` — lower each in the
+            // *current* scope (it's scope-transparent, unlike a block).
+            Stmt::Locals { decls, .. } => {
+                for d in decls {
+                    self.stmt(d, src);
+                    if self.terminated {
+                        break;
+                    }
+                }
+            }
+            Stmt::Return { value, .. } => {
+                // Coerce the returned value to the function's return type so
+                // the IR's `ret` always matches the signature (a void function
+                // discards any value).
+                let v = if self.ret_ty == IrType::Void {
+                    None
+                } else {
+                    value.as_ref().map(|e| {
+                        // FV-T7: a lambda written directly in a `return` position
+                        // (`return x => x + n;`) is collected as an INLINE lambda
+                        // (T6a) but has no call-arg target to type its params from.
+                        // Seed its `(ret, ptys)` from the method's declared return
+                        // function signature (`ret_fn_sig`) so the emit pass binds
+                        // the lambda body's params at the right IR types — the
+                        // return-position analogue of T6b's call-arg target-typing.
+                        self.record_return_lambda_sig(e);
+                        // Target-type a `.Some(x)` / `.(args)` / `(a,b)` / `.{ }`
+                        // return against the function's return type before falling
+                        // back to a plain eval — via the one canonical try-order.
+                        let ret_ty = self.ret_ty;
+                        let hint = self.ret_enum.clone();
+                        self.cast_name = Some((strip_parens(e).span(), hint.clone()));
+                        self.payload_hint_cands = self.ret_arg_enums.clone();
+                        let r = self.lower_arg_targeted(ret_ty, e, src);
+                        self.payload_hint_cands.clear();
+                        let (v, t) = r.unwrap_or_else(|| self.expr_enum_hinted(e, hint.as_deref(), src));
+                        let v = self.coerce(v, t, ret_ty);
+                        self.check_box_escape(&v, e.span(), src);
+                        v
+                    })
+                };
+                // The return value is captured (above) *before* `defer`s run, so a
+                // deferred mutation can't change it — then unwind every pending
+                // defer (LIFO) and free every open scope allocation before `ret`.
+                self.emit_dtor_exit();
+                let defs: Vec<_> = self.defers.iter().flatten().cloned().collect();
+                self.left_early |= !self.loops.is_empty();
+                // N37: the value waits in a slot: the drain's blocks come
+                // between.
+                let kept = match &v {
+                    Some(v) if !self.defer_lists.is_empty() => {
+                        let slot = self.fb.alloca(self.ret_ty);
+                        self.fb.store(slot.clone(), v.clone());
+                        Some(slot)
+                    }
+                    _ => None,
+                };
+                self.run_cleanups(defs, 0, src);
+                let v = kept.map(|slot| self.fb.load(slot, self.ret_ty)).or(v);
+                self.ret(v);
+            }
+            Stmt::For {
+                init,
+                init_extra,
+                cond,
+                update,
+                update_extra,
+                body,
+                ..
+            } => {
+                // C-style `for (init; cond; update) body`. The loop variable
+                // lives in its own scope; `continue` runs `update` then re-tests.
+                self.scopes.push(HashMap::default());
+                if let Some(init) = init {
+                    self.stmt(init, src);
+                }
+                for s in init_extra {
+                    self.stmt(s, src);
+                }
+                let head = self.fb.create_block("for.head");
+                let body_b = self.fb.create_block("for.body");
+                let cont = self.fb.create_block("for.cont");
+                let exit = self.fb.create_block("for.exit");
+                self.fb.br(head);
+                // head: test the cond (an absent cond loops unconditionally).
+                self.switch(head);
+                let cond_v = match cond {
+                    Some(c) => {
+                        self.expect(c, IrType::Bool);
+                        let (cv, ct) = self.expr(c, src);
+                        self.coerce_bool(cv, ct)
+                    }
+                    None => Value::bool(true),
+                };
+                self.fb.cond_br(cond_v, body_b, exit);
+                self.terminated = true;
+                // body → cont
+                self.switch(body_b);
+                self.loops.push((cont, exit, self.scope_allocs.len()));
+                self.embedded(body, src);
+                self.loops.pop();
+                if !self.terminated {
+                    self.fb.br(cont);
+                }
+                // cont: run the update(s), then back to the head.
+                self.switch(cont);
+                if let Some(u) = update {
+                    self.expr(u, src);
+                }
+                for u in update_extra {
+                    self.expr(u, src);
+                }
+                self.fb.br(head);
+                self.switch(exit);
+                self.scopes.pop();
             }
             Stmt::Break { label, .. } => {
                 let target = match label {
@@ -21599,6 +21623,666 @@ impl<'a> Lowerer<'a> {
             return (self.coerce(n, IrType::I64, IrType::I32), IrType::I32);
         }
         match e {
+            // N42: what nests deepest comes first, in a small frame: a sum of
+            // sixty terms filled the stack of a thread.
+            Expr::Paren { inner, .. } => {
+                // N40: a lambda's type, where it is one of several in a list.
+                if matches!(lambda_core(inner), Expr::Lambda { .. })
+                    && let Some(sig) = noted_ty(e, src).and_then(|t| local_fn_sig_ty(&t, src, self.structs, self.env))
+                {
+                    self.record_inline_lambda_sigs("", &[Some(sig)], std::slice::from_ref(&**inner));
+                }
+                self.expr(inner, src)
+            }
+            Expr::Binary {
+                op: AstBin::Case,
+                lhs,
+                rhs,
+                ..
+            } => self.case_test(lhs, rhs, src),
+            Expr::CondDecl { ty, name, init, .. } => self.cond_decl(ty.as_ref(), *name, init, src),
+            Expr::Binary {
+                op: AstBin::NullCoalesce,
+                lhs,
+                rhs,
+                ..
+            } => self.null_coalesce(lhs, rhs, src),
+            // `obj is T` / `obj as T`: the RHS names a *type*, not a value, so they
+            // must be handled before the generic `binary` (which would evaluate it).
+            Expr::Binary {
+                op: AstBin::Is,
+                lhs,
+                rhs,
+                ..
+            } => self.lower_is(lhs, rhs, src),
+            Expr::Binary {
+                op: AstBin::As,
+                lhs,
+                rhs,
+                ..
+            } => self.lower_as(lhs, rhs, src),
+            Expr::Binary { op, lhs, rhs, .. } => self.binary(*op, lhs, rhs, src),
+            Expr::Ternary {
+                cond, then, els, ..
+            } => {
+                // (What `v as int[]` of a `T v` is written as.)
+                if matches!(strip_parens(els), Expr::Cast { operand, .. } if matches!(**operand, Expr::Null(_)))
+                    && let Some(holds) = self.known_types(cond, src)
+                {
+                    return self.expr(if holds { then } else { els }, src);
+                }
+                self.ternary(cond, then, els, src)
+            }
+            Expr::Call { args, .. } if args.iter().any(|a| matches!(a, Expr::Named { .. })) => {
+                let cands = self.named_call_cands(e, src);
+                self.lower_named_call(e, &cands, src, |lw, c| lw.expr(c, src))
+            }
+            Expr::Call { span, callee, args } => self.call_expr(e, span, callee, args, src),
+            _ => self.expr_rest(e, src),
+        }
+    }
+
+    #[inline(never)]
+    #[allow(clippy::borrowed_box, clippy::ptr_arg)]
+    fn call_expr(&mut self, e: &Expr, span: &Span, callee: &Box<Expr>, args: &Vec<Expr>, src: &str) -> (Value, IrType) {
+            self.opaque_targs(callee, src);
+            // N31: `f.Invoke(args)` on a `function`/`delegate` local or
+            // parameter is `f(args)`.
+            if let Expr::Member { base, name, conditional: false, .. } = &**callee
+                && name.text(src) == "Invoke"
+                // (N40: and on a field or an element.)
+                && match strip_parens(base) {
+                    Expr::Ident(n) if self.lookup(n.text(src)).is_some() => self.fn_sigs.contains_key(n.text(src)),
+                    Expr::Ident(_) | Expr::Member { .. } | Expr::Index { .. } => {
+                        !self.is_type_name_expr(base, src)
+                            && self.expr_struct_id(base, src).is_none_or(|id| self.method_in_chain(id, "Invoke").is_none())
+                    }
+                    e @ Expr::Cast { .. } => src[e.span().lo as usize..].starts_with(crate::check::NOTE) && self.expr_struct_id(base, src).is_none(),
+                    _ => false,
+                }
+            {
+                let call = Expr::Call { span: *span, callee: base.clone(), args: args.clone() };
+                return self.expr(&call, src);
+            }
+            // N30: `nameof(x)` is the last name of its argument, which is
+            // not evaluated: `nameof(point.x)` is "x", `nameof(List<int>)`
+            // "List", `nameof(T)` "T".
+            if let Expr::Ident(k) = strip_parens(callee)
+                && k.text(src) == "nameof"
+                && let [arg] = args.as_slice()
+            {
+                let mut a = strip_parens(arg);
+                let name = loop {
+                    match a {
+                        Expr::Ident(n) => break Some(n.text(src)),
+                        Expr::Member { name, .. } => break Some(name.text(src)),
+                        Expr::Generic { base, .. } => a = base,
+                        _ => break None,
+                    }
+                };
+                let Some(name) = name else {
+                    self.diag_at(arg.span(), src, "`nameof` needs a name (an identifier, a member, or a type)");
+                    return (undef(IrType::I64), IrType::I64);
+                };
+                // A string literal's value, as `"x"` is.
+                return (Value::str(name.to_string()), IrType::Ptr);
+            }
+            // N30: `typeof(T).GetFullName(str)` appends T's full name, which
+            // is known here.
+            if let Expr::Member { base, name, conditional: false, .. } = &**callee
+                && name.text(src) == "GetFullName"
+                && let Expr::TypeOf { ty, .. } = strip_parens(base)
+                && let [arg] = args.as_slice()
+                && let Some(sid) = self.structs.by_name.get("String").copied()
+            {
+                let Some(full) = self.type_full_name(ty, src) else {
+                    self.diag_at(ty.span(), src, "`GetFullName` of this type is not supported yet");
+                    return (undef(IrType::I64), IrType::I64);
+                };
+                let cascade = cascade_arg(arg, src);
+                let (b, bt) = match self.lower_arg_targeted(IrType::Ref(sid), arg, src) {
+                    Some(r) => r,
+                    None => self.expr(arg, src),
+                };
+                if bt != IrType::Ref(sid) {
+                    self.diag_at(arg.span(), src, "`GetFullName` needs a `String` to append to");
+                    return (undef(IrType::I64), IrType::I64);
+                }
+                self.append_to_string(b.clone(), sid, Value::str(full), IrType::Ptr);
+                if cascade {
+                    return (b, bt);
+                }
+                return (Value::Const(Const::Undef(IrType::Void)), IrType::Void);
+            }
+            // N37: `Console.WriteLine(x)` of an enum, a char or a payload
+            // enum prints what `{}` would.
+            if let Expr::Member { base, name, conditional: false, .. } = &**callee
+                && matches!(name.text(src), "Write" | "WriteLine")
+                && matches!(&**base, Expr::Ident(b) if b.text(src) == "Console" && self.lookup("Console").is_none())
+                && let [arg] = args.as_slice()
+                && let Some(fa) = self.structs.by_name.get("FormatArg").copied()
+                && let Some(con) = self.structs.by_name.get("Console").copied()
+                && let Some(sig) = self.structs.methods[con.0 as usize].get("WriteArg").map(|c| c[0].clone())
+                && (self.named_of_expr(arg, src).is_some()
+                    || self
+                        .expr_struct_id(arg, src)
+                        .is_some_and(|i| self.structs.by_name.get("String") != Some(&i)))
+            {
+                let (v, t) = self.arg_value(arg, src);
+                let a = self.make_format_arg(v, t, IrType::Struct(fa));
+                let line = Value::bool(name.text(src) == "WriteLine");
+                self.fb.call(sig.full_name, vec![a, line], IrType::Void);
+                return (Value::Const(Const::Undef(IrType::Void)), IrType::Void);
+            }
+            // N37: `s.Append(x)` of an enum, a `uint8` or a `char32`: the
+            // text of its type (it took the number's overload).
+            if let Expr::Member { base, name, conditional: false, .. } = &**callee
+                && name.text(src) == "Append"
+                && let [arg] = args.as_slice()
+                && let Some(sid) = self.structs.by_name.get("String").copied()
+                && self.expr_struct_id(base, src) == Some(sid)
+                && let Some(n) = self.named_of_expr(arg, src).filter(|n| n != "char8")
+                && let Some(fa) = self.structs.by_name.get("FormatArg").copied()
+            {
+                let (b, _) = self.expr(base, src);
+                let (v, t) = self.expr(arg, src);
+                if t.is_int() && self.box_key(t, Some(&n)).as_ref() == Some(&n) {
+                    self.append_value_text(v, t, Some(n), &b, IrType::Struct(fa));
+                } else {
+                    let w = self.coerce(v, t, IrType::I64);
+                    self.append_to_string(b, sid, w, IrType::I64);
+                }
+                return (Value::Const(Const::Undef(IrType::Void)), IrType::Void);
+            }
+            // N30: `s.AppendF($"…")`: an interpolated string as the
+            // format is its text (upstream turns it into a format and
+            // arguments, which comes to the same), appended in place.
+            if let Expr::Member { base, name, conditional: false, .. } = &**callee
+                && name.text(src) == "AppendF"
+                && let [Expr::Interp { parts, .. }] = args.as_slice()
+                && let Some(sid) = self.structs.by_name.get("String").copied()
+                && self.expr_struct_id(base, src) == Some(sid)
+            {
+                let (b, _) = self.expr(base, src);
+                self.interp_into(b, sid, parts, src);
+                return (Value::Const(Const::Undef(IrType::Void)), IrType::Void);
+            }
+            if let Some(r) = self.gen_local_fn_call(callee, args, src) {
+                return r;
+            }
+            // N16: `dlg.GetHashCode()` of a delegate / `function` value is
+            // its code address, as upstream's `Delegate.GetHashCode`
+            // (`(int)mFuncPtr`): two closures of one lambda hash alike.
+            if let Expr::Member { base, name, conditional: false, .. } = &**callee
+                && name.text(src) == "GetHashCode"
+                && args.is_empty()
+                && let Expr::Ident(b) = strip_parens(base)
+                && let Some((slot, IrType::Struct(fid))) = self.lookup(b.text(src))
+                && self.structs.is_func(fid)
+            {
+                let a = self.fb.field_addr(slot, fid, 0);
+                let code = self.fb.load(a, IrType::Ptr);
+                return (self.fb.cast(CastKind::PtrToInt, code, IrType::I64), IrType::I64);
+            }
+            // N14: `Enum.GetMaxValue<E>()`, `GetMinValue<E>()` and
+            // `GetCount<E>()` of an int-backed enum are constants.
+            if args.is_empty()
+                && let Some((en, which)) = enum_intrinsic_call(callee, src, self.structs)
+            {
+                let cases = &self.structs.enums[&en];
+                let ty = self.structs.enum_ty(&en);
+                let v = match which {
+                    "GetMaxValue" => cases.values().copied().max().unwrap_or(-1),
+                    "GetMinValue" => cases.values().copied().min().unwrap_or(0),
+                    _ => return (Value::int(cases.len() as i128, IrType::I64), IrType::I64),
+                };
+                return (Value::int(v as i128, ty), ty);
+            }
+            // N14: `e.HasFlag(f)` of an int-backed enum: `(e & f) == f`,
+            // `f` resolved against `e`'s enum.
+            if let Expr::Member { base, name, .. } = &**callee
+                && name.text(src) == "HasFlag"
+                && args.len() == 1
+                && let Some(en) = self.enum_of_expr(base, src)
+                && self.structs.enums.contains_key(&en)
+            {
+                let (x, xt) = self.expr(base, src);
+                let (f, ft) = self.expr_enum_hinted(&args[0], Some(&en), src);
+                let x = self.coerce(x, xt, IrType::I64);
+                let f = self.coerce(f, ft, IrType::I64);
+                let m = self.fb.bin(IrBin::And, x, f.clone(), IrType::I64);
+                return (self.fb.cmp(CmpPred::Eq, m, f), IrType::Bool);
+            }
+            // N27: `e.ToString(str)` of an int-backed enum (with no
+            // ToString of its own) appends the case's name, or the number
+            // when no case has the value.
+            if let Expr::Member { base, name, .. } = &**callee
+                && name.text(src) == "ToString"
+                && args.len() == 1
+                && let Some(en) = self.named_of_expr(base, src).or_else(|| self.enum_of_expr(base, src))
+                && self.structs.enums.contains_key(&en)
+                && !self.structs.payload_enums.contains_key(&en)
+                && !self.structs.by_name.get(&en).is_some_and(|&id| {
+                    self.structs.methods[id.0 as usize].contains_key("ToString")
+                })
+                && let Some(r) = self.enum_to_string(base, &args[0], &en, src)
+            {
+                return r;
+            }
+            // N37: the same of a payload enum or a tuple.
+            if let Expr::Member { base, name, conditional: false, .. } = &**callee
+                && name.text(src) == "ToString"
+                && let [out] = args.as_slice()
+                && let Some(id) = self.expr_struct_id(base, src)
+                && self.has_value_text(id)
+                && !self.structs.methods[id.0 as usize].contains_key("ToString")
+                && let Some(fa) = self.structs.by_name.get("FormatArg").copied()
+                && let Some(sid) = self.structs.by_name.get("String").copied()
+            {
+                let (v, t) = self.expr(base, src);
+                let (v, t) = match t {
+                    IrType::Ref(id) => (self.fb.load(v, IrType::Struct(id)), IrType::Struct(id)),
+                    _ => (v, t),
+                };
+                let (o, ot) = self.expr(out, src);
+                let o = self.coerce(o, ot, IrType::Ref(sid));
+                self.note_arg_targs(&v, t, base, src);
+                self.append_value_text(v, t, None, &o, IrType::Struct(fa));
+                return (Value::Const(Const::Undef(IrType::Void)), IrType::Void);
+            }
+            // N24: `mAct(args)` / `obj.mAct(args)` of a delegate-typed field.
+            if let Some(r) = self.try_delegate_field_call(callee, args, src) {
+                return r;
+            }
+            // N35: `l[i](x)`, `MakeAction()()`, `(b ? f : g)(x)`.
+            if let Some(r) = self.try_delegate_value_call(callee, args, src) {
+                return r;
+            }
+            // N4/DE-T3a: invoke-all — `e.N(args)`, bare `N(args)` inside
+            // the type, or `….N.Invoke(args)` on an `event` field.
+            if let Some(r) = self.try_lower_event_invoke(callee, args, src) {
+                return r;
+            }
+            // N4: a bare call of an instance method of the enclosing class
+            // (or a base) means `this.Name(args)`.
+            if let Expr::Ident(s) = &**callee
+                && self.bare_instance_method(s.text(src))
+            {
+                let call = Expr::Call {
+                    span: *span,
+                    callee: Box::new(implicit_this_member(*s)),
+                    args: args.clone(),
+                };
+                return self.expr(&call, src);
+            }
+            // N8: `mOp(a, b)` inside the type — a bare call of a
+            // `function R(P)` field (instance or static): load the code
+            // pointer and call through it (it used to emit a direct call
+            // to a symbol named after the field, failing at link time).
+            if let Expr::Ident(s) = &**callee
+                && let n = s.text(src)
+                && self.lookup(n).is_none()
+                && !self.methods.contains_key(n)
+                && !self.local_fns.contains_key(n)
+                && !self.fn_sigs.contains_key(n)
+                && matches!(self.bare_member(n), Some(BareName::Field | BareName::Static(..)))
+                && let Some((ret, ptys)) = self.field_fn_sig(self.cur_type, n)
+                && ptys.len() == args.len()
+            {
+                let (fp, _) = self.expr(callee, src);
+                // The uniform function-value convention: `code(target,
+                // args…)` — a field holds a bare code pointer (a `$mref$`
+                // thunk or a non-capturing lambda), so the target is null.
+                let mut call_args = vec![Value::Const(Const::Null)];
+                for (a, &p) in args.iter().zip(&ptys) {
+                    let (v, t) = self.lower_arg_targeted(p, a, src).unwrap_or_else(|| self.arg_value(a, src));
+                    call_args.push(self.coerce(v, t, p));
+                }
+                let r = self.call_fn_value(fp, call_args, ret, &ptys, callee.span(), src);
+                return (r, ret);
+            }
+            // N13: `uint8(x)` — a primitive type called like a function is
+            // a cast, as upstream (`uint8((v & 0xFF000000) >> 24)`).
+            if let Expr::Ident(s) = &**callee
+                && let n = s.text(src)
+                && args.len() == 1
+                && (prim_struct_name(n).is_some() || matches!(n, "char8" | "char16" | "char32"))
+                && self.lookup(n).is_none()
+                && !self.has_method(n)
+            {
+                let (v, t) = self.expr(&args[0], src);
+                let to = primitive(n);
+                return (self.coerce_cast(v, t, to), to);
+            }
+            // N17: `Outer.S(1)` — a dotted value-struct type, likewise.
+            if matches!(&**callee, Expr::Member { .. })
+                && let Some(IrType::Struct(id)) = ctor_class_path_ty(callee, src, self.structs)
+                && !matches!(self.structs.kinds[id.0 as usize], StructKind::Ref)
+            {
+                return self.construct_value_struct(id, args, src);
+            }
+            // N8: `Pt(1, 2)` — calling a value-struct type by name constructs
+            // it (as upstream; the same as `Pt p = .(1, 2)`). A class called
+            // that way is a diagnostic (it needs `new`/`scope`), never a call
+            // to an undefined symbol `C` that fails only at link time.
+            if let Expr::Ident(s) = &**callee
+                && let n = s.text(src)
+                && self.lookup(n).is_none()
+                && !self.has_method(n)
+                && !self.local_fns.contains_key(n)
+                && !self.fn_sigs.contains_key(n)
+                && let Some(t) = self.structs.ty_of(n)
+                // N25: a generic method of the same name as a class
+                // (`Test("s", 1)` beside the `Test` class) is a call.
+                // (N40: or of the same name as a `function` type.)
+                && !((matches!(t, IrType::Ref(_) | IrType::Ptr) || t == IrType::Struct(self.structs.func_struct))
+                    && self.structs.gen_shapes.contains_key(n))
+            {
+                match t {
+                    IrType::Struct(id) => return self.construct_value_struct(id, args, src),
+                    _ => {
+                        self.diag_at(
+                            *s,
+                            src,
+                            &format!(
+                                "`{n}(…)` calls a class like a function; write `new {n}(…)` or `scope {n}(…)`"
+                            ),
+                        );
+                        return (undef(IrType::I64), IrType::I64);
+                    }
+                }
+            }
+            // N8: a generic method called without type arguments
+            // (`Max(a, b)`): infer them from the arguments, exactly as the
+            // collector did, unless an ordinary method of that name is in
+            // reach (it wins, as a non-generic overload does upstream).
+            if let Some(r) = self.try_inferred_generic_call(callee, args, src) {
+                return r;
+            }
+            // N25: `Span<int32>(arr)` — a generic value struct called by
+            // name constructs it, as `Pt(1, 2)` does (it lowered to undef).
+            if let Expr::Generic { base, .. } = &**callee
+                && match strip_parens(base) {
+                    Expr::Ident(n) => self.lookup(n.text(src)).is_none() && !self.has_method(n.text(src)),
+                    Expr::Member { .. } => true,
+                    _ => false,
+                }
+                && let Some(id) = self.generic_type_base(callee, src)
+                && matches!(self.structs.kinds[id.0 as usize], StructKind::Value)
+            {
+                return self.construct_value_struct(id, args, src);
+            }
+            // Generic-method call `Name<Args>(args)`: resolve to the mangled
+            // monomorph emitted during lowering and call it directly.
+            if let Expr::Generic {
+                base, args: targs, ..
+            } = &**callee
+                && let Some(mname) = generic_callee_name(base, src)
+            {
+                if let Some(r) = self.lower_generic_call(base, mname, targs, args, src) {
+                    return r;
+                }
+                // No generic-method monomorph resolved (an unsupported instance
+                // receiver or an absent key): fall through so a same-named
+                // *non-generic* member call still has a chance, and otherwise
+                // the ordinary unresolved-call path yields a clean default —
+                // never a dangling call to a symbol that was never emitted.
+            }
+            // Null-conditional call `a?.M(args)`: null-guard the whole call
+            // (the result is the method's default when `a` is null).
+            if let Expr::Member {
+                base,
+                name,
+                conditional: true,
+                ..
+            } = &**callee
+            {
+                return self.lower_conditional_call(base, name.text(src), args, src);
+            }
+            // Method call on a receiver: `obj.Method(args)` / `this.M(args)`.
+            if let Expr::Member { base, name, .. } = &**callee {
+                // CB-T3: inside a `[Comptime, EmitGenerator]` body, rewrite
+                // `Compiler.EmitTypeBody(text)` to the host emit shim
+                // `__newbf_ct_emit(<owner-id literal>, text.Ptr, text.Len)`.
+                if let Some(r) =
+                    self.try_lower_emit_type_body(base, name.text(src), args, src)
+                {
+                    return r;
+                }
+                // N29: emission from anywhere else (an `IOnFieldInit`
+                // hook, an ordinary method) is not run yet: say so rather
+                // than call the empty stub.
+                if self.emit_owner.is_none()
+                    && matches!(name.text(src), "EmitTypeBody" | "EmitAddInterface")
+                    && matches!(&**base, Expr::Ident(b) if b.text(src) == "Compiler")
+                    && !self.fb.name().ends_with(".ApplyToType")
+                {
+                    let site = self.fb.name().rsplit('.').next().unwrap_or("").to_string();
+                    let hook = match site.as_str() {
+                        "OnFieldInit" => " (an `IOnFieldInit` hook)",
+                        "ApplyToMethod" => " (an `IComptimeMethodApply` hook)",
+                        _ => "",
+                    };
+                    self.diag_at(
+                        e.span(),
+                        src,
+                        &format!(
+                            "`Compiler.{}` is supported only in an `[OnCompile]` generator or an `IComptimeTypeApply.ApplyToType`; `{site}`{hook} is not run at compile time yet",
+                            name.text(src)
+                        ),
+                    );
+                }
+                // `Enum.Case(payload)` for a payload enum constructs its struct.
+                if let Some(r) = self.try_enum_construct(base, name.text(src), args, src) {
+                    return r;
+                }
+                // N13: `s.this(args)` runs a value struct's constructor on
+                // `s` in place (`s = S(args)`).
+                if name.text(src) == "this"
+                    && let Some((addr, IrType::Struct(id))) = self.lvalue(base, src)
+                    && matches!(self.structs.kinds[id.0 as usize], StructKind::Value)
+                {
+                    let (v, t) = self.construct_value_struct(id, args, src);
+                    let v = self.coerce(v, t, IrType::Struct(id));
+                    self.fb.store(addr, v);
+                    return (Value::Const(Const::Undef(IrType::Void)), IrType::Void);
+                }
+                return self.lower_method_call(base, name.text(src), args, src);
+            }
+            // Target-typed `.Case(payload)` — a payload-enum case shorthand.
+            if let Expr::DotIdent { name, .. } = &**callee
+                && let Some(r) = self.try_enum_construct_dot(name.text(src), args, src)
+            {
+                return r;
+            }
+            // TA-4 fork (§3.7, mirrors the TA-3 `lower_method_call` fork): a
+            // bare-name / free-fn / local-fn / fn-value call whose callee is an
+            // `Ident` and that has a target-typed dot-form arg (`.(…)` / `.{ }`
+            // / `.Case[(…)]`) diverts to the pending-aware lowerer. The hot path
+            // (no pending args, or a non-`Ident` callee) runs the eager
+            // `arg_vals` loop below verbatim — byte-identical to pre-TA-4.
+            // N35: a function value's parameters type its arguments.
+            if let Expr::Ident(s) = &**callee
+                && let Some((ret, ptys)) = self.fn_sigs.get(s.text(src)).cloned()
+                && !self.local_fns.contains_key(s.text(src))
+                && let Some((slot, _)) = self.lookup(s.text(src))
+            {
+                let Some(rest) = self.fn_targeted_args(&ptys, args, *s, src) else {
+                    return (zero_of(ret), ret);
+                };
+                let fid = self.structs.func_struct;
+                let ca = self.fb.field_addr(slot.clone(), fid, 0);
+                let code = self.fb.load(ca, IrType::Ptr);
+                let ta = self.fb.field_addr(slot, fid, 1);
+                let target = self.fb.load(ta, IrType::Ptr);
+                let mut call_args: Vec<Value> = vec![target];
+                call_args.extend(rest);
+                return (self.call_fn_value(code, call_args, ret, &ptys, *s, src), ret);
+            }
+            if let Expr::Ident(s) = &**callee
+                && let Some(c) = self.methods.get(s.text(src))
+            {
+                let c = c.clone();
+                self.prime_fn_arg_target(&c, args, src);
+            }
+            if let Expr::Ident(s) = &**callee
+                && self.local_fns.contains_key(s.text(src))
+            {
+                self.prime_local_fn(s.text(src), args, src);
+            }
+            if let Expr::Ident(s) = &**callee
+                && args.iter().any(|a| arg_is_pending(a, src))
+            {
+                return self.lower_ident_call_pending(Some(&**callee), s.text(src), args, src);
+            }
+            // N4: a bare same-type call with an inline lambda argument
+            // target-types the lambda from the callee's `function`/delegate
+            // param — when the name has a single candidate (with overloads
+            // the pick needs the arg types, which need the lambda typed).
+            if let Expr::Ident(s) = &**callee
+                && self.lookup(s.text(src)).is_none()
+                && let Some(cands) = self.methods.get(s.text(src))
+                && cands.len() == 1
+            {
+                let (sym, sigs) = (cands[0].full_name.clone(), cands[0].param_fn_sigs.clone());
+                self.record_inline_lambda_sigs(&sym, &sigs, args);
+            }
+            let arg_vals: Vec<(Value, IrType)> =
+                args.iter().map(|a| self.arg_value(a, src)).collect();
+            if let Expr::Ident(s) = &**callee {
+                let name = s.text(src);
+                // A local (nested) function in scope → a direct call to its
+                // emitted `$localfn{N}` symbol, args coerced to its params.
+                let arg_tys: Vec<IrType> = arg_vals.iter().map(|(_, t)| *t).collect();
+                if let Some((sym, ret, ptys, envs)) = self.pick_local_fn(name, Some(&arg_tys), args.len(), *s, src) {
+                    self.note_local_fn_call(&sym);
+                    let envv = self.local_fn_env(envs);
+                    let mut call_args: Vec<Value> = vec![envv];
+                    // N41: `params`, and what is left out.
+                    let told = self.structs.local_fn_params.borrow().get(&sym).cloned();
+                    if let Some(elem) = told.as_ref().and_then(|t| t.0.variadic) {
+                        call_args.extend(self.pack_variadic_args(&ptys, elem, arg_vals));
+                        return (self.fb.call(sym, call_args, ret), ret);
+                    }
+                    let given = arg_vals.len();
+                    call_args.extend(arg_vals
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, (v, t))| self.coerce(v, t, ptys.get(i).copied().unwrap_or(t))));
+                    if let Some(told) = told {
+                        self.append_defaults(&told.0, given, &mut call_args);
+                    }
+                    return (self.fb.call(sym, call_args, ret), ret);
+                }
+                // A function-value local/param (`function R(P) f`): `f(args)`
+                // is the ONE uniform call shape (§5.3). `f` holds a `$Func`
+                // value-struct; load its `code` and `target`, then
+                // `call_indirect(code, [target, args…])`. No branch on
+                // closure-ness — `target` (env or `null`) is always param 0;
+                // the callee's `$self` ignores a `null` target.
+                if let Some((ret, ptys)) = self.fn_sigs.get(name).cloned()
+                    && let Some((slot, _)) = self.lookup(name)
+                {
+                    let fid = self.structs.func_struct;
+                    let code = {
+                        let a = self.fb.field_addr(slot.clone(), fid, 0);
+                        self.fb.load(a, IrType::Ptr)
+                    };
+                    let target = {
+                        let a = self.fb.field_addr(slot, fid, 1);
+                        self.fb.load(a, IrType::Ptr)
+                    };
+                    // LLVM builds the indirect-call type from the *args*, not
+                    // the callee signature (§1), so a wrong count would be
+                    // verify-clean: `fn_value_args` reports it.
+                    let Some(rest) = self.fn_value_args(&ptys, arg_vals, *s, src) else {
+                        return (zero_of(ret), ret);
+                    };
+                    let mut call_args: Vec<Value> = vec![target];
+                    call_args.extend(rest);
+                    return (self.call_fn_value(code, call_args, ret, &ptys, *s, src), ret);
+                }
+                // Sibling interface dispatch inside a DEFAULT interface-method
+                // body (IT-T6, itables.md §5 T6 / §7). When the enclosing
+                // `this` is an interface value (`Ref(iface_id)`, since IT-T6
+                // lowers a default body with `this : Ref(iface_id)`), a bare
+                // call `A(args)` to another interface method (`A` in
+                // `imethods[iface]`) must dispatch through `this`'s interface
+                // vtable — NOT a direct call, since an abstract sibling has no
+                // direct symbol. Route it to the same interface-dispatch path
+                // as `this.A(args)` would take. (`this` loads as the body
+                // pointer; `emit_iface_dispatch` returns `None` if `name`
+                // isn't an interface slot, so a non-interface bare call inside
+                // such a body falls through unchanged.)
+                if let Some((slot, ty @ IrType::Ref(id))) = self.this_slot.clone()
+                    && matches!(self.structs.kinds[id.0 as usize], StructKind::Interface)
+                {
+                    let this_v = self.fb.load(slot, ty);
+                    if let Some(r) = self.emit_iface_dispatch(this_v, id, name, arg_vals.clone(), args)
+                    {
+                        return r;
+                    }
+                }
+                // Resolve among the same-type overloads by argument type
+                // (`this`-less candidates — statics and free fns; an instance
+                // method's leading `this` won't match here, so a bare call
+                // reaches it only via `this.M(..)`). Coercion then makes each
+                // arg exactly the param type. No match → a defaulted external.
+                let arg_tys: Vec<IrType> = arg_vals.iter().map(|(_, t)| *t).collect();
+                self.note_arg_elems(args, arg_tys.clone(), src);
+                let resolved = self
+                    .methods
+                    .get(name)
+                    .and_then(|cands| pick_overload_dflt(cands, &arg_tys, false))
+                    .cloned()
+                    .or_else(|| self.outer_static_sig(name, &arg_tys));
+                if let Some(sig) = resolved {
+                    let given = arg_vals.len();
+                    // N42: in a lambda's own body, too.
+                    self.record_inline_lambda_sigs(&sig.full_name, &sig.param_fn_sigs, args);
+                    // Same-type call (incl. recursion). A `params T[]` callee
+                    // packs the overflow args into a `T[]`; otherwise each arg
+                    // coerces to its param type positionally.
+                    let coerced: Vec<Value> = if let Some(elem) = sig.variadic {
+                        self.pack_variadic_args(&sig.params, elem, arg_vals)
+                    } else {
+                        arg_vals
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, (v, t))| self.coerce(v, t, sig.params[i]))
+                            .collect()
+                    };
+                    let mut coerced = coerced;
+                    self.append_defaults(&sig, given, &mut coerced);
+                    let r = self.fb.call(sig.full_name, coerced, sig.ret);
+                    (r, sig.ret)
+                } else if name == "PrintF"
+                    && let [Expr::Str(_)] = args.as_slice()
+                    && let (v @ Value::Const(Const::Str(_)), _) = self.expr(&args[0], src)
+                    && !matches!(&v, Value::Const(Const::Str(t)) if t.contains('%'))
+                {
+                    // N38: upstream's built-in `PrintF`, of plain text.
+                    let text = self.construct_string(v);
+                    (self.fb.call("Console.Write", vec![text], IrType::Void), IrType::Void)
+                } else {
+                    // N12: an unresolved / arity-mismatched bare name is a
+                    // diagnostic. It used to become a call to an external
+                    // symbol of that name, which on a static target (ROSLIN's
+                    // JIT resolves from a fixed table) failed only at run
+                    // time. Outside symbols are named only by `extern` /
+                    // `[LinkName]` declarations.
+                    self.diag_at(*s, src, &unknown_call_msg(name, self.methods.contains_key(name)));
+                    let _ = arg_vals;
+                    (zero_of(IrType::I64), IrType::I64)
+                }
+            } else {
+                (undef(IrType::I64), IrType::I64)
+            }
+    }
+
+    #[inline(never)]
+    fn expr_rest(&mut self, e: &Expr, src: &str) -> (Value, IrType) {
+        match e {
             Expr::Int(s) => {
                 let ty = int_literal_ty(parse_int(s.text(src)));
                 (Value::int(parse_int(s.text(src)), ty), ty)
@@ -21811,15 +22495,6 @@ impl<'a> Lowerer<'a> {
                 let fv = self.build_func_value(code, tagged);
                 (fv, IrType::Struct(self.structs.func_struct))
             }
-            Expr::Paren { inner, .. } => {
-                // N40: a lambda's type, where it is one of several in a list.
-                if matches!(lambda_core(inner), Expr::Lambda { .. })
-                    && let Some(sig) = noted_ty(e, src).and_then(|t| local_fn_sig_ty(&t, src, self.structs, self.env))
-                {
-                    self.record_inline_lambda_sigs("", &[Some(sig)], std::slice::from_ref(&**inner));
-                }
-                self.expr(inner, src)
-            }
             // N30: a block expression `{ stmts; value }`.
             Expr::Block { stmts, value, span } if ignore_errors_block(*span, src) => {
                 self.lower_ignore_errors_block(stmts, value.as_deref(), *span, src)
@@ -21871,45 +22546,6 @@ impl<'a> Lowerer<'a> {
             Expr::Unary { op, operand, .. } => self.unary(*op, operand, src),
             Expr::PostInc { operand, .. } => self.incdec(operand, 1, false, src),
             Expr::PostDec { operand, .. } => self.incdec(operand, -1, false, src),
-            Expr::Binary {
-                op: AstBin::Case,
-                lhs,
-                rhs,
-                ..
-            } => self.case_test(lhs, rhs, src),
-            Expr::CondDecl { ty, name, init, .. } => self.cond_decl(ty.as_ref(), *name, init, src),
-            Expr::Binary {
-                op: AstBin::NullCoalesce,
-                lhs,
-                rhs,
-                ..
-            } => self.null_coalesce(lhs, rhs, src),
-            // `obj is T` / `obj as T`: the RHS names a *type*, not a value, so they
-            // must be handled before the generic `binary` (which would evaluate it).
-            Expr::Binary {
-                op: AstBin::Is,
-                lhs,
-                rhs,
-                ..
-            } => self.lower_is(lhs, rhs, src),
-            Expr::Binary {
-                op: AstBin::As,
-                lhs,
-                rhs,
-                ..
-            } => self.lower_as(lhs, rhs, src),
-            Expr::Binary { op, lhs, rhs, .. } => self.binary(*op, lhs, rhs, src),
-            Expr::Ternary {
-                cond, then, els, ..
-            } => {
-                // (What `v as int[]` of a `T v` is written as.)
-                if matches!(strip_parens(els), Expr::Cast { operand, .. } if matches!(**operand, Expr::Null(_)))
-                    && let Some(holds) = self.known_types(cond, src)
-                {
-                    return self.expr(if holds { then } else { els }, src);
-                }
-                self.ternary(cond, then, els, src)
-            }
             Expr::Assign {
                 op, target, value, ..
             } => self.assign(*op, target, value, src),
@@ -21928,601 +22564,6 @@ impl<'a> Lowerer<'a> {
                     let e = Expr::Prefix { span: *span, kw: *kw, qualifier: *qualifier, operand: Box::new(c.clone()) };
                     lw.expr(&e, src)
                 })
-            }
-            Expr::Call { span, callee, args } => {
-                self.opaque_targs(callee, src);
-                // N31: `f.Invoke(args)` on a `function`/`delegate` local or
-                // parameter is `f(args)`.
-                if let Expr::Member { base, name, conditional: false, .. } = &**callee
-                    && name.text(src) == "Invoke"
-                    // (N40: and on a field or an element.)
-                    && match strip_parens(base) {
-                        Expr::Ident(n) if self.lookup(n.text(src)).is_some() => self.fn_sigs.contains_key(n.text(src)),
-                        Expr::Ident(_) | Expr::Member { .. } | Expr::Index { .. } => {
-                            !self.is_type_name_expr(base, src)
-                                && self.expr_struct_id(base, src).is_none_or(|id| self.method_in_chain(id, "Invoke").is_none())
-                        }
-                        e @ Expr::Cast { .. } => src[e.span().lo as usize..].starts_with(crate::check::NOTE) && self.expr_struct_id(base, src).is_none(),
-                        _ => false,
-                    }
-                {
-                    let call = Expr::Call { span: *span, callee: base.clone(), args: args.clone() };
-                    return self.expr(&call, src);
-                }
-                // N30: `nameof(x)` is the last name of its argument, which is
-                // not evaluated: `nameof(point.x)` is "x", `nameof(List<int>)`
-                // "List", `nameof(T)` "T".
-                if let Expr::Ident(k) = strip_parens(callee)
-                    && k.text(src) == "nameof"
-                    && let [arg] = args.as_slice()
-                {
-                    let mut a = strip_parens(arg);
-                    let name = loop {
-                        match a {
-                            Expr::Ident(n) => break Some(n.text(src)),
-                            Expr::Member { name, .. } => break Some(name.text(src)),
-                            Expr::Generic { base, .. } => a = base,
-                            _ => break None,
-                        }
-                    };
-                    let Some(name) = name else {
-                        self.diag_at(arg.span(), src, "`nameof` needs a name (an identifier, a member, or a type)");
-                        return (undef(IrType::I64), IrType::I64);
-                    };
-                    // A string literal's value, as `"x"` is.
-                    return (Value::str(name.to_string()), IrType::Ptr);
-                }
-                // N30: `typeof(T).GetFullName(str)` appends T's full name, which
-                // is known here.
-                if let Expr::Member { base, name, conditional: false, .. } = &**callee
-                    && name.text(src) == "GetFullName"
-                    && let Expr::TypeOf { ty, .. } = strip_parens(base)
-                    && let [arg] = args.as_slice()
-                    && let Some(sid) = self.structs.by_name.get("String").copied()
-                {
-                    let Some(full) = self.type_full_name(ty, src) else {
-                        self.diag_at(ty.span(), src, "`GetFullName` of this type is not supported yet");
-                        return (undef(IrType::I64), IrType::I64);
-                    };
-                    let cascade = cascade_arg(arg, src);
-                    let (b, bt) = match self.lower_arg_targeted(IrType::Ref(sid), arg, src) {
-                        Some(r) => r,
-                        None => self.expr(arg, src),
-                    };
-                    if bt != IrType::Ref(sid) {
-                        self.diag_at(arg.span(), src, "`GetFullName` needs a `String` to append to");
-                        return (undef(IrType::I64), IrType::I64);
-                    }
-                    self.append_to_string(b.clone(), sid, Value::str(full), IrType::Ptr);
-                    if cascade {
-                        return (b, bt);
-                    }
-                    return (Value::Const(Const::Undef(IrType::Void)), IrType::Void);
-                }
-                // N37: `Console.WriteLine(x)` of an enum, a char or a payload
-                // enum prints what `{}` would.
-                if let Expr::Member { base, name, conditional: false, .. } = &**callee
-                    && matches!(name.text(src), "Write" | "WriteLine")
-                    && matches!(&**base, Expr::Ident(b) if b.text(src) == "Console" && self.lookup("Console").is_none())
-                    && let [arg] = args.as_slice()
-                    && let Some(fa) = self.structs.by_name.get("FormatArg").copied()
-                    && let Some(con) = self.structs.by_name.get("Console").copied()
-                    && let Some(sig) = self.structs.methods[con.0 as usize].get("WriteArg").map(|c| c[0].clone())
-                    && (self.named_of_expr(arg, src).is_some()
-                        || self
-                            .expr_struct_id(arg, src)
-                            .is_some_and(|i| self.structs.by_name.get("String") != Some(&i)))
-                {
-                    let (v, t) = self.arg_value(arg, src);
-                    let a = self.make_format_arg(v, t, IrType::Struct(fa));
-                    let line = Value::bool(name.text(src) == "WriteLine");
-                    self.fb.call(sig.full_name, vec![a, line], IrType::Void);
-                    return (Value::Const(Const::Undef(IrType::Void)), IrType::Void);
-                }
-                // N37: `s.Append(x)` of an enum, a `uint8` or a `char32`: the
-                // text of its type (it took the number's overload).
-                if let Expr::Member { base, name, conditional: false, .. } = &**callee
-                    && name.text(src) == "Append"
-                    && let [arg] = args.as_slice()
-                    && let Some(sid) = self.structs.by_name.get("String").copied()
-                    && self.expr_struct_id(base, src) == Some(sid)
-                    && let Some(n) = self.named_of_expr(arg, src).filter(|n| n != "char8")
-                    && let Some(fa) = self.structs.by_name.get("FormatArg").copied()
-                {
-                    let (b, _) = self.expr(base, src);
-                    let (v, t) = self.expr(arg, src);
-                    if t.is_int() && self.box_key(t, Some(&n)).as_ref() == Some(&n) {
-                        self.append_value_text(v, t, Some(n), &b, IrType::Struct(fa));
-                    } else {
-                        let w = self.coerce(v, t, IrType::I64);
-                        self.append_to_string(b, sid, w, IrType::I64);
-                    }
-                    return (Value::Const(Const::Undef(IrType::Void)), IrType::Void);
-                }
-                // N30: `s.AppendF($"…")`: an interpolated string as the
-                // format is its text (upstream turns it into a format and
-                // arguments, which comes to the same), appended in place.
-                if let Expr::Member { base, name, conditional: false, .. } = &**callee
-                    && name.text(src) == "AppendF"
-                    && let [Expr::Interp { parts, .. }] = args.as_slice()
-                    && let Some(sid) = self.structs.by_name.get("String").copied()
-                    && self.expr_struct_id(base, src) == Some(sid)
-                {
-                    let (b, _) = self.expr(base, src);
-                    self.interp_into(b, sid, parts, src);
-                    return (Value::Const(Const::Undef(IrType::Void)), IrType::Void);
-                }
-                if let Some(r) = self.gen_local_fn_call(callee, args, src) {
-                    return r;
-                }
-                // N16: `dlg.GetHashCode()` of a delegate / `function` value is
-                // its code address, as upstream's `Delegate.GetHashCode`
-                // (`(int)mFuncPtr`): two closures of one lambda hash alike.
-                if let Expr::Member { base, name, conditional: false, .. } = &**callee
-                    && name.text(src) == "GetHashCode"
-                    && args.is_empty()
-                    && let Expr::Ident(b) = strip_parens(base)
-                    && let Some((slot, IrType::Struct(fid))) = self.lookup(b.text(src))
-                    && self.structs.is_func(fid)
-                {
-                    let a = self.fb.field_addr(slot, fid, 0);
-                    let code = self.fb.load(a, IrType::Ptr);
-                    return (self.fb.cast(CastKind::PtrToInt, code, IrType::I64), IrType::I64);
-                }
-                // N14: `Enum.GetMaxValue<E>()`, `GetMinValue<E>()` and
-                // `GetCount<E>()` of an int-backed enum are constants.
-                if args.is_empty()
-                    && let Some((en, which)) = enum_intrinsic_call(callee, src, self.structs)
-                {
-                    let cases = &self.structs.enums[&en];
-                    let ty = self.structs.enum_ty(&en);
-                    let v = match which {
-                        "GetMaxValue" => cases.values().copied().max().unwrap_or(-1),
-                        "GetMinValue" => cases.values().copied().min().unwrap_or(0),
-                        _ => return (Value::int(cases.len() as i128, IrType::I64), IrType::I64),
-                    };
-                    return (Value::int(v as i128, ty), ty);
-                }
-                // N14: `e.HasFlag(f)` of an int-backed enum: `(e & f) == f`,
-                // `f` resolved against `e`'s enum.
-                if let Expr::Member { base, name, .. } = &**callee
-                    && name.text(src) == "HasFlag"
-                    && args.len() == 1
-                    && let Some(en) = self.enum_of_expr(base, src)
-                    && self.structs.enums.contains_key(&en)
-                {
-                    let (x, xt) = self.expr(base, src);
-                    let (f, ft) = self.expr_enum_hinted(&args[0], Some(&en), src);
-                    let x = self.coerce(x, xt, IrType::I64);
-                    let f = self.coerce(f, ft, IrType::I64);
-                    let m = self.fb.bin(IrBin::And, x, f.clone(), IrType::I64);
-                    return (self.fb.cmp(CmpPred::Eq, m, f), IrType::Bool);
-                }
-                // N27: `e.ToString(str)` of an int-backed enum (with no
-                // ToString of its own) appends the case's name, or the number
-                // when no case has the value.
-                if let Expr::Member { base, name, .. } = &**callee
-                    && name.text(src) == "ToString"
-                    && args.len() == 1
-                    && let Some(en) = self.named_of_expr(base, src).or_else(|| self.enum_of_expr(base, src))
-                    && self.structs.enums.contains_key(&en)
-                    && !self.structs.payload_enums.contains_key(&en)
-                    && !self.structs.by_name.get(&en).is_some_and(|&id| {
-                        self.structs.methods[id.0 as usize].contains_key("ToString")
-                    })
-                    && let Some(r) = self.enum_to_string(base, &args[0], &en, src)
-                {
-                    return r;
-                }
-                // N37: the same of a payload enum or a tuple.
-                if let Expr::Member { base, name, conditional: false, .. } = &**callee
-                    && name.text(src) == "ToString"
-                    && let [out] = args.as_slice()
-                    && let Some(id) = self.expr_struct_id(base, src)
-                    && self.has_value_text(id)
-                    && !self.structs.methods[id.0 as usize].contains_key("ToString")
-                    && let Some(fa) = self.structs.by_name.get("FormatArg").copied()
-                    && let Some(sid) = self.structs.by_name.get("String").copied()
-                {
-                    let (v, t) = self.expr(base, src);
-                    let (v, t) = match t {
-                        IrType::Ref(id) => (self.fb.load(v, IrType::Struct(id)), IrType::Struct(id)),
-                        _ => (v, t),
-                    };
-                    let (o, ot) = self.expr(out, src);
-                    let o = self.coerce(o, ot, IrType::Ref(sid));
-                    self.note_arg_targs(&v, t, base, src);
-                    self.append_value_text(v, t, None, &o, IrType::Struct(fa));
-                    return (Value::Const(Const::Undef(IrType::Void)), IrType::Void);
-                }
-                // N24: `mAct(args)` / `obj.mAct(args)` of a delegate-typed field.
-                if let Some(r) = self.try_delegate_field_call(callee, args, src) {
-                    return r;
-                }
-                // N35: `l[i](x)`, `MakeAction()()`, `(b ? f : g)(x)`.
-                if let Some(r) = self.try_delegate_value_call(callee, args, src) {
-                    return r;
-                }
-                // N4/DE-T3a: invoke-all — `e.N(args)`, bare `N(args)` inside
-                // the type, or `….N.Invoke(args)` on an `event` field.
-                if let Some(r) = self.try_lower_event_invoke(callee, args, src) {
-                    return r;
-                }
-                // N4: a bare call of an instance method of the enclosing class
-                // (or a base) means `this.Name(args)`.
-                if let Expr::Ident(s) = &**callee
-                    && self.bare_instance_method(s.text(src))
-                {
-                    let call = Expr::Call {
-                        span: *span,
-                        callee: Box::new(implicit_this_member(*s)),
-                        args: args.clone(),
-                    };
-                    return self.expr(&call, src);
-                }
-                // N8: `mOp(a, b)` inside the type — a bare call of a
-                // `function R(P)` field (instance or static): load the code
-                // pointer and call through it (it used to emit a direct call
-                // to a symbol named after the field, failing at link time).
-                if let Expr::Ident(s) = &**callee
-                    && let n = s.text(src)
-                    && self.lookup(n).is_none()
-                    && !self.methods.contains_key(n)
-                    && !self.local_fns.contains_key(n)
-                    && !self.fn_sigs.contains_key(n)
-                    && matches!(self.bare_member(n), Some(BareName::Field | BareName::Static(..)))
-                    && let Some((ret, ptys)) = self.field_fn_sig(self.cur_type, n)
-                    && ptys.len() == args.len()
-                {
-                    let (fp, _) = self.expr(callee, src);
-                    // The uniform function-value convention: `code(target,
-                    // args…)` — a field holds a bare code pointer (a `$mref$`
-                    // thunk or a non-capturing lambda), so the target is null.
-                    let mut call_args = vec![Value::Const(Const::Null)];
-                    for (a, &p) in args.iter().zip(&ptys) {
-                        let (v, t) = self.lower_arg_targeted(p, a, src).unwrap_or_else(|| self.arg_value(a, src));
-                        call_args.push(self.coerce(v, t, p));
-                    }
-                    let r = self.call_fn_value(fp, call_args, ret, &ptys, callee.span(), src);
-                    return (r, ret);
-                }
-                // N13: `uint8(x)` — a primitive type called like a function is
-                // a cast, as upstream (`uint8((v & 0xFF000000) >> 24)`).
-                if let Expr::Ident(s) = &**callee
-                    && let n = s.text(src)
-                    && args.len() == 1
-                    && (prim_struct_name(n).is_some() || matches!(n, "char8" | "char16" | "char32"))
-                    && self.lookup(n).is_none()
-                    && !self.has_method(n)
-                {
-                    let (v, t) = self.expr(&args[0], src);
-                    let to = primitive(n);
-                    return (self.coerce_cast(v, t, to), to);
-                }
-                // N17: `Outer.S(1)` — a dotted value-struct type, likewise.
-                if matches!(&**callee, Expr::Member { .. })
-                    && let Some(IrType::Struct(id)) = ctor_class_path_ty(callee, src, self.structs)
-                    && !matches!(self.structs.kinds[id.0 as usize], StructKind::Ref)
-                {
-                    return self.construct_value_struct(id, args, src);
-                }
-                // N8: `Pt(1, 2)` — calling a value-struct type by name constructs
-                // it (as upstream; the same as `Pt p = .(1, 2)`). A class called
-                // that way is a diagnostic (it needs `new`/`scope`), never a call
-                // to an undefined symbol `C` that fails only at link time.
-                if let Expr::Ident(s) = &**callee
-                    && let n = s.text(src)
-                    && self.lookup(n).is_none()
-                    && !self.has_method(n)
-                    && !self.local_fns.contains_key(n)
-                    && !self.fn_sigs.contains_key(n)
-                    && let Some(t) = self.structs.ty_of(n)
-                    // N25: a generic method of the same name as a class
-                    // (`Test("s", 1)` beside the `Test` class) is a call.
-                    // (N40: or of the same name as a `function` type.)
-                    && !((matches!(t, IrType::Ref(_) | IrType::Ptr) || t == IrType::Struct(self.structs.func_struct))
-                        && self.structs.gen_shapes.contains_key(n))
-                {
-                    match t {
-                        IrType::Struct(id) => return self.construct_value_struct(id, args, src),
-                        _ => {
-                            self.diag_at(
-                                *s,
-                                src,
-                                &format!(
-                                    "`{n}(…)` calls a class like a function; write `new {n}(…)` or `scope {n}(…)`"
-                                ),
-                            );
-                            return (undef(IrType::I64), IrType::I64);
-                        }
-                    }
-                }
-                // N8: a generic method called without type arguments
-                // (`Max(a, b)`): infer them from the arguments, exactly as the
-                // collector did, unless an ordinary method of that name is in
-                // reach (it wins, as a non-generic overload does upstream).
-                if let Some(r) = self.try_inferred_generic_call(callee, args, src) {
-                    return r;
-                }
-                // N25: `Span<int32>(arr)` — a generic value struct called by
-                // name constructs it, as `Pt(1, 2)` does (it lowered to undef).
-                if let Expr::Generic { base, .. } = &**callee
-                    && match strip_parens(base) {
-                        Expr::Ident(n) => self.lookup(n.text(src)).is_none() && !self.has_method(n.text(src)),
-                        Expr::Member { .. } => true,
-                        _ => false,
-                    }
-                    && let Some(id) = self.generic_type_base(callee, src)
-                    && matches!(self.structs.kinds[id.0 as usize], StructKind::Value)
-                {
-                    return self.construct_value_struct(id, args, src);
-                }
-                // Generic-method call `Name<Args>(args)`: resolve to the mangled
-                // monomorph emitted during lowering and call it directly.
-                if let Expr::Generic {
-                    base, args: targs, ..
-                } = &**callee
-                    && let Some(mname) = generic_callee_name(base, src)
-                {
-                    if let Some(r) = self.lower_generic_call(base, mname, targs, args, src) {
-                        return r;
-                    }
-                    // No generic-method monomorph resolved (an unsupported instance
-                    // receiver or an absent key): fall through so a same-named
-                    // *non-generic* member call still has a chance, and otherwise
-                    // the ordinary unresolved-call path yields a clean default —
-                    // never a dangling call to a symbol that was never emitted.
-                }
-                // Null-conditional call `a?.M(args)`: null-guard the whole call
-                // (the result is the method's default when `a` is null).
-                if let Expr::Member {
-                    base,
-                    name,
-                    conditional: true,
-                    ..
-                } = &**callee
-                {
-                    return self.lower_conditional_call(base, name.text(src), args, src);
-                }
-                // Method call on a receiver: `obj.Method(args)` / `this.M(args)`.
-                if let Expr::Member { base, name, .. } = &**callee {
-                    // CB-T3: inside a `[Comptime, EmitGenerator]` body, rewrite
-                    // `Compiler.EmitTypeBody(text)` to the host emit shim
-                    // `__newbf_ct_emit(<owner-id literal>, text.Ptr, text.Len)`.
-                    if let Some(r) =
-                        self.try_lower_emit_type_body(base, name.text(src), args, src)
-                    {
-                        return r;
-                    }
-                    // N29: emission from anywhere else (an `IOnFieldInit`
-                    // hook, an ordinary method) is not run yet: say so rather
-                    // than call the empty stub.
-                    if self.emit_owner.is_none()
-                        && matches!(name.text(src), "EmitTypeBody" | "EmitAddInterface")
-                        && matches!(&**base, Expr::Ident(b) if b.text(src) == "Compiler")
-                        && !self.fb.name().ends_with(".ApplyToType")
-                    {
-                        let site = self.fb.name().rsplit('.').next().unwrap_or("").to_string();
-                        let hook = match site.as_str() {
-                            "OnFieldInit" => " (an `IOnFieldInit` hook)",
-                            "ApplyToMethod" => " (an `IComptimeMethodApply` hook)",
-                            _ => "",
-                        };
-                        self.diag_at(
-                            e.span(),
-                            src,
-                            &format!(
-                                "`Compiler.{}` is supported only in an `[OnCompile]` generator or an `IComptimeTypeApply.ApplyToType`; `{site}`{hook} is not run at compile time yet",
-                                name.text(src)
-                            ),
-                        );
-                    }
-                    // `Enum.Case(payload)` for a payload enum constructs its struct.
-                    if let Some(r) = self.try_enum_construct(base, name.text(src), args, src) {
-                        return r;
-                    }
-                    // N13: `s.this(args)` runs a value struct's constructor on
-                    // `s` in place (`s = S(args)`).
-                    if name.text(src) == "this"
-                        && let Some((addr, IrType::Struct(id))) = self.lvalue(base, src)
-                        && matches!(self.structs.kinds[id.0 as usize], StructKind::Value)
-                    {
-                        let (v, t) = self.construct_value_struct(id, args, src);
-                        let v = self.coerce(v, t, IrType::Struct(id));
-                        self.fb.store(addr, v);
-                        return (Value::Const(Const::Undef(IrType::Void)), IrType::Void);
-                    }
-                    return self.lower_method_call(base, name.text(src), args, src);
-                }
-                // Target-typed `.Case(payload)` — a payload-enum case shorthand.
-                if let Expr::DotIdent { name, .. } = &**callee
-                    && let Some(r) = self.try_enum_construct_dot(name.text(src), args, src)
-                {
-                    return r;
-                }
-                // TA-4 fork (§3.7, mirrors the TA-3 `lower_method_call` fork): a
-                // bare-name / free-fn / local-fn / fn-value call whose callee is an
-                // `Ident` and that has a target-typed dot-form arg (`.(…)` / `.{ }`
-                // / `.Case[(…)]`) diverts to the pending-aware lowerer. The hot path
-                // (no pending args, or a non-`Ident` callee) runs the eager
-                // `arg_vals` loop below verbatim — byte-identical to pre-TA-4.
-                // N35: a function value's parameters type its arguments.
-                if let Expr::Ident(s) = &**callee
-                    && let Some((ret, ptys)) = self.fn_sigs.get(s.text(src)).cloned()
-                    && !self.local_fns.contains_key(s.text(src))
-                    && let Some((slot, _)) = self.lookup(s.text(src))
-                {
-                    let Some(rest) = self.fn_targeted_args(&ptys, args, *s, src) else {
-                        return (zero_of(ret), ret);
-                    };
-                    let fid = self.structs.func_struct;
-                    let ca = self.fb.field_addr(slot.clone(), fid, 0);
-                    let code = self.fb.load(ca, IrType::Ptr);
-                    let ta = self.fb.field_addr(slot, fid, 1);
-                    let target = self.fb.load(ta, IrType::Ptr);
-                    let mut call_args: Vec<Value> = vec![target];
-                    call_args.extend(rest);
-                    return (self.call_fn_value(code, call_args, ret, &ptys, *s, src), ret);
-                }
-                if let Expr::Ident(s) = &**callee
-                    && let Some(c) = self.methods.get(s.text(src))
-                {
-                    let c = c.clone();
-                    self.prime_fn_arg_target(&c, args, src);
-                }
-                if let Expr::Ident(s) = &**callee
-                    && self.local_fns.contains_key(s.text(src))
-                {
-                    self.prime_local_fn(s.text(src), args, src);
-                }
-                if let Expr::Ident(s) = &**callee
-                    && args.iter().any(|a| arg_is_pending(a, src))
-                {
-                    return self.lower_ident_call_pending(Some(&**callee), s.text(src), args, src);
-                }
-                // N4: a bare same-type call with an inline lambda argument
-                // target-types the lambda from the callee's `function`/delegate
-                // param — when the name has a single candidate (with overloads
-                // the pick needs the arg types, which need the lambda typed).
-                if let Expr::Ident(s) = &**callee
-                    && self.lookup(s.text(src)).is_none()
-                    && let Some(cands) = self.methods.get(s.text(src))
-                    && cands.len() == 1
-                {
-                    let (sym, sigs) = (cands[0].full_name.clone(), cands[0].param_fn_sigs.clone());
-                    self.record_inline_lambda_sigs(&sym, &sigs, args);
-                }
-                let arg_vals: Vec<(Value, IrType)> =
-                    args.iter().map(|a| self.arg_value(a, src)).collect();
-                if let Expr::Ident(s) = &**callee {
-                    let name = s.text(src);
-                    // A local (nested) function in scope → a direct call to its
-                    // emitted `$localfn{N}` symbol, args coerced to its params.
-                    let arg_tys: Vec<IrType> = arg_vals.iter().map(|(_, t)| *t).collect();
-                    if let Some((sym, ret, ptys, envs)) = self.pick_local_fn(name, Some(&arg_tys), args.len(), *s, src) {
-                        self.note_local_fn_call(&sym);
-                        let envv = self.local_fn_env(envs);
-                        let mut call_args: Vec<Value> = vec![envv];
-                        // N41: `params`, and what is left out.
-                        let told = self.structs.local_fn_params.borrow().get(&sym).cloned();
-                        if let Some(elem) = told.as_ref().and_then(|t| t.0.variadic) {
-                            call_args.extend(self.pack_variadic_args(&ptys, elem, arg_vals));
-                            return (self.fb.call(sym, call_args, ret), ret);
-                        }
-                        let given = arg_vals.len();
-                        call_args.extend(arg_vals
-                            .into_iter()
-                            .enumerate()
-                            .map(|(i, (v, t))| self.coerce(v, t, ptys.get(i).copied().unwrap_or(t))));
-                        if let Some(told) = told {
-                            self.append_defaults(&told.0, given, &mut call_args);
-                        }
-                        return (self.fb.call(sym, call_args, ret), ret);
-                    }
-                    // A function-value local/param (`function R(P) f`): `f(args)`
-                    // is the ONE uniform call shape (§5.3). `f` holds a `$Func`
-                    // value-struct; load its `code` and `target`, then
-                    // `call_indirect(code, [target, args…])`. No branch on
-                    // closure-ness — `target` (env or `null`) is always param 0;
-                    // the callee's `$self` ignores a `null` target.
-                    if let Some((ret, ptys)) = self.fn_sigs.get(name).cloned()
-                        && let Some((slot, _)) = self.lookup(name)
-                    {
-                        let fid = self.structs.func_struct;
-                        let code = {
-                            let a = self.fb.field_addr(slot.clone(), fid, 0);
-                            self.fb.load(a, IrType::Ptr)
-                        };
-                        let target = {
-                            let a = self.fb.field_addr(slot, fid, 1);
-                            self.fb.load(a, IrType::Ptr)
-                        };
-                        // LLVM builds the indirect-call type from the *args*, not
-                        // the callee signature (§1), so a wrong count would be
-                        // verify-clean: `fn_value_args` reports it.
-                        let Some(rest) = self.fn_value_args(&ptys, arg_vals, *s, src) else {
-                            return (zero_of(ret), ret);
-                        };
-                        let mut call_args: Vec<Value> = vec![target];
-                        call_args.extend(rest);
-                        return (self.call_fn_value(code, call_args, ret, &ptys, *s, src), ret);
-                    }
-                    // Sibling interface dispatch inside a DEFAULT interface-method
-                    // body (IT-T6, itables.md §5 T6 / §7). When the enclosing
-                    // `this` is an interface value (`Ref(iface_id)`, since IT-T6
-                    // lowers a default body with `this : Ref(iface_id)`), a bare
-                    // call `A(args)` to another interface method (`A` in
-                    // `imethods[iface]`) must dispatch through `this`'s interface
-                    // vtable — NOT a direct call, since an abstract sibling has no
-                    // direct symbol. Route it to the same interface-dispatch path
-                    // as `this.A(args)` would take. (`this` loads as the body
-                    // pointer; `emit_iface_dispatch` returns `None` if `name`
-                    // isn't an interface slot, so a non-interface bare call inside
-                    // such a body falls through unchanged.)
-                    if let Some((slot, ty @ IrType::Ref(id))) = self.this_slot.clone()
-                        && matches!(self.structs.kinds[id.0 as usize], StructKind::Interface)
-                    {
-                        let this_v = self.fb.load(slot, ty);
-                        if let Some(r) = self.emit_iface_dispatch(this_v, id, name, arg_vals.clone(), args)
-                        {
-                            return r;
-                        }
-                    }
-                    // Resolve among the same-type overloads by argument type
-                    // (`this`-less candidates — statics and free fns; an instance
-                    // method's leading `this` won't match here, so a bare call
-                    // reaches it only via `this.M(..)`). Coercion then makes each
-                    // arg exactly the param type. No match → a defaulted external.
-                    let arg_tys: Vec<IrType> = arg_vals.iter().map(|(_, t)| *t).collect();
-                    self.note_arg_elems(args, arg_tys.clone(), src);
-                    let resolved = self
-                        .methods
-                        .get(name)
-                        .and_then(|cands| pick_overload_dflt(cands, &arg_tys, false))
-                        .cloned()
-                        .or_else(|| self.outer_static_sig(name, &arg_tys));
-                    if let Some(sig) = resolved {
-                        let given = arg_vals.len();
-                        // N42: in a lambda's own body, too.
-                        self.record_inline_lambda_sigs(&sig.full_name, &sig.param_fn_sigs, args);
-                        // Same-type call (incl. recursion). A `params T[]` callee
-                        // packs the overflow args into a `T[]`; otherwise each arg
-                        // coerces to its param type positionally.
-                        let coerced: Vec<Value> = if let Some(elem) = sig.variadic {
-                            self.pack_variadic_args(&sig.params, elem, arg_vals)
-                        } else {
-                            arg_vals
-                                .into_iter()
-                                .enumerate()
-                                .map(|(i, (v, t))| self.coerce(v, t, sig.params[i]))
-                                .collect()
-                        };
-                        let mut coerced = coerced;
-                        self.append_defaults(&sig, given, &mut coerced);
-                        let r = self.fb.call(sig.full_name, coerced, sig.ret);
-                        (r, sig.ret)
-                    } else if name == "PrintF"
-                        && let [Expr::Str(_)] = args.as_slice()
-                        && let (v @ Value::Const(Const::Str(_)), _) = self.expr(&args[0], src)
-                        && !matches!(&v, Value::Const(Const::Str(t)) if t.contains('%'))
-                    {
-                        // N38: upstream's built-in `PrintF`, of plain text.
-                        let text = self.construct_string(v);
-                        (self.fb.call("Console.Write", vec![text], IrType::Void), IrType::Void)
-                    } else {
-                        // N12: an unresolved / arity-mismatched bare name is a
-                        // diagnostic. It used to become a call to an external
-                        // symbol of that name, which on a static target (ROSLIN's
-                        // JIT resolves from a fixed table) failed only at run
-                        // time. Outside symbols are named only by `extern` /
-                        // `[LinkName]` declarations.
-                        self.diag_at(*s, src, &unknown_call_msg(name, self.methods.contains_key(name)));
-                        let _ = arg_vals;
-                        (zero_of(IrType::I64), IrType::I64)
-                    }
-                } else {
-                    (undef(IrType::I64), IrType::I64)
-                }
             }
             // A mixin call `Name!(args)` / `scope::Name!(args)` /
             // `Name!<T>(args)`. MX-T3: try the real SPLICE first (`expand_mixin`).

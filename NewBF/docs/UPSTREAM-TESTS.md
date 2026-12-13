@@ -1,4 +1,4 @@
-**Totals: 60/79 files compiled; 157/161 `[Test]` methods passed** (the total counts only files that compiled).
+**Totals: 64/79 files compiled; 168/173 `[Test]` methods passed** (the total counts only files that compiled).
 
 | file | compiled? | passed / total | first diagnostic |
 |---|---|---|---|
@@ -10,7 +10,7 @@
 | Bitfields.bf | yes | 1 / 1 |  |
 | Boxing.bf | no | 0 / 0 | Boxing.bf:75: error: 'Variant' has no method 'GetBoxed' |
 | Cascades.bf | yes | 1 / 1 |  |
-| Comptime.bf | no | 0 / 0 | Comptime.bf:587: error: cannot iterate over 'Type.TypeDeclarations': NewBF knows no enumerator for its type (in 'Comptime.DeclWalks.CountDecls') |
+| Comptime.bf | no | 0 / 0 | Comptime.bf:821: error: 'Comptime.GenClass<?>' has no member 'mA' |
 | ConstEval.bf | no | 0 / 0 | ConstEval.bf:76: error: 'Type' has no method 'GetFullName' |
 | ConstExprs.bf | no | 0 / 0 | ConstExprs.bf:156: error: no method 'GetGenericArg' matching these arguments on '(type as SpecializedGenericType)' (in 'ConstExprs.GetConstArg') |
 | ConstraintReification.bf | no | 0 / 0 | ConstraintReification.bf:41: error: 'Type' has no method 'GetType' |
@@ -29,24 +29,24 @@
 | FuncRefs.bf | yes | 5 / 5 |  |
 | Functions.bf | yes | 7 / 7 |  |
 | Generics.bf | no | 0 / 0 | Generics.bf:511: error: 'List<float>' has no method 'Sum' |
-| Generics2.bf | no | 0 / 0 | Generics2.bf:188: error: no method 'Mixin' matching these arguments on 'Compiler' (in '$lambda2') |
+| Generics2.bf | no | 0 / 0 | Generics2.bf:185: error: 'Compiler' has no method 'Mixin' |
 | Globals.bf | yes | 6 / 6 |  |
 | Helper.bf | yes | 0 / 0 |  |
 | Indexers.bf | yes | 1 / 1 |  |
 | Initializers.bf | yes | 1 / 1 |  |
-| Interfaces.bf | no | 0 / 0 | Interfaces.bf:337: error: the name 'GetDefault' does not exist in the current context (an outside symbol needs an 'extern' with '[LinkName]') (in 'Interfaces.IP |
+| Interfaces.bf | no | 0 / 0 | Interfaces.bf:565: error: no method 'GetHashCode' matching these arguments on 'hashable' (in 'Interfaces.TestSlotsPastIncompleteBase') |
 | Interop.bf | no | 0 / 0 | Interop.bf:458: error: no method 'MethodA2' matching these arguments on 'sa0' (in 'Interop.TestBasics') |
 | Ints.bf | yes | 10 / 10 |  |
 | LambdaCaptureMarking.bf | yes | 4 / 4 |  |
-| Lambdas.bf | no | 0 / 0 | Lambdas.bf:67: error: the destructor of an allocation ('new () => … ~ …') is not supported (in 'Lambdas.LambdaWithDtor') |
+| Lambdas.bf | yes | 6 / 6 |  |
 | LocalFunctions.bf | yes | 13 / 13 |  |
 | Lookups.bf | yes | 0 / 0 |  |
 | Loops.bf | yes | 1 / 1 |  |
 | MathIntrinsics.bf | yes | 3 / 3 |  |
 | MemoryIntrinsics.bf | yes | 1 / 1 |  |
 | MethodCalls.bf | yes | 1 / 1 |  |
-| MethodSelection.bf | no | 0 / 0 | MethodSelection.bf:149: error: cannot infer the type arguments of generic method 'MethodD' from these arguments; write them explicitly ('MethodD<…>(…)') (in 'Me |
-| Mixins.bf | no | 0 / 0 | Mixins.bf:189: error: cannot infer the type arguments of generic method 'GetVal' from these arguments; write them explicitly ('GetVal<…>(…)') (in 'Mixins.TestBa |
+| MethodSelection.bf | yes | 1 / 2 |  |
+| Mixins.bf | yes | 2 / 2 |  |
 | NullConditional.bf | yes | 3 / 3 |  |
 | Nullable.bf | yes | 3 / 3 |  |
 | Numerics.bf | yes | 11 / 11 |  |
@@ -58,7 +58,7 @@
 | Program.bf | yes | 0 / 0 |  |
 | Properties.bf | yes | 1 / 1 |  |
 | Reflection.bf | no | 0 / 0 | Reflection.bf:352: error: 'Type' has no method 'CreateObject' |
-| Reflection2.bf | no | 0 / 0 | Reflection2.bf:14: error: 'Type' has no member 'IsPointer' |
+| Reflection2.bf | no | 0 / 0 | Reflection2.bf:26: error: NewBF does not tell the 'typeof' of 'RemovePtr<int32>' here (in 'Reflection2.TestBasics') |
 | ReflectionInvoke.bf | yes | 6 / 6 |  |
 | ScopeStackMark.bf | yes | 1 / 1 |  |
 | Scopes.bf | yes | 4 / 4 |  |
@@ -74,7 +74,7 @@
 | Tuples.bf | yes | 3 / 3 |  |
 | TypeLookup.bf | yes | 0 / 0 |  |
 | TypeNames.bf | yes | 2 / 2 |  |
-| TypedAllocatorMixins.bf | no | 0 / 0 | TypedAllocatorMixins.bf:45: error: 'new:ScopedAllocTyped!': mixin allocators are not supported yet (in 'TypedAllocatorMixins.AllocateList') |
+| TypedAllocatorMixins.bf | yes | 2 / 2 |  |
 | Unions.bf | yes | 1 / 1 |  |
 | UsingField.bf | yes | 2 / 2 |  |
 | UsingStatic.bf | yes | 0 / 0 |  |

@@ -128,7 +128,11 @@ pub(super) fn targ_names_round() -> bool {
                 break;
             }
         }
-        let changed = t.asked.iter().any(|k| t.before.get(k) != t.now.get(k));
+        // (N42: a plain number answers as nothing known does.)
+        let told = |of: &HashMap<String, BTreeSet<String>>, k: &String| {
+            of.get(k).filter(|n| n.len() > 1 || n.first().is_some_and(|n| !n.is_empty())).cloned()
+        };
+        let changed = t.asked.iter().any(|k| told(&t.before, k) != told(&t.now, k));
         t.before = std::mem::take(&mut t.now);
         t.asked.clear();
         t.mono = None;

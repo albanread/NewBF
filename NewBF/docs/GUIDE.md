@@ -605,9 +605,18 @@ These calls return `Result<bool, FileError>`.
 `MemoryStream`, `FixedMemoryStream` and upstream's `Stream` (`Read<T>()`,
 `Write(v)`, `Peek<T>()`, `WriteStrSized32`, `Align`, `CopyTo`, `Position`,
 `Length`), of which a program may derive its own: `TryRead` and `TryWrite` give
-a `Result<int>`. A `FileStream` is read or written from its start: it has no
-`Length` yet, and setting its `Position` stops the program. `TimeSpan` is
-upstream's, but as text it has the invariant form alone (`1.02:03:04.0050000`).
+a `Result<int>`. A `FileStream` has its `Length` and `Position` (N42), writes at
+once (it has no buffer), and `Open(path)` opens for reading alone where the file
+may not be written. `TimeSpan` is upstream's, but as text it has the invariant
+form alone (`1.02:03:04.0050000`).
+
+**The date, the environment, questions to lists** (N42; `n42_month_calendar.bf`,
+`n42_stock_list.bf`, `n42_ini_settings.bf`): `DateTime` is upstream's, with
+`ToString("yyyy-MM-dd")` and `$"{d:HH:mm}"`, in the one culture there is
+(English, US), without eras. `Environment` has the variables, the command line
+(what `Main(String[] args)` was given), `Exit`, `TickCount` and the names of the
+system. `using System.Linq;` brings upstream's `Linq`: `Where`, `Select`, `Sum`,
+`Max`, `ToList` and the others, all of which take what a `for` can go through.
 
 ## Rules that N41 made as strict as upstream's
 
@@ -635,6 +644,53 @@ upstream's, but as text it has the invariant form alone (`1.02:03:04.0050000`).
 `a?[i]` and `a?.b[i]` are null when `a` is (`null_index.bf`). `(c ? "" : view)`
 and `a ?? new .(3)` take the type of the other side (`joined_types.bf`).
 `s.Trim('-')` takes off a character.
+
+## Rules that N42 made upstream's
+
+- **Fields** lie in upstream's order: the largest alignment first, the rest as
+  written, unless the type is `[Ordered]`, `[CRepr]`, `[Union]` or packed. So
+  `sizeof` and `InstanceSize` are upstream's. (Not its use of the room at the end
+  of a base.) `typeof(C).Size` of a class is that of a reference, 8.
+- **A hidden member** (`new int M()`, `public new int mX`) is another one. Generic
+  code and an interface reach the one their constraint or interface names. Two
+  fields of one name in one type are refused.
+- **A name in a pattern is compared**: `case .Some(k)` asks whether it is `k`;
+  `case .Some(let k)` names it. `case when n > 3:` stands alone or among others
+  (`case 1, when n > 3:`) and does not count where all cases must be there.
+- **Names declared in a condition**: those of an `if` before the first `&&` or
+  `||` stay after it, as in `if (!(Find() case .Ok(let x))) return;`. All others
+  are for the statement alone. One named like another hides it and leaves it as
+  it was.
+- **Overloads**: a lambda goes to the one it compiles as; a text is a `String`,
+  else a `StringView`, else a `char8*`, and never an object of another class; of
+  generic methods the closest wins (`F<T>(T[])` before `F<T>(T)`, and by their
+  `where`). `this` of a struct is the struct. Where nothing decides, it is an
+  error.
+- **Mixins**: what one makes by `scope` or defers goes at its end; `scope:mixin`,
+  `defer:mixin` wait for the caller's block, `scope:LABEL` for the label's. Of
+  several with one name the fitting one is taken, and its `where` must hold. One
+  that ends in `ref a` is `a` itself. A mixin within itself is refused.
+- **An unbraced `if` or loop** is a block: what is made by `scope` in it is gone
+  after it (a warning says so, as upstream's does).
+- **Count of elements**: `int[3](1, 2)` and `int[2](1, 2, 3)` are refused, unless
+  `int[3](1, )` says that the rest are 0. `new T[n]*(a, b)` has room for `n`.
+- **A method that is named and not called** is refused, with a hint.
+- **The destructor of a delegate** (`new () => A() ~ B()`) runs when it is deleted.
+- **Warnings** go to the error output and stop nothing: a local named like
+  another, and the two on unbraced blocks.
+- **`typeof`** is there for pointers, arrays, tuples and function types as well
+  (`IsPointer`, `IsArray`, `IsTuple`…); `typeof(T) == typeof(X)` in a condition
+  of generic code decides which arm is compiled at all.
+- **Attributes at run time**: `GetCustomAttribute<A>()` and
+  `HasCustomAttribute<A>()` on a type, and on a field or method that reflection
+  gave (`n42_csv_objects.bf`).
+- **Ranges and `^n`** are values: `let r = 1...^2; list[r]`.
+- **Const parameters** are inferred from types (`Plus(Grid<T, W> other)`,
+  `n42_matrix_shapes.bf`), and `Grid<int, 2>` is another type than `Grid<int, 3>`.
+- **A type nested in a generic one** has its own statics for each instance.
+- **`default(int)` for an `int?`** is 0, not null.
+- **`static` methods with a body in an interface** are each implementing type's
+  own; `Self` and the interface's other statics in it are that type's.
 
 ## Threads
 
@@ -1095,16 +1151,18 @@ past the end stop a program only where the memory guard is on.
   copy, like `S this`.
 - **`Object`** (N36): a pointer or an array does not go into one (an
   error). `Variant` (N38) has `Create`, `Get<T>`, `VariantType` and `Dispose`.
-- **Loud, not supported** (N38): the destructor of an allocation
-  (`new () => … ~ …`), `typeof` of a pointer or an array.
-- **Refused or not found, though valid** (N40, N41): an allocator given by a
-  mixin (`new:ScopedAlloc! X()`); `new T[n]*(elements)`; `x++` of an enum's own
-  operator as a value, where `x` calls something; `?[` on what a call gives
-  (put it in a variable first); a conversion operator declared by a plain enum;
-  a generic extension whose parameters have other names than the type's; a
-  generic type used with both arrays and pointers that deletes its `T`; an
-  extension that adds constructors to a corlib type. The corlib has no
-  `SplitList`.
+- **Refused or not found, though valid** (N40 to N42): `x++` of an enum's own
+  operator as a value, where `x` calls something; a conversion operator declared
+  by a plain enum; a generic extension whose parameters have other names than the
+  type's; a generic type used with both arrays and pointers that deletes or
+  prints its `T`; an extension that adds constructors to a corlib type; one
+  generic for both `uint8` and `char8`; `f ?? () => 4` of functions; a mixin
+  whose body has a lambda, a local function or a `using`; `return` in a mixin
+  called in a `=>` body; `break LABEL` of a plain block; a tuple as a key of a
+  `Dictionary`; attributes on members of generic types; a generic type nested in
+  a generic one; `typeof(T).CreateObject()`, `GetFullName` at compile time,
+  `Variant.GetBoxed`. The corlib has no `SplitList`. Members that two projects
+  add to one type under one name are not told apart.
 - **`case let i as int`** is an error that says so (it compiled before N40 and
   was never true).
 - **`[Bitfield]`**: positions `Auto`, `Bits`, `BitsAt`, `ValueRange`

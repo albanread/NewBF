@@ -68,6 +68,145 @@ pub(crate) fn iface_ext_edits(inputs: &[(&str, &CompUnit)]) -> Vec<Edits> {
     out
 }
 
+/// Where the tokens of `text` are.
+fn words(text: &str) -> Vec<newbf_lexer::Span> {
+    let mut all = Vec::new();
+    crate::nested_lift::tokens_with_holes(text, 0, text.len(), &mut all);
+    all.into_iter().map(|t| t.span).collect()
+}
+
+/// N42: `interface IParsable { static Self Read(); static Self Two() =>
+/// Read(); }`: a static method with a body is each implementing type's own,
+/// for `Self` and the interface's other statics are that type's. It is written
+/// into those that do not say their own, and loses its body where it was if
+/// that says either. (Not of generic interfaces, nor of those that another
+/// user type shares the name of.)
+pub(crate) fn static_default_edits(inputs: &[(&str, &CompUnit)]) -> Vec<Edits> {
+    let mut out: Vec<Edits> = vec![Vec::new(); inputs.len()];
+    let has = |ms: &[(Modifier, newbf_lexer::Span)], m: Modifier| ms.iter().any(|(x, _)| *x == m);
+    let mut ifaces: Vec<(usize, &TypeDecl)> = Vec::new();
+    for (fi, (src, unit)) in inputs.iter().enumerate() {
+        if src.contains("interface ") {
+            each_type(&unit.items, &mut |td| {
+                if td.kind == TypeKind::Interface {
+                    ifaces.push((fi, td));
+                }
+            });
+        }
+    }
+    let defaults = |td: &TypeDecl| {
+        td.members.iter().any(|m| matches!(m, Member::Method { modifiers, body, .. } if has(modifiers, Modifier::Static) && !matches!(body, MethodBody::None)))
+    };
+    if !ifaces.iter().any(|(_, td)| td.generic_params.is_empty() && defaults(td)) {
+        return out;
+    }
+    let named = |ty: &newbf_parser::Type, src: &str| -> Option<(usize, &TypeDecl)> {
+        let newbf_parser::Type::Path { segments, .. } = ty else { return None };
+        let last = segments.last()?;
+        let mut of = ifaces.iter().filter(|(fi, td)| {
+            td.generic_params.is_empty() && last.args.is_empty() && td.name.text(inputs[*fi].0) == last.name.text(src)
+        });
+        let one = of.next()?;
+        of.next().is_none().then_some(*one)
+    };
+    let statics: std::collections::HashSet<&str> = (ifaces.iter())
+        .flat_map(|(fi, td)| td.members.iter().map(move |m| (*fi, m)))
+        .filter_map(|(fi, m)| match m {
+            Member::Method { modifiers, name, .. } if has(modifiers, Modifier::Static) => Some(name.text(inputs[fi].0)),
+            _ => None,
+        })
+        .collect();
+    // The body goes where it was.
+    for (fi, td) in ifaces.iter().filter(|(_, td)| td.generic_params.is_empty()) {
+        let src = inputs[*fi].0;
+        for m in &td.members {
+            if let Member::Method { modifiers, span, name, body, .. } = m
+                && has(modifiers, Modifier::Static)
+                && !matches!(body, MethodBody::None)
+            {
+                let text = &src[span.lo as usize..span.hi as usize];
+                let of_its_own = words(text).into_iter().any(|t| {
+                    let w = t.text(text);
+                    w == "Self" || w != name.text(src) && statics.contains(w)
+                });
+                if !of_its_own {
+                    continue;
+                }
+                let (lo, hi) = match body {
+                    MethodBody::Block(b) => (b.span().lo as usize, b.span().hi as usize),
+                    MethodBody::Expr(e) => {
+                        let Some(arrow) = src[..e.span().lo as usize].rfind("=>") else { continue };
+                        (arrow, e.span().hi as usize)
+                    }
+                    MethodBody::None => continue,
+                };
+                let end = if matches!(body, MethodBody::Block(_)) { ";" } else { "" };
+                out[*fi].push((lo, hi, format!("{end}{}", "\n".repeat(src[lo..hi].matches('\n').count()))));
+            }
+        }
+    }
+    for (fi, (src, unit)) in inputs.iter().enumerate() {
+        each_type(&unit.items, &mut |td| {
+            if !matches!(td.kind, TypeKind::Class | TypeKind::Struct | TypeKind::Enum | TypeKind::Extension) || td.bases.is_empty() {
+                return;
+            }
+            let mut of: Vec<(usize, &TypeDecl)> = td.bases.iter().filter_map(|b| named(b, src)).collect();
+            let mut i = 0;
+            while i < of.len() {
+                let (ifi, it) = of[i];
+                for b in it.bases.iter().filter_map(|b| named(b, inputs[ifi].0)) {
+                    if !of.iter().any(|(_, o)| std::ptr::eq(*o, b.1)) {
+                        of.push(b);
+                    }
+                }
+                i += 1;
+            }
+            let mut add = String::new();
+            let mut said: Vec<(&str, usize)> = (td.members.iter())
+                .filter_map(|m| match m {
+                    Member::Method { name, params, .. } => Some((name.text(src), params.len())),
+                    _ => None,
+                })
+                .collect();
+            for (ifi, it) in of {
+                let isrc = inputs[ifi].0;
+                let inner: Vec<&str> = (it.members.iter())
+                    .filter_map(|m| match m {
+                        Member::Nested(n) => Some(n.name.text(isrc)),
+                        Member::TypeAlias { name, .. } => Some(name.text(isrc)),
+                        _ => None,
+                    })
+                    .collect();
+                for m in &it.members {
+                    let Member::Method { modifiers, span, name, params, body, .. } = m else { continue };
+                    let key = (name.text(isrc), params.len());
+                    if !has(modifiers, Modifier::Static) || matches!(body, MethodBody::None) || said.contains(&key) {
+                        continue;
+                    }
+                    said.push(key);
+                    let text = &isrc[span.lo as usize..span.hi as usize];
+                    let mut edits: Edits = Vec::new();
+                    for t in words(text) {
+                        if inner.contains(&t.text(text)) && !text[..t.lo as usize].trim_end().ends_with('.') {
+                            edits.push((t.lo as usize, t.lo as usize, format!("{}.", it.name.text(isrc))));
+                        }
+                    }
+                    let text = crate::const_type::apply(text, edits);
+                    let seen = [Modifier::Public, Modifier::Private, Modifier::Protected, Modifier::Internal].iter().any(|m| has(modifiers, *m));
+                    add += if seen { " " } else { " public " };
+                    add += &(if text.contains("//") { format!("{text}\n") } else { text.replace('\n', " ") });
+                }
+            }
+            if !add.is_empty()
+                && let Some(close) = src[..td.span.hi as usize].rfind('}')
+            {
+                out[fi].push((close, close, add));
+            }
+        });
+    }
+    out
+}
+
 /// The `namespace { … }` blocks around `at`, the outermost first.
 fn namespaces(items: &[Item], at: newbf_lexer::Span) -> Vec<newbf_lexer::Span> {
     for it in items {
