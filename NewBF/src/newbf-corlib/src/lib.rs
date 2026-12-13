@@ -112,8 +112,9 @@ pub fn prelude() -> &'static [(&'static str, &'static str)] {
         ("Range.bf", include_str!("../bf/Range.bf")),
         // N32: System.Index / IndexRange: `^n` and slices.
         ("Index.bf", include_str!("../bf/Index.bf")),
-        // N32: System.Runtime (Assert, FatalError) and comptime field records.
+        // N32: System.Runtime (Assert, FatalError).
         ("Runtime.bf", include_str!("../bf/Runtime.bf")),
+        ("ComptimeInfo.bf", include_str!("../bf/ComptimeInfo.bf")),
         // N35: the four-lane vectors; used only by a program that names one.
         ("Numerics.bf", include_str!("../bf/Numerics.bf")),
         // N35: reference counts; used only by a program that names them.
@@ -144,6 +145,7 @@ pub fn left_out_unless(file: &str) -> Option<&'static [&'static str]> {
             "GetMethods", "GetFields", "GetField(\"", "GetMethod(\"", "Variant", "BaseType", "GetGenericArg",
             "IsGenericType", "GenericParamCount",
         ],
+        "ComptimeInfo.bf" => &["GetField", "GetMethod", "ComptimeFieldInfo", "ComptimeMethodInfo", "MethodError"],
         "Array.bf" => &["Array."],
         "Pool.bf" | "Handle.bf" => &["Pool", "Handle"],
         "HashSet.bf" => &["HashSet"],

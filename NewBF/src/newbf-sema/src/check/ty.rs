@@ -286,7 +286,7 @@ pub(super) enum Found {
 pub(super) struct Index<'a> {
     pub files: Vec<File<'a>>,
     pub decls: Vec<Decl<'a>>,
-    by_name: HashMap<&'a str, Vec<usize>>,
+    pub by_name: HashMap<&'a str, Vec<usize>>,
     exts: Vec<(Part<'a>, Rc<str>, Option<usize>)>,
     /// The names of extension methods (`this T x`), and of methods that never
 /// The cases more than one enum has.

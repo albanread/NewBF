@@ -43,6 +43,30 @@ impl<'a> Checker<'a, '_> {
         }
     }
 
+    /// Whether `name` may be a `typealias` of the program.
+    fn names_alias(&self, name: Span) -> bool {
+        let alias = |&i: &usize| matches!(self.ix.decls[i].kind, super::ty::DeclKind::Alias(_)) && self.ix.files[self.ix.decls[i].file].user;
+        self.ix.by_name.get(self.text(name)).is_some_and(|v| v.iter().any(alias))
+    }
+
+    /// The `typealias` at `at` is written out: lowering knows an alias by its
+    /// simple name, and few of what it can stand for.
+    pub fn unalias(&mut self, at: Span, name: Span, t: &Ty) -> bool {
+        let n = self.text(name);
+        if !self.names_alias(name) || t.is_unknown() || matches!(t, Ty::Named(i, _) if self.ix.decls[*i].name == n) {
+            return false;
+        }
+        let Some(w) = self.written(t) else { return false };
+        // (Of `A<B<C>>` the inner type's span ends before the `>>`.)
+        let mut at = at;
+        let count = |c: char, at: Span| self.text(at).matches(c).count();
+        while count('<', at) > count('>', at) && self.src.as_bytes().get(at.hi as usize) == Some(&b'>') {
+            at.hi += 1;
+        }
+        self.put(at, w);
+        true
+    }
+
     /// Every name in `t` is the name of some type.
     pub fn known_type(&mut self, t: &'a Type) {
         match t {
@@ -56,6 +80,14 @@ impl<'a> Checker<'a, '_> {
                     && let Ty::Named(id, args) = self.ix.ty(t, &self.place)
                 {
                     self.met_by(id, &args, *span);
+                }
+                if let Some(s) = segments.last()
+                    && self.names_alias(s.name)
+                {
+                    let t = self.ix.ty(t, &self.place);
+                    if self.unalias(*span, s.name, &t) {
+                        return;
+                    }
                 }
                 for s in segments {
                     for a in &s.args {

@@ -1184,6 +1184,7 @@ impl StructTable {
         RELATED.with(|r| {
             *r.borrow_mut() = Related {
                 string: t.by_name.get("String").copied(),
+                string_view: t.by_name.get("StringView").copied(),
                 object: t.object,
                 kinds: t.kinds.clone(),
                 bases: t.bases.clone(),
@@ -13915,10 +13916,13 @@ fn pick_overload_shapes<'s>(
 fn type_affinity(f: IrType, a: IrType) -> u32 {
     if f == a {
         2 * AFFINITY_STEP
-    } else if let IrType::Ref(id) = f
+    } else if let IrType::Ref(id) | IrType::Struct(id) = f
         && let Some(n) = RELATED.with(|r| r.borrow().affinity(id, a))
     {
         n
+    } else if f == IrType::Ptr && matches!(a, IrType::Ref(_)) {
+        // N40: an object goes to an `Object` before a pointer or an array.
+        1
     } else if f.is_int() && a.is_int() && f.bit_width() < a.bit_width() {
         // N36: an `int32` goes to an `int` before a `char8` or an `int8`.
         AFFINITY_STEP - 2
@@ -13941,6 +13945,7 @@ const AFFINITY_STEP: u32 = 16;
 #[derive(Default)]
 struct Related {
     string: Option<StructId>,
+    string_view: Option<StructId>,
     object: Option<StructId>,
     kinds: Vec<StructKind>,
     bases: Vec<Option<StructId>>,
@@ -13955,6 +13960,10 @@ impl Related {
     /// How well an argument of type `a` goes into a parameter of class or
     /// interface `f`; `None` where this table does not say.
     fn affinity(&self, f: StructId, a: IrType) -> Option<u32> {
+        // N40: a String goes to a StringView before an Object.
+        if Some(f) == self.string_view {
+            return (a == IrType::Ptr || matches!(a, IrType::Ref(s) if Some(s) == self.string)).then_some(3);
+        }
         let i = f.0 as usize;
         if i >= self.kinds.len() || matches!(self.kinds[i], StructKind::Value) {
             return None;
@@ -25183,7 +25192,7 @@ impl<'a> Lowerer<'a> {
             None => formal.len(),
         };
         debug_assert!(
-            args.len() >= fixed,
+            args.len() >= fixed || (args.len()..fixed).all(|i| matches!(defaults.get(i), Some(Some(_)))),
             "finish_args: fewer args ({}) than fixed params ({fixed})",
             args.len()
         );
@@ -29176,8 +29185,7 @@ impl<'a> Lowerer<'a> {
         // Thunk mode (the run-corpus default) that goes straight to CRT `free`,
         // and the MS-T1 ledger keys each allocation by the alloc base too. So
         // only the symbol name changes (`free` → `newbf_free`); the −8 stays.
-        if (self.is_array_expr(operand, src) || self.gives_freed_array(operand, src))
-        {
+        if self.is_array_expr(operand, src) || self.gives_freed_array(operand, src) {
             let (ptr, _) = self.expr(operand, src);
             let done = self.skip_if_null(&ptr);
             let base = self

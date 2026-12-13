@@ -4,7 +4,7 @@
 //! `TypeInstance` and through a local `let t = (TypeInstance)typeof(T);`)
 //! become calls on a static helper declared in the calling type, which
 //! builds the list of `T`'s declared methods (name, explicit parameter
-//! count, static) as `ComptimeMethodInfo` records (Runtime.bf).
+//! count, static) as `ComptimeMethodInfo` records (ComptimeInfo.bf).
 //! `GetMethod(i)` gives `Result<ComptimeMethodInfo, MethodError>`: `.Ok`
 //! for an index in range, `.Err(.NoResults)` past the end.
 //!

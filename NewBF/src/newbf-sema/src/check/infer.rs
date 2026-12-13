@@ -110,6 +110,17 @@ pub(super) struct Untyped {
     pub first: bool,
 }
 
+/// Whether the value of `e` may be a string literal's.
+fn gives_literal(e: &Expr) -> bool {
+    match e {
+        Expr::Str(_) => true,
+        Expr::Paren { inner, .. } => gives_literal(inner),
+        Expr::Binary { op: BinOp::Add, lhs, rhs, .. } => gives_literal(lhs) && gives_literal(rhs),
+        Expr::Ternary { then, els, .. } => gives_literal(then) || gives_literal(els),
+        _ => false,
+    }
+}
+
 /// Whether `e` is of a chain with a `?.` in it.
 fn asks_null(e: &Expr) -> bool {
     match e {
@@ -987,6 +998,11 @@ impl<'a, 'x> Checker<'a, 'x> {
                     return;
                 }
                 self.narrow(e, &v.ty);
+                // (Lowering has a literal's characters where nothing asks for
+                // a `String`.)
+                if gives_literal(e) && self.ix.is_corlib(&v.ty, "String") {
+                    self.wrap(e.span(), "((String)(".into(), "))");
+                }
                 if matches!(v.ty, Ty::Array(..)) && !matches!(e, Expr::Prefix { .. }) {
                     self.note(e, &v.ty);
                 }
@@ -2607,6 +2623,7 @@ impl<'a, 'x> Checker<'a, 'x> {
         let t = self.type_name(n);
         self.write_self(s, t.as_ref());
         match t {
+            Some(t) if matches!(t, Ty::Named(..)) && self.unalias(s, s, &t) => Val::of(Ty::Meta(Rc::new(t))),
             Some(t) => Val::of(Ty::Meta(Rc::new(t))),
             None => Val::unknown(),
         }
@@ -2811,9 +2828,18 @@ impl<'a, 'x> Checker<'a, 'x> {
             Expr::Ident(s) => {
                 let t = self.type_name(self.text(*s));
                 self.write_self(*s, t.as_ref());
+                if let Some(t @ Ty::Named(..)) = &t {
+                    self.unalias(*s, *s, t);
+                }
                 t
             }
-            Expr::Member { base, name, .. } => self.type_expr_member(base, *name),
+            Expr::Member { base, name, .. } => {
+                let t = self.type_expr_member(base, *name);
+                if let Some(t @ Ty::Named(..)) = &t {
+                    self.unalias(e.span(), *name, t);
+                }
+                t
+            }
             Expr::Paren { inner, .. } => self.type_expr(inner),
             Expr::Generic { base, args, .. } => {
                 let mut path = Vec::new();
@@ -2824,6 +2850,9 @@ impl<'a, 'x> Checker<'a, 'x> {
                 let t = self.ix.generic_here(&path, args, &self.place);
                 if let Some(Ty::Named(id, args)) = &t {
                     self.met_by(*id, args, base.span());
+                }
+                if let (Some(t @ Ty::Named(..)), Expr::Ident(s)) = (&t, &**base) {
+                    self.unalias(e.span(), *s, t);
                 }
                 t
             }
