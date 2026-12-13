@@ -1345,6 +1345,18 @@ impl<'a, 'x> Checker<'a, 'x> {
                 let a = self.expr(then, want);
                 let b = self.expr(els, want);
                 self.locals.truncate(n);
+                // `b ? default : x`
+                for (e, v) in [(then, &b), (els, &a)] {
+                    if let Expr::Ident(s) = &**e
+                        && self.text(*s) == "default"
+                        && !v.untyped
+                        && !matches!(v.ty, Ty::Nullable(_))
+                        && let Some(t) = self.written(&v.ty)
+                    {
+                        self.edit(s.hi, format!("({t})"));
+                        return v.clone();
+                    }
+                }
                 self.join(a, b)
             }
             Expr::Call { callee, args, span } => {
@@ -1652,9 +1664,9 @@ impl<'a, 'x> Checker<'a, 'x> {
                         self.write_enum(*span, *name, t);
                     }
                     Expr::Ident(s) if self.text(*s) == "default" => {
-                        if matches!(t, Ty::Named(i, _) if self.ix.decls[*i].is(TypeKind::Struct))
-                            && let Some(t) = self.written(t)
-                        {
+                        if matches!(t, Ty::Nullable(_)) {
+                            self.put(*s, "null".into());
+                        } else if let Some(t) = self.written(t) {
                             self.edit(s.hi, format!("({t})"));
                         }
                     }
@@ -2702,7 +2714,13 @@ impl<'a, 'x> Checker<'a, 'x> {
                 Member::Method { explicit_iface: Some(_), .. } => None,
                 // (With type arguments, a generic one is meant.)
                 Member::Method { generic_params, .. } if !targs.is_empty() && generic_params.is_empty() => None,
-                Member::Method { params, return_ty, .. } => Some(self.cand(m.clone(), params, Some(return_ty), targs)),
+                Member::Method { params, return_ty, .. } => {
+                    let mut c = self.cand(m.clone(), params, Some(return_ty), targs);
+                    // (What is written is bound: the `where` clauses go by it.)
+                    let told = c.gps.iter().copied().zip(targs.iter().cloned());
+                    c.mem.map.extend(told.filter(|(_, t)| !t.is_unknown() || matches!(t, Ty::Param(n) if **n != *"?")));
+                    Some(c)
+                }
                 _ => None,
             })
             .collect()
@@ -3142,7 +3160,7 @@ impl<'a, 'x> Checker<'a, 'x> {
                 return Val::unknown();
             };
             self.put(Span { lo: base.span().hi, ..*span }, format!("<{}>", list.join(", ")));
-            return Val::of(c.ret.subst(&all));
+            return Val::of(self.ret_with(c, &all));
         }
         if let Some(k) = args.iter().position(|a| self.before(a.span()).ends_with(".."))
             && let Some(t) = cands[i].tys.get(k)
@@ -3251,7 +3269,7 @@ impl<'a, 'x> Checker<'a, 'x> {
         }
         let c = &cands[i];
         let map = self.bind_targs(c, &vals);
-        let ret = c.ret.subst(&map);
+        let ret = self.ret_with(c, &map);
         // `out var x` has the parameter's type.
         for (k, a) in args.iter().enumerate() {
             let a = if let Expr::Named { value, .. } = a { value } else { a };
@@ -3697,8 +3715,14 @@ impl<'a, 'x> Checker<'a, 'x> {
     }
 
     pub fn meets_one(&self, t: &Ty, k: &'a Type, src: &str, at: &super::ty::Place<'a>, map: &[(&'a str, Ty)]) -> Tri {
-        if matches!(t, Ty::Unknown | Ty::Param(_)) {
+        if matches!(t, Ty::Unknown) {
             return Tri::Maybe;
+        }
+        if matches!(t, Ty::Param(_)) {
+            return match self.ix.ty(k, at) {
+                Ty::Named(b, _) => self.sequence_kind(b).map_or(Tri::Maybe, |of| self.sequence(t, of).0),
+                _ => Tri::Maybe,
+            };
         }
         let is = |b: bool| if b { Tri::Yes } else { Tri::No };
         let kind = |f: &dyn Fn(&super::ty::Decl<'a>) -> bool| match t {
@@ -3837,10 +3861,27 @@ impl<'a, 'x> Checker<'a, 'x> {
             }
     }
 
+    /// What the method gives with its type parameters so bound.
+    fn ret_with(&self, c: &Cand<'a>, map: &[(&'a str, Ty)]) -> Ty {
+        if let Member::Method { return_ty, .. } = c.mem.m
+            && self.ix.src(c.mem.part.file).get(return_ty.span().lo as usize..return_ty.span().hi as usize).is_some_and(|t| t.contains("decltype("))
+        {
+            let mut at = self.ix.place_in(c.mem.owner, c.mem.part);
+            at.gps.extend(c.gps.iter().copied());
+            let mut bound = map.to_vec();
+            bound.extend(c.mem.map.iter().cloned());
+            let before = self.ix.bound.replace(bound);
+            let t = self.ix.ty(return_ty, &at).subst(&c.mem.map).subst(map);
+            self.ix.bound.replace(before);
+            return t;
+        }
+        c.ret.subst(map)
+    }
+
     /// What a method gives of these arguments. (Of two numbers for one `T`,
     /// the wider.)
     fn gives_of(&self, c: &Cand<'a>, vals: &[Val]) -> Ty {
-        let t = c.ret.subst(&self.bind_targs(c, vals));
+        let t = self.ret_with(c, &self.bind_targs(c, vals));
         let Ty::Param(p) = &c.ret else { return t };
         if !c.gps.iter().any(|g| **g == **p) {
             return t;
@@ -4032,6 +4073,19 @@ impl<'a, 'x> Checker<'a, 'x> {
             Ty::Array(e, _) | Ty::Sized(e, _) => return if enumerator { (Tri::No, None) } else { (Tri::Yes, Some((**e).clone())) },
             Ty::Named(id, args) => (*id, args),
             Ty::Prim(_) | Ty::Ptr(_) | Ty::Tuple(_) => return (Tri::No, None),
+            // (A type parameter is what its `where` says.)
+            Ty::Param(p) => {
+                let mut other = Tri::Maybe;
+                for (k, file) in self.asked_of(p) {
+                    let Ty::Named(b, a) = self.ix.ty(k, &super::ty::Place { file, ..self.place.clone() }) else { continue };
+                    match self.sequence_kind(b) {
+                        Some(e) if e == enumerator => return (Tri::Yes, a.first().cloned()),
+                        Some(_) => other = Tri::No,
+                        None => {}
+                    }
+                }
+                return (other, None);
+            }
             _ => return (Tri::Maybe, None),
         };
         let what = if enumerator { "IEnumerator" } else { "IEnumerable" };
@@ -4078,6 +4132,10 @@ impl<'a, 'x> Checker<'a, 'x> {
             if generic_params.is_empty() || constraints.is_empty() || has(modifiers, Modifier::Virtual) || has(modifiers, Modifier::Override) {
                 return None;
             }
+            // (Without what a call has told of its type parameters.)
+            let src = self.ix.src(m.part.file);
+            let mut m = m.clone();
+            m.map.retain(|(n, _)| !generic_params.iter().any(|g| g.name.text(src) == *n));
             let c = self.cand(m.clone(), params, Some(return_ty), &[]);
             let numbered: Vec<String> = (0..c.gps.len()).map(|i| format!("{i}")).collect();
             let map: Vec<(&str, Ty)> = c.gps.iter().copied().zip(numbered.iter().map(|n| Ty::Param(n.as_str().into()))).collect();
@@ -4175,8 +4233,13 @@ impl<'a, 'x> Checker<'a, 'x> {
         };
         let c = &cands[i];
         let map = self.bind_targs(c, &vals);
-        let ret = c.ret.subst(&map);
+        let ret = self.ret_with(c, &map);
         let ret = if matches!(ret, Ty::Param(_)) { Val::unknown() } else { Val::of(ret) };
+        if let Some(k) = args.iter().position(|a| self.before(a.span()).ends_with(".."))
+            && let Some(t) = c.tys.get(k + 1)
+        {
+            self.given_ty = Some(t.subst(&map));
+        }
         let twin = self.twin(&c.mem);
         let told = |g: &&str| c.tys.iter().any(|t| t.names(g));
         if c.gps.is_empty() || twin.is_none() && c.gps.iter().all(told) {

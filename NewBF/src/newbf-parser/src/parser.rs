@@ -1664,6 +1664,19 @@ impl<'a> Parser<'a> {
             // `comptype(e)`. Treated as a primary. `var`/`let` below cover
             // pattern bindings (e.g. `case .Ok(var val):`). `fallthrough` is
             // a bare control-flow primary used as a statement in `switch`.
+            // N40: of a type no expression can be (`default(int*)`,
+            // `default((int, int))`): `(int*)default`, which is the same.
+            Keyword::Default if self.nth_kind(1) == TokenKind::LParen => {
+                self.bump();
+                let save = self.save();
+                self.bump(); // (
+                let ty = self.ty();
+                if self.diagnostics.len() == save.diag_len && !matches!(ty, Type::Path { .. }) && self.eat(TokenKind::RParen) {
+                    return Expr::Cast { span: self.finish(span.lo), ty, operand: Box::new(Expr::Ident(span)) };
+                }
+                self.restore(save);
+                Expr::Ident(span)
+            }
             Keyword::NameOf
             | Keyword::Comptype
             | Keyword::Decltype
@@ -1883,16 +1896,20 @@ impl<'a> Parser<'a> {
                 let lo = self.start();
                 self.bump(); // using
                 self.bump(); // (
-                if self.at_kw(Keyword::Var) || self.at_kw(Keyword::Let) {
-                    let _ = self.local(false);
+                // (N40: kept for the checks; lowering reads what
+                // `using_stmt.rs` writes instead.)
+                let resource = if self.at_kw(Keyword::Var) || self.at_kw(Keyword::Let) {
+                    self.local(false)
                 } else {
-                    let _ = self.expr();
-                }
+                    let at = self.start();
+                    let expr = self.expr();
+                    Stmt::Expr { span: self.finish(at), expr }
+                };
                 self.expect(TokenKind::RParen, "`)` after using-resource");
                 let body = self.stmt();
                 Stmt::Block {
                     span: self.finish(lo),
-                    stmts: vec![body],
+                    stmts: vec![resource, body],
                 }
             }
             // Local `mixin Name(params) body` inside a method.

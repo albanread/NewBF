@@ -302,6 +302,9 @@ pub(super) struct Index<'a> {
     /// [`Index::shape`], what the parameters of each are.
     pub same: HashMap<(&'a str, String), Vec<String>>,
     pub same_names: crate::fxmap::HashSet<&'a str>,
+    /// N40: what the type parameters of the method being read are, for a
+    /// `decltype(default(T).M())` in what it gives.
+    pub bound: std::cell::RefCell<Vec<(&'a str, Ty)>>,
     /// Member positions by name, for each type met.
     members: std::cell::RefCell<HashMap<usize, Rc<HashMap<&'a str, Vec<(usize, usize)>>>>>,
 }
@@ -702,7 +705,7 @@ impl<'a> Index<'a> {
         let tops: Vec<usize> = ids.iter().copied().filter(|&i| globals(i) && fits(i)).collect();
         match tops[..] {
             [i] => return Ok(i),
-            [] => return Err(Found::Maybe),
+            [] => return self.lifted(name, n).ok_or(Found::Maybe),
             _ => {}
         }
         // Of several, the one in the nearest namespace around.
@@ -725,6 +728,16 @@ impl<'a> Index<'a> {
         let used: Vec<usize> =
             tops.into_iter().filter(|&i| usings.iter().any(|(ns, u)| **u == *self.decls[i].ns && here(ns))).collect();
         if let [i] = used[..] { Ok(i) } else { Err(Found::Maybe) }
+    }
+
+    /// N40: the type `name` nested in a generic type that has that type's
+    /// parameters now (nested_lift.rs), and is meant by its name alone.
+    fn lifted(&self, name: &str, n: usize) -> Option<usize> {
+        let mut of = self.by_name.get(name)?.iter().copied().filter(|&i| {
+            let d = &self.decls[i];
+            n > 0 && d.gps.len() == n && d.outer.is_some_and(|o| !self.decls[o].gps.is_empty())
+        });
+        of.next().filter(|_| of.next().is_none())
     }
 
     /// A delegate has the type parameters of the types it is declared in, and
@@ -838,8 +851,34 @@ impl<'a> Index<'a> {
                 // (A `ref` parameter is not told apart here.)
                 params: params.iter().map(|p| if self.by_ref(p, src) { Ty::Unknown } else { (*sub(p)).clone() }).collect(),
             },
+            Type::Computed { kind: newbf_parser::ComputedKind::Decltype, expr, .. } => return self.given_by_default(expr, src),
             _ => return Found::Maybe,
         })
+    }
+
+    /// N40: `decltype(default(T).M())` where `T` is bound (`Index::bound`).
+    fn given_by_default(&self, e: &Expr, src: &str) -> Found {
+        let Expr::Call { callee, args, .. } = e else { return Found::Maybe };
+        let Expr::Member { base, name, .. } = &**callee else { return Found::Maybe };
+        let Expr::Call { callee: d, args: of, .. } = &**base else { return Found::Maybe };
+        let ([], [Expr::Ident(p)]) = (&args[..], &of[..]) else { return Found::Maybe };
+        if !matches!(&**d, Expr::Ident(s) if s.text(src) == "default") {
+            return Found::Maybe;
+        }
+        let Some(t) = self.bound.borrow().iter().find(|(n, _)| *n == p.text(src)).map(|b| b.1.clone()) else { return Found::Maybe };
+        // (Its own type parameters are not those bound here.)
+        let others = self.bound.take();
+        let found = self.methods(&t, name.text(src)).into_iter().find_map(|m| match m.m {
+            Member::Method { params, return_ty, generic_params, explicit_iface: None, .. } if params.is_empty() && generic_params.is_empty() => {
+                Some(self.ty(return_ty, &self.place_in(m.owner, m.part)).subst(&m.map))
+            }
+            _ => None,
+        });
+        self.bound.replace(others);
+        match found {
+            Some(t) if !t.is_unknown() => Found::Ty(t),
+            _ => Found::Maybe,
+        }
     }
 
     fn by_ref(&self, p: &Type, src: &str) -> bool {
@@ -922,6 +961,9 @@ impl<'a> Index<'a> {
                 }
                 return self.decl_ty(id, args(last));
             }
+        }
+        if let Some(id) = self.lifted(name, last.args.len()) {
+            return self.decl_ty(id, args(last));
         }
         if self.by_name.contains_key(name) { Found::Maybe } else { Found::Nothing }
     }

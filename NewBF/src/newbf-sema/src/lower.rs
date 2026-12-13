@@ -186,6 +186,12 @@ struct StructTable {
     /// declared in a generic type (`ClassA<T>.AliasA1 = List<T>`), by simple
     /// name: templates expanded where they are used (`expand_alias`).
     alias_tpls: HashMap<String, Vec<AliasTpl>>,
+    /// N40: what `GetEnumerator()` returns, as written, by the simple name and
+    /// the parameter count of its type; kept where a program writes
+    /// `decltype(default(T).…)`, which asks before any signature is known.
+    enumerators: HashMap<(String, usize), (AstType, std::sync::Arc<str>)>,
+    /// N40: the generic type and the arguments of each monomorph, then.
+    made: HashMap<StructId, (String, Vec<(String, IrType)>)>,
     /// N23: per value struct, the interfaces it lists (transitively
     /// flattened); filled with the classes' `iface_bases`.
     struct_ifaces: HashMap<StructId, Vec<StructId>>,
@@ -937,6 +943,11 @@ impl StructTable {
         //     the monomorphs exist (a delegate naming `List<int32>`).
         for f in files {
             register_delegates(&f.unit.items, f.src, &mut t);
+        }
+        if files.iter().any(|f| f.src.contains("decltype(default(")) {
+            for f in files {
+                register_enumerators(&f.unit.items, f.src, &mut t);
+            }
         }
         // 2. Index generic declarations by name (with their owning file's src),
         //    so an instantiation can find the template and its parameter names.
@@ -4334,6 +4345,9 @@ fn record_inst_tys<'a>(
             .zip(argtys)
             .map(|(gp, ty)| (gp.name.text(decl_src).to_string(), *ty))
             .collect();
+        if !t.enumerators.is_empty() {
+            t.made.insert(id, (name.to_string(), inst_env.clone()));
+        }
         // Transitively collect the instantiations this mono's *own body* needs,
         // with its concrete env (so `Stack<int32>` drags in `List<int32>`).
         // The owner of a bare generic-method call inside a generic *template*
@@ -4427,6 +4441,17 @@ fn record_method_inst<'a>(
     // because its arg is a registered/primitive type, never abstract.
     if targs.iter().any(|a| targ_is_abstract(a, src, t, env)) {
         return;
+    }
+    // N40: a type argument's own instance first (`M<Box<int>>`), as
+    // `record_inst` has it: it was a pointer where nothing else named it yet.
+    fn open(a: &AstType, src: &str, t: &StructTable, env: TyEnv) -> bool {
+        targ_is_abstract(a, src, t, env)
+            || matches!(a, AstType::Path { segments, .. } if segments.iter().any(|s| s.args.iter().any(|a| open(a, src, t, env))))
+    }
+    for a in targs {
+        if matches!(a, AstType::Path { segments, .. } if segments.iter().any(|s| !s.args.is_empty())) && !open(a, src, t, env) {
+            use_in_type(a, src, generics, gmethods, t, seen, monos, env);
+        }
     }
     let argtys: Vec<IrType> = targs.iter().map(|a| mint_targ_ty(a, src, t, env)).collect();
     record_method_inst_tys(name, argtys, generics, gmethods, t, seen, monos, env, owner);
@@ -11439,6 +11464,27 @@ pub fn lower_program(files: &[SourceFile<'_>], _program: &Program) -> Module {
             unit
         })
         .collect();
+    // N40: the types nested in generic ones first, so that the check knows
+    // `Outer<int>.Cursor` from `Outer<float>.Cursor` (no line moves).
+    let mut lifted: Vec<Option<(String, CompUnit)>> = files.iter().map(|_| None).collect();
+    let user: Vec<(&str, &CompUnit)> = files.iter().map(|f| (f.src, f.unit)).collect();
+    for _ in 0..2 {
+        let edits = crate::nested_lift::lift_edits(&stage_inputs(&user, &lifted));
+        for (i, e) in edits.into_iter().enumerate().filter(|(_, e)| !e.is_empty()) {
+            let src = crate::const_type::apply(lifted[i].as_ref().map_or(files[i].src, |(s, _)| s), e);
+            let unit = parse_file(&src, files[i].file).0;
+            lifted[i] = Some((src, unit));
+        }
+    }
+    let files: Vec<SourceFile<'_>> = files
+        .iter()
+        .zip(&lifted)
+        .map(|(f, l)| match l {
+            Some((src, unit)) => SourceFile { file: f.file, src, unit, name: f.name },
+            None => SourceFile { file: f.file, src: f.src, unit: f.unit, name: f.name },
+        })
+        .collect();
+    let files = &files[..];
     // N39: what upstream refuses, said in the program's own words.
     let t_ck = std::time::Instant::now();
     let (mut refused, edits) = crate::check::check(prelude, &prelude_units, files);
@@ -21330,6 +21376,11 @@ impl<'a> Lowerer<'a> {
                 if let AstType::Var(sp) = ty {
                     self.diag_at(*sp, src, "the type of a `(.)` cast cannot be inferred here");
                     return (undef(IrType::I64), IrType::I64);
+                }
+                // N40: `(T)default`, also what `default(int*)` is read as.
+                if matches!(strip_parens(operand), Expr::Ident(s) if s.text(src) == "default") {
+                    let t = lower_value_ty(ty, src, self.structs, self.env);
+                    return (zero_of(t), t);
                 }
                 // N28: `(delegate int()) new () => 9` types the lambda by the
                 // cast and keeps the function value (`$Func`).
@@ -34151,6 +34202,62 @@ fn lower_value_ty(ty: &AstType, src: &str, structs: &StructTable, env: TyEnv) ->
     lower_ty_env(ty, src, structs, env)
 }
 
+/// N40: what `default(T).M()` gives: `decltype` of it is how upstream names the
+/// enumerator of a collection that is a type parameter.
+fn given_by(e: &Expr, src: &str, structs: &StructTable, env: TyEnv) -> Option<IrType> {
+    let Expr::Call { callee, args, .. } = e else { return None };
+    let Expr::Member { base, name, .. } = &**callee else { return None };
+    let Expr::Call { callee: d, args: of, .. } = &**base else { return None };
+    let ([], [Expr::Ident(t)]) = (&args[..], &of[..]) else { return None };
+    if !matches!(&**d, Expr::Ident(s) if s.text(src) == "default") {
+        return None;
+    }
+    let (IrType::Struct(id) | IrType::Ref(id)) = env.iter().find(|(n, _)| n == t.text(src)).map(|(_, t)| *t)? else { return None };
+    if let Some(m) = structs.methods[id.0 as usize].get(name.text(src))
+        && let Some(s) = m.iter().find(|s| s.params.len() == 1)
+    {
+        return Some(s.ret);
+    }
+    let (ty, tsrc, env) = enumerator_of(id, name.text(src), structs)?;
+    Some(lower_ty_env(&ty, &tsrc, structs, &env))
+}
+
+/// N40: what the type's `GetEnumerator()` returns, as written, with the
+/// bindings of the type's parameters.
+fn enumerator_of(id: StructId, name: &str, t: &StructTable) -> Option<(AstType, std::sync::Arc<str>, Vec<(String, IrType)>)> {
+    let (of, env) = match t.made.get(&id) {
+        Some((n, env)) => (n.as_str(), env.clone()),
+        None => (t.defs[id.0 as usize].name.as_str(), Vec::new()),
+    };
+    let (ty, src) = t.enumerators.get(&(of.to_string(), env.len())).filter(|_| name == "GetEnumerator")?;
+    Some((ty.clone(), src.clone(), env))
+}
+
+fn register_enumerators(items: &[Item], src: &str, t: &mut StructTable) {
+    fn of(td: &TypeDecl, src: &str, t: &mut StructTable) {
+        for m in &td.members {
+            match m {
+                Member::Method { name, params, return_ty, explicit_iface: None, .. }
+                    if params.is_empty() && name.text(src) == "GetEnumerator" =>
+                {
+                    t.enumerators
+                        .entry((td.name.text(src).to_string(), td.generic_params.len()))
+                        .or_insert_with(|| (return_ty.clone(), src.into()));
+                }
+                Member::Nested(n) => of(n, src, t),
+                _ => {}
+            }
+        }
+    }
+    for i in items {
+        match i {
+            Item::Namespace { body: Some(body), .. } => register_enumerators(body, src, t),
+            Item::Type(td) => of(td, src, t),
+            _ => {}
+        }
+    }
+}
+
 /// Lower a type, resolving generic type-parameters through `env` (so a `T`
 /// field of a monomorphized `Box<int>` becomes `i64`) and generic
 /// instantiations through the monomorphized symbol table (`Box<int>` → the
@@ -34159,6 +34266,7 @@ fn lower_value_ty(ty: &AstType, src: &str, structs: &StructTable, env: TyEnv) ->
 /// lives only in [`lower_value_ty`].
 fn lower_ty_env(ty: &AstType, src: &str, structs: &StructTable, env: TyEnv) -> IrType {
     match ty {
+        AstType::Computed { kind: ComputedKind::Decltype, expr, .. } if let Some(t) = given_by(expr, src, structs, env) => t,
         AstType::Path { segments, .. } if segments.len() == 1 && segments[0].args.is_empty() => {
             let name = segments[0].name.text(src);
             // A bare type-parameter resolves through the monomorphization env.

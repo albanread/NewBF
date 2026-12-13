@@ -33,6 +33,11 @@ struct Lift {
 pub(crate) fn lift_edits(inputs: &[(&str, &CompUnit)]) -> Vec<Edits> {
     let mut out: Vec<Edits> = vec![Vec::new(); inputs.len()];
     let mut lifts: Vec<Lift> = Vec::new();
+    for (fi, (src, unit)) in inputs.iter().enumerate() {
+        if src.contains("SelfOuter") {
+            each_type(&unit.items, &mut |td| self_outer(td, src, &mut out[fi]));
+        }
+    }
     for (src, unit) in inputs {
         each_type(&unit.items, &mut |td| find(td, src, &mut lifts));
     }
@@ -84,7 +89,7 @@ fn find(td: &TypeDecl, src: &str, lifts: &mut Vec<Lift>) {
         let before = on.len();
         for (i, (n, ws)) in nested.iter().enumerate() {
             // A plain enum has no field of a parameter's type to keep.
-            if !hit[i] && ws.iter().any(|w| on.contains(w)) && (n.kind != TypeKind::Enum || n.span.text(src).contains('(')) {
+            if !hit[i] && ws.iter().any(|w| on.contains(w) || *w == "SelfOuter") && (n.kind != TypeKind::Enum || n.span.text(src).contains('(')) {
                 hit[i] = true;
                 on.insert(n.name.text(src));
             }
@@ -101,6 +106,27 @@ fn find(td: &TypeDecl, src: &str, lifts: &mut Vec<Lift>) {
             name: inner.clone(),
             inner,
         });
+    }
+}
+
+/// N40: `SelfOuter` in a type nested in `td` is `td`, with its parameters.
+fn self_outer(td: &TypeDecl, src: &str, out: &mut Edits) {
+    // (An extension may name them anew, and is the type it extends.)
+    let args: Vec<&str> = td.generic_params.iter().map(|g| g.name.text(src)).collect();
+    let name = td.name.text(src);
+    let name = if args.is_empty() { name.to_string() } else { format!("{name}<{}>", args.join(", ")) };
+    for m in &td.members {
+        let Member::Nested(n) = m else { continue };
+        let within: Vec<(u32, u32)> = n.members.iter().filter_map(|m| if let Member::Nested(i) = m { Some((i.span.lo, i.span.hi)) } else { None }).collect();
+        for t in lex(n.span.text(src), FileId(0)) {
+            let (lo, hi) = (n.span.lo + t.span.lo, n.span.lo + t.span.hi);
+            if t.kind == TokenKind::Ident
+                && t.span.text(n.span.text(src)) == "SelfOuter"
+                && !within.iter().any(|w| w.0 <= lo && hi <= w.1)
+            {
+                out.push((lo as usize, hi as usize, name.clone()));
+            }
+        }
     }
 }
 
