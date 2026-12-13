@@ -34,7 +34,7 @@ impl Value {
     pub fn str(s: impl Into<String>) -> Value {
         let s: String = s.into();
         // N36: a type's name as the program wrote it.
-        Value::Const(Const::Str(if s.contains(crate::USER_MARK) || s.contains(crate::TWIN_MARK) { crate::user_name(&s).into_owned() } else { s }))
+        Value::Const(Const::Str(if s.contains(crate::USER_MARK) || s.contains(crate::TWIN_MARK) || s.contains(crate::VIA_MARK) { crate::user_name(&s).into_owned() } else { s }))
     }
 }
 

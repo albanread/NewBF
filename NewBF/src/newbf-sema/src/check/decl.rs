@@ -463,6 +463,7 @@ impl<'a> Checker<'a, '_> {
     pub fn type_rules(&mut self, id: usize, part: Part<'a>) {
         let td: &'a newbf_parser::TypeDecl = part.td;
         self.hide_roots(id, part);
+        self.declared_twice(id, part);
         let was = self.place.decl;
         for b in &td.bases {
             self.asked_type(b, false);
@@ -478,10 +479,45 @@ impl<'a> Checker<'a, '_> {
         let args: Vec<Ty> = self.ix.decls[id].gps.iter().map(|g| Ty::Param((*g).into())).collect();
         let me = self.ix.named(id, args);
         let is_abstract = has(&td.modifiers, Modifier::Abstract);
+        // (The whole type is asked: what any project adds may be the answer.)
+        let from = self.ix.from.replace(0);
         if !is_abstract {
             self.abstract_left(&me, td.name);
         }
         self.interfaces_left(&me, td.name, is_abstract);
+        self.ix.from.set(from);
+    }
+
+    /// N42: two fields, or a field and a property, of one name in one body,
+    /// or in a type and an extension whose project sees the other (one that
+    /// says `new` has storage of its own, and one that nobody sees as well).
+    fn declared_twice(&mut self, id: usize, part: Part<'a>) {
+        let mut seen: crate::fxmap::HashSet<&'a str> = Default::default();
+        for m in &part.td.members {
+            let (what, name) = match m {
+                Member::Field { name, .. } => ("field", name),
+                Member::Property { name, explicit_iface: None, index_params, .. } if index_params.is_empty() => ("property", name),
+                Member::EnumCase { name, .. } => ("case", name),
+                _ => continue,
+            };
+            let n = self.text(*name);
+            if n.starts_with(|c: char| c.is_alphabetic() || c == '_') && !seen.insert(n) {
+                self.refuse(*name, format!("a {what} named `{n}` has already been declared in `{}`", self.text(part.td.name)));
+                continue;
+            }
+            if self.ix.decls[id].parts.len() < 2 || !matches!(m, Member::Field { .. }) || has(modifiers(m), Modifier::New) {
+                continue;
+            }
+            let me = self.ix.decls[id].parts.iter().position(|p| std::ptr::eq(p.td, part.td));
+            let first = self.ix.own(id, &[], n).into_iter().find(|o| {
+                matches!(o.m, Member::Field { .. }) && self.ix.decls[id].parts.iter().position(|p| std::ptr::eq(p.td, o.part.td)) < me
+            });
+            if let Some(o) = first {
+                let f = &self.ix.files[o.part.file];
+                let at = format!("{}:{}", f.name, crate::lower::line_of(f.src, o.m.span()));
+                self.refuse(*name, format!("a field named `{n}` has already been declared in `{}`, at {at}", self.ix.decls[id].name));
+            }
+        }
     }
 
     /// The abstract methods of the bases that nobody wrote.

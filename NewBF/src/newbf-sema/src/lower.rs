@@ -36,6 +36,8 @@ mod bounds;
 mod defer;
 mod names;
 mod reflect;
+mod vias;
+pub(crate) use vias::set_vias;
 pub use bounds::set_bounds_checks;
 
 /// Whether a registered type is a value `struct` (inline aggregate), a `class`
@@ -198,6 +200,9 @@ struct StructTable {
     /// N23: per value struct, the interfaces it lists (transitively
     /// flattened); filled with the classes' `iface_bases`.
     struct_ifaces: HashMap<StructId, Vec<StructId>>,
+    /// N42: those of them that a struct has from its base, and the base that
+    /// declares each: its methods are the ones the interface means.
+    base_ifaces: HashMap<(StructId, StructId), StructId>,
     /// N23: value struct id -> its box class `S$box` (`$header`, `$value`),
     /// which implements the struct's interfaces through `$boxthunk`s.
     boxes: HashMap<StructId, StructId>,
@@ -328,6 +333,8 @@ struct StructTable {
     /// same-name `pick_overload`. Filled from `Member::Method.explicit_iface`
     /// in IT-T2; read in IT-T3.
     explicit_impls: HashMap<(StructId, StructId, String), MethodSig>,
+    /// N42: the program has members marked by `vias.rs`.
+    has_vias: bool,
     /// Global per-interface vtable slot base: interface id -> first vtable slot
     /// every implementer reserves for it. Stable across all implementers.
     /// Computed in IT-T3 (`apply_itables`).
@@ -848,6 +855,15 @@ enum DlgKey {
 }
 
 impl StructTable {
+    /// N42: the static field `name` of `id`, or of the nearest base class
+    /// that has one (`C.sCount` where `C : B` and `B` declares it).
+    fn static_up(&self, id: StructId, name: &str) -> Option<(String, IrType)> {
+        std::iter::successors(Some(id), |c| self.bases[c.0 as usize]).find_map(|c| {
+            let sym = format!("{}{name}", self.prefixes[c.0 as usize]);
+            self.statics.get(&sym).map(|t| (sym, *t))
+        })
+    }
+
     /// N35: whether `id` is a delegate value: `$Func` or a delegate type
     /// argument's struct.
     fn is_func(&self, id: StructId) -> bool {
@@ -1827,7 +1843,7 @@ fn member_ty_of(t: &StructTable, owner: StructId, n: &str, this_ok: bool) -> Opt
     let mut cur = Some(owner);
     while let Some(id) = cur {
         let i = id.0 as usize;
-        if this_ok && let Some(f) = t.defs[i].fields.iter().find(|f| f.name == n) {
+        if this_ok && let Some(f) = t.defs[i].fields.iter().rev().find(|f| f.name == n) {
             return Some(f.ty);
         }
         if let Some(&ty) = t.statics.get(&format!("{}{n}", t.prefixes[i])) {
@@ -2666,8 +2682,11 @@ fn register_tuple_shape_named(etys: &[IrType], names: &[String], t: &mut StructT
 /// N30: the field index a member name selects on struct `id`: its own field
 /// of that name, or, on a named tuple, the element the name names.
 fn field_pos(t: &StructTable, id: StructId, name: &str) -> Option<usize> {
+    if t.has_vias && name.contains(newbf_ir::VIA_MARK) {
+        return vias::field_of(t, id, name);
+    }
     let def = &t.defs[id.0 as usize];
-    if let Some(i) = def.fields.iter().position(|f| f.name == name) {
+    if let Some(i) = def.fields.iter().rposition(|f| f.name == name) {
         return Some(i);
     }
     t.tuple_names.get(&id)?.iter().position(|n| n == name)
@@ -2985,6 +3004,7 @@ fn apply_inheritance(t: &mut StructTable) {
     for i in 0..t.defs.len() {
         compose_inheritance(StructId(i as u32), t, &mut composed);
     }
+    vias::add(t);
 }
 
 fn compose_inheritance(id: StructId, t: &mut StructTable, composed: &mut [bool]) {
@@ -3122,6 +3142,9 @@ fn vslot_of(t: &StructTable, id: StructId, name: &str, sig: &MethodSig) -> Optio
     }
     if slots.is_empty() || !sig.is_instance || t.hiding.contains(&sig.full_name) {
         return None;
+    }
+    if t.has_vias && name.contains(newbf_ir::VIA_MARK) {
+        return vias::slot_of(t, name, sig);
     }
     slots.get(&vslot_key(name, sig)).copied().or_else(|| {
         t.vimpls[id.0 as usize].iter().take(slots.len()).position(|f| *f == sig.full_name)
@@ -3684,6 +3707,50 @@ fn collect_iface_bases(files: &[SourceFile<'_>], monos: &MonoList<'_>, t: &mut S
     }
 }
 
+/// N42: a struct has the interfaces of its base struct too.
+fn inherit_struct_ifaces(t: &mut StructTable) {
+    if t.struct_ifaces.is_empty() {
+        return;
+    }
+    let mut new: Vec<(StructId, StructId, StructId)> = Vec::new();
+    for i in (0..t.defs.len()).map(|i| StructId(i as u32)) {
+        if !matches!(t.kinds[i.0 as usize], StructKind::Value) {
+            continue;
+        }
+        let (mut cur, mut n) = (t.bases[i.0 as usize], 0);
+        let has = |new: &[(StructId, StructId, StructId)], f: StructId| {
+            t.struct_ifaces.get(&i).is_some_and(|v| v.contains(&f)) || new.iter().any(|(s, g, _)| (*s, *g) == (i, f))
+        };
+        while let Some(b) = cur
+            && n < 64
+        {
+            for &f in t.struct_ifaces.get(&b).into_iter().flatten() {
+                if !has(&new, f) {
+                    new.push((i, f, b));
+                }
+            }
+            (cur, n) = (t.bases[b.0 as usize], n + 1);
+        }
+    }
+    for (s, f, b) in new {
+        t.struct_ifaces.entry(s).or_default().push(f);
+        t.base_ifaces.insert((s, f), b);
+    }
+}
+
+/// The methods `name` of the first of `id` and its bases that has any: before
+/// [`apply_inheritance`].
+fn methods_up<'t>(t: &'t StructTable, id: StructId, name: &str) -> Option<&'t Vec<MethodSig>> {
+    let mut cur = Some(id);
+    while let Some(c) = cur {
+        if let Some(m) = t.methods[c.0 as usize].get(name) {
+            return Some(m);
+        }
+        cur = t.bases[c.0 as usize];
+    }
+    None
+}
+
 /// N23: boxing. Each value struct `S` that lists interfaces gets a class
 /// `S$box` = `{ $header, $value: S }` implementing them. Its methods are
 /// `$boxthunk`s of `S`'s instance methods that those interfaces name: each
@@ -3695,6 +3762,7 @@ fn collect_iface_bases(files: &[SourceFile<'_>], monos: &MonoList<'_>, t: &mut S
 /// an `int`, an enum, a delegate, a struct of no interface.
 fn mint_struct_boxes(t: &mut StructTable) {
     t.object = t.by_name.raw("Object").copied();
+    inherit_struct_ifaces(t);
     let mut sids: Vec<StructId> = t.struct_ifaces.keys().copied().collect();
     let mut asked: HashSet<StructId> = HashSet::default();
     for (key, elem) in EXTRA_BOXES.with(|e| e.borrow().clone()) {
@@ -3733,8 +3801,7 @@ fn mint_struct_boxes(t: &mut StructTable) {
         let implements = |i: &StructId| {
             t.imethods[i.0 as usize].iter().enumerate().all(|(k, (n, isig))| {
                 let formals = if isig.params.is_empty() { &[][..] } else { &isig.params[1..] };
-                t.methods[sid.0 as usize]
-                    .get(n)
+                methods_up(t, *t.base_ifaces.get(&(sid, *i)).unwrap_or(&sid), n)
                     .and_then(|c| pick_overload(c, formals, true))
                     .is_some_and(|m| m.is_instance && abi_sig_matches(m, isig))
                     || t.idefaults[i.0 as usize].get(k).is_some_and(|d| d.is_some())
@@ -3744,10 +3811,13 @@ fn mint_struct_boxes(t: &mut StructTable) {
         if ifaces.is_empty() && !asked.contains(&sid) {
             continue;
         }
-        let wanted: HashSet<String> = ifaces
-            .iter()
-            .flat_map(|i| t.imethods[i.0 as usize].iter().map(|(n, _)| n.clone()))
-            .collect();
+        // Each with the struct whose it is.
+        let mut wanted: HashMap<String, StructId> = HashMap::default();
+        for i in &ifaces {
+            for (n, _) in &t.imethods[i.0 as usize] {
+                wanted.entry(n.clone()).or_insert(*t.base_ifaces.get(&(sid, *i)).unwrap_or(&sid));
+            }
+        }
         let name = format!("{}$box", t.defs[sid.0 as usize].name);
         let bid = register_mono(t, &name, StructKind::Ref);
         t.defs[bid.0 as usize].fields = vec![
@@ -3757,16 +3827,15 @@ fn mint_struct_boxes(t: &mut StructTable) {
         t.field_elems[bid.0 as usize] = vec![None, None];
         t.iface_bases[bid.0 as usize] = ifaces;
         let mut ms: HashMap<String, Vec<MethodSig>> = HashMap::default();
-        for (n, cands) in &t.methods[sid.0 as usize] {
-            if !wanted.contains(n) {
-                continue;
-            }
+        for (n, of) in &wanted {
+            let Some(cands) = methods_up(t, *of, n) else { continue };
             let v: Vec<MethodSig> = cands
                 .iter()
                 .filter(|m| m.is_instance && !m.params.is_empty())
                 .map(|m| {
                     let mut m = m.clone();
-                    m.full_name = format!("{}$boxthunk", m.full_name);
+                    let own = t.methods[sid.0 as usize].get(n).is_some_and(|c| c.iter().any(|x| x.full_name == m.full_name));
+                    m.full_name = format!("{}$boxthunk{}", m.full_name, if own { String::new() } else { format!("${}", sid.0) });
                     m.params[0] = IrType::Ref(bid);
                     m
                 })
@@ -3987,7 +4056,7 @@ fn emit_object_dispatch(structs: &StructTable, m: &mut Module) {
             let id = fb.load_type_id(Value::Param(0));
             let ty = fb.call("__newbf_type_by_id", vec![id], IrType::Ptr);
             let tid = structs.by_name.raw("Type").copied();
-            let ni = tid.and_then(|t| structs.defs[t.0 as usize].fields.iter().position(|f| f.name == "mName").map(|i| (t, i)));
+            let ni = tid.and_then(|t| structs.defs[t.0 as usize].fields.iter().rposition(|f| f.name == "mName").map(|i| (t, i)));
             if let Some((t, i)) = ni {
                 let p = fb.field_addr(ty, t, i as u32);
                 let n = fb.load(p, IrType::Ptr);
@@ -4040,7 +4109,7 @@ fn emit_box_thunks(structs: &StructTable, m: &mut Module) {
         names.sort();
         for n in names {
             for sig in &structs.methods[bid.0 as usize][n] {
-                let Some(orig) = sig.full_name.strip_suffix("$boxthunk") else { continue };
+                let Some((orig, _)) = sig.full_name.rsplit_once("$boxthunk") else { continue };
                 let params = sig.params.iter().map(|t| IrParam { name: None, ty: *t }).collect();
                 let mut fb = FunctionBuilder::new(sig.full_name.clone(), params, sig.ret);
                 let p = fb.field_addr(Value::Param(0), bid, 1);
@@ -12560,7 +12629,7 @@ fn lower_all(all: &[SourceFile<'_>]) -> Module {
         if d.contains(crate::check::NOTE) {
             *d = crate::check::without_notes(d);
         }
-        if d.contains(newbf_ir::USER_MARK) || d.contains(newbf_ir::TWIN_MARK) {
+        if d.contains(newbf_ir::USER_MARK) || d.contains(newbf_ir::TWIN_MARK) || d.contains(newbf_ir::VIA_MARK) {
             *d = newbf_ir::user_name(d).into_owned();
         }
     }
@@ -15044,7 +15113,7 @@ fn lower_type_at(
                         structs.defs[oid.0 as usize]
                             .fields
                             .iter()
-                            .position(|f| f.name == backing)
+                            .rposition(|f| f.name == backing)
                     })
                     .map(|p| p as u32);
                 // N21: `[SkipCall]` on a computed property: the getter is never
@@ -20484,6 +20553,11 @@ impl<'a> Lowerer<'a> {
     }
 
     fn expr(&mut self, e: &Expr, src: &str) -> (Value, IrType) {
+        if self.structs.has_vias
+            && let Some(e) = self.without_via(e, src)
+        {
+            return self.expr(&e, src);
+        }
         // N38: `new () => … ~ …`: the parser drops what follows the `~`.
         if let Expr::Prefix { kw: PrefixKw::New | PrefixKw::Scope, operand, span, .. } = e
             && src.get(operand.span().hi as usize..span.hi as usize).is_some_and(|t| t.trim_start().starts_with('~'))
@@ -20855,7 +20929,7 @@ impl<'a> Lowerer<'a> {
                     IrType::Struct(id) => self.structs.defs[id.0 as usize]
                         .fields
                         .iter()
-                        .position(|f| f.name == name)
+                        .rposition(|f| f.name == name)
                         .and_then(|i| struct_layout(self.structs, id).offsets.get(i).copied()),
                     _ => None,
                 };
@@ -23644,10 +23718,15 @@ impl<'a> Lowerer<'a> {
                     && let Some(reg) = crate::scope::rn_path(&p)
                     && let Some(&id) = self.structs.by_name.raw(&reg)
                 {
-                    let sym = format!("{}{}", self.structs.prefixes[id.0 as usize], name.text(src));
-                    if let Some(&ty) = self.structs.statics.get(&sym) {
+                    if let Some((sym, ty)) = self.structs.static_up(id, name.text(src)) {
                         return Some((self.fb.global_addr(sym), ty));
                     }
+                }
+                // N42: `T.sCount`.
+                if let Some(id) = self.env_type_named(base, src)
+                    && let Some((sym, ty)) = self.structs.static_up(id, name.text(src))
+                {
+                    return Some((self.fb.global_addr(sym), ty));
                 }
                 if let Expr::Ident(s) = &**base {
                     let sym = format!("{}.{}", s.text(src), name.text(src));
@@ -23723,7 +23802,7 @@ impl<'a> Lowerer<'a> {
                             return None;
                         }
                         let b = format!("{fname}$prop");
-                        def.fields.iter().position(|f| f.name == b)
+                        def.fields.iter().rposition(|f| f.name == b)
                     };
                     let i = field_pos(self.structs, id, fname).or_else(backing)?;
                     (i as u32, def.fields[i].ty)
@@ -23895,7 +23974,7 @@ impl<'a> Lowerer<'a> {
                     return false;
                 }
                 let get = format!("get_{n}");
-                let field = self.structs.defs[owner.0 as usize].fields.iter().find(|f| f.name == n);
+                let field = self.structs.defs[owner.0 as usize].fields.iter().rev().find(|f| f.name == n);
                 if by_value(owner, &get) {
                     return field.is_none();
                 }
@@ -26276,8 +26355,8 @@ impl<'a> Lowerer<'a> {
             return None;
         }
         let fields = &self.structs.defs[sid.0 as usize].fields;
-        let pi = fields.iter().position(|f| f.name == "mPtr")?;
-        let li = fields.iter().position(|f| f.name == "mLength")?;
+        let pi = fields.iter().rposition(|f| f.name == "mPtr")?;
+        let li = fields.iter().rposition(|f| f.name == "mLength")?;
         let sp = self.fb.alloca(IrType::Struct(sid));
         let pa = self.fb.field_addr(sp.clone(), sid, pi as u32);
         self.fb.store(pa, place);
@@ -26309,8 +26388,8 @@ impl<'a> Lowerer<'a> {
     /// its elements; a null array gives an empty span).
     fn array_to_span(&mut self, arr: Value, sid: StructId) -> Value {
         let fields = &self.structs.defs[sid.0 as usize].fields;
-        let pi = fields.iter().position(|f| f.name == "mPtr").unwrap_or(0) as u32;
-        let li = fields.iter().position(|f| f.name == "mLength").unwrap_or(1) as u32;
+        let pi = fields.iter().rposition(|f| f.name == "mPtr").unwrap_or(0) as u32;
+        let li = fields.iter().rposition(|f| f.name == "mLength").unwrap_or(1) as u32;
         let sp = self.fb.alloca(IrType::Struct(sid));
         self.fb.store(sp.clone(), zero_of(IrType::Struct(sid)));
         let (some, done) = (self.fb.create_block("span.arr"), self.fb.create_block("span.done"));
@@ -26386,7 +26465,7 @@ impl<'a> Lowerer<'a> {
             (place, n, elem)
         } else if let Some((lid, elem)) = list {
             let fields = &self.structs.defs[lid.0 as usize].fields;
-            let at = |n: &str| fields.iter().position(|f| f.name == n).unwrap_or(0) as u32;
+            let at = |n: &str| fields.iter().rposition(|f| f.name == n).unwrap_or(0) as u32;
             let (items, count) = (at("mItems"), at("mCount"));
             let items = self.fb.field_addr(place.clone(), lid, items);
             let count = self.fb.field_addr(place, lid, count);
@@ -26398,8 +26477,8 @@ impl<'a> Lowerer<'a> {
             let elem = span.unwrap();
             let fields = &self.structs.defs[id.0 as usize].fields;
             let (Some(pi), Some(li)) = (
-                fields.iter().position(|f| f.name == "mPtr"),
-                fields.iter().position(|f| f.name == "mLength"),
+                fields.iter().rposition(|f| f.name == "mPtr"),
+                fields.iter().rposition(|f| f.name == "mLength"),
             ) else {
                 return false;
             };
@@ -27216,10 +27295,14 @@ impl<'a> Lowerer<'a> {
         }
         if sig.is_instance
             && !matches!(strip_parens(base), Expr::Base(_))
-            && let Some(slot) = self.structs.vimpls[owner.0 as usize]
-                .iter()
-                .take(self.structs.vslots[owner.0 as usize].len())
-                .position(|f| *f == sig.full_name)
+            && let Some(slot) = if acc.contains(newbf_ir::VIA_MARK) {
+                vias::slot_of(self.structs, acc, &sig)
+            } else {
+                self.structs.vimpls[owner.0 as usize]
+                    .iter()
+                    .take(self.structs.vslots[owner.0 as usize].len())
+                    .position(|f| *f == sig.full_name)
+            }
         {
             let vtbl = self.load_vtable_base(args[0].clone());
             let slotp = self.fb.elem_addr(vtbl, IrType::Ptr, Value::int(slot as i128, IrType::I64));
@@ -27522,8 +27605,8 @@ impl<'a> Lowerer<'a> {
                 return Some((undef(IrType::I64), IrType::I64));
             };
             let fields = &self.structs.defs[sid.0 as usize].fields;
-            let pi = fields.iter().position(|f| f.name == "mPtr")?;
-            let li = fields.iter().position(|f| f.name == "mLength")?;
+            let pi = fields.iter().rposition(|f| f.name == "mPtr")?;
+            let li = fields.iter().rposition(|f| f.name == "mLength")?;
             let (ptr, _) = self.expr(base, src);
             let hdr = self.fb.elem_addr(ptr.clone(), IrType::U8, Value::int(-8, IrType::I64));
             let n = self.fb.load(hdr, IrType::I64);
@@ -27934,10 +28017,14 @@ impl<'a> Lowerer<'a> {
         if let Some(reg) = crate::scope::rn_path(&p)
             && let Some(&id) = self.structs.by_name.raw(&reg)
         {
-            let sym = format!("{}{name}", self.structs.prefixes[id.0 as usize]);
-            if let Some(&ty) = self.structs.statics.get(&sym) {
-                return Some((sym, ty));
+            if let Some(found) = self.structs.static_up(id, name) {
+                return Some(found);
             }
+        }
+        if let Some(id) = self.env_type_named(base, src)
+            && let Some(found) = self.structs.static_up(id, name)
+        {
+            return Some(found);
         }
         let dotted = format!("{}.{name}", p.join("."));
         if let Some(&ty) = self.structs.statics.get(&dotted) {
@@ -28636,8 +28723,8 @@ impl<'a> Lowerer<'a> {
             && self.span_elem(sid).is_some()
         {
             let fields = &self.structs.defs[sid.0 as usize].fields;
-            let pi = fields.iter().position(|f| f.name == "mPtr");
-            let li = fields.iter().position(|f| f.name == "mLength");
+            let pi = fields.iter().rposition(|f| f.name == "mPtr");
+            let li = fields.iter().rposition(|f| f.name == "mLength");
             if let (Some(pi), Some(li)) = (pi, li) {
                 let n = rest.len();
                 let block = if n == 0 {
@@ -28802,7 +28889,7 @@ impl<'a> Lowerer<'a> {
         }
         let slot = self.fb.alloca(elem);
         let set = |lw: &mut Self, name: &str, val: Value| {
-            if let Some(i) = lw.structs.defs[fid.0 as usize].fields.iter().position(|f| f.name == name) {
+            if let Some(i) = lw.structs.defs[fid.0 as usize].fields.iter().rposition(|f| f.name == name) {
                 let a = lw.fb.field_addr(slot.clone(), fid, i as u32);
                 lw.fb.store(a, val);
             }
@@ -30379,7 +30466,8 @@ impl<'a> Lowerer<'a> {
         }
         for cid in chain {
             for (name, c) in self.structs.field_inits.get(&cid).cloned().unwrap_or_default() {
-                if let Some(idx) = self.structs.defs[id.0 as usize].fields.iter().position(|f| f.name == name) {
+                // (Its own: a derived class may have another of the name.)
+                if let Some(idx) = self.structs.defs[cid.0 as usize].fields.iter().rposition(|f| f.name == name) {
                     let fp = self.fb.field_addr(obj.clone(), id, idx as u32);
                     self.fb.store(fp, Value::Const(c));
                 }
@@ -32017,6 +32105,15 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// N42: the class or struct that the type parameter `e` stands for.
+    fn env_type_named(&self, e: &Expr, src: &str) -> Option<StructId> {
+        let Expr::Ident(s) = e else { return None };
+        match self.env.iter().find(|(g, _)| g == s.text(src))?.1 {
+            IrType::Struct(id) | IrType::Ref(id) if self.lookup(s.text(src)).is_none() => Some(id),
+            _ => None,
+        }
+    }
+
     /// The type `base` names in a static call `base.M(…)`.
     fn static_call_owner(&self, base: &Expr, src: &str) -> Option<StructId> {
         self.generic_type_base(base, src).or_else(|| match base {
@@ -32047,6 +32144,11 @@ impl<'a> Lowerer<'a> {
         args: &[Expr],
         src: &str,
     ) -> (Value, IrType) {
+        if let Some((plain, _)) = mname.split_once(newbf_ir::VIA_MARK)
+            && !self.has_via(base, mname, src)
+        {
+            return self.lower_method_call(base, plain, args, src);
+        }
         if let Some(r) = self.try_enum_method_call(base, mname, args, src) {
             return r;
         }
@@ -33145,6 +33247,11 @@ impl<'a> Lowerer<'a> {
     }
 
     fn assign(&mut self, op: AssignOp, target: &Expr, value: &Expr, src: &str) -> (Value, IrType) {
+        if self.structs.has_vias
+            && let Some(t) = self.without_via(target, src)
+        {
+            return self.assign(op, &t, value, src);
+        }
         let held = self.held_bases.len();
         if let v @ Expr::Cast { ty: AstType::Var(_), .. } = strip_parens(value) {
             self.cast_name = Some((v.span(), self.named_of_expr(target, src)));

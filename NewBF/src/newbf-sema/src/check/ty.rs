@@ -294,6 +294,8 @@ pub(super) struct File<'a> {
     pub name: &'a str,
     pub src: &'a str,
     pub user: bool,
+    /// N42: whose declarations these are (`projects.rs`).
+    pub project: u16,
     /// `using Ns;`: the namespace it stands in, and `Ns`.
     usings: Vec<(Rc<str>, String)>,
     /// `using static Type;`
@@ -340,11 +342,18 @@ pub(super) struct Index<'a> {
     /// [`Index::shape`], what the parameters of each are.
     pub same: HashMap<(&'a str, String), Vec<String>>,
     pub same_names: crate::fxmap::HashSet<&'a str>,
+    /// N42: the names that a type of the program hides of a base's, or has
+    /// beside an interface's own (`int IFace.M()`), and those of them generic
+    /// code asks of a type parameter, each with the type it asks them of.
+    pub hidden: crate::fxmap::HashSet<&'a str>,
     /// N40: what the type parameters of the method being read are, for a
     /// `decltype(default(T).M())` in what it gives.
     pub bound: std::cell::RefCell<Vec<(&'a str, Ty)>>,
     /// N41: what each `decltype(e)` read so far is, by its file and its place.
     pub decltypes: std::cell::RefCell<HashMap<(u32, u32), Ty>>,
+    /// N42: the project of the code that is read: what others declare that it
+    /// does not depend on is not there for it.
+    pub from: std::cell::Cell<u16>,
     /// Member positions by name, for each type met.
     members: std::cell::RefCell<HashMap<usize, Rc<HashMap<&'a str, Vec<(usize, usize)>>>>>,
 }
@@ -398,9 +407,9 @@ pub(super) fn modifiers(m: &Member) -> &[(Modifier, Span)] {
 }
 
 impl<'a> Index<'a> {
-    pub fn add_file(&mut self, name: &'a str, src: &'a str, unit: &'a CompUnit, user: bool) {
+    pub fn add_file(&mut self, name: &'a str, src: &'a str, unit: &'a CompUnit, user: bool, project: u16) {
         let file = self.files.len();
-        self.files.push(File { name, src, user, usings: Vec::new(), statics: Vec::new() });
+        self.files.push(File { name, src, user, project, usings: Vec::new(), statics: Vec::new() });
         self.items(&unit.items, "", file);
     }
 
@@ -546,6 +555,38 @@ impl<'a> Index<'a> {
             }
         }
         self.find_same();
+        self.find_hidden();
+    }
+
+    fn find_hidden(&mut self) {
+        let mut found: Vec<&'a str> = Vec::new();
+        for (i, d) in self.decls.iter().enumerate() {
+            let Some(td) = d.td() else { continue };
+            if !self.files[d.file].user || td.kind == TypeKind::Interface || td.bases.is_empty() && d.parts.len() < 2 {
+                continue;
+            }
+            let base = self.base_class(i);
+            for p in &d.parts {
+                let src = self.files[p.file].src;
+                for m in &p.td.members {
+                    let (name, explicit) = match m {
+                        Member::Method { name, explicit_iface, .. } | Member::Property { name, explicit_iface, .. } => (name, explicit_iface.is_some()),
+                        Member::Field { name, .. } => (name, false),
+                        _ => continue,
+                    };
+                    let n = name.text(src);
+                    if !n.starts_with(|c: char| c.is_alphabetic() || c == '_') || n == "this" || found.contains(&n) {
+                        continue;
+                    }
+                    let hides = explicit && self.own(i, &[], n).len() > 1
+                        || !has(modifiers(m), Modifier::Override) && base.as_ref().is_some_and(|b| !self.methods(b, n).is_empty());
+                    if hides {
+                        found.push(n);
+                    }
+                }
+            }
+        }
+        self.hidden = found.into_iter().collect();
     }
 
     fn find_same(&mut self) {
@@ -1170,7 +1211,9 @@ impl<'a> Index<'a> {
     pub fn own(&self, id: usize, args: &[Ty], name: &str) -> Vec<Mem<'a>> {
         let Some(at) = self.own_members(id).get(name).cloned() else { return Vec::new() };
         let d = &self.decls[id];
+        let from = self.from.get();
         at.into_iter()
+            .filter(|(pi, _)| from == 0 || crate::projects::sees(from, self.files[d.parts[*pi].file].project))
             .map(|(pi, mi)| {
                 let part = d.parts[pi];
                 let src = self.files[part.file].src;

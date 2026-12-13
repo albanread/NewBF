@@ -103,6 +103,9 @@ pub(super) struct Checker<'a, 'x> {
     /// many expressions were read.
     pub untyped: Option<Vec<Untyped>>,
     pub read: usize,
+    /// N42: the members of [`Index::hidden`] that generic code asks of a type
+    /// parameter: the name, and the interface or class that its `where` names.
+    pub vias: Vec<(String, String)>,
 }
 
 /// An expression whose type this pass did not find.
@@ -203,7 +206,28 @@ impl<'a, 'x> Checker<'a, 'x> {
             untyped: None,
             read: 0,
             fault: None,
+            vias: Vec::new(),
         }
+    }
+
+    /// N42: `t.M()` in generic code means the `M` of what `T : IFace` names,
+    /// whatever a type given for `T` has of that name beside it.
+    fn via(&mut self, p: &str, name: Span) {
+        let n = self.text(name);
+        if self.quiet > 0 || !self.ix.hidden.contains(n) {
+            return;
+        }
+        let mems = self.asked_members(p, n);
+        let Some(m) = mems.first() else { return };
+        if mems.iter().any(|m| matches!(m.m, Member::Method { generic_params, .. } if !generic_params.is_empty())) {
+            return;
+        }
+        let key = (n.to_string(), self.ix.decls[m.owner].name.to_string());
+        let k = self.vias.iter().position(|v| *v == key).unwrap_or_else(|| {
+            self.vias.push(key);
+            self.vias.len() - 1
+        });
+        self.edit(name.hi, format!("{}{k}", newbf_ir::VIA_MARK));
     }
 
     pub fn finish(mut self) -> (Vec<Refusal>, Vec<super::Edit>) {
@@ -552,6 +576,7 @@ impl<'a, 'x> Checker<'a, 'x> {
 
     pub fn file(&mut self, file: usize, items: &'a [Item]) {
         self.src = self.ix.src(file);
+        self.ix.from.set(self.ix.files[file].project);
         self.items(items, file, "");
     }
 
@@ -2923,7 +2948,11 @@ impl<'a, 'x> Checker<'a, 'x> {
                 Val { constant: true, ..Val::of(Ty::Prim(*p)) }
             }
             Ty::Param(p) => match self.asked_members(p, n).first() {
-                Some(m) if matches!(m.m, Member::Field { .. } | Member::Property { .. }) => Val::of(self.member_ty(m)),
+                Some(m) if matches!(m.m, Member::Field { .. } | Member::Property { .. }) => {
+                    let v = Val::of(self.member_ty(m));
+                    self.via(p, name);
+                    v
+                }
                 _ => Val::unknown(),
             },
             // `c.IsDigit`, `float.NaN`: the corlib's struct of the number.
@@ -3310,6 +3339,7 @@ impl<'a, 'x> Checker<'a, 'x> {
                 if let Ty::Param(p) = &t {
                     // (What it gives; the arguments are the instance's to say.)
                     self.args(args);
+                    self.via(p, *name);
                     let gives: Vec<Ty> = (self.asked_members(p, n).into_iter())
                         .filter_map(|m| match m.m {
                             Member::Method { params, return_ty, generic_params, .. } if params.len() == args.len() && generic_params.is_empty() => {

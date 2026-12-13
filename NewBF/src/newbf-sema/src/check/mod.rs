@@ -125,16 +125,17 @@ pub(crate) fn edited(src: &str, edits: &[Edit], file: usize) -> Option<String> {
 pub(crate) fn check(prelude: &[(&str, &str)], units: &[CompUnit], files: &[SourceFile<'_>]) -> (Vec<Refusal>, Vec<Edit>) {
     let mut ix = ty::Index::default();
     for ((name, src), unit) in prelude.iter().zip(units) {
-        ix.add_file(name, src, unit, false);
+        ix.add_file(name, src, unit, false, 0);
     }
     for f in files {
-        ix.add_file(f.name, f.src, f.unit, true);
+        ix.add_file(f.name, f.src, f.unit, true, crate::projects::project_of(f.file));
     }
     ix.finish();
     let mut c = infer::Checker::new(&ix);
     for at in prelude.len()..prelude.len() + files.len() {
         c.file(at, &files[at - prelude.len()].unit.items);
     }
+    crate::lower::set_vias(std::mem::take(&mut c.vias));
     c.finish()
 }
 
@@ -159,13 +160,13 @@ pub fn check_report(files: &[SourceFile<'_>], corlib: &[SourceFile<'_>], its_bod
         .collect();
     let mut ix = ty::Index::default();
     for ((name, src), unit) in prelude.iter().zip(&units) {
-        ix.add_file(name, src, unit, false);
+        ix.add_file(name, src, unit, false, 0);
     }
     for f in corlib {
-        ix.add_file(f.name, f.src, f.unit, false);
+        ix.add_file(f.name, f.src, f.unit, false, 0);
     }
     for f in files {
-        ix.add_file(f.name, f.src, f.unit, true);
+        ix.add_file(f.name, f.src, f.unit, true, crate::projects::project_of(f.file));
     }
     ix.finish();
     let mut c = infer::Checker::new(&ix);
