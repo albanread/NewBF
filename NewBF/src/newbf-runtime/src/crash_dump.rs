@@ -106,10 +106,12 @@ impl QRing {
 
     fn note(&self, base: usize, bytes: usize, site: Option<u32>) {
         let i = self.next.fetch_add(1, Ordering::Relaxed) % QRING;
-        self.len[i].store(0, Ordering::Relaxed);
-        self.base[i].store(base, Ordering::Relaxed);
-        self.site[i].store(site.map_or(0, |s| s.wrapping_add(1)), Ordering::Relaxed);
-        self.len[i].store(bytes, Ordering::Release);
+        // N41: one order for all threads, so that a reader who finds the same
+        // length and base twice has read the site that goes with them.
+        self.len[i].store(0, Ordering::SeqCst);
+        self.base[i].store(base, Ordering::SeqCst);
+        self.site[i].store(site.map_or(0, |s| s.wrapping_add(1)), Ordering::SeqCst);
+        self.len[i].store(bytes, Ordering::SeqCst);
     }
 
     fn clear(&self) {
@@ -122,13 +124,16 @@ impl QRing {
     /// `(range base, Some(site_id) | None)`. Signal-safe.
     fn containing(&self, addr: usize) -> Option<(usize, Option<u32>)> {
         for i in 0..QRING {
-            let len = self.len[i].load(Ordering::Acquire);
+            let len = self.len[i].load(Ordering::SeqCst);
             if len == 0 {
                 continue;
             }
-            let base = self.base[i].load(Ordering::Relaxed);
+            let base = self.base[i].load(Ordering::SeqCst);
             if addr >= base && addr - base < len {
-                let site = self.site[i].load(Ordering::Relaxed);
+                let site = self.site[i].load(Ordering::SeqCst);
+                if self.len[i].load(Ordering::SeqCst) != len || self.base[i].load(Ordering::SeqCst) != base {
+                    continue;
+                }
                 return Some((base, site.checked_sub(1)));
             }
         }
@@ -305,6 +310,11 @@ pub fn set_fault_message(m: Option<String>) {
 
 static FAULT_MESSAGE: core::sync::atomic::AtomicPtr<String> = core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
 
+/// Whether the compiler is running a method of the program.
+pub(crate) fn runs_comptime() -> bool {
+    !FAULT_MESSAGE.load(core::sync::atomic::Ordering::SeqCst).is_null()
+}
+
 /// Ends the process with the message set, if one is. `why` says what the
 /// fault was.
 fn end_with_fault_message(why: &str) {
@@ -454,9 +464,24 @@ fn install_panic_hook() {
 // exception falls through to WER.
 
 #[cfg(unix)]
+pub(crate) use posix::ThreadSignalStack;
+
+/// N41: the stack kept back so that a thread's overflow can be reported.
+#[cfg(windows)]
+pub(crate) struct ThreadSignalStack;
+
+#[cfg(windows)]
+impl ThreadSignalStack {
+    pub(crate) fn new() -> Self {
+        ensure_stack_overflow_reserve_this_thread();
+        Self
+    }
+}
+
+#[cfg(unix)]
 mod posix {
     use super::{StackBuf, end_with_fault_message, why_fault, write_crash_dump, write_fault_target};
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     const SIGNALS: [libc::c_int; 5] =
         [libc::SIGSEGV, libc::SIGBUS, libc::SIGILL, libc::SIGFPE, libc::SIGTRAP];
@@ -465,7 +490,8 @@ mod posix {
     /// once at install time (before any handler can run), read in the handler.
     static mut PREV: [core::mem::MaybeUninit<libc::sigaction>; 5] =
         [const { core::mem::MaybeUninit::uninit() }; 5];
-    static IN_HANDLER: AtomicBool = AtomicBool::new(false);
+    /// The thread that reports its fault (its `pthread_self`), or 0.
+    static REPORTING: AtomicUsize = AtomicUsize::new(0);
 
     const ALT_STACK_SIZE: usize = 64 * 1024;
 
@@ -489,6 +515,40 @@ mod posix {
                 ss_size: ALT_STACK_SIZE,
             };
             libc::sigaltstack(&st, core::ptr::null_mut());
+        }
+    }
+
+    /// N41: the same for a thread that the program starts, given back when the
+    /// thread is done.
+    pub(crate) struct ThreadSignalStack(Option<Box<[u8]>>);
+
+    impl ThreadSignalStack {
+        pub(crate) fn new() -> Self {
+            // SAFETY: as above; the memory lives until `drop` takes it away.
+            unsafe {
+                let mut cur: libc::stack_t = core::mem::zeroed();
+                if libc::sigaltstack(core::ptr::null(), &mut cur) == 0 && cur.ss_flags & libc::SS_DISABLE == 0 {
+                    return Self(None);
+                }
+                let mut mem = vec![0u8; ALT_STACK_SIZE].into_boxed_slice();
+                let st = libc::stack_t { ss_sp: mem.as_mut_ptr().cast(), ss_flags: 0, ss_size: ALT_STACK_SIZE };
+                libc::sigaltstack(&st, core::ptr::null_mut());
+                Self(Some(mem))
+            }
+        }
+    }
+
+    impl Drop for ThreadSignalStack {
+        fn drop(&mut self) {
+            if self.0.is_some() {
+                let st = libc::stack_t {
+                    ss_sp: core::ptr::null_mut(),
+                    ss_flags: libc::SS_DISABLE,
+                    ss_size: ALT_STACK_SIZE,
+                };
+                // SAFETY: no handler runs on it: this is ordinary code.
+                unsafe { libc::sigaltstack(&st, core::ptr::null_mut()) };
+            }
         }
     }
 
@@ -555,8 +615,24 @@ mod posix {
 
     extern "C" fn handler(sig: libc::c_int, info: *mut libc::siginfo_t, uc: *mut libc::c_void) {
         use core::fmt::Write as _;
-        // One report per process: a fault inside the dump must not recurse.
-        if !IN_HANDLER.swap(true, Ordering::SeqCst) {
+        // One report per process: a fault inside the dump must not recurse,
+        // and (N41) one on another thread waits, lest it end the process while
+        // the first is still being written. It waits for that thread to end
+        // the process; not for ever, should the action before ours go on.
+        // SAFETY: the calling thread's own id; a wait a signal handler may make.
+        let me = unsafe { libc::pthread_self() } as usize;
+        let mut waits = 0;
+        let first = loop {
+            match REPORTING.compare_exchange(0, me, Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(_) => break true,
+                Err(who) if who == me || waits == 300 => break false,
+                Err(_) => unsafe {
+                    waits += 1;
+                    libc::poll(core::ptr::null_mut(), 0, 10);
+                },
+            }
+        };
+        if first {
             let mut ctx = StackBuf::<768>::new();
             // SAFETY: the kernel hands a valid siginfo/ucontext to an
             // SA_SIGINFO handler.
@@ -590,7 +666,6 @@ mod posix {
                 }
             }
         }
-        IN_HANDLER.store(false, Ordering::SeqCst);
     }
 }
 

@@ -322,6 +322,36 @@ fn an_ignored_error_stops_the_program() {
     }
 }
 
+/// N41: a fault on a thread that the program started is reported, once and
+/// whole, also when several threads have one at the same time.
+#[cfg(unix)]
+#[test]
+fn faults_on_other_threads_are_told() {
+    let src = std::fs::read_to_string(guard_corpus_dir().join("thread_faults.bf")).expect("program");
+    let wants = [
+        "ran",
+        "Program.Test @",
+        "CRASH DUMP",
+        "A monitor can be exited only by the thread that is in it",
+        "The thread was started before",
+        "Program.Test @",
+        "double free",
+        "A thread with AutoDelete set is deleted only by itself",
+    ];
+    for (which, want) in wants.iter().enumerate() {
+        let path = std::env::temp_dir().join(format!("newbf_threads_{}_{which}.bf", std::process::id()));
+        std::fs::write(&path, src.replace("Test(0)", &format!("Test({which})"))).expect("write");
+        let out = Command::new(env!("CARGO_BIN_EXE_guard_runner")).arg("run").arg(&path).output().expect("runs");
+        let _ = std::fs::remove_file(&path);
+        let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert_eq!(out.status.success(), which == 0, "case {which} got:\n{text}");
+        assert!(text.contains(want) && text.contains("\nend") == (which == 0), "case {which}: wanted `{want}`, got:\n{text}");
+        let reports = text.matches("CRASH DUMP").count();
+        assert_eq!(reports, usize::from(!matches!(which, 0 | 6)), "case {which} got:\n{text}");
+        assert_eq!(text.matches("last freed address").count(), reports, "case {which}: a whole report, got:\n{text}");
+    }
+}
+
 /// N41: a `[Comptime]` method that faults is an error at its call.
 #[cfg(unix)]
 #[test]

@@ -1,4 +1,4 @@
-**Totals: 59/79 files compiled; 154/159 `[Test]` methods passed** (the total counts only files that compiled).
+**Totals: 60/79 files compiled; 156/161 `[Test]` methods passed** (the total counts only files that compiled).
 
 | file | compiled? | passed / total | first diagnostic |
 |---|---|---|---|
@@ -69,7 +69,7 @@
 | StructInit.bf | yes | 0 / 0 |  |
 | Structs.bf | no | 0 / 0 | Structs.bf:383: error: NewBF's corlib has no 'SplitList' yet |
 | Switches.bf | yes | 2 / 2 |  |
-| Threads.bf | no | 0 / 0 | Threads.bf:13: error: 'Thread' has no method 'Start' |
+| Threads.bf | yes | 2 / 2 |  |
 | TrackedAlloc.bf | yes | 0 / 0 |  |
 | Tuples.bf | yes | 3 / 3 |  |
 | TypeLookup.bf | yes | 0 / 0 |  |

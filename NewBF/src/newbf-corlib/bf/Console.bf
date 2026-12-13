@@ -36,6 +36,9 @@ class Console {
 	[LinkName("newbf_console_write")]
 	public static extern void ConsoleWrite(void* buffer, int32 bytes);
 
+	[LinkName("newbf_console_write_line")]
+	static extern void ConsoleWriteLine(void* buffer, int32 bytes);
+
 	static void WriteBytes(void* buffer, int32 bytes) {
 		Console.ConsoleWrite(buffer, bytes);
 	}
@@ -49,9 +52,10 @@ class Console {
 		Console.Write("\n");
 	}
 
+	// N41: in one call, so that no other thread's text comes between.
 	public static void WriteLine(String s) {
-		Console.Write(s);
-		Console.Write("\n");
+		if (s === null) { Console.Write("\n"); return; }
+		Console.ConsoleWriteLine(s.Ptr(), s.Length());
 	}
 
 	// Decimal rendering of an int, printed with a trailing newline. Selected

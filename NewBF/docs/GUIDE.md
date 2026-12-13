@@ -601,6 +601,54 @@ array, a delegate or an interface cannot be called this way
 `Delete`, `Directory.*`, `StreamReader`, `StreamWriter`, and `Path.GetTempPath`.
 These calls return `Result<bool, FileError>`.
 
+## Threads
+
+`using System.Threading;` (N41; `threads_basic.bf`, `threads_sync.bf`,
+`threads_alloc.bf`). As upstream's:
+
+```beef
+static int32 sDone;
+
+Thread t = new Thread(new () => { Work(); Interlocked.Increment(ref sDone); });
+t.Start(false);    // false: this code deletes `t`
+t.Join();
+delete t;
+
+new Thread(new => Work).Start();   // deletes itself when it is done
+
+Monitor m = scope .();
+using (m.Enter()) { … }            // the thread that is in it may enter again
+if (m.TryEnter(50)) { …; m.Exit(); }
+
+WaitEvent e = scope .();
+e.Set();        // lets one waiter through; `e.Set(true)`: all, until `Reset`
+e.WaitFor(100); // false after 100 ms
+```
+
+- The thread owns its delegate and deletes it. `Start()` leaves the thread
+  to delete itself, so nothing else may touch it afterwards; `Start(false)`
+  leaves it to you. Deleting one of the first kind by hand stops the program,
+  as upstream's debug build does, also when it was never started.
+- `Main`'s return waits for every thread that is not `IsBackground`, after
+  the statics are destroyed (upstream's order). A thread that may outlive
+  `Main` must not use a static that has a `~`.
+- There is no `lock` statement, as there is none in Beef: `using` a monitor.
+- `Interlocked` has `Load`, `Store`, `Exchange`, `CompareExchange(ref x,
+  comparand, value)`, `CompareStore`, `Fence`, and `Add`, `Sub`, `And`, `Or`,
+  `Xor`, `Nand`, `Min`, `Max`, `Increment`, `Decrement`, which give the new
+  value; `ExchangeAdd` and its like give the old one. Any type of 1, 2, 4 or 8
+  bytes will do. An ordering may be given; every step is sequentially
+  consistent all the same. `Min` and `Max` go by the type's sign (upstream's
+  compare any integer as unsigned).
+- `[ThreadStatic]` gives each thread a variable that starts as the constant
+  the field starts as.
+- `Console.WriteLine` writes its line in one piece. The collections, like
+  upstream's, are not for several threads at once without a monitor, and
+  neither is `gRand`.
+- Not there: `Suspend`, `Resume`, `Abort`, exit notifications, thread pools.
+  `Priority` is kept and not passed on. A `[Comptime]` method can't start a
+  thread.
+
 ## C symbols the corlib links
 
 A call to a name that resolves to nothing is an error with `file:line`
@@ -625,14 +673,24 @@ the ROSLIN table.
 - `sqrt`, `sqrtf`, `pow`, `powf`, `fma`, `fmaf`, `floor`, `floorf`, `ceil`, `ceilf`, `round`, `roundf` — libm (Math.bf)
 - `sin`, `sinf`, `cos`, `cosf`, `tan`, `tanf`, `atan2`, `atan2f`, `exp`, `expf`, `log`, `logf` — libm (Math.bf)
 - `acos`, `acosf`, `asin`, `asinf`, `atan`, `atanf`, `cbrt`, `cbrtf`, `cosh`, `coshf`, `sinh`, `sinhf`, `tanh`, `tanhf`, `log10`, `log10f`, `trunc`, `truncf` — libm (MathMore.bf)
-- `newbf_console_write`, `newbf_console_write_error`, `newbf_console_read_byte` — runtime console (Console.bf)
+- `newbf_console_write`, `newbf_console_write_line`, `newbf_console_write_error`, `newbf_console_read_byte` — runtime console (Console.bf)
 - `newbf_f64_format`, `newbf_f64_parse`, `newbf_f32_parse` — runtime number formatting (Format.bf)
 - `newbf_file_open`, `newbf_file_read`, `newbf_file_write`, `newbf_file_close` — runtime files (IO.bf)
 - `newbf_path_kind`, `newbf_path_delete`, `newbf_known_path`, `newbf_program_arg`, `newbf_process_id` — runtime paths and the program's arguments (IO.bf, ProgramArgs.bf)
-- `newbf_tick_micros`, `newbf_sleep_ms` — runtime clock (Diagnostics.bf, Random.bf)
+- `newbf_tick_micros`, `newbf_sleep_ms` — runtime clock (Diagnostics.bf, Random.bf, Threading.bf)
+- `newbf_thread_new`, `newbf_thread_run`, `newbf_thread_join`, `newbf_thread_alive`, `newbf_thread_id`, `newbf_thread_background`, `newbf_thread_release`, `newbf_thread_yield` — runtime threads (Threading.bf)
+- `newbf_monitor_new`, `newbf_monitor_enter`, `newbf_monitor_exit`, `newbf_monitor_release` — runtime monitors (Threading.bf)
+- `newbf_event_new`, `newbf_event_set`, `newbf_event_reset`, `newbf_event_wait`, `newbf_event_release` — runtime wait events (Threading.bf)
+- `newbf_atomic_load`, `newbf_atomic_store`, `newbf_atomic_cas`, `newbf_atomic_rmw`, `newbf_atomic_fence` — runtime atomics (Interlocked.bf)
 - `newbf_dir_create`, `newbf_dir_open`, `newbf_dir_next`, `newbf_dir_close` — runtime directories (IO.bf)
 - `__newbf_ct_emit` — the comptime emit shim (Compiler.bf)
 <!-- corlib-linkname-end -->
+
+Beside these the compiler itself calls `newbf_alloc`, `newbf_free`, and, in a
+program that has threads or thread statics, `newbf_threads_wait` (where `Main`
+returns) and `newbf_thread_static` (for each use of a `[ThreadStatic]` field).
+`Interlocked` and `newbf_thread_static` are plain calls: no thread-local
+storage of the object format and no atomic helper of the C library is used.
 
 **Aggregate statics** (N21, `static_aggregate.bf`): a `static` struct or
 fixed-size array field (`static int[8] sArr = .(1, 2);`, `static Pt sP;`)

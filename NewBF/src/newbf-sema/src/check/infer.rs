@@ -4231,7 +4231,16 @@ impl<'a, 'x> Checker<'a, 'x> {
             "var" => return Tri::Yes,
             _ => {}
         }
-        let Ty::Named(b, _) = self.ix.ty(k, at).subst(map) else { return Tri::Maybe };
+        let named = self.ix.ty(k, at).subst(map);
+        if !matches!(named, Ty::Named(..))
+            && let Ty::Prim(p) = t
+            && let Type::Path { segments, .. } = k
+            && let Some(of) = segments.last()
+            && let Some(b) = p.is_a(of.name.text(src))
+        {
+            return is(b);
+        }
+        let Ty::Named(b, _) = named else { return Tri::Maybe };
         if let Some(of) = self.sequence_kind(b) {
             return self.sequence(t, of).0;
         }
@@ -4879,7 +4888,8 @@ impl<'a, 'x> Checker<'a, 'x> {
             },
             _ => false,
         });
-        if !(twins || by_where || by_lambda || lambda || beside || made || bound.iter().any(|t| erased(t))) {
+        // (A local that a lambda captured has no type where instances are made.)
+        if !(twins || self.method.nested || by_where || by_lambda || lambda || beside || made || bound.iter().any(|t| erased(t))) {
             return;
         }
         if let Some(list) = bound.iter().map(|t| self.written(t)).collect::<Option<Vec<_>>>() {

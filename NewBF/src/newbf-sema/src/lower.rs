@@ -5109,6 +5109,11 @@ fn collect_insts_stmt<'a>(
         Stmt::YieldReturn { value, .. } => collect_insts_expr(
             value, src, generics, gmethods, t, seen, monos, env, cur_owner, locals,
         ),
+        Stmt::LocalFunction { body, .. } => {
+            let mark = locals.len();
+            collect_insts_stmt(body, src, generics, gmethods, t, seen, monos, env, cur_owner, locals);
+            locals.truncate(mark);
+        }
         Stmt::YieldBreak { .. } => {}
         Stmt::For {
             init,
@@ -5461,6 +5466,13 @@ fn collect_insts_expr<'a>(
             collect_insts_expr(
                 operand, src, generics, gmethods, t, seen, monos, env, cur_owner, locals,
             );
+        }
+        // N41: what only a lambda's body uses. (Its parameters have no types
+        // yet; the check pass writes the type arguments of its calls.)
+        Expr::Lambda { params, body, .. } => {
+            let named = |n: &str| params.iter().any(|p| p.text(src) == n.split('\u{0}').next().unwrap_or(n));
+            let mut own: Vec<(String, IrType)> = locals.iter().filter(|(n, _)| !named(n)).cloned().collect();
+            collect_insts_stmt(body, src, generics, gmethods, t, seen, monos, env, cur_owner, &mut own);
         }
         Expr::Named { value, .. } => collect_insts_expr(
             value, src, generics, gmethods, t, seen, monos, env, cur_owner, locals,
@@ -6862,6 +6874,9 @@ fn fill_fields_at(
                         if matches!(ty, AstType::Array { .. }) {
                             t.static_arrays.insert(sym.clone());
                         }
+                        if crate::check::is_thread_static(m, src) {
+                            crate::thread_statics::note(&sym);
+                        }
                         t.statics.insert(sym, fty);
                     }
                 }
@@ -7634,6 +7649,22 @@ fn iface_bound_is_met(b: &AstType, src: &str, env: TyEnv, arg: IrType, t: &Struc
     if !matches!(b, AstType::Path { .. }) {
         return true;
     }
+    // N41: upstream's interfaces of the number types, which the corlib names
+    // nowhere else.
+    if let (AstType::Path { segments, .. }, true) = (b, is_number(arg))
+        && let Some(of) = segments.last()
+        && t.by_name.get(of.name.text(src)).is_none()
+    {
+        let (int, float) = (arg.is_int(), arg.is_float());
+        match of.name.text(src) {
+            "IInteger" => return int,
+            "IFloating" => return float,
+            "INumeric" => return int || float,
+            "ISigned" => return float || matches!(arg, IrType::Int { signed: true, .. }),
+            "IUnsigned" => return matches!(arg, IrType::Int { signed: false, .. }),
+            _ => {}
+        }
+    }
     let IrType::Ref(iid) = lower_ty_env(b, src, t, env) else { return true };
     if !matches!(t.kinds[iid.0 as usize], StructKind::Interface) {
         return match arg {
@@ -7764,6 +7795,9 @@ fn append_extension_fields(
                         }
                         if matches!(ty, AstType::Array { .. }) {
                             t.static_arrays.insert(sym.clone());
+                        }
+                        if crate::check::is_thread_static(m, src) {
+                            crate::thread_statics::note(&sym);
                         }
                         t.statics.insert(sym, fty);
                     }
@@ -8024,6 +8058,10 @@ fn collect_lambdas_type<'a>(
             if let Some(d) = dtor {
                 collect_lambdas_stmt(d, src, structs, emits, inline);
             }
+        }
+        // N41: and what a constructor gives the one it chains to.
+        if let Member::Constructor { chain: Some(e), .. } = m {
+            collect_lambdas_expr(e, src, structs, inline);
         }
         for b in bodies {
             match b {
@@ -11253,6 +11291,14 @@ fn inject_static_inits(m: &mut Module) {
     let inits = named(m, STATIC_INIT_METHOD);
     let mut finis = named(m, STATIC_FINI_METHOD);
     finis.reverse();
+    // N41: a program that starts threads waits for them at its end, after the
+    // statics are destroyed, as upstream's `Shutdown` does.
+    if m.funcs.iter().any(|f| f.name == "Thread.StartInternal") {
+        if !m.funcs.iter().any(|f| f.name == crate::thread_statics::WAIT) {
+            m.declare_extern(crate::thread_statics::WAIT, Vec::new(), IrType::Void);
+        }
+        finis.push(crate::thread_statics::WAIT.to_string());
+    }
     if inits.is_empty() && finis.is_empty() {
         return;
     }
@@ -11842,6 +11888,8 @@ fn lower_all(all: &[SourceFile<'_>]) -> Module {
     let mut m = Module::new("program");
     VALUE_TYPES.with(|v| v.borrow_mut().clear());
     crate::by_addr::clear();
+    crate::thread_statics::clear();
+    FN_SIGS.with(|s| s.borrow_mut().clear());
     MIXIN_JOBS.with(|v| v.borrow_mut().clear());
     let t_ph = std::time::Instant::now();
     let mut structs = StructTable::build(all);
@@ -12411,6 +12459,7 @@ fn lower_all(all: &[SourceFile<'_>]) -> Module {
     }
     crate::by_addr::rewrite(&mut m, &large_structs(&structs));
     crate::by_addr::target_last(&mut m);
+    crate::thread_statics::rewrite(&mut m);
     // N4: move the lowering diagnostics (unresolved bare names) into the module.
     m.diagnostics = LOWER_DIAGS.with(|d| std::mem::take(&mut *d.borrow_mut()));
     if !m.diagnostics.is_empty() {
@@ -13509,7 +13558,8 @@ struct MethodSig {
     mutates: bool,
 }
 
-/// N38: how an address is given (`ref`, `*`, `[]`) and what is there.
+/// N38: how an address is given (`ref`, `*`, `[]`) and what is there. N41: 3 is
+/// a delegate or `function`, with its signature ([`fn_sig_key`]).
 type ParamElem = Option<(u8, IrType)>;
 
 fn param_elems(params: &[AstParam], src: &str, t: &StructTable, env: TyEnv) -> Vec<ParamElem> {
@@ -13523,11 +13573,64 @@ fn param_elems(params: &[AstParam], src: &str, t: &StructTable, env: TyEnv) -> V
                 _ if matches!(p.modifier, Some((ParamModifier::Params, _))) => None,
                 AstType::Pointer { inner, .. } => Some((1, lower_ty_env(inner, src, t, env))),
                 AstType::Array { inner, .. } => Some((2, lower_ty_env(inner, src, t, env))),
-                _ => None,
+                _ => param_fn_sig(p, src, t, env).map(|s| (3, fn_sig_key(s))),
             }
         })
         .collect();
     if v.iter().all(Option::is_none) { Vec::new() } else { v }
+}
+
+/// The result and the parameters of a function value.
+type FnSig = (IrType, Vec<IrType>);
+
+thread_local! {
+    /// N41: the signatures of the delegate and `function` parameters seen.
+    static FN_SIGS: RefCell<Vec<FnSig>> = const { RefCell::new(Vec::new()) };
+}
+
+const FN_SIG_BASE: u32 = 0xF000_0000;
+
+/// N41: a stand-in type for a signature, the same for the same one: every
+/// function value has one IR type, and overloads may differ in nothing else.
+fn fn_sig_key(sig: FnSig) -> IrType {
+    FN_SIGS.with(|s| {
+        let mut s = s.borrow_mut();
+        let i = s.iter().position(|x| *x == sig).unwrap_or_else(|| {
+            s.push(sig);
+            s.len() - 1
+        });
+        IrType::Struct(StructId(FN_SIG_BASE + i as u32))
+    })
+}
+
+fn fn_sig_at(key: IrType) -> Option<FnSig> {
+    let IrType::Struct(id) = key else { return None };
+    FN_SIGS.with(|s| s.borrow().get(id.0.checked_sub(FN_SIG_BASE)? as usize).cloned())
+}
+
+/// N41: what a function value given as an argument may be: for each method it
+/// can name, the parameters it takes, as far as they are known.
+type FnAlts = Vec<Vec<Option<IrType>>>;
+
+/// How far the nearest of `alts` is from a parameter that gives `ptys`: 0 the
+/// same; `None` when none can take them.
+fn alts_differ(alts: &FnAlts, ptys: &[IrType]) -> Option<i32> {
+    alts.iter()
+        .filter(|a| a.len() == ptys.len())
+        .filter_map(|a| {
+            a.iter().zip(ptys).try_fold(0, |n, (takes, given)| match takes {
+                None => Some(n),
+                Some(t) if t == given => Some(n),
+                Some(IrType::Ref(t)) => match given {
+                    IrType::Ref(_) => {
+                        (RELATED.with(|r| r.borrow().affinity(*t, *given)).is_none_or(|x| x > 0)).then_some(n + 1)
+                    }
+                    _ => None,
+                },
+                Some(_) => None,
+            })
+        })
+        .min()
 }
 
 fn is_number(t: IrType) -> bool {
@@ -13538,7 +13641,14 @@ fn is_number(t: IrType) -> bool {
 fn elem_codes(elems: &[ParamElem]) -> String {
     elems
         .iter()
-        .map(|e| e.map_or_else(|| "_".to_string(), |(k, t)| format!("{}{}", ["r", "p", "a"][k as usize], type_codes(&[t]))))
+        .map(|e| match e {
+            None => "_".to_string(),
+            Some((3, t)) => {
+                let (ret, ptys) = fn_sig_at(*t).unwrap_or((IrType::Void, Vec::new()));
+                format!("f{}{}_", type_codes(&[ret]), type_codes(&ptys))
+            }
+            Some((k, t)) => format!("{}{}", ["r", "p", "a"][*k as usize], type_codes(&[*t])),
+        })
         .collect()
 }
 
@@ -13548,7 +13658,8 @@ thread_local! {
     static PARAMS_GIVEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The types of the arguments of the call being resolved, and what those
     /// that are addresses point at (`Lowerer::note_arg_elems`).
-    static ARG_ELEMS: RefCell<(Vec<IrType>, Vec<ParamElem>)> = const { RefCell::new((Vec::new(), Vec::new())) };
+    static ARG_ELEMS: RefCell<(Vec<IrType>, Vec<ParamElem>, Vec<Option<FnAlts>>)> =
+        const { RefCell::new((Vec::new(), Vec::new(), Vec::new())) };
 }
 
 /// How many of the arguments noted (if these are `tys`) point at something
@@ -13564,8 +13675,19 @@ fn elems_differ(c: &MethodSig, tys: &mut dyn ExactSizeIterator<Item = Option<IrT
             return 0;
         }
         let mut n = 0;
+        for (alts, y) in a.2.iter().zip(&c.elems) {
+            let (Some(alts), Some((3, sig))) = (alts, y) else { continue };
+            let Some((_, ptys)) = fn_sig_at(*sig) else { continue };
+            match alts_differ(alts, &ptys) {
+                Some(d) => n += d,
+                None => return i32::MAX,
+            }
+        }
         for (x, y) in a.1.iter().zip(&c.elems) {
             let (Some((xk, xt)), Some((yk, yt))) = (x, y) else { continue };
+            if *yk == 3 {
+                continue;
+            }
             if xt != yt && is_number(*xt) && is_number(*yt) {
                 return i32::MAX;
             }
@@ -13843,7 +13965,17 @@ fn param_default_texts(params: &[AstParam], src: &str) -> Vec<Option<String>> {
         .map(|p| {
             p.default.as_ref().and_then(|e| {
                 let sp = e.span();
-                src.get(sp.lo as usize..sp.hi as usize).map(str::to_string)
+                let text = src.get(sp.lo as usize..sp.hi as usize)?;
+                // N41: `Kind k = .A`: a call gives the text to no parameter of
+                // a known enum when the method is generic.
+                let dots = matches!(e, Expr::DotIdent { .. })
+                    && matches!(&p.ty, AstType::Path { segments, .. } if segments.iter().all(|s| s.args.is_empty()));
+                Some(if dots {
+                    let ty = p.ty.span();
+                    format!("{}{text}", src.get(ty.lo as usize..ty.hi as usize)?)
+                } else {
+                    text.to_string()
+                })
             })
         })
         .collect()
@@ -19481,6 +19613,7 @@ impl<'a> Lowerer<'a> {
     /// inferred parameter does.
     fn prime_fn_arg_target(&mut self, cands: &[MethodSig], args: &[Expr], src: &str) {
         self.prime_int_literals(cands, args, src);
+        let cands = &self.taking_fns(cands.to_vec(), args, src)[..];
         for (i, a) in args.iter().enumerate() {
             let mut sigs = cands.iter().filter_map(|s| {
                 let explicit = s.params.len() - usize::from(s.is_instance);
@@ -25026,7 +25159,91 @@ impl<'a> Lowerer<'a> {
             .zip(&tys)
             .map(|(a, t)| if *t == IrType::Ptr { self.arg_elem(a, src) } else { None })
             .collect();
-        ARG_ELEMS.with(|e| *e.borrow_mut() = (tys, elems));
+        let func = IrType::Struct(self.structs.func_struct);
+        let fns = args
+            .iter()
+            .zip(&tys)
+            .map(|(a, t)| if *t == func || *t == IrType::Ptr { self.fn_alts(a, src) } else { None })
+            .collect();
+        ARG_ELEMS.with(|e| *e.borrow_mut() = (tys, elems, fns));
+    }
+
+    /// N41: what the function value `a` takes: a lambda, the name of a method
+    /// (each of its overloads), or a variable or field of such a type.
+    fn fn_alts(&self, a: &Expr, src: &str) -> Option<FnAlts> {
+        let known = |p: &[IrType]| p.iter().map(|t| Some(*t)).collect::<Vec<_>>();
+        let of_methods = |owner: Option<StructId>, n: &str| -> Option<FnAlts> {
+            let mut cur = owner;
+            while let Some(id) = cur {
+                if let Some(c) = self.structs.methods[id.0 as usize].get(n) {
+                    let bound = c.iter().map(|s| known(&s.params[usize::from(s.is_instance)..]));
+                    // An instance method goes unbound to a `function R(T this, …)`.
+                    let unbound = c.iter().filter(|s| s.is_instance).map(|s| {
+                        let mut p = known(&s.params);
+                        if !matches!(p.first(), Some(Some(IrType::Ref(t))) if matches!(self.structs.kinds[t.0 as usize], StructKind::Ref)) {
+                            p[0] = None;
+                        }
+                        p
+                    });
+                    return Some(bound.chain(unbound).collect());
+                }
+                cur = self.structs.bases[id.0 as usize];
+            }
+            None
+        };
+        let named = self.alloc_method_ref(a, src);
+        if named.is_none()
+            && let Expr::Lambda { params, .. } = lambda_core(a)
+        {
+            // (Its parameters are names without types.)
+            return Some(vec![vec![None; params.len()]]);
+        }
+        match strip_parens(named.unwrap_or(a)) {
+            Expr::Ident(n) => {
+                let n = n.text(src);
+                if self.lookup(n).is_some() {
+                    return self.fn_sigs.get(n).map(|s| vec![known(&s.1)]);
+                }
+                if self.local_fns.contains_key(n) {
+                    return None;
+                }
+                if matches!(self.bare_member(n), Some(BareName::Field | BareName::Static(..))) {
+                    return self.field_fn_sig(self.cur_type, n).map(|s| vec![known(&s.1)]);
+                }
+                of_methods(self.cur_type, n)
+            }
+            Expr::Member { base, name, conditional: false, .. } => {
+                let n = name.text(src);
+                if let Some(s) = self.field_fn_sig_of(base, n, src) {
+                    return Some(vec![known(&s.1)]);
+                }
+                let owner = if self.names_type_path(base, src) {
+                    qualified_gen_owner(base, src, self.env, self.structs)
+                } else {
+                    self.expr_struct_id(base, src)
+                };
+                of_methods(owner, n)
+            }
+            _ => None,
+        }
+    }
+
+    /// N41: of the overloads `cands`, those that the function values among
+    /// `args` can go to (all, when that leaves none).
+    fn taking_fns(&self, cands: Vec<MethodSig>, args: &[Expr], src: &str) -> Vec<MethodSig> {
+        if cands.len() < 2 || !cands.iter().any(|c| c.elems.iter().any(|e| matches!(e, Some((3, _))))) {
+            return cands;
+        }
+        let alts: Vec<Option<FnAlts>> = args.iter().map(|a| self.fn_alts(a, src)).collect();
+        let fits = |c: &MethodSig| {
+            let of = c.elems.iter().zip(&alts).map(|(e, a)| match (e, a) {
+                (Some((3, sig)), Some(alts)) => fn_sig_at(*sig).map_or(Some(0), |(_, p)| alts_differ(alts, &p)),
+                _ => Some(0),
+            });
+            of.sum::<Option<i32>>()
+        };
+        let Some(best) = cands.iter().filter_map(fits).min() else { return cands };
+        cands.iter().filter(|c| fits(c) == Some(best)).cloned().collect()
     }
 
     fn arg_elem(&self, a: &Expr, src: &str) -> ParamElem {
@@ -26792,7 +27009,7 @@ impl<'a> Lowerer<'a> {
     fn run_plain_ctor(&mut self, this: Value, id: StructId, args: &[Expr], src: &str) {
         // N35: a lambda argument takes its parameter types from the
         // constructor's delegate parameter.
-        self.prime_ctor_lambdas(id, args);
+        self.prime_ctor_lambdas(id, args, src);
         let vals: Vec<(Value, IrType)> = args.iter().map(|a| self.expr(a, src)).collect();
         let tys: Vec<IrType> = vals.iter().map(|(_, t)| *t).collect();
         self.note_arg_elems(args, tys.clone(), src);
@@ -26822,15 +27039,15 @@ impl<'a> Lowerer<'a> {
 
     /// N35: the delegate types that the constructors of `id` give the lambdas
     /// among `args`, when every constructor of that arity agrees.
-    fn prime_ctor_lambdas(&self, id: StructId, args: &[Expr]) {
+    fn prime_ctor_lambdas(&self, id: StructId, args: &[Expr], src: &str) {
+        let takes = |c: &&MethodSig| c.params.len() == args.len() + 1 || takes_with_defaults(c, args.len());
+        let cands = || self.taking_fns(self.structs.ctors[id.0 as usize].iter().filter(takes).cloned().collect(), args, src);
+        let mut all = None;
         for (i, a) in args.iter().enumerate() {
             if !matches!(lambda_core(a), Expr::Lambda { .. }) {
                 continue;
             }
-            let mut sigs = self.structs.ctors[id.0 as usize]
-                .iter()
-                .filter(|c| c.params.len() == args.len() + 1 || takes_with_defaults(c, args.len()))
-                .filter_map(|c| c.param_fn_sigs.get(i).cloned().flatten());
+            let mut sigs = all.get_or_insert_with(cands).iter().filter_map(|c| c.param_fn_sigs.get(i).cloned().flatten());
             if let Some(first) = sigs.next()
                 && sigs.all(|s| s == first)
             {
@@ -26862,7 +27079,7 @@ impl<'a> Lowerer<'a> {
             );
             return;
         };
-        self.prime_ctor_lambdas(target, args);
+        self.prime_ctor_lambdas(target, args, src);
         let arg_vals: Vec<(Value, IrType)> = args.iter().map(|a| self.expr(a, src)).collect();
         let arg_tys: Vec<IrType> = arg_vals.iter().map(|(_, t)| *t).collect();
         self.note_arg_elems(args, arg_tys.clone(), src);
