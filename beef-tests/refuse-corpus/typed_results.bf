@@ -57,3 +57,13 @@ class Lambdas
 		let f = scope () => 3; // refuse: cannot tell the type of this lambda
 	}
 }
+
+class Spans
+{
+	static void Run()
+	{
+		char8[8] b = default;
+		let s = Span<char8>(&b); // refuse: cannot convert `char8[8]*` to `char8[]`
+		let t = Span<char8>(&b, 8);
+	}
+}

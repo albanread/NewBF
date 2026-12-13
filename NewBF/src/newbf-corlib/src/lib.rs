@@ -123,6 +123,7 @@ pub fn prelude() -> &'static [(&'static str, &'static str)] {
         ("ProgramArgs.bf", include_str!("../bf/ProgramArgs.bf")),
         // N39: `Array.Sort(arr, …)`.
         ("Array.bf", include_str!("../bf/Array.bf")),
+        ("ArrayMore.bf", include_str!("../bf/ArrayMore.bf")),
         ("BumpAllocator.bf", include_str!("../bf/BumpAllocator.bf")),
         ("Diagnostics.bf", include_str!("../bf/Diagnostics.bf")),
     ]
@@ -147,6 +148,7 @@ pub fn left_out_unless(file: &str) -> Option<&'static [&'static str]> {
         ],
         "ComptimeInfo.bf" => &["GetField", "GetMethod", "ComptimeFieldInfo", "ComptimeMethodInfo", "MethodError"],
         "Array.bf" => &["Array."],
+        "ArrayMore.bf" => &[".CopyTo(", ".IndexOf", ".Contains", ".SetAll(", ".CArray("],
         "Pool.bf" | "Handle.bf" => &["Pool", "Handle"],
         "HashSet.bf" => &["HashSet"],
         "IDisposable.bf" => &["IDisposable"],

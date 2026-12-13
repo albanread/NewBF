@@ -2324,7 +2324,13 @@ impl<'a, 'x> Checker<'a, 'x> {
                 }
                 let t = match &**callee {
                     Expr::DotIdent { name, .. } if self.text(*name) == "." => match want {
-                        Ty::Ptr(t) if matches!(**t, Ty::Named(..)) => (**t).clone(),
+                        // (Lowering knows no pointer a `.` stands for.)
+                        Ty::Ptr(t) if matches!(**t, Ty::Named(..) | Ty::Prim(_)) => {
+                            if let Some(w) = self.written(t) {
+                                self.put(callee.span(), w);
+                            }
+                            (**t).clone()
+                        }
                         t => t.clone(),
                     },
                     c => match self.type_expr(c) {
@@ -3182,6 +3188,28 @@ impl<'a, 'x> Checker<'a, 'x> {
                     return m.first().map_or(Val::unknown(), |m| match m.m {
                         Member::Method { return_ty, .. } => Val::of(self.ix.ty(return_ty, &self.ix.place_in(m.owner, m.part)).subst(&m.map)),
                         _ => Val::unknown(),
+                    });
+                }
+                // `array.CopyTo(other)`: ArrayMore.bf.
+                if let Ty::Array(of, 1) = &t
+                    && !conditional
+                    && !through_type
+                    && targs.is_empty()
+                    && matches!(n, "CopyTo" | "IndexOf" | "IndexOfStrict" | "Contains" | "ContainsStrict" | "SetAll" | "CArray")
+                    && !self.ix.ext_methods.contains(n)
+                    && let Some(w) = self.written(of)
+                {
+                    self.edit(base.span().lo, format!("ArrayOps.{n}<{w}>("));
+                    let to = args.first().map_or(span.hi, |a| a.span().lo);
+                    self.put(Span { lo: base.span().hi, hi: to, ..*name }, if args.is_empty() { ")".into() } else { ", ".into() });
+                    for a in args {
+                        self.want(a, if matches!(n, "CopyTo" | "CArray") { &Ty::Unknown } else { of });
+                    }
+                    return Val::of(match n {
+                        "Contains" | "ContainsStrict" => Ty::Prim(Prim::Bool),
+                        "IndexOf" | "IndexOfStrict" => Ty::Prim(Prim::Int),
+                        "CArray" => Ty::Ptr(of.clone()),
+                        _ => Ty::Void,
                     });
                 }
                 if matches!(t, Ty::Array(_, 1) | Ty::Sized(..))
@@ -4674,7 +4702,7 @@ impl<'a, 'x> Checker<'a, 'x> {
         let vals = self.given(&cands, args);
         // (The corlib lacks some of upstream's, and the compiler has some of
         // its own: `String("…")`.)
-        let known = user && !cands.is_empty();
+        let known = (user || d.name == "Span" && self.ix.files[self.place.file].user) && !cands.is_empty();
         let chosen = self.resolve_call(&cands, args, &vals, known, d.name, span);
         if let Some(i) = chosen {
             // (Lowering does not tell `this(IEnumerator<T>)` from the others.)

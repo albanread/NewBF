@@ -29,6 +29,13 @@ class String {
 	}
 	// N37: a copy of a view.
 	public this(StringView s, int offset, int length) : this(StringView(s.mPtr + offset, length)) { }
+	// N40: upstream's others.
+	public this(StringView s, int offset) : this(s.Substring(offset)) { }
+	public this(String s, int offset) : this(StringView(s).Substring(offset)) { }
+	public this(String s, int offset, int length) : this(StringView(s).Substring(offset, length)) { }
+	public this(char8* s, int length) : this(StringView(s, length)) { }
+	public this(char8[] s, int offset, int length) : this(StringView(s, offset, length)) { }
+	public this(char8 c, int count) : this(count) { for (int i = 0; i < count; i++) { this.Append(c); } }
 	public this(StringView s) {
 		int n = s.mLength;
 		this.mCapacity = n + 1;

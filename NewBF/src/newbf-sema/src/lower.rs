@@ -948,7 +948,7 @@ impl StructTable {
         //     the function definition agree). `fill_type_struct` skips enums
         //     (struct_kind = None), so it won't clobber the synthetic layout.
         for f in files {
-            register_payload_enums(&f.unit.items, f.src, &mut t);
+            register_payload_enums(&f.unit.items, f.src, &mut t, false);
         }
         // 1c. N6: a first delegate registration, so a generic method's
         //     `Func<T, R>` param is a `$Func` when its monomorph sig is recorded
@@ -1065,6 +1065,11 @@ impl StructTable {
         }
         for (fi, f) in files.iter().enumerate() {
             register_aliases(&f.unit.items, f.src, fi, &mut t);
+        }
+        // N40: a payload enum again, whose payloads may be the instances made
+        // since (`case Arr(List<Json> items)` was a bare pointer).
+        for f in files {
+            register_payload_enums(&f.unit.items, f.src, &mut t, true);
         }
         // 3c. N4/DE-T1: named concrete delegate signatures, before any member
         //     signature or `event` field is filled.
@@ -4815,6 +4820,11 @@ fn collect_insts_type<'a>(
             Member::Field { ty, .. } => {
                 use_in_type(ty, src, generics, gmethods, t, seen, monos, env)
             }
+            Member::EnumCase { payload, .. } => {
+                for p in payload {
+                    use_in_type(&p.ty, src, generics, gmethods, t, seen, monos, env);
+                }
+            }
             Member::Method {
                 params,
                 return_ty,
@@ -6421,13 +6431,13 @@ fn register_enum_type(td: &TypeDecl, src: &str, t: &mut StructTable) {
 /// types per slot are a follow-on). Runs *after* `fill_struct_fields` so that pass
 /// can't overwrite the synthetic field list. Records `payload_enums` (name → id)
 /// for type resolution + construction, and `enum_cases` (id → cases) for both.
-fn register_payload_enums(items: &[Item], src: &str, t: &mut StructTable) {
+fn register_payload_enums(items: &[Item], src: &str, t: &mut StructTable, again: bool) {
     for item in items {
         match item {
             Item::Namespace {
                 body: Some(body), ..
-            } => register_payload_enums(body, src, t),
-            Item::Type(td) => register_payload_enum_type(td, src, t),
+            } => register_payload_enums(body, src, t, again),
+            Item::Type(td) => register_payload_enum_type(td, src, t, again),
             _ => {}
         }
     }
@@ -6535,13 +6545,13 @@ fn payload_enum_slots(
     Some(slots)
 }
 
-fn register_payload_enum_type(td: &TypeDecl, src: &str, t: &mut StructTable) {
+fn register_payload_enum_type(td: &TypeDecl, src: &str, t: &mut StructTable, again: bool) {
     let _sg = crate::scope::enter_decl(td);
     if td.kind == TypeKind::Enum
         && enum_has_payload(td)
         && enum_is_layoutable(td)
         && td.generic_params.is_empty()
-        && !t.by_name.raw(&crate::scope::reg_name(td, src)).is_some()
+        && if again { t.payload_enums.raw(&crate::scope::reg_name(td, src)).is_some() } else { t.by_name.raw(&crate::scope::reg_name(td, src)).is_none() }
     {
         let enum_name = crate::scope::reg_name(td, src);
         // Collect cases as (name, discriminant, payload field IR types). Discriminants
@@ -6599,6 +6609,21 @@ fn register_payload_enum_type(td: &TypeDecl, src: &str, t: &mut StructTable) {
                 });
             }
             let nfields = fields.len();
+            if again {
+                if let Some(&id) = t.payload_enums.raw(&enum_name)
+                    && t.enum_cases.get(&id) != Some(&cases)
+                {
+                    t.defs[id.0 as usize].fields = fields;
+                    t.field_elems[id.0 as usize] = vec![None; nfields];
+                    t.enum_cases.insert(id, cases);
+                }
+                for m in &td.members {
+                    if let Member::Nested(n) = m {
+                        register_payload_enum_type(n, src, t, again);
+                    }
+                }
+                return;
+            }
             let id = StructId(t.defs.len() as u32);
             t.defs.push(StructDef {
                 name: enum_name.clone(),
@@ -6640,7 +6665,7 @@ fn register_payload_enum_type(td: &TypeDecl, src: &str, t: &mut StructTable) {
     let _sg = crate::scope::enter_decl(td);
     for m in &td.members {
         if let Member::Nested(n) = m {
-            register_payload_enum_type(n, src, t);
+            register_payload_enum_type(n, src, t, again);
         }
     }
 }
@@ -16671,6 +16696,14 @@ impl<'a> Lowerer<'a> {
         matches!(strip_parens(e), Expr::Ident(n) if self.lookup(n.text(src)).is_none() && self.names_a_type(n.text(src)))
     }
 
+    /// N40: whether the type this code is in has a method `n`. (`methods` is
+    /// empty in an instance of a generic method.)
+    fn has_method(&self, n: &str) -> bool {
+        self.methods.contains_key(n)
+            || std::iter::successors(self.cur_type, |c| self.structs.bases[c.0 as usize])
+                .any(|c| self.structs.methods[c.0 as usize].get(n).is_some_and(|v| v.iter().any(|m| !m.full_name.contains("$ctor"))))
+    }
+
     fn names_a_type(&self, name: &str) -> bool {
         self.structs.by_name.contains_key(name)
             || self.structs.enums.contains_key(name)
@@ -20963,7 +20996,7 @@ impl<'a> Lowerer<'a> {
                     && args.len() == 1
                     && (prim_struct_name(n).is_some() || matches!(n, "char8" | "char16" | "char32"))
                     && self.lookup(n).is_none()
-                    && !self.methods.contains_key(n)
+                    && !self.has_method(n)
                 {
                     let (v, t) = self.expr(&args[0], src);
                     let to = primitive(n);
@@ -20983,7 +21016,7 @@ impl<'a> Lowerer<'a> {
                 if let Expr::Ident(s) = &**callee
                     && let n = s.text(src)
                     && self.lookup(n).is_none()
-                    && !self.methods.contains_key(n)
+                    && !self.has_method(n)
                     && !self.local_fns.contains_key(n)
                     && !self.fn_sigs.contains_key(n)
                     && let Some(t) = self.structs.ty_of(n)
@@ -21018,7 +21051,7 @@ impl<'a> Lowerer<'a> {
                 // name constructs it, as `Pt(1, 2)` does (it lowered to undef).
                 if let Expr::Generic { base, .. } = &**callee
                     && match strip_parens(base) {
-                        Expr::Ident(n) => self.lookup(n.text(src)).is_none() && !self.methods.contains_key(n.text(src)),
+                        Expr::Ident(n) => self.lookup(n.text(src)).is_none() && !self.has_method(n.text(src)),
                         Expr::Member { .. } => true,
                         _ => false,
                     }
@@ -28768,14 +28801,37 @@ impl<'a> Lowerer<'a> {
     /// constructed value stored in a fresh heap block (freed by `delete`) or
     /// stack slot. `None` when the operand does not name a value struct.
     fn value_struct_alloc(&mut self, operand: &Expr, scope: bool, src: &str) -> Option<(Value, IrType)> {
-        if !matches!(operand, Expr::Call { .. }) || generic_new_parts(operand, src).is_some() {
+        // N40: `new int`, `scope float()`, `new S` without parentheses.
+        let bare = match operand {
+            Expr::Call { callee, args, .. } if args.is_empty() => &**callee,
+            e => e,
+        };
+        if let Expr::Ident(s) = bare
+            && self.lookup(s.text(src)).is_none()
+            && (self.env.iter().any(|(n, _)| n == s.text(src)) || self.names_a_type(s.text(src)))
+        {
+            match self.array_elem_ty(bare, src) {
+                Some(t @ (IrType::Int { .. } | IrType::Float { .. } | IrType::Bool)) => return Some(self.scalar_place(t, scope, operand, src)),
+                Some(IrType::Struct(_)) if matches!(operand, Expr::Ident(_)) => {
+                    let call = Expr::Call { span: *s, callee: Box::new(operand.clone()), args: Vec::new() };
+                    return self.value_struct_alloc(&call, scope, src);
+                }
+                _ => {}
+            }
+        }
+        // (`new S() { a = 1 }` as well.)
+        let made = match operand {
+            Expr::Initializer { base, .. } if !is_dot_init_base(base) => &**base,
+            e => e,
+        };
+        if !matches!(made, Expr::Call { .. }) || generic_new_parts(made, src).is_some() {
             return None;
         }
-        let pty = ctor_class_path_ty(operand, src, self.structs);
+        let pty = ctor_class_path_ty(made, src, self.structs);
         let sty0 = match pty {
             Some(t) => Some(t),
             None => {
-                let name = ctor_class_name(operand, src)?;
+                let name = ctor_class_name(made, src)?;
                 if self.lookup(name).is_some() {
                     return None;
                 }
@@ -28798,10 +28854,15 @@ impl<'a> Lowerer<'a> {
     /// N20: `S* p = scope .(…)` / `new .(…)`: the value struct `S` taken from
     /// the declared pointer type. `None` unless `e` has that shape.
     fn value_struct_alloc_dot(&mut self, elem: Option<IrType>, e: &Expr, src: &str) -> Option<(Value, IrType)> {
-        let Some(IrType::Struct(id)) = elem else { return None };
         let Expr::Prefix { kw: kw @ (PrefixKw::New | PrefixKw::Scope), operand, .. } = strip_parens(e) else {
             return None;
         };
+        if let Some(t @ (IrType::Int { .. } | IrType::Float { .. } | IrType::Bool)) = elem
+            && matches!(&**operand, Expr::Call { callee, args, .. } if args.is_empty() && matches!(&**callee, Expr::DotIdent { name, .. } if name.text(src) == "."))
+        {
+            return Some(self.scalar_place(t, matches!(kw, PrefixKw::Scope), operand, src));
+        }
+        let Some(IrType::Struct(id)) = elem else { return None };
         if !matches!(self.structs.kinds[id.0 as usize], StructKind::Value)
             || self.structs.sized_info.contains_key(&id)
             || !matches!(&**operand, Expr::Call { callee, .. } if matches!(&**callee, Expr::DotIdent { name, .. } if name.text(src) == "."))
@@ -28812,6 +28873,19 @@ impl<'a> Lowerer<'a> {
         let (v, t) = self.lower_arg_targeted(sty, operand, src)?;
         let v = self.coerce(v, t, sty);
         Some(self.value_struct_place(id, v, matches!(kw, PrefixKw::Scope), operand, src))
+    }
+
+    /// N40: room for a number, which begins as 0.
+    fn scalar_place(&mut self, t: IrType, scope: bool, operand: &Expr, src: &str) -> (Value, IrType) {
+        let p = if scope {
+            self.fb.alloca(t)
+        } else {
+            let size = self.size_of_ty(t);
+            self.heap_alloc(size, AllocKind::Raw, IrType::Ptr, Some((operand.span(), src)))
+        };
+        self.fb.store(p.clone(), Value::Const(Const::Zero(t)));
+        self.last_addr_elem = Some(t);
+        (p, IrType::Ptr)
     }
 
     fn value_struct_place(&mut self, id: StructId, v: Value, scope: bool, operand: &Expr, src: &str) -> (Value, IrType) {
