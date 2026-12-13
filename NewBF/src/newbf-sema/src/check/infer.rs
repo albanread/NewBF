@@ -541,6 +541,7 @@ impl<'a, 'x> Checker<'a, 'x> {
         let list = |a: &[Ty]| a.iter().map(|t| self.written(t)).collect::<Option<Vec<_>>>().map(|v| v.join(", "));
         Some(match t {
             Ty::Prim(p) => p.name().into(),
+            Ty::Const(n) => n.to_string(),
             Ty::Param(n) if self.place.gps.iter().any(|g| **g == **n) => n.to_string(),
             Ty::Param(n) if self.ix.chain(self.place.decl).any(|i| self.ix.decls[i].gps.iter().any(|g| **g == **n)) => n.to_string(),
             Ty::Named(id, args) => {
@@ -1293,6 +1294,10 @@ impl<'a, 'x> Checker<'a, 'x> {
         for a in arms {
             let n = self.locals.len();
             for p in a.pattern.iter().chain(&a.extra) {
+                if crate::lower::when_pattern(p, self.src) {
+                    self.cond(p);
+                    continue;
+                }
                 self.pattern(p, &v.ty);
             }
             if let Some(g) = &a.guard {
@@ -1699,6 +1704,18 @@ impl<'a, 'x> Checker<'a, 'x> {
                     {
                         self.edit(s.hi, format!("({t})"));
                         return v.clone();
+                    }
+                }
+                // N42: `b ? vec : 0`, where the struct is made of a number by
+                // an operator of its own (as upstream, the second to the first
+                // before the first to the second).
+                let own = |c: &Self, t: &Ty| matches!(t, Ty::Named(i, _) if !c.ix.decls[*i].is_ref() && !c.ix.is_typed_prim(*i));
+                if a.ty != b.ty && !a.ty.is_unknown() && !b.ty.is_unknown() {
+                    for (e, v, to) in [(els, &b, &a), (then, &a, &b)] {
+                        if (want.is_unknown() || *want == to.ty) && own(self, &to.ty) && self.ix.converts(v, &to.ty, None) == Tri::Yes && let Some(t) = self.written(&to.ty) {
+                            self.wrap(e.span(), format!("(({t})("), "))");
+                            return Val::of(to.ty.clone());
+                        }
                     }
                 }
                 self.join(a, b)
@@ -3943,17 +3960,24 @@ impl<'a, 'x> Checker<'a, 'x> {
                     });
                 }
                 // `array.CopyTo(other)`: ArrayMore.bf.
-                if let Ty::Array(of, 1) = &t
+                // (N42: and of a fixed-size one, through a `Span`.)
+                if let Ty::Array(of, 1) | Ty::Sized(of, _) = &t
                     && !conditional
                     && !through_type
                     && targs.is_empty()
+                    && !(matches!(t, Ty::Sized(..)) && matches!(n, "CopyTo" | "CArray"))
                     && matches!(n, "CopyTo" | "IndexOf" | "IndexOfStrict" | "Contains" | "ContainsStrict" | "SetAll" | "CArray")
                     && !self.ix.ext_methods.contains(n)
                     && let Some(w) = self.written(of)
                 {
-                    self.edit(base.span().lo, format!("ArrayOps.{n}<{w}>("));
+                    let (on, shut) = if matches!(t, Ty::Sized(..)) {
+                        (format!("SizedOps.{n}<{w}>((Span<{w}>)("), ")")
+                    } else {
+                        (format!("ArrayOps.{n}<{w}>("), "")
+                    };
+                    self.edit(base.span().lo, on);
                     let to = args.first().map_or(span.hi, |a| a.span().lo);
-                    self.put(Span { lo: base.span().hi, hi: to, ..*name }, if args.is_empty() { ")".into() } else { ", ".into() });
+                    self.put(Span { lo: base.span().hi, hi: to, ..*name }, format!("{shut}{}", if args.is_empty() { ")" } else { ", " }));
                     for a in args {
                         self.want(a, if matches!(n, "CopyTo" | "CArray") { &Ty::Unknown } else { of });
                     }
@@ -4043,6 +4067,14 @@ impl<'a, 'x> Checker<'a, 'x> {
                     && let Some(v) = self.extension_call(base, *name, args, &b.ty, &targs, callee)
                 {
                     return v;
+                }
+                // N42: attr_fold.rs writes these.
+                if m.is_empty() && matches!(n, "GetCustomAttribute" | "HasCustomAttribute") && args.is_empty() && let [of] = &targs[..] {
+                    return match self.ix.corlib_ty("Result") {
+                        _ if n == "HasCustomAttribute" => Val::of(Ty::Prim(Prim::Bool)),
+                        Ty::Named(id, _) if self.ix.decls[id].gps.len() == 1 => Val::of(Ty::Named(id, [of.clone()].into())),
+                        _ => Val::unknown(),
+                    };
                 }
                 if m.is_empty() {
                     self.no_such(*name, &t, "method");
@@ -5918,7 +5950,7 @@ impl<'a, 'x> Checker<'a, 'x> {
             Ty::Named(i, _) => self.ix.decls[*i].is(TypeKind::Enum) && !self.ix.has_payload(*i),
             Ty::Prim(p) => p.is_char() || matches!(p, Prim::I64 | Prim::U64),
             // (What this code's own `T` is called, only its name says.)
-            Ty::Param(_) | Ty::Array(..) | Ty::Ptr(_) | Ty::Nullable(_) | Ty::Tuple(_) => true,
+            Ty::Param(_) | Ty::Const(_) | Ty::Array(..) | Ty::Ptr(_) | Ty::Nullable(_) | Ty::Tuple(_) => true,
             _ => false,
         };
         // (Lowering finds a `T` given as it is, or as a type's argument.)

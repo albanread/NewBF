@@ -407,6 +407,10 @@ impl<'a> Flow<'a, '_, '_, '_> {
             default |= a.pattern.is_none();
             self.at = start.clone();
             for p in a.pattern.iter().chain(&a.extra) {
+                if crate::lower::when_pattern(p, self.c.src) {
+                    self.expr(p);
+                    continue;
+                }
                 dots |= self.is_case(p);
                 self.pattern(p);
             }

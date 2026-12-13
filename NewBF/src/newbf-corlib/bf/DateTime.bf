@@ -9,7 +9,7 @@
 enum DayOfWeek { Sunday, Monday, Tuesday, Wednesday, Thursday, Friday, Saturday }
 enum DateTimeKind { Unspecified, Utc, Local }
 
-struct DateTime {
+struct DateTime : IFormattable {
 	const int64 TicksPerDay = 864000000000;
 	const int64 MaxTicks = 3155378975999999999;
 	const int64 TicksMask = 0x3FFFFFFFFFFFFFFF;
@@ -264,14 +264,19 @@ struct DateTime {
 		}
 	}
 
-	public void ToString(String strBuffer) { this.ToString(strBuffer, "G"); }
-	public void ToLongDateString(String outString) { this.ToString(outString, "D"); }
-	public void ToLongTimeString(String outString) { this.ToString(outString, "T"); }
-	public void ToShortDateString(String outString) { this.ToString(outString, "d"); }
-	public void ToShortTimeString(String outString) { this.ToString(outString, "t"); }
+	public void ToString(String strBuffer) { this.ToString(strBuffer, StringView("G")); }
+	public void ToString(String outString, IFormatProvider provider) { this.ToString(outString, StringView("G")); }
+	public void ToString(String outString, String format, IFormatProvider provider) {
+		if (format == null) { this.ToString(outString, StringView("G")); return; }
+		this.ToString(outString, StringView(format));
+	}
+	public void ToLongDateString(String outString) { this.ToString(outString, StringView("D")); }
+	public void ToLongTimeString(String outString) { this.ToString(outString, StringView("T")); }
+	public void ToShortDateString(String outString) { this.ToString(outString, StringView("d")); }
+	public void ToShortTimeString(String outString) { this.ToString(outString, StringView("t")); }
 	public void ToString(String outString, StringView format) {
 		if (format.Length != 1) {
-			if (format.Length == 0) { this.ToString(outString, "G"); return; }
+			if (format.Length == 0) { this.ToString(outString, StringView("G")); return; }
 			this.ByPattern(outString, format);
 			return;
 		}

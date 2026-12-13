@@ -294,6 +294,9 @@ impl<'a> Checker<'a, '_> {
         let mut seen: Vec<&str> = Vec::new();
         for a in arms {
             for p in a.pattern.iter().chain(&a.extra) {
+                if crate::lower::when_pattern(p, self.src) {
+                    continue;
+                }
                 let (name, args) = match p {
                     Expr::DotIdent { name, .. } | Expr::Member { name, .. } | Expr::Ident(name) => (self.text(*name), &[][..]),
                     Expr::Call { callee, args, .. } => match &**callee {

@@ -18,6 +18,7 @@ use crate::fxmap::{HashMap, HashSet};
 use newbf_lexer::{FileId, Span, Token, TokenKind, lex};
 use newbf_parser::{CompUnit, Item, Member, Type, TypeDecl, TypeKind};
 
+use crate::check::NOTE;
 use crate::const_type::{each_type, generic_args};
 
 type Edits = Vec<(usize, usize, String)>;
@@ -168,11 +169,19 @@ fn words(text: &str) -> HashSet<&str> {
 }
 
 /// The tokens of `src[lo..hi]`, and behind an interpolated string those of its
-/// `{…}` (N42).
-fn tokens_with_holes(src: &str, lo: usize, hi: usize, out: &mut Vec<Token>) {
+/// `{…}`, and those of a type that the check has noted (N42).
+pub(crate) fn tokens_with_holes(src: &str, lo: usize, hi: usize, out: &mut Vec<Token>) {
     let mut depth = 0i32;
     for mut t in lex(&src[lo..hi], FileId(0)) {
         if t.kind.is_trivia() {
+            let (a, z) = (t.span.lo as usize + lo, t.span.hi as usize + lo);
+            if src[a..z].starts_with(&NOTE[1..]) && z - a > 5 {
+                let end = out.len();
+                tokens_with_holes(src, a + NOTE.len() - 1, z - 2, out);
+                while out.len() > end && out.last().is_some_and(|t| t.kind == TokenKind::Eof) {
+                    out.pop();
+                }
+            }
             continue;
         }
         // (Within a hole, up to the `}` that ends it.)

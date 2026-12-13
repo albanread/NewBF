@@ -188,6 +188,13 @@ namespace System
 			return .Ok;
 		}
 
+		public Result<T> GetValue<T>(Object target)
+		{
+			T val;
+			if (this.GetValue<T>(target, out val) case .Err) return .Err;
+			return .Ok(val);
+		}
+
 		public Result<void> SetValue(Object target, Object value)
 		{
 			void* p = Place(target);

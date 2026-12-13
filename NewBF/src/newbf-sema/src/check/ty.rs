@@ -191,6 +191,8 @@ pub(super) enum Ty {
     Fn { dlg: bool, ret: Rc<Ty>, params: Rc<[Ty]>, outs: Outs },
     /// A type parameter.
     Param(Rc<str>),
+    /// N42: the number given to a `const` parameter (`Matrix<int, 3>`).
+    Const(i128),
     /// A type itself, where an expression names one (`Foo.Bar`).
     Meta(Rc<Ty>),
     /// `Event<D>` or `event D`: only what its handlers are is known.
@@ -993,6 +995,10 @@ impl<'a> Index<'a> {
                     None => self.given_by_default(expr, src),
                 };
             }
+            Type::ConstArg { value, .. } => match self.const_int(value, at, &|_| None, 0) {
+                Some(n) => Ty::Const(n),
+                None => return Found::Maybe,
+            },
             _ => return Found::Maybe,
         })
     }
@@ -1474,6 +1480,7 @@ impl<'a> Index<'a> {
                 format!("{} {}({})", if *dlg { "delegate" } else { "function" }, self.show(ret), list(params))
             }
             Ty::Param(n) => n.to_string(),
+            Ty::Const(n) => n.to_string(),
             Ty::Meta(t) => self.show(t),
             Ty::Event(t) => format!("Event<{}>", self.show(t)),
         }

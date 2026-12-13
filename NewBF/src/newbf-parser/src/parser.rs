@@ -2305,6 +2305,8 @@ impl<'a> Parser<'a> {
             let pattern = if self.eat_kw(Keyword::Case) {
                 let cast = (self.at_kw(Keyword::Let) || self.at_kw(Keyword::Var))
                     && self.nth_kind(2) == TokenKind::Keyword(Keyword::As);
+                // N42: `case when <condition>:`, also as one of several.
+                let only = self.eat_kw(Keyword::When);
                 let first = if cast {
                     let e = self.unary();
                     self.pattern_as();
@@ -2318,6 +2320,7 @@ impl<'a> Parser<'a> {
                         break;
                     }
                     let before = self.pos;
+                    self.eat_kw(Keyword::When);
                     let e = self.expr();
                     if self.pos == before {
                         break;
@@ -2326,7 +2329,7 @@ impl<'a> Parser<'a> {
                 }
                 // Optional `when <guard>` clause: `case .Circle(let x, let y)
                 // when x == 10:`. Captured so lowering can gate the arm on it.
-                if self.eat_kw(Keyword::When) {
+                if !only && self.eat_kw(Keyword::When) {
                     guard = Some(self.expr());
                 }
                 Some(first)

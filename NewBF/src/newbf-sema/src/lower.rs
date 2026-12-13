@@ -1360,7 +1360,8 @@ impl StructTable {
             if differ == i32::MAX {
                 continue;
             }
-            let score = score as i32 - 512 * differ;
+            let shapes: Vec<ArgShape> = tys.iter().map(|t| ArgShape::Concrete(*t)).collect();
+            let score = score as i32 - 512 * differ - 1024 * pointers_to_classes(&c.params[1..], &shapes);
             if best.is_none_or(|(_, b)| score > b) {
                 best = Some((c, score));
             }
@@ -1424,7 +1425,7 @@ impl StructTable {
             if differ == i32::MAX {
                 continue;
             }
-            let raw = raw as i32 - 512 * differ;
+            let raw = raw as i32 - 512 * differ - 1024 * pointers_to_classes(formal, arg_shapes);
             if best.is_none_or(|(_, bs)| raw > bs) {
                 best = Some((c, raw));
             }
@@ -7303,7 +7304,7 @@ fn fill_fields_at(
             }
             // N8: any other initializer runs in the type's `$finit`.
             else if let Some(e) = init
-                && !is_default_expr(e, src)
+                && (!is_default_expr(e, src) || matches!((e, ty), (Expr::Call { .. }, AstType::Nullable { .. })))
                 && !matches!(e, Expr::Ident(q) if q.text(src) == "?")
             {
                 t.field_init_dyn
@@ -8234,7 +8235,7 @@ fn append_extension_fields(
             }
             // N9: any other initializer runs in this extension's `$finit$x…`.
             else if let Some(e) = init
-                && !is_default_expr(e, src)
+                && (!is_default_expr(e, src) || matches!((e, ty), (Expr::Call { .. }, AstType::Nullable { .. })))
                 && !matches!(e, Expr::Ident(q) if q.text(src) == "?")
             {
                 let suffix = ext_finit_suffix(td);
@@ -10021,6 +10022,12 @@ fn collect_body_local_names(stmt: &Stmt, src: &str, out: &mut HashSet<String>) {
 /// condition can take (`&&`/`||`/`!`/parens/`not case`), since a case-test can
 /// appear under those without changing that `e` is bound for the guarded branch.
 /// N38: the names a `switch` arm's pattern binds.
+/// N42: `case when n > 3:`: a condition in the place of a pattern.
+pub(crate) fn when_pattern(p: &Expr, src: &str) -> bool {
+    let before = src.get(..p.span().lo as usize).unwrap_or("").trim_end();
+    before.strip_suffix("when").is_some_and(|b| b.ends_with([' ', ',', '\t', '\n', '\r']))
+}
+
 fn pattern_names(p: &Expr, src: &str, out: &mut HashSet<String>) {
     for b in enum_pattern(p, src).into_iter().flat_map(|(_, binds)| binds) {
         out.insert(b.text(src).to_string());
@@ -14232,6 +14239,27 @@ thread_local! {
 /// How many of the arguments noted (if these are `tys`) point at something
 /// else than `c`'s parameters; `i32::MAX` when one is the address of another
 /// type of number, which cannot be meant.
+/// N42: how many arguments are a pointer (a text literal is one to `char8`)
+/// where `formal` has a class or an interface that no pointer becomes:
+/// `F("x")` went to `F(IFormatProvider)` before `F(StringView)`.
+fn pointers_to_classes(formal: &[IrType], given: &[ArgShape]) -> i32 {
+    if !formal.iter().zip(given).any(|(f, g)| matches!((f, g), (IrType::Ref(_), ArgShape::Concrete(IrType::Ptr)))) {
+        return 0;
+    }
+    ARG_ELEMS.with(|a| {
+        let a = a.borrow();
+        if a.0.len() != given.len() || !a.0.iter().zip(given).all(|(x, g)| !matches!(g, ArgShape::Concrete(y) if x != y)) {
+            return 0;
+        }
+        RELATED.with(|r| {
+            let r = r.borrow();
+            let no = |f: &IrType| matches!(f, IrType::Ref(id) if Some(*id) != r.string && Some(*id) != r.object
+                && r.kinds.get(id.0 as usize).is_some_and(|k| !matches!(k, StructKind::Value)));
+            formal.iter().zip(&a.1).filter(|(f, e)| matches!(e, Some((1, IrType::Int { bits: 8, .. }))) && no(f)).count() as i32
+        })
+    })
+}
+
 fn elems_differ(c: &MethodSig, tys: &mut dyn ExactSizeIterator<Item = Option<IrType>>) -> i32 {
     if c.elems.is_empty() {
         return 0;
@@ -14718,6 +14746,7 @@ fn pick_overload_shapes<'s>(
         if differ == i32::MAX {
             continue;
         }
+        cannot += pointers_to_classes(&formal[..fixed], arg_shapes);
         let score = raw.saturating_sub(penalty) as i32 - cannot * 1024 - differ * 512;
         if best.is_none_or(|(_, bs)| score > bs) {
             best = Some((c, score));
@@ -21315,24 +21344,8 @@ impl<'a> Lowerer<'a> {
             }
         }
         // N35: `default(T)` where no type is expected.
-        if let Expr::Call { callee, args, .. } = e
-            && let Expr::Ident(d) = &**callee
-            && d.text(src) == "default"
-            && let [arg] = args.as_slice()
-        {
-            let ty = match strip_parens(arg) {
-                Expr::Ident(n) => {
-                    let ty = AstType::Path { span: *n, segments: vec![TypeSeg { name: *n, args: vec![] }] };
-                    Some(lower_ty_env(&ty, src, self.structs, self.env))
-                }
-                a => self.type_id_of(a, src).map(|id| match self.structs.kinds[id.0 as usize] {
-                    StructKind::Value => IrType::Struct(id),
-                    _ => IrType::Ref(id),
-                }),
-            };
-            if let Some(t) = ty {
-                return (zero_of(t), t);
-            }
+        if let Some(t) = self.default_of(e, src) {
+            return (zero_of(t), t);
         }
         // N27: `float[2](a, b)` builds the fixed-size array `float[2]`.
         if let Expr::Call { callee, args, .. } = e
@@ -25046,6 +25059,15 @@ impl<'a> Lowerer<'a> {
     /// whitespace ignored — `operator +` and `operator+` are the same), coerce
     /// each operand to the method's declared parameter type, and emit the call.
     /// `None` if neither type defines it (the caller then tries the kernel paths).
+    /// N42: the type an overload is chosen by: a text literal is a `String`,
+    /// and no object of another class.
+    fn choice_ty(&self, v: &Value, t: IrType) -> IrType {
+        match (v, self.structs.by_name.get("String")) {
+            (Value::Const(Const::Str(_)), Some(s)) => IrType::Ref(*s),
+            _ => t,
+        }
+    }
+
     fn try_operator_overload(
         &mut self,
         sym: &str,
@@ -25080,8 +25102,9 @@ impl<'a> Lowerer<'a> {
                 Some(_) => mirror(known),
                 None => sym,
             };
-            let direct = self.operator_candidate(want, lt, rt, false);
-            let swapped = self.operator_candidate(swapped_sym, rt, lt, true);
+            let (lc, rc) = (self.choice_ty(&l, lt), self.choice_ty(&r, rt));
+            let direct = self.operator_candidate(want, lc, rc, false);
+            let swapped = self.operator_candidate(swapped_sym, rc, lc, true);
             let (sig, args) = match (direct, swapped) {
                 (Some((a, x)), Some((_, y))) if x >= y => (a, [(l.clone(), lt), (r.clone(), rt)]),
                 (Some((a, _)), None) => (a, [(l.clone(), lt), (r.clone(), rt)]),
@@ -25334,6 +25357,13 @@ impl<'a> Lowerer<'a> {
         // `.Err → default` (zeroed `T`). Without this it falls through to
         // `Expr::Ident("default")` → `undef(I64)` (garbage when coerced).
         if is_default_expr(e, src) {
+            // N42: `int? n = default(int)` is 0 and not null.
+            if nullable_inner(self.structs, target).is_some()
+                && let Some(t) = self.default_of(e, src)
+                && t != target
+            {
+                return Some((self.coerce(zero_of(t), t, target), target));
+            }
             return Some((zero_of(target), target));
         }
         // N11: `.(a, b, …)` for a fixed-size array `T[N]`: the elements in
@@ -27072,6 +27102,10 @@ impl<'a> Lowerer<'a> {
     /// (`select`). `(.)default` is the default value: discriminant 0 and a
     /// zero payload. `None`: the case is unknown, so it never matches.
     fn enum_pat_cond(&mut self, addr: &Value, id: StructId, pat: &Expr, src: &str) -> Option<Value> {
+        if when_pattern(pat, src) {
+            let (v, t) = self.expr(pat, src);
+            return Some(self.coerce_bool(v, t));
+        }
         let i32t = self.structs.disc_ty(id);
         let da = self.fb.field_addr(addr.clone(), id, 0);
         let d = self.fb.load(da, i32t);
@@ -27648,6 +27682,10 @@ impl<'a> Lowerer<'a> {
     /// `?`, a range `a...b`, a tuple of patterns, a case of an enum with
     /// values, or a value it equals.
     fn value_pat(&mut self, scrutinee: &Expr, v: Value, t: IrType, pat: &Expr, hint: Option<&str>, src: &str) -> Value {
+        if when_pattern(pat, src) {
+            let (v, t) = self.expr(pat, src);
+            return self.coerce_bool(v, t);
+        }
         match strip_parens(pat) {
             Expr::Ident(s) if matches!(s.text(src), "?" | "_") => return Value::bool(true),
             Expr::Ident(s) if var_decl_before(*s, src) => {
@@ -28569,7 +28607,7 @@ impl<'a> Lowerer<'a> {
         src: &str,
     ) -> Option<(Value, IrType)> {
         let (body_ptr, owner) = self.struct_base(base, src)?;
-        let arg_tys: Vec<IrType> = arg_vals.iter().map(|(_, t)| *t).collect();
+        let arg_tys: Vec<IrType> = arg_vals.iter().map(|(v, t)| self.choice_ty(v, *t)).collect();
         if let [arg] = arg_vals.as_slice() {
             self.check_seq(owner, &body_ptr, arg, base.span(), src);
         }
@@ -28621,7 +28659,7 @@ impl<'a> Lowerer<'a> {
         }
         let vpt = fixed.first().map(|s| *s.params.last().unwrap());
         let (rv, rt) = vpt.and_then(|pt| self.lower_arg_targeted(pt, value, src)).unwrap_or_else(|| self.expr(value, src));
-        let tys: Vec<IrType> = vals.iter().map(|(_, t)| *t).chain(std::iter::once(rt)).collect();
+        let tys: Vec<IrType> = vals.iter().map(|(v, t)| self.choice_ty(v, *t)).chain(std::iter::once(rt)).collect();
         let Some(setter) = pick_overload(&fixed, &tys, true).cloned() else { return false };
         let mut call_args = vec![obj];
         for (i, (v, t)) in vals.into_iter().enumerate() {
@@ -28650,7 +28688,7 @@ impl<'a> Lowerer<'a> {
         }
         let arg_tys: Vec<IrType> = arg_vals
             .iter()
-            .map(|(_, t)| *t)
+            .map(|(v, t)| self.choice_ty(v, *t))
             .chain(std::iter::once(rhs_ty))
             .collect();
         let cands = self.structs.methods[owner.0 as usize].get("set_this")?;
@@ -28706,7 +28744,7 @@ impl<'a> Lowerer<'a> {
         if let [arg] = arg_vals.as_slice() {
             self.check_seq(owner, &body_ptr, arg, base.span(), src);
         }
-        let arg_tys: Vec<IrType> = arg_vals.iter().map(|(_, t)| *t).collect();
+        let arg_tys: Vec<IrType> = arg_vals.iter().map(|(v, t)| self.choice_ty(v, *t)).collect();
         let getter = self.structs.methods[owner.0 as usize]
             .get("get_this")
             .and_then(|c| pick_overload(c, &arg_tys, true))?
@@ -31946,6 +31984,25 @@ impl<'a> Lowerer<'a> {
             return (v, t);
         }
         (v, t)
+    }
+
+    /// The `T` of `default(T)`.
+    fn default_of(&self, e: &Expr, src: &str) -> Option<IrType> {
+        let Expr::Call { callee, args, .. } = e else { return None };
+        let (Expr::Ident(d), [arg]) = (&**callee, args.as_slice()) else { return None };
+        if d.text(src) != "default" {
+            return None;
+        }
+        match strip_parens(arg) {
+            Expr::Ident(n) => {
+                let ty = AstType::Path { span: *n, segments: vec![TypeSeg { name: *n, args: vec![] }] };
+                Some(lower_ty_env(&ty, src, self.structs, self.env))
+            }
+            a => self.type_id_of(a, src).map(|id| match self.structs.kinds[id.0 as usize] {
+                StructKind::Value => IrType::Struct(id),
+                _ => IrType::Ref(id),
+            }),
+        }
     }
 
     /// N42: `this` in a struct, given to a parameter, is the struct and not its

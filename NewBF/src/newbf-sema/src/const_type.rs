@@ -372,7 +372,8 @@ struct Want {
 /// The rewrites of every reference in `src` to a type in `types` whose const
 /// arguments are constants.
 fn refs(src: &str, types: &HashMap<String, Vec<CgType>>, consts: &Consts, edits: &mut Edits, want: &mut Vec<Want>) {
-    let toks: Vec<Token> = lex(src, FileId(0)).into_iter().filter(|t| !t.kind.is_trivia()).collect();
+    let mut toks: Vec<Token> = Vec::new();
+    crate::nested_lift::tokens_with_holes(src, 0, src.len(), &mut toks);
     let mut i = 0;
     while i + 1 < toks.len() {
         if toks[i].kind == TokenKind::Ident
@@ -623,12 +624,23 @@ fn clone_text(t: &CgType, src: &str, w: &Want, done: &Edits) -> String {
         } else if tk.kind.is_trivia() && src[lo..hi].contains('\n') {
             edits.push((lo, hi, " ".to_string()));
         } else if tk.kind == TokenKind::InterpStr {
-            // A hole that names a parameter: `{C}`.
-            let mut text = src[lo..hi].to_string();
-            for (g, v) in &binds {
-                text = text.replace(&format!("{{{g}}}"), &format!("{{{v}}}"));
+            // A hole that names a parameter: `{C}`, N42 `{C * 2}`.
+            let mut inner: Vec<Token> = Vec::new();
+            crate::nested_lift::tokens_with_holes(src, lo, hi, &mut inner);
+            let mut at = TokenKind::Eof;
+            let mut holes: Edits = Vec::new();
+            for t in inner {
+                let (a, z) = (t.span.lo as usize, t.span.hi as usize);
+                if t.kind == TokenKind::Ident
+                    && !matches!(at, TokenKind::Dot | TokenKind::QuestionDot)
+                    && let Some(v) = binds.get(&src[a..z])
+                {
+                    holes.push((a - lo, z - lo, v.clone()));
+                }
+                at = t.kind;
             }
-            edits.push((lo, hi, text));
+            holes.dedup();
+            edits.push((lo, hi, apply(&src[lo..hi], holes)));
         } else if tk.kind == TokenKind::Ident
             && !matches!(before, TokenKind::Dot | TokenKind::QuestionDot)
             && let Some(v) = binds.get(&src[lo..hi])
