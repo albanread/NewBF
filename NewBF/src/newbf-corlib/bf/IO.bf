@@ -22,6 +22,10 @@ class FileIO {
 	[LinkName("newbf_file_read")] public static extern int64 Read(int64 h, char8* buf, int32 cap);
 	[LinkName("newbf_file_write")] public static extern int64 Write(int64 h, char8* buf, int32 len);
 	[LinkName("newbf_file_close")] public static extern void Close(int64 h);
+	[LinkName("newbf_file_open_as")] public static extern int64 OpenAs(char8* p, int32 len, int32 mode, int32 access);
+	[LinkName("newbf_file_seek")] public static extern int64 Seek(int64 h, int64 to, int32 from);
+	[LinkName("newbf_file_size")] public static extern int64 Size(int64 h);
+	[LinkName("newbf_file_resize")] public static extern int64 Resize(int64 h, int64 size);
 	[LinkName("newbf_path_kind")] public static extern int32 PathKind(char8* p, int32 len);
 	[LinkName("newbf_path_delete")] public static extern int64 Delete(char8* p, int32 len, int32 dir);
 	[LinkName("newbf_dir_create")] public static extern int64 CreateDir(char8* p, int32 len);
@@ -426,49 +430,92 @@ abstract class Stream {
 	}
 }
 
+// N42: as upstream's (Copyright (c) 2019 BeefyTech LLC, MIT), without the
+// buffer: how a file is opened, and a place in it that can be changed.
+enum FileMode : int32 {
+	CreateNew = 1,
+	Create = 2,
+	Open = 3,
+	OpenOrCreate = 4,
+	Truncate = 5,
+	Append = 6
+}
+enum FileAccess {
+	Read = 1,
+	Write = 2,
+	ReadWrite = 3
+}
+
 class FileStream : Stream {
 	int64 mHandle;
-	int64 mAt;
+	bool mReads;
 	bool mWrites;
 
 	public ~this() { this.Close(); }
-	Result<bool, FileError> OpenAs(StringView path, int32 mode) {
+	Result<bool, FileError> OpenAs(StringView path, int32 mode, int32 access) {
 		this.Close();
-		int64 h = FileIO.Open(path.Ptr, (int32)path.Length, mode);
+		int64 h = FileIO.OpenAs(path.Ptr, (int32)path.Length, mode, access);
 		if (h <= 0) { return .Err(FileIO.ErrOf(h)); }
 		this.mHandle = h;
-		this.mWrites = mode != 0;
+		this.mReads = (access & 1) != 0;
+		this.mWrites = (access & 2) != 0;
 		return .Ok(true);
 	}
-	public Result<bool, FileError> Create(StringView path) { return OpenAs(path, 1); }
-	// For reading.
-	public Result<bool, FileError> Open(StringView path) { return OpenAs(path, 0); }
+	// An empty file of that name, to write and to read.
+	public Result<bool, FileError> Create(StringView path) { return OpenAs(path, 2, 3); }
+	public Result<bool, FileError> Create(StringView path, FileAccess access) { return OpenAs(path, 2, (int32)access); }
+	// A file that is there: to read and to write, or where that is not allowed
+	// to read.
+	public Result<bool, FileError> Open(StringView path) {
+		if (OpenAs(path, 3, 3) case .Err(let e)) {
+			if (e != .AccessDenied) { return .Err(e); }
+			return OpenAs(path, 3, 1);
+		}
+		return .Ok(true);
+	}
+	public Result<bool, FileError> Open(StringView path, FileAccess access) { return OpenAs(path, 3, (int32)access); }
+	public Result<bool, FileError> Open(StringView path, FileMode mode, FileAccess access) {
+		return OpenAs(path, (int32)mode, (int32)access);
+	}
 	public override Result<void> Close() {
 		if (this.mHandle > 0) { FileIO.Close(this.mHandle); }
 		this.mHandle = 0;
-		this.mAt = 0;
 		return .Ok;
 	}
-	// NewBF cannot move in a file yet: it is read or written from its start.
 	public override int64 Position {
-		get { return this.mAt; }
-		set { if (value != this.mAt) { Runtime.FatalError("NewBF's FileStream cannot change its Position yet"); } }
+		get {
+			if (this.mHandle <= 0) { return 0; }
+			return FileIO.Seek(this.mHandle, 0, 1);
+		}
+		set { FileIO.Seek(this.mHandle, value, 0); }
 	}
 	public override int64 Length {
-		get { Runtime.FatalError("NewBF's FileStream does not know its Length yet"); }
+		get {
+			if (this.mHandle <= 0) { return 0; }
+			return FileIO.Size(this.mHandle);
+		}
 	}
-	public override bool CanRead { get { return this.mHandle > 0 && !this.mWrites; } }
+	public override Result<void> Seek(int64 pos, SeekKind seekKind = .Absolute) {
+		int32 from = 0;
+		if (seekKind == .Relative) { from = 1; }
+		if (seekKind == .FromEnd) { from = 2; }
+		if (FileIO.Seek(this.mHandle, pos, from) < 0) { return .Err; }
+		return .Ok;
+	}
+	public override Result<void> SetLength(int64 length) {
+		if (FileIO.Resize(this.mHandle, length) < 0) { return .Err; }
+		return .Ok;
+	}
+	public override bool CanRead { get { return this.mHandle > 0 && this.mReads; } }
 	public override bool CanWrite { get { return this.mHandle > 0 && this.mWrites; } }
 	public override Result<int> TryRead(Span<uint8> data) {
 		int64 n = FileIO.Read(this.mHandle, (char8*)data.Ptr, (int32)data.Length);
 		if (n < 0) { return .Err; }
-		this.mAt += n;
 		return .Ok(n);
 	}
 	public override Result<int> TryWrite(Span<uint8> data) {
 		int64 n = FileIO.Write(this.mHandle, (char8*)data.Ptr, (int32)data.Length);
 		if (n < 0) { return .Err; }
-		this.mAt += n;
 		return .Ok(n);
 	}
 }

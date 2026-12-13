@@ -94,6 +94,9 @@ pub fn prelude() -> &'static [(&'static str, &'static str)] {
         ("IO.bf", include_str!("../bf/IO.bf")),
         ("MemoryStream.bf", include_str!("../bf/MemoryStream.bf")),
         ("TimeSpan.bf", include_str!("../bf/TimeSpan.bf")),
+        // N42: the time of day; the environment's variables.
+        ("DateTime.bf", include_str!("../bf/DateTime.bf")),
+        ("EnvironmentMore.bf", include_str!("../bf/EnvironmentMore.bf")),
         // N4/DE-T0: the `event` backing store (verbs hand-emitted in sema).
         ("Delegate.bf", include_str!("../bf/Delegate.bf")),
         // N6: Action / Action<T…> / Func<…> / Predicate<T> (generic delegates).
@@ -156,7 +159,9 @@ pub fn left_out_unless(file: &str) -> Option<&'static [&'static str]> {
         "Interlocked.bf" => &["Interlocked"],
         "IO.bf" => &["File", "Directory", "Stream", "Path", "Environment", "Encoding"],
         "MemoryStream.bf" => &["MemoryStream"],
-        "TimeSpan.bf" => &["TimeSpan"],
+        "TimeSpan.bf" => &["TimeSpan", "DateTime"],
+        "DateTime.bf" => &["DateTime", "DayOfWeek"],
+        "EnvironmentMore.bf" => &["EnvironmentVariable", "Environment.Exit"],
         "ProgramArgs.bf" => &["String[]"],
         "BumpAllocator.bf" => &["BumpAllocator", "ListWithAlloc", "StringWithAlloc"],
         "Reflect.bf" => &[
@@ -241,6 +246,8 @@ mod tests {
         let here = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let (mut bf, mut rs) = (Vec::new(), Vec::new());
         read(&here.join("bf"), "bf", &mut bf);
+        // (A library counts as a file of the program that asks for it.)
+        bf.retain(|(file, _)| !super::LIBRARIES.iter().any(|(_, f, _)| f == file));
         read(&here.join(".."), "rs", &mut rs);
         let word = |c: char| c.is_alphanumeric() || c == '_';
         let is_word = |text: &str, at: usize, n: usize| {

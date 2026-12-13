@@ -529,6 +529,16 @@ pub fn corlib_seam_symbols() -> Vec<(&'static str, usize)> {
         ("newbf_sleep_ms", newbf_sleep_ms as *const () as usize),
         ("newbf_console_write_error", newbf_console_write_error as *const () as usize),
         ("newbf_process_id", newbf_process_id as *const () as usize),
+        ("newbf_file_open_as", newbf_file_open_as as *const () as usize),
+        ("newbf_file_seek", newbf_file_seek as *const () as usize),
+        ("newbf_file_size", newbf_file_size as *const () as usize),
+        ("newbf_file_resize", newbf_file_resize as *const () as usize),
+        ("newbf_env_get", newbf_env_get as *const () as usize),
+        ("newbf_env_set", newbf_env_set as *const () as usize),
+        ("newbf_env_entry", newbf_env_entry as *const () as usize),
+        ("newbf_exit", newbf_exit as *const () as usize),
+        ("newbf_clock_ticks", newbf_clock_ticks as *const () as usize),
+        ("newbf_clock_offset", newbf_clock_offset as *const () as usize),
     ]);
     all
 }
@@ -578,6 +588,84 @@ pub unsafe extern "C" fn newbf_file_open(p: *const u8, len: i32, mode: i32) -> i
         Ok(f) => Box::into_raw(Box::new(f)) as i64,
         Err(e) => io_code(&e),
     }
+}
+
+/// N42: open a file as `mode` says (upstream's `FileMode`: 1 a new one, 2 an
+/// empty one, 3 one that is there, 4 that or a new one, 5 one that is there,
+/// emptied, 6 at its end), `access` 1 to read, 2 to write, 3 both.
+///
+/// # Safety
+/// `p` must point to `len` readable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn newbf_file_open_as(p: *const u8, len: i32, mode: i32, access: i32) -> i64 {
+    let Some(path) = path_of(p, len) else { return -3 };
+    let mut o = std::fs::OpenOptions::new();
+    o.read(access & 1 != 0);
+    if mode == 6 {
+        o.append(true).create(true);
+    } else {
+        o.write(access & 2 != 0);
+        match mode {
+            1 => o.create_new(true),
+            2 => o.create(true).truncate(true),
+            4 => o.create(true),
+            5 => o.truncate(true),
+            _ => &mut o,
+        };
+    }
+    match o.open(&path) {
+        // (A directory opens on POSIX, and only its reads fail.)
+        Ok(f) if f.metadata().is_ok_and(|m| m.is_dir()) => -2,
+        Ok(f) => Box::into_raw(Box::new(f)) as i64,
+        Err(e) => io_code(&e),
+    }
+}
+
+/// N42: move to `to` from the file's start (`from` 0), from where it is (1) or
+/// from its end (2): the new place, or < 0.
+///
+/// # Safety
+/// `h` must come from `newbf_file_open` or `newbf_file_open_as`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn newbf_file_seek(h: i64, to: i64, from: i32) -> i64 {
+    use std::io::{Seek, SeekFrom};
+    if h <= 0 {
+        return -3;
+    }
+    let mut f = unsafe { &*(h as *const std::fs::File) };
+    let at = match from {
+        0 if to < 0 => return -3,
+        0 => SeekFrom::Start(to as u64),
+        1 => SeekFrom::Current(to),
+        _ => SeekFrom::End(to),
+    };
+    f.seek(at).map_or_else(|e| io_code(&e), |n| n as i64)
+}
+
+/// N42: the file's size, or < 0.
+///
+/// # Safety
+/// `h` must come from `newbf_file_open` or `newbf_file_open_as`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn newbf_file_size(h: i64) -> i64 {
+    if h <= 0 {
+        return -3;
+    }
+    let f = unsafe { &*(h as *const std::fs::File) };
+    f.metadata().map_or_else(|e| io_code(&e), |m| m.len() as i64)
+}
+
+/// N42: cut the file, or lengthen it with zeros, to `size`: 0, or < 0.
+///
+/// # Safety
+/// `h` must come from `newbf_file_open` or `newbf_file_open_as`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn newbf_file_resize(h: i64, size: i64) -> i64 {
+    if h <= 0 || size < 0 {
+        return -3;
+    }
+    let f = unsafe { &*(h as *const std::fs::File) };
+    f.set_len(size as u64).map_or_else(|e| io_code(&e), |()| 0)
 }
 
 /// Read up to `cap` bytes: the count read, 0 at end of file, < 0 on error.
@@ -826,6 +914,126 @@ pub unsafe extern "C" fn newbf_console_write_error(buf: *const u8, len: i32) {
     if !buf.is_null() && len > 0 {
         let _ = std::io::stderr().write_all(unsafe { core::slice::from_raw_parts(buf, len as usize) });
     }
+}
+
+fn text_of(p: *const u8, len: i32) -> Option<String> {
+    path_of(p, len).and_then(|p| p.into_os_string().into_string().ok())
+}
+
+/// As `newbf_program_arg` gives a text: its whole length, what fits in `buf`.
+unsafe fn put_text(t: &str, buf: *mut u8, cap: i32) -> i32 {
+    let n = t.len().min(cap.max(0) as usize);
+    if !buf.is_null() {
+        unsafe { core::ptr::copy_nonoverlapping(t.as_ptr(), buf, n) };
+    }
+    t.len() as i32
+}
+
+/// Reading and changing the environment at once from two threads is an error
+/// in C; here they wait for each other.
+static ENVIRONMENT: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+/// N42: the environment variable of this name: its length, as much of it as
+/// `cap` allows in `buf`; -1 where there is none.
+///
+/// # Safety
+/// `p` must point to `len` readable bytes, `buf` to `cap` writable ones (or be null).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn newbf_env_get(p: *const u8, len: i32, buf: *mut u8, cap: i32) -> i32 {
+    let Some(name) = text_of(p, len).filter(|n| !n.is_empty() && !n.contains(['=', '\0'])) else { return -1 };
+    let _held = ENVIRONMENT.read();
+    match std::env::var_os(name) {
+        Some(v) => unsafe { put_text(&v.to_string_lossy(), buf, cap) },
+        None => -1,
+    }
+}
+
+/// N42: set the variable for this process and those it starts: 0, or -1.
+///
+/// # Safety
+/// Both pairs must be readable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn newbf_env_set(p: *const u8, len: i32, v: *const u8, vlen: i32) -> i32 {
+    let (Some(name), Some(value)) = (text_of(p, len), text_of(v, vlen)) else { return -1 };
+    if name.is_empty() || name.contains(['=', '\0']) || value.contains('\0') {
+        return -1;
+    }
+    let _held = ENVIRONMENT.write();
+    unsafe { std::env::set_var(name, value) };
+    0
+}
+
+/// N42: the variable `index` as `NAME=value`: its length; -1 past the last.
+///
+/// # Safety
+/// `buf` must hold `cap` bytes, or be null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn newbf_env_entry(index: i32, buf: *mut u8, cap: i32) -> i32 {
+    let _held = ENVIRONMENT.read();
+    let Some((k, v)) = usize::try_from(index).ok().and_then(|i| std::env::vars_os().nth(i)) else { return -1 };
+    unsafe { put_text(&format!("{}={}", k.to_string_lossy(), v.to_string_lossy()), buf, cap) }
+}
+
+/// N42: end the program at once (no destructor of a static runs).
+#[unsafe(no_mangle)]
+pub extern "C" fn newbf_exit(code: i32) {
+    use std::io::Write;
+    let _ = std::io::stdout().flush();
+    std::process::exit(code)
+}
+
+/// Seconds from the first day of the year 1 to that of 1970.
+const UNIX_EPOCH_SECONDS: i64 = 62_135_596_800;
+
+/// N42: the time of day, UTC, in ten millionths of a second since the first
+/// day of the year 1 (`DateTime.Ticks`).
+#[unsafe(no_mangle)]
+pub extern "C" fn newbf_clock_ticks() -> i64 {
+    let since = match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => (d.as_nanos() / 100) as i64,
+        Err(e) => -((e.duration().as_nanos() / 100) as i64),
+    };
+    UNIX_EPOCH_SECONDS * 10_000_000 + since
+}
+
+/// N42: how many seconds the local time is ahead of UTC at `ticks` (which are
+/// UTC).
+#[unsafe(no_mangle)]
+pub extern "C" fn newbf_clock_offset(ticks: i64) -> i32 {
+    local_offset(ticks.div_euclid(10_000_000) - UNIX_EPOCH_SECONDS)
+}
+
+#[cfg(unix)]
+fn local_offset(unix: i64) -> i32 {
+    // (The same on macOS, glibc and musl.)
+    #[repr(C)]
+    struct Tm {
+        fields: [i32; 9],
+        gmtoff: core::ffi::c_long,
+        zone: *const u8,
+        spare: [u64; 4],
+    }
+    unsafe extern "C" {
+        fn localtime_r(t: *const i64, out: *mut Tm) -> *mut Tm;
+    }
+    let mut tm = Tm { fields: [0; 9], gmtoff: 0, zone: core::ptr::null(), spare: [0; 4] };
+    let got = unsafe { localtime_r(&unix, &mut tm) };
+    if got.is_null() { 0 } else { tm.gmtoff as i32 }
+}
+
+/// (Windows tells it another way, which is not written yet.)
+#[cfg(not(unix))]
+fn local_offset(_unix: i64) -> i32 {
+    0
+}
+
+#[cfg(test)]
+#[test]
+fn the_clock_goes_on_from_the_year_one() {
+    let t = newbf_clock_ticks();
+    // Between 2025 and 2200.
+    assert!((638_712_864_000_000_000..694_156_000_000_000_000).contains(&t), "{t}");
+    assert!(newbf_clock_offset(t).abs() <= 15 * 3600);
 }
 
 /// The current process id.
