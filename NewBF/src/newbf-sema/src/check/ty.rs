@@ -136,13 +136,14 @@ impl Prim {
 }
 
 /// The types of all the parameters of a function type that has a `ref` or an
-/// `out` one, for what `out var x` declares. It does not tell two types apart.
+/// `out` one, for what `out var x` declares, and whether the last is a
+/// `params` one. It does not tell two types apart.
 #[derive(Clone, Debug)]
-pub struct Outs(pub Rc<[Ty]>);
+pub struct Outs(pub Rc<[Ty]>, pub bool);
 
 impl Default for Outs {
     fn default() -> Self {
-        Outs(Rc::new([]))
+        Outs(Rc::new([]), false)
     }
 }
 
@@ -218,7 +219,7 @@ impl Ty {
             Ty::Tuple(e) => Ty::Tuple(e.iter().map(|(n, t)| (n.clone(), t.subst(map))).collect()),
             Ty::Fn { dlg, ret, params, outs } => {
                 let all = |l: &[Ty]| l.iter().map(|t| t.subst(map)).collect();
-                Ty::Fn { dlg: *dlg, ret: sub(ret), params: all(params), outs: Outs(all(&outs.0)) }
+                Ty::Fn { dlg: *dlg, ret: sub(ret), params: all(params), outs: Outs(all(&outs.0), outs.1) }
             }
             _ => self.clone(),
         }
@@ -875,7 +876,10 @@ impl<'a> Index<'a> {
                 ret: sub(return_ty),
                 // (A `ref` parameter is not told apart here.)
                 params: params.iter().map(|p| if self.by_ref(p, src) { Ty::Unknown } else { (*sub(p)).clone() }).collect(),
-                outs: if params.iter().any(|p| self.by_ref(p, src)) { Outs(params.iter().map(|p| (*sub(p)).clone()).collect()) } else { Outs::default() },
+                outs: Outs(
+                    if params.iter().any(|p| self.by_ref(p, src)) { params.iter().map(|p| (*sub(p)).clone()).collect() } else { Rc::new([]) },
+                    params.last().is_some_and(|p| src[..p.span().lo as usize].trim_end().ends_with("params")),
+                ),
             },
             Type::Computed { kind: newbf_parser::ComputedKind::Decltype, expr, .. } => return self.given_by_default(expr, src),
             _ => return Found::Maybe,
@@ -1071,11 +1075,15 @@ impl<'a> Index<'a> {
                     Found::Ty(t) => t.subst(&map),
                     _ => Ty::Unknown,
                 };
+                let by_ref = |p: &Param| !matches!(p.modifier, None | Some((newbf_parser::ParamModifier::Params, _)));
                 Found::Ty(Ty::Fn {
                     dlg: *dlg,
                     ret: Rc::new(t(ret)),
-                    params: params.iter().map(|p| if p.modifier.is_some() { Ty::Unknown } else { t(&p.ty) }).collect(),
-                    outs: if params.iter().any(|p| p.modifier.is_some()) { Outs(params.iter().map(|p| t(&p.ty)).collect()) } else { Outs::default() },
+                    params: params.iter().map(|p| if by_ref(p) { Ty::Unknown } else { t(&p.ty) }).collect(),
+                    outs: Outs(
+                        if params.iter().any(by_ref) { params.iter().map(|p| t(&p.ty)).collect() } else { Rc::new([]) },
+                        params.last().is_some_and(|p| matches!(p.modifier, Some((newbf_parser::ParamModifier::Params, _)))),
+                    ),
                 })
             }
         }

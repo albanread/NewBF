@@ -3532,8 +3532,7 @@ fn iface_own_slots(
                 // Interface slot methods are non-generic and dispatched via
                 // the vtable, not target-typed for inline-lambda args.
                 param_fn_sigs: Vec::new(),
-                defaults: param_default_texts(params, src), ins: in_params(params), elems: param_elems(params, src, t, env),
-            };
+                defaults: param_default_texts(params, src), ins: in_params(params), elems: param_elems(params, src, t, env), mutates: modifiers.iter().any(|(mo, _)| matches!(mo, Modifier::Mut)) };
             slots.push((nm, sig, default_sym));
         }
         // N37: a property's accessors are slots too (`get_X`, `set_X`; an
@@ -3558,7 +3557,7 @@ fn iface_own_slots(
                 }
                 let full_name = format!("{}{nm}{}", t.prefixes[id.0 as usize], indexer_suffix(index_params, src));
                 let default_sym = (!matches!(acc.body, MethodBody::None)).then(|| full_name.clone());
-                let sig = MethodSig { full_name, ret, params: ps, is_instance: true, variadic: None, param_fn_sigs: Vec::new(), defaults: Vec::new(), ins: Vec::new(), elems: Vec::new() };
+                let sig = MethodSig { full_name, ret, params: ps, is_instance: true, variadic: None, param_fn_sigs: Vec::new(), defaults: Vec::new(), ins: Vec::new(), elems: Vec::new(), mutates: false };
                 slots.push((nm, sig, default_sym));
             }
         }
@@ -3909,13 +3908,18 @@ fn emit_object_dispatch(structs: &StructTable, m: &mut Module) {
         let rest: Vec<Value> = (1..sig.params.len()).map(|i| Value::Param(i as u32)).collect();
         let hdr = fb.load(Value::Param(0), IrType::Ptr);
         let method = |id: StructId, inst: bool, first: Option<IrType>| {
-            structs.methods[id.0 as usize].get(name)?.iter().find(|s| {
-                s.is_instance == inst
-                    && s.ret == sig.ret
-                    && s.params.len() == sig.params.len()
-                    && s.params[1..] == *tail
-                    && first.is_none_or(|f| s.params[0] == f)
-                    && have.contains(&s.full_name)
+            // (N41: a class with another `ToString` of its own has its base's
+            // of these parameters.)
+            let mut of = std::iter::successors(Some(id), |i| structs.bases[i.0 as usize]).filter(|i| *i != obj);
+            of.find_map(|id| {
+                structs.methods[id.0 as usize].get(name)?.iter().find(|s| {
+                    s.is_instance == inst
+                        && s.ret == sig.ret
+                        && s.params.len() == sig.params.len()
+                        && s.params[1..] == *tail
+                        && first.is_none_or(|f| s.params[0] == f)
+                        && have.contains(&s.full_name)
+                })
             })
         };
         for i in 0..structs.defs.len() {
@@ -4365,7 +4369,6 @@ fn record_inst_tys<'a>(
     seen: &mut Vec<String>,
     monos: &mut MonoList<'a>,
 ) {
-    let argtys = &*targs_for(name, argtys);
     let mangled = mangle_generic(name, argtys);
     if !seen.iter().any(|s| s == &mangled) {
         seen.push(mangled.clone());
@@ -4683,8 +4686,7 @@ fn record_method_inst_tys<'a>(
             is_instance,
             variadic,
             param_fn_sigs: fn_param_sigs,
-            defaults: param_default_texts(params, mdecl_src), ins: in_params(params), elems: param_elems(params, mdecl_src, t, &env),
-        },
+            defaults: param_default_texts(params, mdecl_src), ins: in_params(params), elems: param_elems(params, mdecl_src, t, &env), mutates: false },
     );
     t.gen_method_monos.push(GenMethodMono {
         owner,
@@ -7098,8 +7100,7 @@ fn fill_members_at(
                         is_instance: true,
                         variadic: None,
                         param_fn_sigs: fn_sigs,
-                        defaults: param_default_texts(params, src), ins: in_params(params), elems,
-                    });
+                        defaults: param_default_texts(params, src), ins: in_params(params), elems, mutates: false });
                 }
             }
             Member::Destructor { modifiers, .. } if !modifiers.iter().any(|(m, _)| matches!(m, Modifier::Static)) => {
@@ -7266,8 +7267,7 @@ fn fill_members_at(
                     is_instance,
                     variadic,
                     param_fn_sigs: fn_param_sigs,
-                    defaults: param_default_texts(params, src), ins: in_params(params), elems: elems.clone(),
-                };
+                    defaults: param_default_texts(params, src), ins: in_params(params), elems: elems.clone(), mutates: false };
                 if let Some(rs) = local_fn_sig_ty(return_ty, src, t, env) {
                     t.ret_dlg_sigs.insert(sig.full_name.clone(), rs);
                 }
@@ -7434,8 +7434,7 @@ fn fill_members_at(
                             is_instance,
                             variadic: idx_variadic,
                             param_fn_sigs: Vec::new(),
-                            defaults: Vec::new(), ins: Vec::new(), elems: Vec::new(),
-                        };
+                            defaults: Vec::new(), ins: Vec::new(), elems: Vec::new(), mutates: false };
                         if let Some(i) = of_iface {
                             t.explicit_impls.insert((id, i, format!("get_{slot}{mt}")), sig.clone());
                         }
@@ -7463,8 +7462,7 @@ fn fill_members_at(
                             is_instance,
                             variadic: idx_variadic,
                             param_fn_sigs: Vec::new(),
-                            defaults: Vec::new(), ins: Vec::new(), elems: Vec::new(),
-                        };
+                            defaults: Vec::new(), ins: Vec::new(), elems: Vec::new(), mutates: false };
                         if let Some(i) = of_iface {
                             t.explicit_impls.insert((id, i, format!("set_{slot}{mt}")), sig.clone());
                         }
@@ -9837,7 +9835,7 @@ fn shown_name(t: &StructTable, i: usize) -> String {
     if let Some((el, n)) = t.sized_info.get(&id) {
         return format!("{}[{n}]", shown_ty(t, *el));
     }
-    if let Some(el) = nullable_inner(t, IrType::Struct(id)) {
+    if let Some(el) = nullable_named(t, IrType::Struct(id)) {
         return format!("{}?", shown_ty(t, el));
     }
     let full = &t.defs[i].name;
@@ -12764,7 +12762,15 @@ fn nullable_struct(structs: &StructTable, t: IrType) -> Option<StructId> {
     if !nullable_wraps(t) {
         return None;
     }
-    structs.by_name.get(&mangle_generic("Nullable", &[t])).copied()
+    structs.by_name.get(&mangle_generic("Nullable", &[t])).copied().or_else(|| same_layout(structs, "Nullable", t))
+}
+
+/// N41: an instance of `name` (a `Nullable` or a `Span`) for a value of type
+/// `t` whose own name is not known here: `Span<A>` and `Span<B>` of two enums
+/// of one size are two types, and `coerce` takes one's value for the other's.
+fn same_layout(structs: &StructTable, name: &str, t: IrType) -> Option<StructId> {
+    let of = |m: &&(StructId, String, Vec<(String, IrType)>)| m.1 == name && m.2.first().is_some_and(|(_, x)| x.name_no() > 0 && x.plain() == t);
+    structs.monos.iter().find(of).map(|m| m.0)
 }
 
 /// N13: `T` when `t` is a `Nullable<T>` value.
@@ -12776,6 +12782,13 @@ fn nullable_inner(structs: &StructTable, t: IrType) -> Option<IrType> {
     } else {
         None
     }
+}
+
+/// N41: the same with the name of the type (an enum's).
+fn nullable_named(structs: &StructTable, t: IrType) -> Option<IrType> {
+    let plain = nullable_inner(structs, t)?;
+    let IrType::Struct(id) = t else { return None };
+    structs.monos.iter().find(|m| m.0 == id).and_then(|m| m.2.first()).map(|e| e.1).or(Some(plain))
 }
 
 /// N13: whether the lambda at `span` has a capture clause with `&`
@@ -13461,6 +13474,9 @@ struct MethodSig {
     /// (empty when there is none): all three are a `Ptr`, and overloads may
     /// differ in nothing else.
     elems: Vec<ParamElem>,
+    /// N41: an interface's method that is `mut`: called on a struct, it
+    /// changes the struct, and not only the box it is given.
+    mutates: bool,
 }
 
 /// N38: how an address is given (`ref`, `*`, `[]`) and what is there.
@@ -19746,7 +19762,8 @@ impl<'a> Lowerer<'a> {
         let Expr::Prefix { kw: PrefixKw::New | PrefixKw::Scope, operand, .. } = e else { return None };
         let Expr::Lambda { params, body, .. } = &**operand else { return None };
         let Stmt::Expr { expr, .. } = &**body else { return None };
-        if !params.is_empty() {
+        // N41: `scope () => s.Length` is a lambda that reads the property.
+        if !params.is_empty() || src[operand.span().lo as usize..].trim_start().starts_with('(') {
             return None;
         }
         let has = |mut id: Option<StructId>, n: &str| {
@@ -25730,7 +25747,7 @@ impl<'a> Lowerer<'a> {
             .monos
             .iter()
             .find(|(m, base, _)| *m == id && base == "Span")
-            .and_then(|(_, _, env)| env.first().map(|(_, t)| *t))
+            .and_then(|(_, _, env)| env.first().map(|(_, t)| t.plain()))
     }
 
     /// N35: the instance `Span<elem>`, if the program has it.
@@ -25740,6 +25757,7 @@ impl<'a> Lowerer<'a> {
             .iter()
             .find(|(_, base, env)| base == "Span" && env.first().is_some_and(|(_, t)| *t == elem))
             .map(|(m, _, _)| *m)
+            .or_else(|| same_layout(self.structs, "Span", elem))
     }
 
     /// N35: a `Span` over the array value `arr` (its length is the word before
@@ -26941,12 +26959,7 @@ impl<'a> Lowerer<'a> {
         if self.is_array_expr(base, src)
             && let Some(elem) = self.ptr_elem_of(base, src)
         {
-            let span_id = self
-                .structs
-                .monos
-                .iter()
-                .find(|(_, b, env)| b == "Span" && env.first().map(|(_, t)| *t) == Some(elem))
-                .map(|(m, _, _)| *m);
+            let span_id = self.span_of(elem);
             let Some(sid) = span_id else {
                 let e = match elem {
                     IrType::Struct(id) => TupElem::Struct(self.structs.defs[id.0 as usize].name.clone()),
@@ -28167,7 +28180,11 @@ impl<'a> Lowerer<'a> {
         let &nf = self.structs.by_name.get("FormatObjects")?;
         let fill = self.structs.methods[nf.0 as usize].get("Fill")?.first()?.full_name.clone();
         let arr = self.params_array(n.clone(), elem);
-        self.fb.call(fill, vec![p, n, arr.clone()], IrType::Void);
+        self.fb.call(fill, vec![p.clone(), n.clone(), arr.clone()], IrType::Void);
+        // N41: and those that have a formatter of their own.
+        if let Some(f) = self.structs.by_name.raw("FormatOwn").and_then(|f| self.structs.methods[f.0 as usize].get("Fill")?.first()) {
+            self.fb.call(f.full_name.clone(), vec![p, n, arr.clone()], IrType::Void);
+        }
         Some(arr)
     }
 
@@ -28191,7 +28208,7 @@ impl<'a> Lowerer<'a> {
     fn make_format_arg_of(&mut self, v: Value, t: IrType, elem: IrType, nonnull: bool) -> Value {
         // N37: a `T?` formats as its value, or as `null`.
         if let Some(inner) = nullable_inner(self.structs, t) {
-            let key = self.arg_box_of(&v).map(str::to_string);
+            let key = self.arg_box_of(&v).map(str::to_string).or_else(|| names::name_of_targ(nullable_named(self.structs, t)?));
             let (has, val) = self.nullable_parts(v, t);
             let out = self.fb.alloca(elem);
             let (some_b, none_b, done) =
@@ -28248,6 +28265,13 @@ impl<'a> Lowerer<'a> {
         set(self, "mStr", Value::Const(Const::Null));
         set(self, "mCStr", Value::Const(Const::Null));
         set(self, "mOwned", Value::bool(false));
+        // N41: the formatter of its own that the value may have.
+        let own = |lw: &mut Self, n: &str| {
+            let id = lw.structs.by_name.raw("FormatOwn")?;
+            let f = lw.structs.methods[id.0 as usize].get(n)?.first()?.full_name.clone();
+            Some(lw.fb.global_addr(f))
+        };
+        set(self, "mOwn", Value::Const(Const::Null));
         let kind = |k: i128| Value::int(k, IrType::I32);
         // N37: what the argument's type is called, where the IR does not say.
         let key = self.arg_box_of(&v).map(str::to_string);
@@ -28290,9 +28314,25 @@ impl<'a> Lowerer<'a> {
             IrType::Ref(id) if Some(id) == string_id => {
                 set(self, "mKind", kind(5));
                 set(self, "mStr", v);
+                if let Some(f) = own(self, "Text") {
+                    set(self, "mOwn", f);
+                }
             }
             IrType::Ref(id) | IrType::Struct(id) if string_id.is_some() => {
                 let sid = string_id.unwrap();
+                let view = self.structs.by_name.raw("StringView") == Some(&id);
+                if let Some(f) = own(self, if view { "Text" } else { "Of" }) {
+                    let at = match t {
+                        _ if view => Some(Value::Const(Const::Null)),
+                        IrType::Ref(_) => Some(v.clone()),
+                        _ => self.structs.struct_ifaces.contains_key(&id).then(|| self.box_key(t, None)).flatten().map(|k| self.box_value(v.clone(), t, &k, None).0),
+                    };
+                    if let Some(at) = at {
+                        let at = self.fb.cast(CastKind::PtrToInt, at, IrType::I64);
+                        set(self, "mInt", at);
+                        set(self, "mOwn", f);
+                    }
+                }
                 let out = self.string_of(sid, Value::str(String::new()));
                 let sig = self.structs.methods[id.0 as usize]
                     .get("ToString")
@@ -28342,6 +28382,9 @@ impl<'a> Lowerer<'a> {
             IrType::Ptr => {
                 set(self, "mKind", kind(7));
                 set(self, "mCStr", v);
+                if let Some(f) = own(self, "Text") {
+                    set(self, "mOwn", f);
+                }
             }
             _ => {
                 set(self, "mKind", kind(6));
@@ -30209,6 +30252,17 @@ impl<'a> Lowerer<'a> {
         {
             return (addr, IrType::Ptr);
         }
+        // N41: a `mut` parameter given what is no variable (the checks let no
+        // program write `ref` before such a one).
+        if let Expr::Prefix { kw: PrefixKw::Ref, operand, .. } = a
+            && let Expr::Paren { inner, .. } = &**operand
+            && matches!(**inner, Expr::Call { .. } | Expr::Cast { .. } | Expr::Prefix { kw: PrefixKw::New | PrefixKw::Scope, .. } | Expr::This(_) | Expr::Member { .. })
+        {
+            let (v, t) = self.expr(inner, src);
+            let at = self.fb.alloca(t);
+            self.fb.store(at.clone(), v);
+            return (at, IrType::Ptr);
+        }
         if let Some(r) = self.arrow_object(a, src) {
             return r;
         }
@@ -30533,7 +30587,7 @@ impl<'a> Lowerer<'a> {
         let obj = self.structs.object.map_or(IrType::Ptr, IrType::Ref);
         // A `T?` is boxed as its value, or is null.
         if let Some(inner) = nullable_inner(self.structs, t)
-            && let Some(key) = self.box_key(inner, None)
+            && let Some(key) = self.box_key(inner, nullable_named(self.structs, t).and_then(names::name_of_targ).as_deref())
         {
             let IrType::Struct(id) = t else { unreachable!() };
             let slot = self.fb.alloca(t);
@@ -30619,14 +30673,7 @@ impl<'a> Lowerer<'a> {
         let bad = self.fb.create_block("unbox.bad");
         self.fb.cond_br(ok, good, bad);
         self.fb.switch_to(bad);
-        if let Some(f) = self
-            .structs
-            .by_name
-            .raw("Runtime")
-            .and_then(|r| self.structs.methods[r.0 as usize].get("FatalError"))
-            .and_then(|c| c.iter().find(|s| !s.is_instance && s.params.len() == 1))
-            .cloned()
-        {
+        if let Some(f) = self.fatal_error() {
             let text = format!("Unable to cast the object to type '{}'", newbf_ir::user_name(key));
             let msg = self.coerce(Value::str(text), IrType::Ptr, f.params[0]);
             self.fb.call(f.full_name, vec![msg], f.ret);
@@ -30638,6 +30685,12 @@ impl<'a> Lowerer<'a> {
         let have = self.structs.defs[bid.0 as usize].fields[1].ty;
         let v = self.fb.load(p, have);
         self.coerce(v, have, t)
+    }
+
+    /// `Runtime.FatalError(text)`.
+    fn fatal_error(&self) -> Option<MethodSig> {
+        let r = self.structs.by_name.raw("Runtime")?;
+        self.structs.methods[r.0 as usize].get("FatalError")?.iter().find(|s| !s.is_instance && s.params.len() == 1).cloned()
     }
 
     /// Whether `obj` is an object of the box class `bid`.
@@ -31680,14 +31733,24 @@ impl<'a> Lowerer<'a> {
         if let Some((body_ptr, owner_id)) = recv
             && let Some(iface) = self.iface_with_default(owner_id, mname)
         {
-            let obj = match self.structs.kinds[owner_id.0 as usize] {
-                StructKind::Value => {
-                    let v = self.fb.load(body_ptr, IrType::Struct(owner_id));
-                    self.coerce(v, IrType::Struct(owner_id), IrType::Ref(iface))
-                }
-                _ => body_ptr,
+            let st = IrType::Struct(owner_id);
+            let is_value = matches!(self.structs.kinds[owner_id.0 as usize], StructKind::Value);
+            let obj = if is_value {
+                let v = self.fb.load(body_ptr.clone(), st);
+                self.coerce(v, st, IrType::Ref(iface))
+            } else {
+                body_ptr.clone()
             };
-            if let Some(r) = self.emit_iface_dispatch(obj, iface, mname, arg_vals.clone()) {
+            if let Some(r) = self.emit_iface_dispatch(obj.clone(), iface, mname, arg_vals.clone()) {
+                // N41: what a `mut` one changed is the struct's.
+                if is_value
+                    && self.structs.imethods[iface.0 as usize].iter().any(|(n, s)| n == mname && s.mutates)
+                    && let Some(bid) = self.box_key(st, None).and_then(|k| self.box_class(&k, st))
+                {
+                    let at = self.fb.field_addr(obj, bid, 1);
+                    let v = self.fb.load(at, st);
+                    self.fb.store(body_ptr, v);
+                }
                 return r;
             }
         }
@@ -33295,6 +33358,15 @@ impl<'a> Lowerer<'a> {
                 return sv;
             }
         }
+        // N41: `Span<A>` and `Span<B>` of types with one layout.
+        if let (IrType::Struct(a), IrType::Struct(b)) = (from, to)
+            && let (Some(x), Some(y)) = (self.span_elem(a), self.span_elem(b))
+            && x == y
+        {
+            let slot = self.fb.alloca(from);
+            self.fb.store(slot.clone(), v);
+            return self.fb.load(slot, to);
+        }
         // N13: into a `Nullable<T>`: `null` is the empty value, a `U?` is
         // converted member by member, anything else is wrapped as present.
         if let Some(inner) = nullable_inner(self.structs, to) {
@@ -33311,7 +33383,20 @@ impl<'a> Lowerer<'a> {
         }
         // N13: out of a `Nullable<T>` (a cast `(int)n`): its value.
         if let Some(inner) = nullable_inner(self.structs, from) {
-            let (_, val) = self.nullable_parts(v, from);
+            let (has, val) = self.nullable_parts(v, from);
+            // N41: a cast of one without a value stops the program.
+            if self.explicit_conv
+                && let Some(f) = self.fatal_error()
+            {
+                let (good, bad) = (self.fb.create_block("some.ok"), self.fb.create_block("some.bad"));
+                self.fb.cond_br(has, good, bad);
+                self.fb.switch_to(bad);
+                let msg = self.coerce(Value::str("Value requested for null nullable.".to_string()), IrType::Ptr, f.params[0]);
+                self.fb.call(f.full_name, vec![msg], f.ret);
+                self.fb.trap(false);
+                self.fb.br(good);
+                self.fb.switch_to(good);
+            }
             return self.coerce(val, inner, to);
         }
         // N30: a tuple converts to another tuple of as many elements (named
@@ -34529,16 +34614,7 @@ fn ret_fn_sig_of_ty(ty: &AstType, src: &str, structs: &StructTable, env: TyEnv) 
 /// The monomorphized symbol name of a generic instantiation: `Box<int>` →
 /// `Box$i64`, `Pair<int32>` → `Pair$i32` (reusing the overload type codes).
 fn mangle_generic(name: &str, args: &[IrType]) -> String {
-    format!("{name}${}", type_codes(&targs_for(name, args)))
-}
-
-/// N40: the type arguments of the generic type `name`. A `T?` and a `Span` are
-/// made from values, whose types have no name ([`IrType::plain`]).
-fn targs_for<'t>(name: &str, args: &'t [IrType]) -> std::borrow::Cow<'t, [IrType]> {
-    if matches!(name, "Nullable" | "Span") && args.iter().any(|t| t.name_no() > 0) {
-        return args.iter().map(|t| t.plain()).collect();
-    }
-    args.into()
+    format!("{name}${}", type_codes(args))
 }
 
 /// The owner-qualified symbol of a generic-*method* monomorph.
@@ -34853,7 +34929,9 @@ fn lower_ty_env(ty: &AstType, src: &str, structs: &StructTable, env: TyEnv) -> I
         // when that monomorph was collected; a class `T?` is just `T`.
         AstType::Nullable { inner, .. } => {
             let it = lower_ty_env(inner, src, structs, env);
-            nullable_struct(structs, it).map_or(it, IrType::Struct)
+            // (By the name of its type first.)
+            let named = names::named_targ(inner, src, structs, env, it);
+            nullable_struct(structs, named).or_else(|| nullable_struct(structs, it)).map_or(it, IrType::Struct)
         }
         // A tuple resolves to its synthetic value struct (registered by the
         // pre-pass under the element `type_codes`). Unregistered ⇒ a pointer-
@@ -36034,8 +36112,7 @@ mod tests {
             is_instance: false,
             variadic: None,
             param_fn_sigs: Vec::new(),
-            defaults: Vec::new(), ins: Vec::new(), elems: Vec::new(),
-        }
+            defaults: Vec::new(), ins: Vec::new(), elems: Vec::new(), mutates: false }
     }
 
     /// (a) `pick_overload` (now a thin wrapper over `pick_overload_partial` with

@@ -745,6 +745,10 @@ impl<'a, 'x> Checker<'a, 'x> {
         for p in params {
             self.known_type(&p.ty);
             let Some(n) = p.name else { continue };
+            // N41: a `mut` one is the caller's variable.
+            if let Some((ParamModifier::Mut, at)) = p.modifier {
+                self.put(at, "ref".into());
+            }
             if fixed && matches!(p.modifier, Some((ParamModifier::Out, _))) {
                 self.outs.push(self.text(n));
             }
@@ -803,7 +807,16 @@ impl<'a, 'x> Checker<'a, 'x> {
                 self.locals.truncate(n);
             }
             Stmt::Expr { expr, .. } => {
-                self.expr(expr, &Ty::Unknown);
+                let v = self.expr(expr, &Ty::Unknown);
+                // N41: a type may say what is done with a value nobody takes
+                // (the error of a `Result` stops the program).
+                if let (Expr::Call { .. }, Ty::Named(..)) = (expr, &v.ty)
+                    && self.quiet == 0
+                    && !self.ix.members(&v.ty, "ReturnValueDiscarded").0.is_empty()
+                    && let Some(w) = self.written(&v.ty)
+                {
+                    self.wrap(expr.span(), format!("({}{w}*/", super::NOTE), ")).ReturnValueDiscarded()");
+                }
             }
             Stmt::Local { span, is_let, ty, name, init } => self.local(*span, *is_let, ty.as_ref(), *name, init.as_ref()),
             Stmt::Locals { decls, .. } => {
@@ -2032,6 +2045,15 @@ impl<'a, 'x> Checker<'a, 'x> {
         matches!(e, Expr::Ident(s) if self.after_word(*s, "let") || self.after_word(*s, "var"))
     }
 
+    /// Whether lowering has a value of the type `t` as a plain number.
+    fn is_erased(&self, t: &Ty) -> bool {
+        match t {
+            Ty::Named(i, _) => self.ix.decls[*i].is(TypeKind::Enum) && !self.ix.has_payload(*i),
+            Ty::Prim(p) => p.is_char() || matches!(p, Prim::I64 | Prim::U64),
+            _ => false,
+        }
+    }
+
     fn index(&mut self, base: &'a Expr, args: &'a [Expr]) -> Val {
         let b = self.base_expr(base);
         if asks_null(base) {
@@ -2073,6 +2095,13 @@ impl<'a, 'x> Checker<'a, 'x> {
         if let (Ty::Array(t, 1), [Expr::Binary { op: BinOp::Range | BinOp::ClosedRange, .. }]) = (&b.ty, args)
             && let Some(s) = self.ix.generic_here(&["Span"], vec![(**t).clone()], &self.place)
         {
+            if self.is_erased(t)
+                && let Some(w) = self.written(&s)
+                && let Some(n) = self.src[args[0].span().hi as usize..].find(']')
+            {
+                let hi = args[0].span().hi + n as u32 + 1;
+                self.wrap(Span { hi, ..base.span() }, format!("(({w})("), "))");
+            }
             return Val::of(s);
         }
         match &b.ty {
@@ -3559,7 +3588,8 @@ impl<'a, 'x> Checker<'a, 'x> {
         // `F(b)` of an `int[3]`, beside `F(int[])` and `F(Span<int>)`.
         if cands.len() > 1 {
             for (k, a) in args.iter().enumerate() {
-                if matches!(vals[k].ty, Ty::Sized(..))
+                // (An enum's array is its number's in lowering.)
+                if matches!(&vals[k].ty, Ty::Sized(..)) | matches!(&vals[k].ty, Ty::Array(t, 1) if self.is_erased(t))
                     && let Some(to @ Ty::Named(id, _)) = self.param_at(&cands[i], args, k)
                     && self.ix.decls[id].name == "Span"
                     && let Some(t) = self.written(&to)
@@ -3592,6 +3622,17 @@ impl<'a, 'x> Checker<'a, 'x> {
             }
             if has(modifiers, Modifier::Ref) && cands[i].ret.is_unknown() {
                 return Val::unknown();
+            }
+        }
+        // N41: what a `mut` parameter is given goes by address, with the word
+        // or without it.
+        for (p, a) in cands[i].params.iter().zip(args) {
+            if matches!(p.modifier, Some((ParamModifier::Mut, _))) {
+                match a {
+                    Expr::Prefix { kw: PrefixKw::Mut, span, .. } => self.put(Span { hi: span.lo + 3, ..*span }, "ref".into()),
+                    Expr::Prefix { .. } => {}
+                    _ => self.wrap(a.span(), "ref (".into(), ")"),
+                }
             }
         }
         let c = &cands[i];
@@ -3640,6 +3681,9 @@ impl<'a, 'x> Checker<'a, 'x> {
 
     fn call_value(&mut self, f: &'a Expr, t: &Ty, args: &'a [Expr]) -> Val {
         if let Ty::Event(d) = t {
+            if matches!(&**d, Ty::Fn { outs, .. } if outs.1) {
+                return self.call_value(f, &(**d).clone(), args);
+            }
             if let Ty::Fn { ret, params, .. } = &**d
                 && params.len() == args.len()
             {
@@ -3683,6 +3727,48 @@ impl<'a, 'x> Checker<'a, 'x> {
         };
         if !known && !args.iter().any(|a| self.by_ref_arg(a)) && let Some(t) = self.written(t) {
             self.wrap(f.span(), format!("{}{t}*/", super::NOTE), ")");
+        }
+        // N41: what a `params T[]` at the end takes is made an array here.
+        // (Lowering makes the `Span<T>` of one.)
+        if outs.1
+            && let Some(Ty::Array(elem, 1)) = params.last()
+            && args.len() + 1 >= params.len()
+        {
+            let fixed = params.len() - 1;
+            for (a, p) in args.iter().zip(params[..fixed].iter()) {
+                self.want(a, if self.by_ref_arg(a) { &Ty::Unknown } else { p });
+            }
+            let rest = &args[fixed..];
+            if let [Expr::Prefix { kw: PrefixKw::Params, operand, span, .. }] = rest {
+                self.want(operand, &params[fixed]);
+                self.put(Span { hi: operand.span().lo, ..*span }, String::new());
+                return Val::of((**ret).clone());
+            }
+            let vals: Vec<Val> = rest.iter().map(|a| self.expr(a, elem)).collect();
+            if let [v] = &vals[..]
+                && v.ty == params[fixed]
+            {
+                return Val::of((**ret).clone());
+            }
+            for (a, v) in rest.iter().zip(&vals) {
+                self.check(v, elem, a.span());
+            }
+            if let Some(t) = self.written(elem) {
+                match (rest, args.last()) {
+                    ([first, .., last], _) | ([first @ last], _) => {
+                        self.edit(first.span().lo, format!("scope {t}[]("));
+                        self.edit(last.span().hi, ")".into());
+                    }
+                    ([], Some(a)) => self.edit(a.span().hi, format!(", scope {t}[0]")),
+                    ([], None) => {
+                        let at = f.span().hi as usize;
+                        if let Some(n) = self.src[at..].find('(') {
+                            self.edit((at + n + 1) as u32, format!("scope {t}[0]"));
+                        }
+                    }
+                }
+            }
+            return Val::of((**ret).clone());
         }
         let fits = params.len() == args.len();
         for (i, a) in args.iter().enumerate() {

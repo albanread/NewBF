@@ -28,6 +28,8 @@ pub fn prelude() -> &'static [(&'static str, &'static str)] {
         ("Interop.bf", include_str!("../bf/Interop.bf")),
         ("Format.bf", include_str!("../bf/Format.bf")),
         ("FormatObjects.bf", include_str!("../bf/FormatObjects.bf")),
+        // N41: IFormattable.
+        ("FormatOwn.bf", include_str!("../bf/FormatOwn.bf")),
         // System.Reflection.FieldInfo — a reflected field's metadata (RF-T6). A
         // value `struct` whose layout mirrors the emitted `%struct.FieldInfo`.
         // `Type.mFields` is `FieldInfo*`, so it must register BEFORE `Type.bf`.
@@ -138,6 +140,7 @@ pub fn left_out_unless(file: &str) -> Option<&'static [&'static str]> {
         "Numerics.bf" => &["float4", "int32_4", "bool4"],
         "RefCounted.bf" => &["RefCounted"],
         "FormatObjects.bf" => &["params"],
+        "FormatOwn.bf" => &["IFormattable", ":Q}"],
         "Random.bf" => &["Random", "gRand"],
         "Diagnostics.bf" => &["Debug", "Stopwatch", "Thread"],
         "IO.bf" => &["File", "Directory", "Stream", "Path", "Environment", "Encoding"],
@@ -161,7 +164,7 @@ pub fn left_out_unless(file: &str) -> Option<&'static [&'static str]> {
         "TextMore.bf" => &[
             "PadLeft", "PadRight", ".Join(", "IsWhiteSpace", "IsNullOrWhiteSpace", "IndexOfAny", "DecodedChars", "Quote",
             "UTF8Enumerator", "char32", "RemoveFrom", "RemoveToEnd", ".Adjust(", "EndPtr", ".IsNull",
-            "TrueString", "FalseString",
+            "TrueString", "FalseString", "IFormattable", ":Q}",
         ],
         "ListMore.bf" => &[
             "Capacity", "AddFront", "Reversed", "FindIndex", "LastIndexOf", "RemoveAll", "GetAndRemove", "GetRange", "Resize", "CopyTo",

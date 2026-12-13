@@ -42,6 +42,17 @@ enum Result<T, E>
 		}
 	}
 
+	// N41: of a call whose value nobody takes (the checks write it there).
+	public void ReturnValueDiscarded()
+	{
+		if (this case .Err(var e))
+		{
+			String s = scope .("Unhandled error in result:\n ");
+			s.AppendF("{}", e);
+			Runtime.FatalError(s);
+		}
+	}
+
 	// N38: upstream's other ways at the value.
 	public void IgnoreError() { }
 	public T Get() { return Unwrap(); }
@@ -86,6 +97,12 @@ enum Result<T>
 	public static implicit operator T(Result<T> result)
 	{
 		return result.Unwrap();
+	}
+
+	// N41: of a call whose value nobody takes (the checks write it there).
+	public void ReturnValueDiscarded()
+	{
+		if (this case .Err) { Runtime.FatalError("Unhandled error in result"); }
 	}
 
 	// N38: upstream's other ways at the value.

@@ -288,3 +288,36 @@ fn an_index_out_of_range_stops_the_program_and_names_its_line() {
         assert!(text.contains(msg) && !out.status.success(), "case {which}: wanted `{msg}`, got:\n{text}");
     }
 }
+
+/// N41: a `T?` without a value stops the program where its `Value` is read or
+/// it is cast to a `T`; one with a value goes on.
+#[cfg(unix)]
+#[test]
+fn a_null_value_stops_the_program() {
+    let src = std::fs::read_to_string(guard_corpus_dir().join("null_value.bf")).expect("program");
+    for (k, text) in [src.clone(), src.replace("Find(a, 2)", "Find(a, 8)")].iter().enumerate() {
+        let path = std::env::temp_dir().join(format!("newbf_null_{}_{k}.bf", std::process::id()));
+        std::fs::write(&path, text).expect("write");
+        let out = Command::new(env!("CARGO_BIN_EXE_guard_runner")).arg("run").arg(&path).output().expect("runs");
+        let _ = std::fs::remove_file(&path);
+        let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(text.contains("Value requested for null nullable.") && !out.status.success(), "case {k} got:\n{text}");
+        assert!(text.lines().any(|l| l == "1") == (k == 0) && !text.contains("not reached"), "case {k} got:\n{text}");
+    }
+}
+
+/// N41: the error of a `Result` that nobody takes stops the program.
+#[cfg(unix)]
+#[test]
+fn an_ignored_error_stops_the_program() {
+    let src = std::fs::read_to_string(guard_corpus_dir().join("unhandled_result.bf")).expect("program");
+    for (which, want) in ["", "", "", "Unhandled error in result", "Unhandled error in result:\n odd"].iter().enumerate() {
+        let path = std::env::temp_dir().join(format!("newbf_result_{}_{which}.bf", std::process::id()));
+        std::fs::write(&path, src.replace("Test(0)", &format!("Test({which})"))).expect("write");
+        let out = Command::new(env!("CARGO_BIN_EXE_guard_runner")).arg("run").arg(&path).output().expect("runs");
+        let _ = std::fs::remove_file(&path);
+        let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert_eq!(out.status.success(), want.is_empty(), "case {which} got:\n{text}");
+        assert!(text.contains(want), "case {which}: wanted `{want}`, got:\n{text}");
+    }
+}
