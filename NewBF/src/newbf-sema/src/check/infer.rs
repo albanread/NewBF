@@ -1602,6 +1602,7 @@ impl<'a, 'x> Checker<'a, 'x> {
                 };
                 Val::of(Ty::Sized(Rc::new(of), n.and_then(|n| n.try_into().ok())))
             }
+            Expr::Call { callee, args, .. } if matches!(&**callee, Expr::Ident(s) if self.text(*s) == "~") => self.lambda_end(args, want),
             Expr::Call { callee, args, span } => {
                 let v = self.call(*span, callee, args, want);
                 self.maybe_null(e, v)
@@ -2317,6 +2318,30 @@ impl<'a, 'x> Checker<'a, 'x> {
             }
             _ => Val::unknown(),
         }
+    }
+
+    /// N42: `new [&] () => A ~ B`: `B` is a second lambda, that the corlib
+    /// calls when the first one's captures are freed.
+    fn lambda_end(&mut self, args: &'a [Expr], want: &Ty) -> Val {
+        let [made, Expr::Lambda { body, span: at, .. }] = args else { return Val::unknown() };
+        let Expr::Prefix { operand, kw, .. } = made else { return Val::unknown() };
+        let (Some(w), Ty::Fn { dlg: true, .. }) = (self.written(want), want) else {
+            self.refuse(made.span(), "NewBF does not tell the type of this delegate, which has a destructor: give it a variable of its type".to_string());
+            return Val::unknown();
+        };
+        let v = self.expr(made, want);
+        self.lambda(&[], body, &Ty::Fn { dlg: true, ret: Rc::new(Ty::Void), params: Rc::new([]), outs: super::ty::Outs::default() });
+        let word = if matches!(kw, PrefixKw::New) { "new" } else { "scope" };
+        let head = &self.src[made.span().lo as usize..operand.span().lo as usize];
+        let cap = head.find('[').map_or("", |i| head[i..].trim_end());
+        // (The mark: it has captures to free even where it has none.)
+        let lo = made.span().lo;
+        self.edit(lo, format!("__NewBFLambdaEnd.Of<{w}>({}{w}*/", super::NOTE));
+        let after = lo + head.find('[').or_else(|| head.find(word).map(|i| i + word.len())).unwrap_or(0) as u32;
+        self.edit(after, "/*~*/".into());
+        self.put(Span { lo: made.span().hi, hi: at.lo, ..*at }, format!("), {}delegate void()*/new {cap} () => ", super::NOTE));
+        self.edit(at.hi, "))".into());
+        v
     }
 
     /// N42: `new T[n]*(a, b)`: `__NewBFFill.Of<T>(new T[n]*, new T[](a, b))`.

@@ -615,6 +615,22 @@ impl<'a> Parser<'a> {
                 // `scope [&]() => {…} ~ { b++ };` — runs on scope exit. Block
                 // or expression form.
                 // N38: the lowering finds it in the span, and refuses it.
+                // N42: that of a lambda is kept: `~` called with the lambda and
+                // one of what follows, which the check pass writes out.
+                let lambda = matches!(kw, PrefixKw::New | PrefixKw::Scope) && matches!(operand, Expr::Lambda { .. });
+                if lambda && !self.in_field_init && self.at(TokenKind::Tilde) {
+                    let made = Expr::Prefix { span: self.finish(lo), kw, qualifier, operand: Box::new(operand) };
+                    let tilde = self.bump().span;
+                    let dlo = self.start();
+                    let body = if self.at(TokenKind::LBrace) {
+                        self.block()
+                    } else {
+                        let expr = self.expr();
+                        Stmt::Expr { span: self.finish(dlo), expr }
+                    };
+                    let after = Expr::Lambda { span: self.finish(dlo), params: Vec::new(), body: Box::new(body) };
+                    return Expr::Call { span: self.finish(lo), callee: Box::new(Expr::Ident(tilde)), args: vec![made, after] };
+                }
                 if !self.in_field_init && self.eat(TokenKind::Tilde) {
                     if self.at(TokenKind::LBrace) {
                         self.skip_balanced(TokenKind::LBrace, TokenKind::RBrace);

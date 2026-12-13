@@ -540,6 +540,8 @@ struct StructTable {
     lambda_variants: RefCell<HashMap<String, Vec<LambdaVariant>>>,
     /// N40: the program has a parameter that defaults to `Compiler.Caller…`.
     asks_caller: bool,
+    /// N42: the program has a delegate with a destructor (`new () => … ~ …`).
+    lambda_ends: bool,
     /// N40: the bodies being collected are a generic type's or method's.
     in_template: bool,
     /// N29: the inline lambdas written in a generic method's body: one no
@@ -1200,6 +1202,7 @@ impl StructTable {
         fill_iface_members(files, &monos, &mut t);
         collect_iface_bases(files, &monos, &mut t);
         mint_struct_boxes(&mut t);
+        t.lambda_ends = files.iter().any(|f| f.src.contains("__NewBFLambdaEnd.Of<"));
         t.asks_caller = files.iter().any(|f| f.src.contains("Compiler.Caller"));
         t.names_object = files.iter().any(|f| {
             // (N40: the corlib's that take one.)
@@ -13271,6 +13274,15 @@ fn lambda_captures_by_ref(span: Span, src: &str) -> bool {
     capture_clause(span, src).is_some_and(|c| c.split(',').any(|p| p.trim() == "&"))
 }
 
+/// N42: free the captures of a delegate, and call its destructor first.
+fn free_env(fb: &mut FunctionBuilder, structs: &StructTable, env: Value) {
+    let end = structs.lambda_ends.then(|| structs.by_name.raw("__NewBFLambdaEnd")).flatten();
+    match end.and_then(|id| structs.methods[id.0 as usize].get("Free")?.first()) {
+        Some(m) => fb.call(m.full_name.clone(), vec![env], IrType::Void),
+        None => fb.call("newbf_free", vec![env], IrType::Void),
+    };
+}
+
 /// What is between the `[` and `]` before a lambda.
 fn capture_clause(span: Span, src: &str) -> Option<&str> {
     let before = src.get(..span.lo as usize)?.trim_end().strip_suffix(']')?;
@@ -13377,6 +13389,7 @@ fn capture_words(t: &StructTable, ty: IrType) -> i128 {
 /// before it.
 fn is_bare_lambda(span: Span, src: &str) -> bool {
     let before = src.get(..span.lo as usize).unwrap_or("").trim_end();
+    let before = before.strip_suffix("/*~*/").unwrap_or(before);
     let word = before.rsplit(|c: char| !(c.is_alphanumeric() || c == '_')).next().unwrap_or("");
     !before.ends_with([']', ':']) && !matches!(word, "new" | "scope" | "append")
 }
@@ -13805,7 +13818,7 @@ fn emit_multicast_fns(structs: &StructTable, m: &mut Module) {
     fb.br(fenv);
     fb.switch_to(fenv);
     let env = fb.elem_addr(target, IrType::U8, int(-1));
-    fb.call("newbf_free", vec![env], IrType::Void);
+    free_env(&mut fb, structs, env);
     fb.br(next);
     fb.switch_to(next);
     let inext = fb.bin(IrBin::Add, iv, int(1), i64t);
@@ -16441,7 +16454,7 @@ impl<'a> Lowerer<'a> {
                 self.fb.cond_br(is_set, free_b, join_b);
                 self.fb.switch_to(free_b);
                 self.fb.store(slot.clone(), Value::Const(Const::Null));
-                self.fb.call("newbf_free", vec![ptr], IrType::Void);
+                free_env(&mut self.fb, self.structs, ptr);
                 self.fb.br(join_b);
                 self.fb.switch_to(join_b);
             }
@@ -21302,7 +21315,12 @@ impl<'a> Lowerer<'a> {
                     self.structs.lambda_cap_elems.borrow_mut().insert(name.clone(), elems);
                 }
                 let code = self.fb.global_addr(name);
-                if caps.is_empty() {
+                let ends = {
+                    let before = src.get(..span.lo as usize).unwrap_or("").trim_end();
+                    let before = capture_clause(*span, src).map_or(before, |c| before[..before.len() - c.len() - 2].trim_end());
+                    before.ends_with("/*~*/")
+                };
+                if caps.is_empty() && !ends {
                     // Non-capturing: a bare code `Ptr`. It coerces to
                     // `Func${code, target=null}` only when it crosses a
                     // `Func$`-typed slot/param/return boundary (`coerce`, §5.4).
@@ -21322,12 +21340,13 @@ impl<'a> Lowerer<'a> {
                 // N14: the env is named by the lambda's site, so a leaked
                 // closure is reported as `<function> @ file:line`.
                 let env = self.heap_alloc(
-                    Value::int(words * 8, IrType::I64),
+                    Value::int((words + i128::from(ends)) * 8, IrType::I64),
                     AllocKind::Raw,
                     IrType::Ptr,
                     Some((*span, src)),
                 );
-                self.fb.store(env.clone(), Value::int((words - 1) * 8, IrType::I64));
+                // (N42: a word more for what is called when it is freed.)
+                self.fb.store(env.clone(), Value::int((words - 1) * 8 + i128::from(ends), IrType::I64));
                 self.last_closure_env = Some(env.clone());
                 let mut word = 1;
                 for (i, (_n, slot, ty)) in caps.iter().enumerate() {
@@ -30358,7 +30377,7 @@ impl<'a> Lowerer<'a> {
             self.fb.cond_br(is_env, free_b, join_b);
             self.fb.switch_to(free_b);
             let env = self.fb.elem_addr(target, IrType::U8, Value::int(-1, IrType::I64));
-            self.fb.call("newbf_free", vec![env], IrType::Void);
+            free_env(&mut self.fb, self.structs, env);
             self.fb.br(join_b);
             self.fb.switch_to(join_b);
             if let Expr::Ident(s) = operand
