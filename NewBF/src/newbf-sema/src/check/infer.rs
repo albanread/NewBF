@@ -604,11 +604,17 @@ impl<'a, 'x> Checker<'a, 'x> {
                 if has(mods, Modifier::Ref) {
                     ret = Ty::Unknown;
                 }
-                let same = self.ix.same_names.contains(self.text(*name));
+                // An operator of an enum of numbers is called by a name.
+                let named = self.ix.is_typed_prim(id) && super::ops::enum_operator_symbol(self.text(*name)).is_some();
+                if named {
+                    self.put(*name, format!(" {}", super::ops::enum_operator_name(*name)));
+                }
+                let same = !named && self.ix.same_names.contains(self.text(*name));
                 if same {
                     self.same_read.insert((self.place.file, name.lo));
                 }
-                if (same || !constraints.is_empty())
+                if !named
+                    && (same || !constraints.is_empty())
                     && let Some((k, of)) = self.ix.mem_of(m, id).and_then(|x| self.twin(&x))
                 {
                     self.twin_edits.push((self.edits.len()..self.edits.len() + 1, (of, self.text(*name))));
@@ -960,6 +966,10 @@ impl<'a, 'x> Checker<'a, 'x> {
                     val.constant = matches!(val.ty, Ty::Prim(_)) && v.is_none_or(|v| v.constant || v.k.is_some());
                 }
                 val
+            }
+            (None, Some(e)) if matches!(crate::lower::lambda_core(e), Expr::Lambda { .. }) => {
+                self.refuse(e.span(), format!("cannot tell the type of this lambda: write it, as in `delegate int(int) {text} = …`"));
+                Val::unknown()
             }
             (None, Some(e)) => {
                 self.plain_tuple = matches!(e, Expr::Tuple { .. });
@@ -1345,6 +1355,18 @@ impl<'a, 'x> Checker<'a, 'x> {
                     self.put(Span { lo: operand.span().hi, ..e.span() }, op.into());
                 }
                 self.modify(operand);
+                let op = if matches!(e, Expr::PostInc { .. }) { "++" } else { "--" };
+                if let Some((of, call, ..)) = self.ix.enum_operator(op, &[&v.ty])
+                    && let Some(of) = self.written(&of)
+                {
+                    let before = self.before(e.span());
+                    if !(before.is_empty() || before.ends_with([';', '{', '}', ')', ':']) || before.ends_with("else")) {
+                        self.refuse(e.span(), format!("NewBF takes the enum's own `{op}` after a name only as a statement: write `{op}` before it, or on a line of its own"));
+                    }
+                    let text = self.text(operand.span());
+                    self.edit(e.span().lo, format!("{text} = {of}.{call}("));
+                    self.put(Span { lo: operand.span().hi, ..e.span() }, ")".into());
+                }
                 Val::of(v.ty)
             }
             Expr::Binary { op, lhs, rhs, .. } => self.binary(*op, lhs, rhs, want),
@@ -1563,6 +1585,9 @@ impl<'a, 'x> Checker<'a, 'x> {
         match op {
             UnOp::Not => {
                 let v = self.expr(operand, &Ty::Prim(Prim::Bool));
+                if let Some(v) = self.enum_unary("!", operand, &v.ty) {
+                    return v;
+                }
                 let own = matches!(&v.ty, Ty::Named(..)) && !self.ix.methods(&v.ty, "operator!").is_empty();
                 if own {
                     return Val::unknown();
@@ -1594,6 +1619,15 @@ impl<'a, 'x> Checker<'a, 'x> {
                     self.edit(operand.span().hi, if op == UnOp::PreInc { " += 1" } else { " -= 1" }.into());
                 }
                 self.modify(operand);
+                if let Some((of, op, gives, _)) = self.ix.enum_operator(if op == UnOp::PreInc { "++" } else { "--" }, &[&v.ty])
+                    && let Some(of) = self.written(&of)
+                {
+                    let at = self.before(operand.span()).len() as u32;
+                    let text = self.text(operand.span());
+                    self.put(Span { lo: at - 2, hi: at, ..operand.span() }, format!("({text} = {of}.{op}("));
+                    self.edit(operand.span().hi, "))".into());
+                    return Val::of(gives);
+                }
                 Val::of(v.ty)
             }
             UnOp::Neg | UnOp::Pos | UnOp::BitNot => {
@@ -1605,6 +1639,9 @@ impl<'a, 'x> Checker<'a, 'x> {
                         UnOp::Pos => "+",
                         _ => "~",
                     };
+                    if let Some(v) = self.enum_unary(sym, operand, &v.ty) {
+                        return v;
+                    }
                     return if plain {
                         Val::of(v.ty)
                     } else {
@@ -1686,6 +1723,9 @@ impl<'a, 'x> Checker<'a, 'x> {
         let side = if compares { &Ty::Unknown } else { want };
         let l = self.expr(lhs, side);
         let r = self.expr(rhs, &if compares { l.ty.clone() } else { want.clone() });
+        if let Some(v) = self.enum_binary(op, lhs, rhs, &l, &r) {
+            return v;
+        }
         if compares {
             // Lowering knows the type of a name and of a field: beside
             // anything longer, `.Case` and `default` are written with theirs.
@@ -1744,6 +1784,40 @@ impl<'a, 'x> Checker<'a, 'x> {
             v.constant = true;
         }
         v
+    }
+
+    /// `-d` where the enum of `d` declares `operator -`.
+    fn enum_unary(&mut self, sym: &str, operand: &'a Expr, of: &Ty) -> Option<Val> {
+        let (of, op, gives, _) = self.ix.enum_operator(sym, &[of])?;
+        let of = self.written(&of)?;
+        let hi = operand.span().lo;
+        let lo = hi - (self.src[..hi as usize].len() - self.src[..hi as usize].trim_end().len()) as u32 - 1;
+        self.put(Span { lo, hi, ..operand.span() }, format!("{of}.{op}("));
+        self.edit(operand.span().hi, ")".into());
+        Some(Val::of(gives))
+    }
+
+    /// `d + 1` where the enum of `d` declares `operator +`; `d < e` also by
+    /// its `<=>`.
+    fn enum_binary(&mut self, op: BinOp, lhs: &'a Expr, rhs: &'a Expr, l: &Val, r: &Val) -> Option<Val> {
+        let (sym, of) = (op.as_str(), [&l.ty, &r.ty]);
+        let (found, open, close) = match (self.ix.enum_operator(sym, &of), op) {
+            (Some(f), _) => (f, "", ")".to_string()),
+            (None, BinOp::Ne) => (self.ix.enum_operator("==", &of)?, "!", ")".to_string()),
+            (None, BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge) => (self.ix.enum_operator("<=>", &of)?, "(", format!(") {sym} 0)")),
+            _ => return None,
+        };
+        let (of, name, gives, tys) = found;
+        for (e, t) in [lhs, rhs].into_iter().zip(&tys) {
+            if let Expr::DotIdent { span, name } = e {
+                self.write_enum(*span, *name, t);
+            }
+        }
+        let of = self.written(&of)?;
+        let wide = Span { hi: rhs.span().hi, ..lhs.span() };
+        self.wrap(wide, format!("{open}{of}.{name}("), &close);
+        self.put(Span { lo: lhs.span().hi, hi: rhs.span().lo, ..lhs.span() }, ", ".into());
+        Some(Val::of(if open.is_empty() { gives } else { Ty::Prim(Prim::Bool) }))
     }
 
     /// Whether comparing these can give nothing but a `bool`: no operator of a
@@ -1848,6 +1922,15 @@ impl<'a, 'x> Checker<'a, 'x> {
             }
         };
         let v = self.expr(value, &t.ty);
+        // `d += 1` of an enum that declares `operator +`.
+        if let Some((of, name, ..)) = self.ix.enum_operator(bin.as_str(), &[&t.ty, &v.ty])
+            && let Some(of) = self.written(&of)
+        {
+            let text = self.text(target.span());
+            self.put(Span { lo: target.span().hi, hi: value.span().lo, ..span }, format!(" = {of}.{name}({text}, "));
+            self.edit(value.span().hi, ")".into());
+            return Val::of(t.ty);
+        }
         let own = format!("operator{}", op.as_str());
         match &t.ty {
             Ty::Prim(p) => {
@@ -1978,7 +2061,26 @@ impl<'a, 'x> Checker<'a, 'x> {
 
     fn prefix(&mut self, kw: PrefixKw, operand: &'a Expr, want: &Ty) -> Val {
         match kw {
-            PrefixKw::New | PrefixKw::Scope | PrefixKw::Append => self.create(operand, want),
+            PrefixKw::New | PrefixKw::Scope | PrefixKw::Append => {
+                // `T(new => OnB)`: this object's `OnB`, which lowering knows
+                // where the type is written beside it.
+                if let Expr::Lambda { span, params, body, .. } = operand
+                    && params.is_empty()
+                    && self.text(*span).starts_with("=>")
+                    && let Stmt::Expr { expr: Expr::Ident(s), .. } = &**body
+                    && !self.method.is_static
+                    && !self.locals.iter().any(|l| l.name == self.text(*s))
+                    && let Some(id) = self.place.decl
+                    && self.ix.decls[id].is(TypeKind::Class)
+                {
+                    let this = self.this();
+                    let found = self.ix.methods(&this.ty, self.text(*s));
+                    if !found.is_empty() && found.iter().all(|m| matches!(m.m, Member::Method { modifiers, .. } if !has(modifiers, Modifier::Static))) {
+                        self.edit(s.lo, "this.".into());
+                    }
+                }
+                self.create(operand, want)
+            }
             PrefixKw::Box => {
                 self.expr(operand, &Ty::Unknown);
                 Val::unknown()
@@ -2495,9 +2597,23 @@ impl<'a, 'x> Checker<'a, 'x> {
             }
             return self.member_val(&m);
         }
-        match self.type_name(n) {
+        let t = self.type_name(n);
+        self.write_self(s, t.as_ref());
+        match t {
             Some(t) => Val::of(Ty::Meta(Rc::new(t))),
             None => Val::unknown(),
+        }
+    }
+
+    /// `new Self()` and `Self.sN` in a generic type: `new Set<T>()`.
+    fn write_self(&mut self, s: Span, t: Option<&Ty>) {
+        if self.text(s) == "Self"
+            && let Some(t @ Ty::Named(id, args)) = t
+            && !args.is_empty()
+            && !self.ix.decls[*id].is(TypeKind::Interface)
+            && let Some(w) = self.written(t)
+        {
+            self.put(s, w);
         }
     }
 
@@ -2685,7 +2801,11 @@ impl<'a, 'x> Checker<'a, 'x> {
     /// An expression that names a type.
     pub fn type_expr(&mut self, e: &'a Expr) -> Option<Ty> {
         match e {
-            Expr::Ident(s) => self.type_name(self.text(*s)),
+            Expr::Ident(s) => {
+                let t = self.type_name(self.text(*s));
+                self.write_self(*s, t.as_ref());
+                t
+            }
             Expr::Member { base, name, .. } => self.type_expr_member(base, *name),
             Expr::Paren { inner, .. } => self.type_expr(inner),
             Expr::Generic { base, args, .. } => {

@@ -494,10 +494,12 @@ class Path {
 
 class Environment {
 	[LinkName("newbf_process_id")] static extern int32 Pid();
+	[LinkName("newbf_tick_micros")] static extern int64 Micros();
 
 	public const String NewLine = "\n";
 
 	public static int32 GetProcessId() { return Environment.Pid(); }
+	public static uint32 TickCount { get { return (uint32)(Environment.Micros() / 1000); } }
 	// N38: this program's own file (in `run`, the compiler's).
 	public static void GetExecutableFilePath(String outPath) { Path.Known(2, outPath); }
 }

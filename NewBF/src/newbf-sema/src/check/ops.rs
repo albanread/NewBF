@@ -148,6 +148,44 @@ impl<'a> Index<'a> {
         self.symbol_gives(op.as_str(), &[&l.ty, &r.ty])
     }
 
+    /// N40: the operator `sym` that an enum of plain numbers (or a `struct Id :
+    /// int`) among `of` declares: lowering has it as its number, so it is
+    /// written as the method it is. Gives that method's name, with its enum's,
+    /// and what it gives and takes.
+    pub fn enum_operator(&self, sym: &str, of: &[&Ty]) -> Option<(Ty, String, Ty, Vec<Ty>)> {
+        let mut loose = None;
+        for t in of {
+            let Ty::Named(i, _) = t else { continue };
+            if !self.is_typed_prim(*i) {
+                continue;
+            }
+            for p in &self.decls[*i].parts {
+                let src = self.src(p.file);
+                for m in &p.td.members {
+                    let Member::Method { name, return_ty, params, generic_params, .. } = m else { continue };
+                    if enum_operator_symbol(name.text(src)) != Some(sym) || params.len() != of.len() || !generic_params.is_empty() {
+                        continue;
+                    }
+                    let here = self.place_in(*i, *p);
+                    let tys: Vec<Ty> = params.iter().map(|p| self.ty(&p.ty, &here)).collect();
+                    let found = || Some(((*t).clone(), enum_operator_name(*name), self.ty(return_ty, &here), tys.clone()));
+                    if tys.iter().zip(of).all(|(p, t)| p == *t) {
+                        return found();
+                    }
+                    // (`d + .S`: the enum's own case.)
+                    let fits = |(p, t): (&Ty, &&Ty)| match t {
+                        Ty::Unknown => matches!(p, Ty::Named(..)),
+                        t => self.converts(&Val::of((*t).clone()), p, None) == Tri::Yes,
+                    };
+                    if loose.is_none() && tys.iter().zip(of).all(fits) {
+                        loose = found();
+                    }
+                }
+            }
+        }
+        loose
+    }
+
     /// The same of one operand, or of two.
     pub fn symbol_gives(&self, sym: &str, of: &[&Ty]) -> Option<Ty> {
         // Those of the operands' own types before any that they convert to.
@@ -196,6 +234,17 @@ impl<'a> Index<'a> {
         let [exact, loose] = got;
         exact.or(loose)
     }
+}
+
+/// `+` of `operator +`.
+pub fn enum_operator_symbol(name: &str) -> Option<&str> {
+    let s = name.strip_prefix("operator")?.trim();
+    (!s.is_empty() && !s.starts_with(|c: char| c.is_alphanumeric())).then_some(s)
+}
+
+/// What the operator of an enum whose name is at `name` is called.
+pub fn enum_operator_name(name: newbf_lexer::Span) -> String {
+    format!("__nboperator{}", name.lo)
 }
 
 impl Val {

@@ -16587,6 +16587,8 @@ impl<'a> Lowerer<'a> {
                         self.lookup(&p[0]).is_none() && self.bare_member(&p[0]).is_none() && crate::scope::rn_path(&p).is_some()
                     })
             }
+            // N40: `Set<int>.Empty`.
+            e @ Expr::Generic { .. } => qualified_gen_owner(e, src, self.env, self.structs).is_some(),
             _ => false,
         }
     }
@@ -23635,6 +23637,12 @@ impl<'a> Lowerer<'a> {
             if matches!(lt, IrType::Ref(_) | IrType::Ptr) && matches!(rt, IrType::Ref(_) | IrType::Ptr) {
                 return Some(self.fb.cmp(CmpPred::Eq, l, r));
             }
+            // N40: two delegates, two structs of one type.
+            if let IrType::Struct(id) = lt
+                && lt == rt
+            {
+                return Some(self.struct_eq(l, r, id));
+            }
             return None;
         }
         let ty = common_type(lt, rt);
@@ -24933,7 +24941,7 @@ impl<'a> Lowerer<'a> {
             e => member(e)?,
         };
         let id = self.expr_struct_id(&base, src)?;
-        if !self.structs.methods[id.0 as usize].contains_key("operator->") {
+        if !self.structs.methods[id.0 as usize].keys().any(|k| operator_is(k, "->")) {
             return None;
         }
         let (v, t) = self.expr(&base, src);

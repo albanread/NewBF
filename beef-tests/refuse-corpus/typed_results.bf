@@ -49,3 +49,11 @@ class Copies
 		Take(params a); // refuse: `params` is given a `int[]` where the method takes `params int32[]`
 	}
 }
+
+class Lambdas
+{
+	static void Run()
+	{
+		let f = scope () => 3; // refuse: cannot tell the type of this lambda
+	}
+}
