@@ -89,6 +89,7 @@ pub fn prelude() -> &'static [(&'static str, &'static str)] {
         ("Queue.bf", include_str!("../bf/Queue.bf")),
         // N29: upstream's global container mixins (`ClearAndDeleteItems!`).
         ("Mixins.bf", include_str!("../bf/Mixins.bf")),
+        ("ScopeCStr.bf", include_str!("../bf/ScopeCStr.bf")),
         ("MethodApply.bf", include_str!("../bf/MethodApply.bf")),
         ("IO.bf", include_str!("../bf/IO.bf")),
         ("MemoryStream.bf", include_str!("../bf/MemoryStream.bf")),
@@ -146,6 +147,7 @@ pub fn left_out_unless(file: &str) -> Option<&'static [&'static str]> {
     Some(match file {
         "Numerics.bf" => &["float4", "int32_4", "bool4"],
         "RefCounted.bf" => &["RefCounted"],
+        "ScopeCStr.bf" => &["ToScopeCStr"],
         "FormatObjects.bf" => &["params"],
         "FormatOwn.bf" => &["IFormattable", ":Q}"],
         "Random.bf" => &["Random", "gRand"],

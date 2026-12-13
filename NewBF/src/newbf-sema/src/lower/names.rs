@@ -648,6 +648,14 @@ impl Lowerer<'_> {
         }
     }
 
+    /// What the mixin being written out calls its `T`, for `'T`.
+    fn of_mixin(&self, n: String) -> Option<String> {
+        match n.strip_prefix('\'').and_then(|p| self.mixin_targs.iter().rev().find(|(g, _)| g == p)) {
+            Some((_, told)) => told.clone(),
+            None => Some(n),
+        }
+    }
+
     /// The type parameter `g` of a mixin is `t`, as `name` says.
     pub(super) fn mixin_targ_named(&mut self, g: &str, t: IrType, name: Option<String>) -> (String, IrType) {
         let n = self.name_here(name);
@@ -754,6 +762,7 @@ impl Lowerer<'_> {
             if !argtys.get(i).is_some_and(|t| loses(self.structs, *t)) {
                 continue;
             }
+            let Some(n) = self.of_mixin(n) else { continue };
             let Some(p) = n.strip_prefix('\'') else {
                 note_targ(sym, i, &n);
                 continue;
@@ -766,7 +775,7 @@ impl Lowerer<'_> {
     /// N42: the same of the instance `sym` of a generic local function.
     pub(super) fn note_local_targs(&self, sym: &str, tys: &[IrType], targs: Option<&[AstType]>, src: &str) {
         for (i, t) in targs.unwrap_or_default().iter().enumerate().filter(|(i, _)| tys.get(*i).is_some_and(|t| loses(self.structs, *t))) {
-            let n = self.ty_name(t, src).unwrap_or_default();
+            let n = self.ty_name(t, src).and_then(|n| self.of_mixin(n)).unwrap_or_default();
             match n.strip_prefix('\'').map(|p| self.targ_key(p)) {
                 None => note_targ(sym, i, &n),
                 Some(Some(key)) => {

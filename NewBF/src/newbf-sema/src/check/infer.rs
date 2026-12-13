@@ -1381,6 +1381,10 @@ impl<'a, 'x> Checker<'a, 'x> {
             if self.ix.is_corlib(to, "Span") && self.ix.is_corlib(&v.ty, "String") {
                 self.wrap(at, "(String)(".into(), ")");
             }
+            // (And the `StringView` that a `Result` or a `T?` of one holds.)
+            if self.holds_view(to) && self.ix.is_corlib(&v.ty, "String") {
+                self.wrap(at, "(StringView)(".into(), ")");
+            }
             return;
         }
         let message = self.no_conversion(v, to);
@@ -1688,7 +1692,9 @@ impl<'a, 'x> Checker<'a, 'x> {
             }
             Expr::MixinCall { callee, args, span, type_args, .. } => {
                 self.callee_parts(callee);
-                let vals: Vec<Val> = args.iter().map(|a| self.expr(a, &Ty::Unknown)).collect();
+                // (`M!(int n)` declares `n`: what it is comes after.)
+                let given = |c: &mut Self, a| if c.mixin_declares(a).is_some() { Val::unknown() } else { c.expr(a, &Ty::Unknown) };
+                let vals: Vec<Val> = args.iter().map(|a| given(self, a)).collect();
                 self.mixin_gives(callee, type_args, args, &vals, span.hi)
             }
             Expr::Index { base, args, .. } => {
@@ -2607,6 +2613,45 @@ impl<'a, 'x> Checker<'a, 'x> {
         self.elem_type(base)
     }
 
+    /// N42: the variable that `M!(int n)`, `M!(var n)` and `M!(out T n)`
+    /// declare: where its type or `var` starts, its name and, where it is
+    /// written, its type.
+    fn mixin_declares(&mut self, a: &'a Expr) -> Option<(u32, Span, Option<Ty>)> {
+        let a = if let Expr::Prefix { kw: PrefixKw::Out, operand, .. } = a { operand } else { a };
+        if let Expr::Ident(s) = a
+            && self.declares(a)
+        {
+            let before = self.src.get(..s.lo as usize)?.trim_end();
+            return Some((before.len() as u32 - 3, *s, None));
+        }
+        if !matches!(a, Expr::Ident(_) | Expr::Generic { .. } | Expr::Member { .. }) {
+            return None;
+        }
+        let n = self.name_after(a.span())?;
+        let t = self.type_expr(a)?;
+        let lo = a.span().hi + self.src[a.span().hi as usize..].find(n)? as u32;
+        Some((a.span().lo, Span { lo, hi: lo + n.len() as u32, ..a.span() }, Some(t)))
+    }
+
+    /// Bind what the arguments of a mixin declare, and write each as `out var`
+    /// with its type before its name, as lowering has it.
+    fn mixin_declared(&mut self, c: Option<(&Cand<'a>, &[Val])>, args: &'a [Expr]) {
+        for (k, a) in args.iter().enumerate() {
+            let Some((lo, n, t)) = self.mixin_declares(a) else { continue };
+            let told = c.and_then(|(c, vals)| Some(c.tys.get(k)?.subst(&self.bind_targs(c, vals))));
+            let t = t.or(told).unwrap_or(Ty::Unknown);
+            let kind = if self.src[lo as usize..].starts_with("let") { LocalKind::Let } else { LocalKind::Var };
+            match self.written(&t) {
+                Some(w) => {
+                    let out = if matches!(a, Expr::Prefix { .. }) { "" } else { "out " };
+                    self.put(Span { lo, hi: n.lo, ..n }, format!("{out}var /*:{w}*/"));
+                }
+                None => self.refuse(n, format!("the type of `{}` is not told here: write it before the name", self.text(n))),
+            }
+            self.bind(self.text(n), Val::of(t), kind);
+        }
+    }
+
     /// What a mixin's body ends with, of these arguments.
     fn mixin_gives(&mut self, callee: &'a Expr, type_args: &'a [Type], args: &'a [Expr], vals: &[Val], end: u32) -> Val {
         if self.quiet > 12 {
@@ -2661,15 +2706,58 @@ impl<'a, 'x> Checker<'a, 'x> {
                 }
             }
         }
-        let cands: Vec<Cand<'a>> =
-            cands.into_iter().filter(|c| c.params.len() == vals.len() || Self::variadic(c) && vals.len() + 1 >= c.params.len()).collect();
+        let takes = |c: &Cand<'a>| {
+            let rest = c.params.get(vals.len()..);
+            rest.is_some_and(|r| r.iter().all(|p| p.default.is_some())) || Self::variadic(c) && vals.len() + 1 >= c.params.len()
+        };
+        let cands: Vec<Cand<'a>> = cands.into_iter().filter(takes).collect();
         let c = match &cands[..] {
             [c] => c,
-            _ => match self.choose(&cands, vals) {
-                Some(i) => &cands[i],
-                None => return Val::unknown(),
+            // (What a `T` is, lowering finds in each body.)
+            _ if vals.iter().any(|v| v.ty.is_unknown() || matches!(v.ty, Ty::Param(_)))
+                && cands.iter().filter(|c| self.fit(c, args, vals) != Tri::No).count() > 1 =>
+            {
+                self.mixin_declared(None, args);
+                return Val::unknown();
+            }
+            _ => match self.resolve_call(&cands, args, vals, false, "", core.span()).or_else(|| self.choose(&cands, vals)) {
+                Some(i) => {
+                    // Lowering is told which of the type's it is.
+                    let place = |c: &Cand<'a>| (c.mem.part.file, c.mem.m.span().lo);
+                    let before = |c: &&Cand<'a>| c.mem.owner == cands[i].mem.owner && place(c) < place(&cands[i]);
+                    let k = cands.iter().filter(before).count();
+                    let at = core.span().hi.max(callee.span().hi);
+                    let bang = self.src.get(at as usize..).and_then(|r| r.find('!')).unwrap_or(0) as u32;
+                    self.edit(at + bang + 1, format!("/*#{k}*/"));
+                    &cands[i]
+                }
+                None => {
+                    self.mixin_declared(None, args);
+                    return Val::unknown();
+                }
             },
         };
+        self.mixin_declared(Some((c, vals)), args);
+        // (What its body asks for of its `T`s.)
+        if targs.is_empty() && !c.gps.is_empty() && self.ix.files[c.mem.part.file].user {
+            let map = self.bind_targs(c, vals);
+            let told: Option<Vec<String>> = c.gps.iter().map(|g| self.written(&map.iter().find(|(n, _)| n == g)?.1)).collect();
+            let after = self.src.get(core.span().hi as usize..).unwrap_or("");
+            if let (Some(told), Some(bang)) = (told, after.find('!')) {
+                self.edit(core.span().hi + bang as u32 + 1, format!("/*<{}>*/", told.join(", ")));
+            }
+        }
+        if targs.is_empty()
+            && let Member::Mixin { constraints, name, .. } = c.mem.m
+            && !constraints.is_empty()
+            && self.ix.files[c.mem.part.file].user
+        {
+            let map = self.bind_targs(c, vals);
+            let mut at = self.ix.place_in(c.mem.owner, c.mem.part);
+            at.gps.extend(c.gps.iter().copied());
+            let n = name.text(self.ix.src(c.mem.part.file));
+            self.unmet(constraints, c.mem.part.file, &at, &map, n, core.span());
+        }
         // A parameter that is a `Span<T>` takes an array as one.
         let map = self.bind_targs(c, vals);
         for (k, a) in args.iter().enumerate().take(c.tys.len()) {
@@ -2705,6 +2793,11 @@ impl<'a, 'x> Checker<'a, 'x> {
                 self.bind(n.text(src), Val::of(t), LocalKind::Var);
             }
         }
+        for (p, t) in params.iter().zip(&c.tys).skip(vals.len()) {
+            if let Some(n) = p.name {
+                self.bind(n.text(src), Val::of(t.subst(&map)), LocalKind::Var);
+            }
+        }
         let v = match body {
             MethodBody::Block(Stmt::Block { stmts, .. }) => match stmts.split_last() {
                 Some((Stmt::Expr { expr, .. }, rest))
@@ -2729,7 +2822,10 @@ impl<'a, 'x> Checker<'a, 'x> {
         // there is the mixin's.)
         // (N42: the caller's own `T`, where the mixin has none of that name.)
         let own = matches!(&t, Ty::Param(n) if !c.gps.contains(&&**n) || map.iter().any(|(g, of)| *g == &**n && *of == t));
-        if t.is_unknown() && !own || v.untyped || v.lit || t == Ty::Null { Val::unknown() } else { Val::of(t) }
+        match t {
+            t if t.is_unknown() && !own || t == Ty::Null => Val::unknown(),
+            t => Val { constant: v.untyped, ..Val::of(t) },
+        }
     }
 
     fn create(&mut self, operand: &'a Expr, want: &Ty) -> Val {
@@ -4819,7 +4915,7 @@ impl<'a, 'x> Checker<'a, 'x> {
 
     /// Whether the type arguments found meet the method's `where` clauses.
     fn meets(&self, c: &Cand<'a>, vals: &[Val]) -> Tri {
-        let Member::Method { constraints, .. } = c.mem.m else { return Tri::Yes };
+        let (Member::Method { constraints, .. } | Member::Mixin { constraints, .. }) = c.mem.m else { return Tri::Yes };
         if constraints.is_empty() || c.gps.is_empty() {
             return Tri::Yes;
         }
@@ -5552,7 +5648,7 @@ impl<'a, 'x> Checker<'a, 'x> {
             // (A local that took its type from its value.)
             Expr::Ident(s) => by_value(s),
             // N42: `F(s.Length)`, `F(sizeof(int))`, `F(n = 3)`.
-            Expr::Member { .. } | Expr::SizeOf { .. } | Expr::TypeOf { .. } | Expr::Interp { .. } => true,
+            Expr::Member { .. } | Expr::MixinCall { .. } | Expr::SizeOf { .. } | Expr::TypeOf { .. } | Expr::Interp { .. } => true,
             Expr::Prefix { kw: PrefixKw::New | PrefixKw::Scope, .. } => true,
             Expr::Assign { .. } | Expr::PostInc { .. } | Expr::PostDec { .. } | Expr::OffsetOf { .. } => true,
             Expr::Prefix { kw: PrefixKw::Ref | PrefixKw::Out | PrefixKw::Mut, operand, .. } => match &**operand {
@@ -5647,6 +5743,11 @@ impl<'a, 'x> Checker<'a, 'x> {
         }
     }
 
+    /// `Result<StringView>`
+    fn holds_view(&self, t: &Ty) -> bool {
+        matches!(t, Ty::Named(_, a) if self.ix.is_corlib(t, "Result") && a.first().is_some_and(|t| self.ix.is_corlib(t, "StringView")))
+    }
+
     /// N42: a text given to a `Span<char8>` is the `String` it is written as.
     /// Where another of `cands` takes a pointer, it is named as what the one
     /// chosen takes: for lowering a text is a `char8*` before all else.
@@ -5659,6 +5760,9 @@ impl<'a, 'x> Checker<'a, 'x> {
                 && !matches!(args[k], Expr::Str(_))
             {
                 self.wrap(args[k].span(), "(String)(".into(), ")");
+            }
+            if c.tys.get(k).is_some_and(|t| self.holds_view(t)) && self.ix.is_corlib(&v.ty, "String") {
+                self.wrap(args[k].span(), "(StringView)(".into(), ")");
             }
             // (A text is a `char8*` there before it is anything else.)
             if c.tys.len() == vals.len()

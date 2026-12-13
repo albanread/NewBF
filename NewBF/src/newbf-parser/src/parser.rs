@@ -4159,7 +4159,7 @@ impl<'a> Parser<'a> {
             } else {
                 Vec::new()
             };
-            let _ = self.where_clauses();
+            let constraints = self.where_clauses();
             let body = self.method_body();
             return Member::Mixin {
                 span: self.finish(lo),
@@ -4168,6 +4168,7 @@ impl<'a> Parser<'a> {
                 name,
                 generic_params,
                 params,
+                constraints,
                 body,
             };
         }

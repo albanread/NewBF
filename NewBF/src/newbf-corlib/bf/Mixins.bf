@@ -62,6 +62,34 @@ namespace System
 			}
 		}
 
+		public static mixin DeleteContainerAndDisposeItems(var container)
+		{
+			if (container != null)
+			{
+				for (var value in container)
+					value.Dispose();
+				delete container;
+			}
+		}
+
+		public static mixin ClearAndDisposeItems(var container)
+		{
+			if (container != null)
+			{
+				for (var value in container)
+					value.Dispose();
+				container.Clear();
+			}
+		}
+
+		// A text of `obj` that lasts as long as the method.
+		public static mixin ToStackString(var obj)
+		{
+			var str = scope:: String();
+			obj.ToString(str);
+			str
+		}
+
 		public static void ThrowUnimplemented()
 		{
 			Runtime.FatalError("Not implemented");
