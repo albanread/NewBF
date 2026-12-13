@@ -155,13 +155,14 @@ impl Prim {
 
 /// The types of all the parameters of a function type that has a `ref` or an
 /// `out` one, for what `out var x` declares, and whether the last is a
-/// `params` one. It does not tell two types apart.
+/// `params` one; N43: a bit for each that a call writes `ref` or `out` for. It
+/// does not tell two types apart.
 #[derive(Clone, Debug)]
-pub struct Outs(pub Rc<[Ty]>, pub bool);
+pub struct Outs(pub Rc<[Ty]>, pub bool, pub u32);
 
 impl Default for Outs {
     fn default() -> Self {
-        Outs(Rc::new([]), false)
+        Outs(Rc::new([]), false, 0)
     }
 }
 
@@ -251,7 +252,7 @@ impl Ty {
             Ty::Tuple(e) => Ty::Tuple(e.iter().map(|(n, t)| (n.clone(), t.subst(map))).collect()),
             Ty::Fn { dlg, ret, params, outs } => {
                 let all = |l: &[Ty]| l.iter().map(|t| t.subst(map)).collect();
-                Ty::Fn { dlg: *dlg, ret: sub(ret), params: all(params), outs: Outs(all(&outs.0), outs.1) }
+                Ty::Fn { dlg: *dlg, ret: sub(ret), params: all(params), outs: Outs(all(&outs.0), outs.1, outs.2) }
             }
             _ => self.clone(),
         }
@@ -987,6 +988,10 @@ impl<'a> Index<'a> {
                 outs: Outs(
                     if params.iter().any(|p| self.by_ref(p, src)) { params.iter().map(|p| (*sub(p)).clone()).collect() } else { Rc::new([]) },
                     params.last().is_some_and(|p| src[..p.span().lo as usize].trim_end().ends_with("params")),
+                    params.iter().take(32).enumerate().fold(0, |m, (i, p)| {
+                        let before = src[..p.span().lo as usize].trim_end();
+                        m | u32::from(before.ends_with("ref") || before.ends_with("out")) << i
+                    }),
                 ),
             },
             Type::Computed { kind: newbf_parser::ComputedKind::Decltype, expr, span } => {
@@ -1207,6 +1212,9 @@ impl<'a> Index<'a> {
                     outs: Outs(
                         if params.iter().any(by_ref) { params.iter().map(|p| t(&p.ty)).collect() } else { Rc::new([]) },
                         params.last().is_some_and(|p| matches!(p.modifier, Some((newbf_parser::ParamModifier::Params, _)))),
+                        params.iter().take(32).enumerate().fold(0, |m, (i, p)| {
+                            m | u32::from(matches!(p.modifier, Some((newbf_parser::ParamModifier::Ref | newbf_parser::ParamModifier::Out, _)))) << i
+                        }),
                     ),
                 })
             }

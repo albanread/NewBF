@@ -5,7 +5,7 @@
 // upstream Constraints.bf:178).
 class Program {
 	class Dicto : Dictionary<int, float> { }
-	static int CountOf<K, V>(Dictionary<K, V> d) { return d.Count + sizeof(V); }
+	static int CountOf<K, V>(Dictionary<K, V> d) where K : IHashable { return d.Count + sizeof(V); }
 	static T FirstOf<T>(List<T> l) { return l[0]; }
 	public static int32 Main() {
 		int bad = 0;

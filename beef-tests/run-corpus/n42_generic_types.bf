@@ -22,7 +22,7 @@ class Program {
     static void Iter<T>(IEnumerable<T> e) { for (let x in e) { Seen.Add(scope $"{x} "); P(x); } }
     static IEnumerator<T> None<T>() => null;
     static T Rec<T>(T t, int n) => n == 0 ? t : Rec(t, n - 1);
-    static void Q<T>(T t) { Queue<T> q = scope .(); q.Add(t); Seen.Add(scope $"{q.PopFront()} "); HashSet<T> h = scope .(); Out(t, let o); Seen.Add(scope $"{o} {Rec(t, 3)} {nameof(T)} "); T[] a = scope .(t, t); Span<T> s = a; Seen.Add(scope $"{s[1]} {s.Slice(1)[0]} "); let z = a[0]; P(z); List<T> l = scope .(a); l.Sort(scope (p1, p2) => 0); P(l[1]); Object ob = scope box t; P(ob); if (ob is T) { P((T)ob); } t.Ext(); }
+    static void Q<T>(T t) where T : IHashable { Queue<T> q = scope .(); q.Add(t); Seen.Add(scope $"{q.PopFront()} "); HashSet<T> h = scope .(); Out(t, let o); Seen.Add(scope $"{o} {Rec(t, 3)} {nameof(T)} "); T[] a = scope .(t, t); Span<T> s = a; Seen.Add(scope $"{s[1]} {s.Slice(1)[0]} "); let z = a[0]; P(z); List<T> l = scope .(a); l.Sort(scope (p1, p2) => 0); P(l[1]); Object ob = scope box t; P(ob); if (ob is T) { P((T)ob); } t.Ext(); }
     static void Out<T>(T t, out T o) { o = t; }
     static void All<T>(T t) { Multi(t, 1); Multi(t, t); Seen.Line(); Ds(t, t); Ds(1, t); Ds(t, "s"); Seen.Line(); Pts(t, t); Os(t); Evs(t); let l = scope List<T>() { t }; Iter(l); Iter<T>(l); Seen.Line(); }
     public static int Main() { All(Col.Green); Q(Col.Green); Seen.Line(); All('c'); Q('c'); Seen.Line(); All(true); Q(true); Seen.Line(); Seen.Line(); return Seen.Done(

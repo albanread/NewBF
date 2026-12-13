@@ -19,7 +19,7 @@ static class Ext {
 }
 
 class Program {
-	static int Cnt<K, V>(Dictionary<K, V> d) { return d.Count; }
+	static int Cnt<K, V>(Dictionary<K, V> d) where K : IHashable { return d.Count; }
 
 	public static int32 Main() {
 		let d = scope Dictionary<int32, int32>();

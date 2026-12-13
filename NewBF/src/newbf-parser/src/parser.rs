@@ -1105,6 +1105,16 @@ impl<'a> Parser<'a> {
         names
     }
 
+    /// N43: `(int x) => x`: upstream's lambdas have names only.
+    fn lambda_params_are_names(&mut self, lo: u32, elems: &[Expr]) {
+        let from = self.toks[..self.pos].iter().rposition(|t| t.span.lo == lo).unwrap_or(self.pos);
+        let names = self.toks[from..self.pos].windows(2).all(|w| w[0].kind != TokenKind::Ident || w[1].kind != TokenKind::Ident);
+        if names && elems.iter().all(|e| matches!(e, Expr::Ident(_))) {
+            return;
+        }
+        self.error("the parameters of a lambda are names without types, as `(x, y) => x + y`");
+    }
+
     /// Consume an object/collection initializer `{ a = 1, b, … }`, returning each
     /// captured element expression (a field set `a = 1` is an [`Expr::Assign`]).
     /// A complex member-declaration body (`{ public int mB = 5; }`) captures no
@@ -1605,6 +1615,7 @@ impl<'a> Parser<'a> {
             }
             self.expect(TokenKind::RParen, "`)` to close tuple literal");
             if self.at(TokenKind::FatArrow) {
+                self.lambda_params_are_names(lo, &elems);
                 return self.lambda_body(lo, Self::lambda_param_names(&elems));
             }
             return Expr::Tuple {
@@ -1615,6 +1626,7 @@ impl<'a> Parser<'a> {
         self.expect(TokenKind::RParen, "`)` to close parenthesized expression");
         // `(x) => …` — single-param lambda.
         if self.at(TokenKind::FatArrow) {
+            self.lambda_params_are_names(lo, std::slice::from_ref(&inner));
             return self.lambda_body(lo, Self::lambda_param_names(std::slice::from_ref(&inner)));
         }
         // (N42: `((f))()`, which the check pass may make of `(f)()`.)

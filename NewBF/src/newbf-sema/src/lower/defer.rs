@@ -408,7 +408,15 @@ impl Lowerer<'_> {
     /// Run a statement that waited.
     pub(super) fn run_deferred(&mut self, d: &Deferred, src: &str) {
         let named = self.enter_src(src);
+        let was = std::mem::replace(&mut self.deferring, true);
+        // (What was kept has a name that no file has.)
+        let at = self.default_at;
+        if at.is_none() && d.src.contains("\n$defer") {
+            self.default_at = Some(d.st.span());
+        }
         self.stmt(&d.st, &d.src);
+        self.default_at = at;
+        self.deferring = was;
         self.leave_src(named);
     }
 
@@ -496,7 +504,12 @@ impl Lowerer<'_> {
             let frames = std::mem::replace(&mut self.scope_allocs, vec![(b, Vec::new()), (b, Vec::new()), (b, Vec::new())]);
             let inner = std::mem::replace(&mut self.defer_drain, true);
             let file = std::mem::replace(&mut self.file_name, file);
+            let (at, was) = (self.default_at, std::mem::replace(&mut self.deferring, true));
+            if at.is_none() && src.contains("\n$defer") {
+                self.default_at = Some(st.span());
+            }
             self.stmt(&st, &src);
+            (self.default_at, self.deferring) = (at, was);
             self.file_name = file;
             self.defer_drain = inner;
             if !self.terminated {

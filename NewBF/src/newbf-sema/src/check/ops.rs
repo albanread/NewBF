@@ -38,6 +38,17 @@ fn fold(op: BinOp, a: i128, b: i128) -> Option<i128> {
     })
 }
 
+/// What an operator can do with a type that has none of its own.
+#[derive(Clone, Copy)]
+enum Kind {
+    Object,
+    Struct,
+    Pointer,
+    Bool,
+    Whole,
+    Real,
+}
+
 impl<'a> Index<'a> {
     /// `l op r`, where a value of type `want` is expected.
     pub fn binary(&self, op: BinOp, l: &Val, r: &Val, want: &Ty, within: Option<usize>) -> Val {
@@ -148,6 +159,165 @@ impl<'a> Index<'a> {
 
     /// The result of the operators `op` of the two types, where they all give
     /// the same; `None` when neither has one.
+    /// N43: whether no `l op r` can be, whatever the values are: upstream's
+    /// `PerformBinaryOperation`, where it fails for the types alone.
+    pub fn no_binary(&self, op: BinOp, l: &Ty, r: &Ty) -> bool {
+        use Kind::*;
+        // An enum and a number: only `e + 1`, `e - 1`, and `== 0`.
+        let case = |t: &Ty| matches!(t, Ty::Named(i, _) if self.decls[*i].is(newbf_parser::TypeKind::Enum) && self.is_typed_prim(*i)) && !self.may_have(t, op.as_str());
+        let number = |t: &Ty| matches!(t, Ty::Prim(_));
+        if (case(l) && number(r) || number(l) && case(r))
+            && matches!(op, BinOp::Mul | BinOp::Div | BinOp::Mod | BinOp::Shl | BinOp::Shr | BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor)
+        {
+            return true;
+        }
+        let enums = |t: &Ty| matches!(t, Ty::Named(i, _) if self.decls[*i].is(newbf_parser::TypeKind::Enum) && self.files[self.decls[*i].file].user);
+        if enums(l) && enums(r) && l != r && !self.may_have(l, op.as_str()) && !self.may_have(r, op.as_str()) && !self.may_have(l, "==") && !self.may_have(r, "==") {
+            return true;
+        }
+        let (Some(a), Some(b)) = (self.kind(l), self.kind(r)) else { return false };
+        // (Our `StringView` is a `String` where one is wanted, and so is no
+        // place to look for an operator; nor is `String` beside a number.)
+        let (view, string) = (|t: &Ty| self.is_corlib(t, "StringView"), |t: &Ty| self.is_corlib(t, "String"));
+        let sum = matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod);
+        let odd = |t: &Ty| matches!(t, Ty::Prim(p) if !p.is_char()) || matches!(t, Ty::Ptr(_) | Ty::Array(..));
+        if sum && (view(l) && view(r) || string(l) && odd(r) || odd(l) && string(r)) {
+            return true;
+        }
+        // (What a type of the program declares takes what it says it takes.)
+        let small = |t: &Ty| match t {
+            Ty::Prim(p) if p.is_int() => vec![Ty::Prim(Prim::U8), Ty::Prim(Prim::I8)],
+            _ => vec![],
+        };
+        let plain = |t: &Ty| matches!(t, Ty::Prim(_)) || self.only_symbols(t);
+        if arithmetic(op)
+            && (self.only_symbols(l) || self.only_symbols(r))
+            && plain(l)
+            && plain(r)
+            && [l, r].iter().any(|t| self.may_have(t, op.as_str()))
+        {
+            let both = |l: &Ty, r: &Ty| self.symbol_gives(op.as_str(), &[l, r]).is_some();
+            return !both(l, r) && !small(l).iter().any(|l| both(l, r)) && !small(r).iter().any(|r| both(l, r));
+        }
+        let syms: &[&str] = match op {
+            BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge => &["<=>", "<", ">", "<=", ">="],
+            BinOp::Ne => &["=="],
+            _ => &[],
+        };
+        if [l, r].iter().any(|t| self.may_have(t, op.as_str()) || syms.iter().any(|s| self.may_have(t, s))) {
+            return false;
+        }
+        let text = |t: &Ty| self.is_corlib(t, "String");
+        let sums = matches!(op, BinOp::Add | BinOp::Sub);
+        match op {
+            BinOp::Add if text(l) && text(r) => false,
+            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod | BinOp::Shl | BinOp::Shr | BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor => {
+                match (a, b) {
+                    (Object | Struct, _) | (_, Object | Struct) => true,
+                    (Bool, Bool) => !matches!(op, BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor),
+                    (Bool, _) | (_, Bool) => true,
+                    (Pointer, Pointer) => op != BinOp::Sub && !(op == BinOp::Add && matches!(l, Ty::Ptr(t) if **t == Ty::Prim(Prim::C8))),
+                    (Pointer, Whole) => !sums,
+                    (Whole, Pointer) => op != BinOp::Add,
+                    (Pointer, _) | (_, Pointer) => true,
+                    _ => false,
+                }
+            }
+            BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge => match (a, b) {
+                (Object | Struct, _) | (_, Object | Struct) => true,
+                (Bool, _) | (_, Bool) => true,
+                _ => false,
+            },
+            BinOp::Eq | BinOp::Ne => match (a, b) {
+                (Object, Whole | Real | Bool) | (Whole | Real | Bool, Object) => true,
+                (Object, Struct) | (Struct, Object) => !(self.converts(&Val::of(l.clone()), r, None) != Tri::No || self.converts(&Val::of(r.clone()), l, None) != Tri::No),
+                (Pointer, Real | Bool) | (Real | Bool, Pointer) => true,
+                (Struct, Whole | Real | Bool | Pointer) | (Whole | Real | Bool | Pointer, Struct) => true,
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// The same of `-a`, `~a`, `a++`.
+    pub fn no_unary(&self, sym: &str, t: &Ty) -> bool {
+        use Kind::*;
+        let Some(k) = self.kind(t) else { return false };
+        if self.may_have(t, sym) || matches!(sym, "++" | "--") && self.may_have(t, &sym[..1]) {
+            return false;
+        }
+        match k {
+            Object | Struct | Bool => true,
+            Pointer => !matches!(sym, "++" | "--"),
+            Real => sym == "~",
+            Whole => false,
+        }
+    }
+
+    /// Whether `t`, or what it derives from, says something of the operator
+    /// `sym` or converts itself to another type, or may.
+    fn may_have(&self, t: &Ty, sym: &str) -> bool {
+        let Ty::Named(id, _) = t else { return false };
+        for i in self.bases_deep(*id).into_iter().chain([*id]) {
+            if self.bases(i).iter().any(Option::is_none) && !self.files[self.decls[i].file].user {
+                continue;
+            }
+            for p in &self.decls[i].parts {
+                let src = self.src(p.file);
+                // (An attribute may make it a vector.)
+                if self.files[p.file].user && self.decls[i].is_value() && !p.td.attributes.is_empty() {
+                    return true;
+                }
+                for m in &p.td.members {
+                    let Member::Method { name, .. } = m else { continue };
+                    let Some(s) = name.text(src).strip_prefix("operator").map(str::trim) else { continue };
+                    // (A `Span` has no operators either.)
+                    if s.starts_with("Span") && !self.files[p.file].user {
+                        continue;
+                    }
+                    if s == sym || s.is_empty() || s.starts_with(|c: char| c.is_alphanumeric() || c == '_') {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// A struct or a class of the program whose operators are all plain ones:
+    /// no conversion, and nothing that an attribute may change.
+    fn only_symbols(&self, t: &Ty) -> bool {
+        let Ty::Named(id, a) = t else { return false };
+        a.is_empty()
+            && self.files[self.decls[*id].file].user
+            && !self.decls[*id].is(newbf_parser::TypeKind::Enum)
+            && !self.is_typed_prim(*id)
+            && !self.has_conversions(*id)
+            && self.bases(*id).iter().all(Option::is_some)
+            && self.decls[*id].parts.iter().all(|p| {
+                p.td.attributes.is_empty()
+                    && p.td.members.iter().all(|m| !matches!(m, Member::Method { name, attributes, .. } if name.text(self.src(p.file)).starts_with("operator") && !attributes.is_empty()))
+            })
+    }
+
+    /// What operators have to do with `t`: nothing is said of one that is not
+    /// known, or of an enum.
+    fn kind(&self, t: &Ty) -> Option<Kind> {
+        Some(match t {
+            _ if t.is_open() => return None,
+            Ty::Prim(Prim::Bool) => Kind::Bool,
+            Ty::Prim(p) if p.is_float() => Kind::Real,
+            Ty::Prim(_) => Kind::Whole,
+            Ty::Ptr(_) => Kind::Pointer,
+            Ty::Array(..) | Ty::Fn { dlg: true, .. } => Kind::Object,
+            Ty::Tuple(_) | Ty::Sized(..) => Kind::Struct,
+            Ty::Named(i, _) if self.decls[*i].td().is_none() || self.is_typed_prim(*i) => return None,
+            Ty::Named(i, _) if self.decls[*i].is_value() => Kind::Struct,
+            Ty::Named(i, _) if self.decls[*i].is(newbf_parser::TypeKind::Class) => Kind::Object,
+            _ => return None,
+        })
+    }
+
     fn by_symbol(&self, op: BinOp, l: &Val, r: &Val) -> Option<Ty> {
         self.symbol_gives(op.as_str(), &[&l.ty, &r.ty])
     }

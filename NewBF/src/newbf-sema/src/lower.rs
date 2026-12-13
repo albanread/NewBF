@@ -3519,7 +3519,7 @@ fn resolve_itable_impl(
     if let Some(sig) = t
         .explicit_impls
         .get(&(class, iface, name.to_string()))
-        .filter(|sig| itable_abi_matches(sig, isig))
+        .filter(|sig| abi_sig_matches(sig, isig))
     {
         return sig.full_name.clone();
     }
@@ -3528,7 +3528,7 @@ fn resolve_itable_impl(
     if let Some(sig) = t.methods[class.0 as usize]
         .get(name)
         .and_then(|cands| pick_overload(cands, formals, /*members=*/ true))
-        .filter(|sig| itable_abi_matches(sig, isig))
+        .filter(|sig| abi_sig_matches(sig, isig))
     {
         return sig.full_name.clone();
     }
@@ -3541,26 +3541,11 @@ fn resolve_itable_impl(
     String::new()
 }
 
-/// ABI assertion (itables.md §5 T3): a chosen impl's non-pointer param/return IR
-/// types must equal the interface slot signature's; pointer-likes are
-/// ABI-identical and may differ in nominal id (the leading `this` always does:
-/// `Ref(class)` impl vs `Ref(iface)` slot). Arity must match too. A mismatch
-/// (a sema/typing inconsistency) is logged loud in debug and rejected so the slot
-/// falls back to the null placeholder instead of a wrong-typed `call_indirect`.
-fn itable_abi_matches(sig: &MethodSig, isig: &MethodSig) -> bool {
-    let ok = abi_sig_matches(sig, isig);
-    // N37: upstream's interfaces return `concrete IEnumerator<T>`, a struct of
-    // the class's own: such a slot stays null (`for` finds the method itself).
-    let concrete = matches!((sig.ret, isig.ret), (IrType::Struct(_), IrType::Ref(_)));
-    debug_assert!(
-        ok || concrete,
-        "itable ABI mismatch: impl {} {:?}->{:?} vs slot {:?}->{:?}",
-        sig.full_name, sig.params, sig.ret, isig.params, isig.ret
-    );
-    ok
-}
-
-/// `itable_abi_matches` without the debug assertion.
+/// Whether a method can stand in an interface's slot (itables.md §5 T3): the
+/// types of its parameters and what it returns are the slot's, or pointers
+/// both (the leading `this` always differs). One that cannot leaves the slot
+/// null: `check` refuses the class, save where upstream's `concrete
+/// IEnumerator<T>` is given as a struct (N37: `for` finds the method itself).
 fn abi_sig_matches(sig: &MethodSig, isig: &MethodSig) -> bool {
     sig.params.len() == isig.params.len()
         && abi_compatible(sig.ret, isig.ret)
@@ -12108,6 +12093,7 @@ fn drop_members(members: &mut Vec<Member>, src: &str, names: &HashSet<&str>) {
 
 pub fn lower_program(files: &[SourceFile<'_>], _program: &Program) -> Module {
     LOWER_DIAGS.with(|d| d.borrow_mut().clear());
+    UNKNOWN.with(|u| u.borrow_mut().clear());
     // N42: the libraries it names (not where it brings its own).
     let wanted = newbf_corlib::LIBRARIES.iter().filter(|(ns, ..)| {
         files.iter().any(|f| f.src.contains(&format!("using {ns};"))) && !files.iter().any(|f| f.src.contains(&format!("namespace {ns}")))
@@ -12361,7 +12347,7 @@ pub fn lower_program(files: &[SourceFile<'_>], _program: &Program) -> Module {
             EXTRA_TUPLES.with(|e| e.borrow_mut().clear());
             EXTRA_NULLABLES.with(|e| e.borrow_mut().clear());
             EXTRA_SPANS.with(|e| e.borrow_mut().clear());
-            return with_refusals(m, refused);
+            return tidied(with_refusals(m, refused));
         }
         extra_s.extend(fresh_s);
         extra_b.extend(fresh_b);
@@ -12377,6 +12363,7 @@ pub fn lower_program(files: &[SourceFile<'_>], _program: &Program) -> Module {
             }
         }
         LOWER_DIAGS.with(|d| d.borrow_mut().clear());
+        UNKNOWN.with(|u| u.borrow_mut().clear());
     }
     unreachable!()
 }
@@ -12388,7 +12375,16 @@ fn with_refusals(mut m: Module, mut refused: Vec<crate::check::Refusal>) -> Modu
     let of = |r: &crate::check::Refusal| format!("{}:{}:", r.file, r.line);
     // N40: of what the pass only supposes, what lowering finds a fault in too,
     // there or where what came of it is used.
-    let found: HashSet<String> = m.diagnostics.iter().map(|d| place(d)).collect();
+    // (Of a statement on several lines, any of them.)
+    let stmts = STMT_LINES.with(|l| std::mem::take(&mut *l.borrow_mut()));
+    let places = |d: &str| {
+        let at = place(d);
+        let file = at.trim_end_matches(':').rsplit_once(':').map_or("", |p| p.0).to_string();
+        let (a, b) = stmts.get(d).copied().unwrap_or((1, 0));
+        (a..=b).map(move |n| format!("{file}:{n}:")).chain([at]).collect::<Vec<_>>()
+    };
+    let borne_out = BORNE_OUT.with(|b| std::mem::take(&mut *b.borrow_mut()));
+    let found: HashSet<String> = m.diagnostics.iter().chain(&borne_out).flat_map(|d| places(d)).collect();
     let after = |r: &crate::check::Refusal| r.after.iter().map(|l| format!("{}:{l}:", r.file)).collect::<Vec<_>>();
     refused.retain(|r| !r.unsure || found.contains(&of(r)) || after(r).iter().any(|l| found.contains(l)));
     if refused.is_empty() {
@@ -12397,11 +12393,113 @@ fn with_refusals(mut m: Module, mut refused: Vec<crate::check::Refusal>) -> Modu
     let lines: HashSet<String> = refused.iter().flat_map(|r| after(r).into_iter().chain([of(r)])).collect();
     // (And what it says of one use of a generic method: the refusals say what
     // is wrong with the call.)
-    let in_mono = |d: &str| d.rsplit_once("(in `").is_some_and(|(_, f)| f.contains('$'));
-    m.diagnostics.retain(|d| !lines.contains(&place(d)) && !in_mono(d));
+    let in_mono = |d: &str| d.rsplit_once("(in `").is_some_and(|(_, f)| {
+        let f = f.trim_start_matches("$enum.");
+        f.contains('$') && !f.starts_with("$lambda") && !f.starts_with("$localfn")
+    });
+    m.diagnostics.retain(|d| !places(d).iter().any(|p| lines.contains(p)) && !in_mono(d));
     let rest = std::mem::take(&mut m.diagnostics);
     m.diagnostics = refused.iter().map(crate::check::Refusal::text).chain(rest).collect();
     m
+}
+
+/// N43: each fault once, in the words of the program: not for every instance
+/// of a generic method, not what only comes of a name that is missing, and the
+/// place in it without what the compiler adds to names.
+fn tidied(mut m: Module) -> Module {
+    if m.diagnostics.is_empty() {
+        return m;
+    }
+    let split = |d: &str| d.rsplit_once(" (in `").map(|(a, f)| (a.to_string(), f.trim_end_matches("`)").to_string()));
+    let missing = |d: &str| d.split_once(": error: the name `")?.1.split_once("` does not exist").map(|p| p.0.to_string());
+    let mut gone: HashSet<(String, String)> = HashSet::default();
+    for d in &m.diagnostics {
+        if let (Some(n), Some((_, f))) = (missing(d), split(d)) {
+            gone.insert((f, n));
+        }
+    }
+    // (What is wrong in the corlib comes of what is wrong in the program.)
+    let in_corlib = |d: &str| newbf_corlib::prelude().iter().any(|(n, _)| d.strip_prefix(n).is_some_and(|r| r.starts_with(':')));
+    if m.diagnostics.iter().any(|d| !in_corlib(d)) {
+        m.diagnostics.retain(|d| !in_corlib(d));
+    }
+    let mut seen: HashSet<String> = HashSet::default();
+    let mut out = Vec::new();
+    for d in std::mem::take(&mut m.diagnostics) {
+        let Some((what, func)) = split(&d) else {
+            if seen.insert(d.clone()) {
+                out.push(plain_consts(&d));
+            }
+            continue;
+        };
+        let word = |c: char| c.is_alphanumeric() || c == '_';
+        let comes_of_it = !gone.is_empty() && missing(&d).is_none() && what.split('`').skip(1).step_by(2).any(|q| {
+            let q = q.trim_start_matches(['*', '&', '(']);
+            let n = q.find(|c: char| !word(c)).unwrap_or(q.len());
+            gone.contains(&(func.clone(), q[..n].to_string()))
+        });
+        if !comes_of_it && seen.insert(what.clone()) {
+            let shown = shown_func(&func);
+            out.push(plain_consts(&if shown.is_empty() { what } else { format!("{what} (in `{shown}`)") }));
+        }
+    }
+    m.diagnostics = out;
+    m
+}
+
+/// A method's symbol as the program names it.
+fn shown_func(symbol: &str) -> String {
+    let mut out: Vec<String> = Vec::new();
+    for part in symbol.trim_start_matches("$enum.").split('.') {
+        let name = part.split("__newbf_c").next().unwrap_or(part);
+        if part == "{" || name.starts_with("__newbf_") || name.starts_with("$finit") {
+            continue;
+        }
+        if name.starts_with("$ctor") {
+            out.push("this".into());
+        } else if name.starts_with("$dtor") {
+            out.push("~this".into());
+        } else {
+            let plain = name.split('$').next().unwrap_or(name);
+            let plain = plain.strip_prefix("get_").or(plain.strip_prefix("set_")).unwrap_or(plain);
+            if !plain.is_empty() {
+                out.push(plain.to_string());
+            }
+        }
+    }
+    out.join(".")
+}
+
+/// `Matrix<int, 2>` for `Matrix__newbf_c2<int>`.
+fn plain_consts(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(i) = rest.find("__newbf_c") {
+        out.push_str(&rest[..i]);
+        rest = &rest[i + "__newbf_c".len()..];
+        let n = rest.find(|c: char| !c.is_ascii_alphanumeric() && c != '_').unwrap_or(rest.len());
+        let minus = |p: &str| match p.strip_prefix('m') {
+            Some(d) if d.starts_with(|c: char| c.is_ascii_digit()) => format!("-{d}"),
+            _ => p.to_string(),
+        };
+        let consts = rest[..n].split('_').map(minus).collect::<Vec<_>>().join(", ");
+        rest = &rest[n..];
+        let close = rest.strip_prefix('<').and_then(|r| {
+            let mut depth = 1;
+            r.find(|c: char| {
+                depth += i32::from(c == '<') - i32::from(c == '>');
+                depth == 0
+            })
+        });
+        match close {
+            Some(k) => {
+                out.push_str(&format!("{}, {consts}>", &rest[..k + 1]));
+                rest = &rest[k + 2..];
+            }
+            None => out.push_str(&format!("<{consts}>")),
+        }
+    }
+    out + rest
 }
 
 /// N29: an element of a tuple shape found while lowering, by name, so a
@@ -13093,8 +13191,18 @@ fn lower_all(all: &[SourceFile<'_>]) -> Module {
     // N10: an `undef` that reaches a value is a compile error, not a value
     // that happens to read right on one target. Only when lowering raised no
     // diagnostic of its own: error recovery after a diagnostic yields undef.
+    BORNE_OUT.with(|b| b.borrow_mut().clear());
     if m.diagnostics.is_empty() {
         lint_undefs(all, &mut m);
+    } else {
+        // (N43: beside another fault it only bears out what the check pass
+        // supposes.)
+        let said = m.diagnostics.len();
+        lint_undefs(all, &mut m);
+        BORNE_OUT.with(|b| *b.borrow_mut() = m.diagnostics.split_off(said));
+    }
+    if !m.diagnostics.is_empty() {
+        tell_program(all, &mut m);
     }
     for d in &mut m.diagnostics {
         if d.contains(crate::check::NOTE) {
@@ -13148,6 +13256,59 @@ fn int_fits(n: i128, t: IrType) -> bool {
 /// What sets off the place in a message of `diag_here`.
 const DIAG_AT: char = '\u{1}';
 
+fn is_corlib_file(file: u32) -> bool {
+    let n = newbf_corlib::prelude().len() as u32;
+    (10_000..10_000 + n).contains(&file) || (50_000..50_000 + n).contains(&file)
+}
+
+/// N43: what is wrong in the corlib's own text is wrong with the types that
+/// the program gave it, and is told where the program calls it.
+fn tell_program(all: &[SourceFile], m: &mut Module) {
+    let in_corlib = |d: &str| {
+        let file = d.split(':').next().unwrap_or("");
+        all.iter().any(|s| s.name == file && is_corlib_file(s.file.0))
+    };
+    for k in 0..m.diagnostics.len() {
+        let d = &m.diagnostics[k];
+        if !in_corlib(d) {
+            continue;
+        }
+        let Some((what, func)) = d.rsplit_once(" (in `").map(|(a, f)| (a, f.trim_end_matches("`)"))) else { continue };
+        let Some((place, what)) = what.split_once(": error: ") else { continue };
+        let mut names = vec![func];
+        let mut at = 0;
+        let mut told = None;
+        while told.is_none() && at < names.len() {
+            let name = names[at];
+            at += 1;
+            for f in &m.funcs {
+                for i in &f.insts {
+                    let calls = match &i.kind {
+                        newbf_ir::InstKind::Call { callee, .. } => callee.name == name,
+                        newbf_ir::InstKind::GlobalAddr { name: n } => n == name,
+                        _ => false,
+                    };
+                    if !calls {
+                        continue;
+                    }
+                    let user = i.span.filter(|s| all.iter().any(|f| f.file == s.file) && !is_corlib_file(s.file.0));
+                    if let Some(s) = user {
+                        let at = (s.file.0, s.lo, f.name.as_str());
+                        told = Some(told.map_or(at, |t: (u32, u32, &str)| t.min(at)));
+                    } else if !names.contains(&f.name.as_str()) {
+                        names.push(&f.name);
+                    }
+                }
+            }
+        }
+        if let Some((file, lo, by)) = told
+            && let Some(p) = span_place(all, file, lo)
+        {
+            m.diagnostics[k] = format!("{p}: error: {what}, which the corlib's `{}` needs ({place}) (in `{by}`)", shown_func(func));
+        }
+    }
+}
+
 fn span_place(all: &[SourceFile], file: u32, lo: u32) -> Option<String> {
     all.iter()
         .enumerate()
@@ -13198,6 +13359,44 @@ fn place_diags(all: &[SourceFile], diags: &mut [String]) {
     }
 }
 
+thread_local! {
+    /// The lines of the statement that a message of `lint_undefs` is about.
+    static STMT_LINES: RefCell<HashMap<String, (usize, usize)>> = RefCell::new(HashMap::default());
+    /// N43: what `lint_undefs` found beside other faults; not told by itself.
+    static BORNE_OUT: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+/// N43: an expression that was given no value, and why (`note_unknown`).
+struct Unknown {
+    func: String,
+    at: Span,
+    /// The statement, where `at` is a call that brought its text in.
+    near: Option<Span>,
+    msg: String,
+}
+
+thread_local! {
+    static UNKNOWN: RefCell<Vec<Unknown>> = const { RefCell::new(Vec::new()) };
+}
+
+fn note_lines(all: &[SourceFile], msg: &str, stmt: Option<Span>) {
+    let Some(s) = stmt else { return };
+    let line = |lo: u32| span_place(all, s.file.0, lo).and_then(|p| p.rsplit_once(':')?.1.parse::<usize>().ok());
+    if let (Some(a), Some(b)) = (line(s.lo), line(s.hi)) {
+        STMT_LINES.with(|l| l.borrow_mut().insert(msg.to_string(), (a, b)));
+    }
+}
+
+/// The one of `all` that the use at `span` in `func` comes from: the first in
+/// the statement, else the last before it.
+fn unknown_of<'a>(all: &'a [Unknown], func: &str, span: Option<Span>) -> Option<&'a Unknown> {
+    let mut mine = all.iter().filter(|u| u.func == func);
+    let Some(s) = span else { return mine.next() };
+    let within = |a: Span| a.file == s.file && s.lo <= a.lo && a.lo < s.hi.max(s.lo + 1);
+    let in_it = |u: &&Unknown| within(u.at) || u.near.is_some_and(|n| n.file != u.at.file && within(n));
+    mine.clone().find(in_it).or_else(|| mine.clone().filter(|u| u.at.file == s.file && u.at.lo <= s.lo).max_by_key(|u| u.at.lo)).or_else(|| mine.next())
+}
+
 /// N10: one diagnostic per reachable `undef` use, naming the function and
 /// `file:line`. N18: a file rewritten for its generators is re-parsed under
 /// `GENERATOR_FILE_BASE + index` (its index in `all`), so its spans match it
@@ -13206,6 +13405,7 @@ fn place_diags(all: &[SourceFile], diags: &mut [String]) {
 fn lint_undefs(all: &[SourceFile], m: &mut Module) {
     let at_of = |sp: Span| span_place(all, sp.file.0, sp.lo);
     let mut seen = HashSet::default();
+    let unknown = UNKNOWN.with(|u| std::mem::take(&mut *u.borrow_mut()));
     for f in &m.funcs {
         let uses = newbf_ir::undef_uses(f);
         if uses.is_empty() {
@@ -13219,13 +13419,23 @@ fn lint_undefs(all: &[SourceFile], m: &mut Module) {
             eprintln!("{out}");
         }
         for u in uses {
+            if let Some(k) = unknown_of(&unknown, &f.name, u.span.or(first_span))
+                && let Some(at) = at_of(k.at)
+            {
+                let msg = format!("{at}: error: {} (in `{}`)", k.msg, f.name);
+                note_lines(all, &msg, u.span.or(first_span));
+                if seen.insert(msg.clone()) {
+                    m.diagnostics.push(msg);
+                }
+                continue;
+            }
             let at = u.span.or(first_span).and_then(at_of).unwrap_or_else(|| {
                 format!("<generated code for `{}`, no source span>", f.name)
             });
-            let msg = format!(
-                "{at}: error: undefined value reaches code: {} (in `{}`)",
-                u.what, u.func
-            );
+            let text = u.span.or(first_span).and_then(|s| Some(shown_text(all.iter().find(|f| f.file == s.file)?.src, s)));
+            let text = text.filter(|t| !t.is_empty()).map_or(String::new(), |t| format!(" in `{t}`"));
+            let msg = format!("{at}: error: NewBF cannot tell what a value{text} is (in `{}`)", u.func);
+            note_lines(all, &msg, u.span.or(first_span));
             if seen.insert(msg.clone()) {
                 m.diagnostics.push(msg);
             }
@@ -15127,7 +15337,8 @@ fn lower_type_at(
         {
             let line = line_at(src, name.lo);
             let msg = format!(
-                "{file_name}:{line}: error: cannot tell the type of the field `{}` from its initializer; write it",
+                "{}:{line}: error: cannot tell the type of the field `{}` from its initializer; write it",
+                if file_name.is_empty() { file_of_src(src) } else { file_name.to_string() },
                 name.text(src)
             );
             LOWER_DIAGS.with(|d| {
@@ -16370,6 +16581,14 @@ struct Lowerer<'a> {
     /// N37: the arguments being lowered are of a call that may format them.
     fmt_call: bool,
     checked_call: usize,
+    /// N43: the last expression that was lowered: what a value that is being
+    /// converted was written as.
+    last_at: Option<Span>,
+    /// While a parameter's default is lowered, which is a text of its own: the
+    /// call that leaves it out.
+    default_at: Option<Span>,
+    /// N43: a `defer` is run here, which no `return` can leave.
+    deferring: bool,
     /// N40: the call being made, for `Compiler.CallerLineNum` and its like.
     caller: Option<Caller>,
     /// N36: where the `scope::` allocation being lowered begins.
@@ -16616,6 +16835,9 @@ impl<'a> Lowerer<'a> {
             arg_targs: Vec::new(),
             fmt_call: false,
             checked_call: 0,
+            last_at: None,
+            default_at: None,
+            deferring: false,
             caller: None,
             method_scope_at: None,
             last_place: None,
@@ -17052,15 +17274,22 @@ impl<'a> Lowerer<'a> {
     }
 
     fn diag_here(&self, msg: &str) {
-        let at = self.fb.cur_span().map_or(String::new(), |s| format!("{}:{}", s.file.0, s.lo));
+        let at = self.here().map_or(String::new(), |s| format!("{}:{}", s.file.0, s.lo));
         let msg = format!("{DIAG_AT}{at}{DIAG_AT}{}{DIAG_AT}: error: {msg} (in `{}`)", self.file_name, self.fb.name());
         LOWER_DIAGS.with(|d| d.borrow_mut().push(msg));
     }
 
     fn diag_at(&self, s: Span, src: &str, msg: &str) {
+        if self.default_at.is_some() {
+            return self.diag_here(msg);
+        }
         let line = line_at(src, s.lo);
         let file = if self.file_name.is_empty() { file_of_src(src) } else { self.file_name.clone() };
-        let msg = format!("{file}:{line}: error: {msg} (in `{}`)", self.fb.name());
+        let msg = if file.is_empty() {
+            format!("{DIAG_AT}{}:{}{DIAG_AT}:{line}{DIAG_AT}: error: {msg} (in `{}`)", s.file.0, s.lo, self.fb.name())
+        } else {
+            format!("{file}:{line}: error: {msg} (in `{}`)", self.fb.name())
+        };
         LOWER_DIAGS.with(|d| d.borrow_mut().push(msg));
     }
 
@@ -17483,7 +17712,7 @@ impl<'a> Lowerer<'a> {
         if matches!(name, "default" | "?") || self.names_a_type(name) {
             return;
         }
-        self.diag_at(s, src, &format!("the name `{name}` does not exist in the current context"));
+        self.diag_at(s, src, &self.no_name(name));
     }
 
     /// N4/DE: the delegate signature of `target` when it names an `event` field
@@ -19525,6 +19754,9 @@ impl<'a> Lowerer<'a> {
                     }
                 }
             }
+            Stmt::Return { span, .. } if self.deferring => {
+                self.diag_at(*span, src, "a `defer` cannot have a `return` in it");
+            }
             Stmt::Return { value, .. } => {
                 // Coerce the returned value to the function's return type so
                 // the IR's `ret` always matches the signature (a void function
@@ -21390,6 +21622,193 @@ impl<'a> Lowerer<'a> {
     }
 
     fn expr(&mut self, e: &Expr, src: &str) -> (Value, IrType) {
+        let r = self.expr_of(e, src);
+        self.last_at = self.default_at.or(Some(e.span()));
+        if let Value::Const(Const::Undef(t)) = &r.0
+            && *t != IrType::Void
+        {
+            self.note_unknown(e, src);
+        }
+        r
+    }
+
+    /// N43: `e` has no value that this found. Some callers try it again with the
+    /// type that is wanted, so nothing is said yet: `lint_undefs` does where
+    /// the missing value is used.
+    #[cold]
+    #[inline(never)]
+    fn note_unknown(&mut self, e: &Expr, src: &str) {
+        let at = self.default_at.unwrap_or(e.span());
+        if self.unknown_in(at) || matches!(strip_parens(e), Expr::Ident(s) if matches!(s.text(src), "?" | "")) {
+            return;
+        }
+        let msg = self.why_unknown(strip_parens(e), src);
+        UNKNOWN.with(|u| u.borrow_mut().push(Unknown { func: self.fb.name().to_string(), at, near: self.fb.cur_span(), msg }));
+    }
+
+    /// Whether something in `at` has no value already.
+    fn unknown_in(&self, at: Span) -> bool {
+        let func = self.fb.name();
+        UNKNOWN.with(|u| {
+            u.borrow().iter().rev().take(8).any(|k| k.func == func && k.at.file == at.file && at.lo <= k.at.lo && k.at.hi <= at.hi)
+        })
+    }
+
+    /// N43: the value last lowered does not go into a `to`.
+    #[cold]
+    #[inline(never)]
+    fn note_no_conversion(&self, from: IrType, what: &str, to: IrType) {
+        let Some(at) = self.here().filter(|&at| !self.unknown_in(at)) else { return };
+        let msg = match from {
+            IrType::Void => format!("a `{}` is wanted here, and this gives no value", self.shown_type(to)),
+            _ => format!("cannot convert {what} to `{}`", self.shown_type(to)).replace("`a ", "a ").replace("pointer`", "pointer").replace("function`", "function"),
+        };
+        UNKNOWN.with(|u| u.borrow_mut().push(Unknown { func: self.fb.name().to_string(), at, near: self.fb.cur_span(), msg }));
+    }
+
+    /// Where in the statement that is being lowered this is.
+    fn here(&self) -> Option<Span> {
+        if self.default_at.is_some() {
+            return self.default_at;
+        }
+        let Some(cur) = self.fb.cur_span() else { return self.last_at };
+        Some(self.last_at.filter(|l| l.file == cur.file && cur.lo <= l.lo && l.lo < cur.hi).unwrap_or(cur))
+    }
+
+    /// A type as a program writes it.
+    fn shown_type(&self, t: IrType) -> String {
+        match t {
+            IrType::Struct(id) if self.is_tuple_struct(id) => {
+                let parts: Vec<String> = self.structs.defs[id.0 as usize].fields.iter().map(|f| self.shown_type(f.ty)).collect();
+                format!("({})", parts.join(", "))
+            }
+            IrType::Struct(id) if self.structs.is_func(id) => "a delegate or function".into(),
+            IrType::Struct(id) | IrType::Ref(id) => shown_name(self.structs, id.0 as usize),
+            IrType::Ptr => "a pointer".into(),
+            t => self.ir_type_full_name(t).unwrap_or_else(|| "void".into()),
+        }
+    }
+
+    fn why_unknown(&self, e: &Expr, src: &str) -> String {
+        if let Some(n) = self.missing_name(e, src) {
+            return self.no_name(&n);
+        }
+        let text = |s: Span| shown_text(src, s);
+        let is_type = |b: &Expr| match b {
+            Expr::Ident(s) => self.lookup(s.text(src)).is_none() && self.names_a_type(s.text(src)),
+            Expr::Generic { .. } => true,
+            _ => false,
+        };
+        match e {
+            Expr::This(_) if self.this_slot.is_none() => "there is no `this` in a `static` method".to_string(),
+            Expr::Ident(s) if self.structs.mixins.contains_key(s.text(src)) && self.lookup(s.text(src)).is_none() => {
+                format!("`{0}` is a mixin: write `{0}!(…)`", text(*s))
+            }
+            Expr::Ident(s) if is_type(e) => format!("`{}` is a type, and a value is wanted here", text(*s)),
+            Expr::Generic { span, .. } => format!("`{}` is not a value: a type, or a method that is not called", text(*span)),
+            Expr::Member { base, name, .. } if is_type(strip_parens(base)) => {
+                format!("`{}` has no static member `{}`", text(base.span()), name.text(src))
+            }
+            Expr::Member { base, name, .. } => match self.type_text(base, src) {
+                Some(t) => format!("`{t}` has no member `{}`", name.text(src)),
+                None => format!("no member `{}` of `{}` is known", name.text(src), text(base.span())),
+            },
+            Expr::Index { base, .. } => match self.type_text(base, src) {
+                Some(t) => format!("`{t}` has no indexer for `{}`", text(e.span())),
+                None => format!("`{}` has no indexer for `{}`", text(base.span()), text(e.span())),
+            },
+            Expr::DotIdent { name, .. } => format!("no type is wanted here that has a `.{}`", name.text(src)),
+            Expr::Tuple { .. } => format!("a tuple, `{}`, does not fit here", text(e.span())),
+            Expr::Prefix { kw: PrefixKw::New | PrefixKw::Scope | PrefixKw::Append, operand, .. } => match strip_parens(operand) {
+                Expr::Call { callee, .. } => format!("`{}` cannot be made from these arguments", text(callee.span())),
+                _ => format!("`{}` makes nothing that is known here", text(e.span())),
+            },
+            Expr::Prefix { kw: PrefixKw::Box, .. } => "`box` needs `new` or `scope` before it".to_string(),
+            Expr::Prefix { operand, .. } | Expr::Unary { operand, .. } | Expr::Cast { operand, .. } => match strip_parens(operand) {
+                o @ (Expr::Member { .. } | Expr::Index { .. } | Expr::Ident(_)) => self.why_unknown(o, src),
+                _ => format!("NewBF cannot tell the value of `{}`", text(e.span())),
+            },
+            _ => format!("NewBF cannot tell the value of `{}`", text(e.span())),
+        }
+    }
+
+    /// The first name in `e` that nothing in the program has.
+    fn missing_name(&self, e: &Expr, src: &str) -> Option<String> {
+        let mut found = None;
+        walk_exprs(e, &mut |x| {
+            if let Expr::Ident(s) = x
+                && found.is_none()
+                && let n = s.text(src)
+                && n.starts_with(|c: char| c.is_alphabetic() || c == '_')
+                && !n.contains("__newbf")
+                && !matches!(n, "default" | "_" | "this" | "base" | "null")
+                && self.lookup(n).is_none()
+                && self.bare_member(n).is_none()
+                && !self.names_a_type(n)
+                && !self.structs.namespaces.contains(n)
+                && !self.structs.methods.iter().any(|m| m.contains_key(n))
+                && !self.structs.statics.keys().any(|k| k.strip_suffix(n).is_some_and(|p| p.ends_with('.')))
+                && !self.structs.gen_shapes.contains_key(n)
+                && !self.structs.local_fn_syms.keys().any(|k| k.file == s.file && k.len() == s.len() && k.text(src) == n)
+            {
+                found = Some(n.to_string());
+            }
+            !matches!(x, Expr::Lambda { .. })
+        });
+        found
+    }
+
+    fn no_name(&self, n: &str) -> String {
+        match self.cur_type.filter(|_| self.this_slot.is_none()).and_then(|id| self.other_member(id, n)) {
+            Some(kind) => format!("the {kind} `{n}` is not `static`, and there is no `this` here: it needs an object before it"),
+            None => format!("the name `{n}` does not exist in the current context"),
+        }
+    }
+
+    /// Why `name(…)`, or `name!(…)`, calls nothing.
+    fn uncallable(&self, name: &str, at: Span, src: &str) -> String {
+        let bang = src.get(at.hi as usize..).is_some_and(|r| r.starts_with('!'));
+        if bang {
+            return if self.structs.mixins.contains_key(name) {
+                format!("no mixin `{name}` takes these arguments")
+            } else {
+                format!("the name `{name}` does not exist as a mixin's")
+            };
+        }
+        if self.structs.mixins.contains_key(name) && !self.methods.contains_key(name) {
+            return format!("`{name}` is a mixin: write `{name}!(…)`");
+        }
+        if let Some((_, t)) = self.lookup(name) {
+            return format!("`{name}` is a variable of type `{}`, and cannot be called", self.shown_type(t));
+        }
+        if self.this_slot.is_none() && self.methods.get(name).is_some_and(|c| c.iter().all(|m| m.is_instance)) {
+            return format!("the method `{name}` is not `static`, and there is no `this` here: it needs an object before it");
+        }
+        unknown_call_msg(name, self.methods.contains_key(name))
+    }
+
+    /// What `name` is where it is no method but a member of the type `id`, or
+    /// one that needs an object where there is none.
+    fn other_member(&self, id: StructId, name: &str) -> Option<&'static str> {
+        std::iter::successors(Some(id), |i| self.structs.bases[i.0 as usize]).find_map(|i| {
+            let k = i.0 as usize;
+            if self.structs.defs[k].fields.iter().any(|f| f.name == name) {
+                Some("field")
+            } else if self.structs.methods[k].contains_key(&format!("get_{name}")) || self.structs.methods[k].contains_key(&format!("set_{name}")) {
+                Some("property")
+            } else {
+                None
+            }
+        })
+    }
+
+    /// The type of `e`, where it is known without lowering it.
+    fn type_text(&self, e: &Expr, src: &str) -> Option<String> {
+        let t = |id: StructId| self.shown_type(if matches!(self.structs.kinds[id.0 as usize], StructKind::Value) { IrType::Struct(id) } else { IrType::Ref(id) });
+        self.expr_struct_id(e, src).map(t).or_else(|| self.quiet_name_of(e, src))
+    }
+
+    fn expr_of(&mut self, e: &Expr, src: &str) -> (Value, IrType) {
         if self.structs.has_vias
             && let Some(e) = self.without_via(e, src)
         {
@@ -22371,7 +22790,7 @@ impl<'a> Lowerer<'a> {
                     // JIT resolves from a fixed table) failed only at run
                     // time. Outside symbols are named only by `extern` /
                     // `[LinkName]` declarations.
-                    self.diag_at(*s, src, &unknown_call_msg(name, self.methods.contains_key(name)));
+                    self.diag_at(*s, src, &self.uncallable(name, *s, src));
                     let _ = arg_vals;
                     (zero_of(IrType::I64), IrType::I64)
                 }
@@ -26244,7 +26663,18 @@ impl<'a> Lowerer<'a> {
         let params = crate::scope::enter_params(self.env.iter().map(|(g, _)| g.clone()).collect());
         swap(self, &mut own);
         let home = own.is_some().then(|| crate::scope::enter_reg(&self.structs.defs[self.cur_type.map_or(0, |c| c.0 as usize)].name));
+        let default_was = self.default_at;
+        let of = match &def.body {
+            MethodBody::Block(s) => s.span().file.0,
+            MethodBody::Expr(e) => e.span().file.0,
+            MethodBody::None => 0,
+        };
+        if self.default_at.is_none() && is_corlib_file(of) {
+            // (What is wrong in a mixin of the corlib's is wrong with the call.)
+            self.default_at = Some(callee.span());
+        }
         let yielded = self.splice_body(&def.body, want_value, target, body_src);
+        self.default_at = default_was;
         drop(home);
         swap(self, &mut own);
         drop(params);
@@ -26726,10 +27156,14 @@ impl<'a> Lowerer<'a> {
         if !pd.is_empty() {
             return undef(param_ty);
         }
+        let was = self.default_at;
+        self.default_at = was.or(self.here());
         let (v, t) = self
             .lower_arg_targeted(param_ty, &e, text)
             .unwrap_or_else(|| self.expr(&e, text));
-        self.coerce(v, t, param_ty)
+        let v = self.coerce(v, t, param_ty);
+        self.default_at = was;
+        v
     }
 
     /// N40: what `Compiler.CallerLineNum` and its like are, as a parameter's
@@ -31348,11 +31782,11 @@ impl<'a> Lowerer<'a> {
         // which is only meaningful for a CONCRETE class. An interface id would
         // mis-walk the inheritance chain — callers (`lower_delete`, scope cleanup)
         // must route interface-typed deletes to the bare `newbf_free` branch
-        // (memory-safety.md §6/§10). Fail loud if one ever reaches here.
-        debug_assert!(
-            !is_interface(self.structs, id),
-            "emit_destroy called with interface id {id:?} — interface deletes must take the bare newbf_free branch"
-        );
+        // (memory-safety.md §6/§10).
+        // (N43: `scope IF()`, which the check pass refuses.)
+        if is_interface(self.structs, id) {
+            return;
+        }
         // N4: a class some other class derives from may hold a more-derived
         // object; its real chain is in the object's ClassVData.
         if self.has_subclass(id) {
@@ -32090,7 +32524,7 @@ impl<'a> Lowerer<'a> {
                     .and_then(|pt| self.lower_arg_targeted(pt, entry, src))
                     .unwrap_or_else(|| self.expr(entry, src));
                 self.note_arg_elems(std::slice::from_ref(entry), vec![vt], src);
-                if let Some(sig) = pick_overload_dflt(cands, &[vt], true).cloned() {
+                if let Some(sig) = pick_overload_dflt(cands, &[vt], true).filter(|s| s.params.len() > 1).cloned() {
                     let arg = self.coerce(v, vt, sig.params[1]);
                     let mut call_args = vec![obj.clone(), arg];
                     self.append_defaults(&sig, 1, &mut call_args);
@@ -33825,7 +34259,17 @@ impl<'a> Lowerer<'a> {
         // N7: a diagnostic, never a silent `undef`.
         let sp = base.span();
         let recv = src.get(sp.lo as usize..sp.hi as usize).unwrap_or("?");
-        self.diag_at(sp, src, &format!("no method `{mname}` matching these arguments on `{recv}`"));
+        let other = self.expr_struct_id(base, src).and_then(|id| Some((self.other_member(id, mname)?, id)));
+        let msg = match other {
+            Some((kind, id)) => format!("`{mname}` of `{}` is a {kind}, and no method", shown_name(self.structs, id.0 as usize)),
+            // (What a `defer` or a `using` kept.)
+            None if recv.starts_with("$defer") => match self.expr_struct_id(base, src) {
+                Some(id) => format!("`{}` has no method `{mname}` that takes these arguments", shown_name(self.structs, id.0 as usize)),
+                None => format!("no method `{mname}` matching these arguments"),
+            },
+            None => format!("no method `{mname}` matching these arguments on `{recv}`"),
+        };
+        self.diag_at(sp, src, &msg);
         (undef(IrType::I64), IrType::I64)
     }
 
@@ -34022,6 +34466,11 @@ impl<'a> Lowerer<'a> {
             IrType::Int { bits: 32, signed: false } => "UInt32",
             IrType::Int { signed: true, .. } => "Int64",
             IrType::Int { signed: false, .. } => "UInt64",
+            // N43: an array, a delegate or a pointer as a key.
+            IrType::Void | IrType::Struct(_) => return None,
+            _ if mname == "GetHashCode" && arg_vals.is_empty() => {
+                return Some((self.coerce(rv, rt, IrType::I64), IrType::I64));
+            }
             _ => return None,
         };
         let mut tys = vec![rt];
@@ -34347,7 +34796,7 @@ impl<'a> Lowerer<'a> {
         // N19: so is any other callee shape: never a silent `0`.
         match callee {
             Some(Expr::Ident(s)) => {
-                self.diag_at(*s, src, &unknown_call_msg(name, self.methods.contains_key(name)))
+                self.diag_at(*s, src, &self.uncallable(name, *s, src))
             }
             Some(c) => self.diag_at(c.span(), src, &format!("no method `{name}` matching these arguments")),
             None => {
@@ -35135,6 +35584,7 @@ impl<'a> Lowerer<'a> {
     /// N7: diagnose an assignment / `++` / `--` target that is not a place
     /// this lowerer can store to (an unresolved name, or a form not lowered).
     fn unassignable(&mut self, target: &Expr, src: &str) {
+        let target = strip_parens(target);
         if let Expr::Ident(s) = target {
             if matches!(s.text(src), "default" | "?") || self.names_a_type(s.text(src)) {
                 return;
@@ -35143,8 +35593,32 @@ impl<'a> Lowerer<'a> {
             return;
         }
         let sp = target.span();
-        let text = crate::check::without_notes(src.get(sp.lo as usize..sp.hi as usize).unwrap_or("?"));
-        self.diag_at(sp, src, &format!("cannot assign to `{text}`: not a storable place"));
+        let text = shown_text(src, sp);
+        let msg = match target {
+            _ if let Some(n) = self.missing_name(target, src) => self.no_name(&n),
+            Expr::Call { .. } => format!("cannot assign to `{text}`: a call gives a value, and no place to keep one"),
+            Expr::Member { base, name, .. } => {
+                let (of, n) = (self.type_text(base, src).unwrap_or_else(|| shown_text(src, base.span())), name.text(src));
+                let id = self.expr_struct_id(base, src);
+                let has = |p: &str| id.is_some_and(|id| self.structs.methods[id.0 as usize].contains_key(&format!("{p}{n}")));
+                if has("get_") {
+                    format!("cannot assign to `{text}`: the property `{n}` of `{of}` has no `set`")
+                } else if has("") {
+                    format!("cannot assign to `{text}`: `{n}` is a method of `{of}`")
+                } else {
+                    format!("`{of}` has no member `{n}`")
+                }
+            }
+            Expr::Index { base, .. } => {
+                let of = self.type_text(base, src).unwrap_or_else(|| shown_text(src, base.span()));
+                format!("cannot assign to `{text}`: `{of}` has no indexer that sets")
+            }
+            Expr::Unary { op: UnOp::Deref, operand, .. } => {
+                format!("cannot assign to `{text}`: `{}` is no pointer", shown_text(src, operand.span()))
+            }
+            _ => format!("cannot assign to `{text}`: it is a value, and no variable, field or element"),
+        };
+        self.diag_at(sp, src, &msg);
     }
 
     /// Lower `++`/`--` against a local lvalue: load, add/sub one, store. `pre`
@@ -35755,10 +36229,23 @@ impl<'a> Lowerer<'a> {
             // N10: a user conversion operator (`static implicit operator T(F)`
             // on either side). Otherwise no cast bridges the gap: the undef
             // keeps the IR well-typed and the undef lint reports its line.
-            _ => match self.try_conversion_operator(v, from, to) {
-                Some(r) => r,
-                None => undef(to),
-            },
+            _ => {
+                let known = match &v {
+                    Value::Const(Const::Undef(_)) => None,
+                    Value::Const(Const::Str(_)) => Some("a text".to_string()),
+                    Value::Const(Const::Null) => Some("`null`".to_string()),
+                    _ => Some(format!("`{}`", self.shown_type(from))),
+                };
+                match self.try_conversion_operator(v, from, to) {
+                    Some(r) => r,
+                    None => {
+                        if let Some(what) = known {
+                            self.note_no_conversion(from, &what, to);
+                        }
+                        undef(to)
+                    }
+                }
+            }
         }
     }
 
@@ -36029,6 +36516,13 @@ fn zero_of(ty: IrType) -> Value {
         // N10: an aggregate's zero is `zeroinitializer`, never `undef`.
         IrType::Struct(_) => Value::Const(Const::Zero(ty)),
     }
+}
+
+/// The program's text at `s`, on one line and cut where it is long.
+fn shown_text(src: &str, s: Span) -> String {
+    let t = crate::check::without_notes(src.get(s.lo as usize..s.hi as usize).unwrap_or(""));
+    let t = t.split_whitespace().collect::<Vec<_>>().join(" ");
+    if t.chars().count() > 60 { format!("{}…", t.chars().take(60).collect::<String>()) } else { t }
 }
 
 fn undef(ty: IrType) -> Value {
@@ -37277,9 +37771,10 @@ mod tests {
         fb.ret(None);
         m.add_function(fb.finish());
         lint_undefs(&all, &mut m);
-        assert_eq!(m.diagnostics.len(), 2, "{:?}", m.diagnostics);
+        // (N43: the second says the same of the same line.)
+        assert_eq!(m.diagnostics.len(), 1, "{:?}", m.diagnostics);
         for d in &m.diagnostics {
-            assert!(d.starts_with("gen.bf:3: error: undefined value"), "{d}");
+            assert!(d.starts_with("gen.bf:3: error: NewBF cannot tell what a value"), "{d}");
         }
     }
 

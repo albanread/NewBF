@@ -66,6 +66,10 @@ struct Flow<'a, 'c, 'i, 'x> {
     objects: Vec<&'a str>,
     /// Reading the condition of an `if`.
     in_if: bool,
+    /// Inside a `defer`: how many loops are around it.
+    deferred: Option<usize>,
+    /// Which of `exits` are those of a `switch`.
+    switches: Vec<usize>,
     _x: std::marker::PhantomData<&'x ()>,
 }
 
@@ -113,6 +117,8 @@ impl<'a> Checker<'a, '_> {
             region: Region { from: None, inner_else: false },
             objects: Vec::new(),
             in_if: false,
+            deferred: None,
+            switches: Vec::new(),
             _x: std::marker::PhantomData,
         };
         f.stmt(body);
@@ -347,11 +353,15 @@ impl<'a> Flow<'a, '_, '_, '_> {
                     self.expr(e);
                 }
                 self.ret_at = s.span();
+                if self.deferred.is_some() {
+                    self.c.refuse(s.span(), "a `defer` cannot have a `return` in it".into());
+                }
                 self.leaves();
                 self.at = None;
             }
             Stmt::Break { label, .. } => {
                 let l = label.map(|l| self.text(l));
+                self.jumps(s.span(), "break", l);
                 let at = self.at.take();
                 let to = match l {
                     Some(l) => self.exits.iter_mut().rev().find(|(n, _, _)| *n == Some(l)),
@@ -361,11 +371,16 @@ impl<'a> Flow<'a, '_, '_, '_> {
                     states.push(at);
                 }
             }
-            Stmt::Continue { .. } => self.at = None,
+            Stmt::Continue { label, .. } => {
+                self.jumps(s.span(), "continue", label.map(|l| self.text(l)));
+                self.at = None;
+            }
             Stmt::Defer { body, .. } => {
                 // It runs later; what it sets is not set yet.
                 let before = self.at.clone();
+                let was = self.deferred.replace(self.exits.len());
                 self.scoped(body);
+                self.deferred = was;
                 self.at = before;
             }
             Stmt::Switch { scrutinee, arms, span } => self.switch(*span, scrutinee, arms),
@@ -373,6 +388,26 @@ impl<'a> Flow<'a, '_, '_, '_> {
             Stmt::Empty(_) | Stmt::YieldReturn { .. } | Stmt::YieldBreak { .. } | Stmt::Error(_) => {}
         }
         // `goto`-like leaving by a call that does not come back is in `expr`.
+    }
+
+    /// N43: a `break` or a `continue` has a loop around it to leave.
+    fn jumps(&mut self, at: Span, word: &str, label: Option<&str>) {
+        // (A mixin's is of the loop that it is put into.)
+        if self.c.in_mixin() {
+            return;
+        }
+        let to = match label {
+            Some(l) => self.exits.iter().rposition(|(n, _, _)| *n == Some(l)),
+            None => self.exits.iter().enumerate().rposition(|(i, (_, is_loop, _))| *is_loop && !(word == "continue" && self.switches.contains(&i))),
+        };
+        match (to, label) {
+            (None, Some(l)) => self.c.refuse(at, format!("`{word} {l}`: nothing around it is called `{l}`")),
+            (None, None) => self.c.refuse(at, format!("`{word}` has no loop around it to leave")),
+            (Some(n), _) if self.deferred.is_some_and(|d| n < d) => {
+                self.c.refuse(at, format!("a `defer` cannot have a `{word}` in it that leaves it"));
+            }
+            _ => {}
+        }
     }
 
     /// The innermost loop or block ends: its `break`s meet here.
@@ -399,6 +434,7 @@ impl<'a> Flow<'a, '_, '_, '_> {
         let mut out: Unset = None;
         let mut falls: Unset = None;
         // `break` in an arm leaves the `switch`.
+        self.switches.push(self.exits.len());
         self.exits.push((self.label_of(span), true, Vec::new()));
         let mut default = false;
         let mut dots = false;
@@ -434,6 +470,7 @@ impl<'a> Flow<'a, '_, '_, '_> {
             out = meet(out, start);
         }
         self.at = out;
+        self.switches.pop();
         self.leave();
     }
 
