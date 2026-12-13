@@ -65,7 +65,7 @@ pub(super) fn targ_names_start() {
 
 /// The number type `ty` under the name `n`.
 fn called(ty: IrType, n: String) -> IrType {
-    if n == "uint8" || n == ARRAY || !ty.is_int() {
+    if n == "uint8" || is_ptr_name(&n) || !ty.is_int() {
         return ty;
     }
     ty.named(NAMED.with(|all| {
@@ -238,7 +238,7 @@ pub(super) fn note_type_targs(mangled: &str, args: &[AstType], tys: &[IrType], s
             continue;
         }
         let AstType::Path { segments, .. } = a else {
-            note_targ(mangled, i, &name_of_ty(a, src, t).unwrap_or_default());
+            note_targ(mangled, i, &made_of(a, src, t, env).or_else(|| name_of_ty(a, src, t)).unwrap_or_default());
             continue;
         };
         let name = segments[0].name.text(src);
@@ -282,13 +282,92 @@ fn names_in(name: &str) -> Option<Vec<Option<String>>> {
 
 /// The name of a tuple whose elements are called so; none where none is.
 fn tuple_name(elems: &[Option<String>]) -> Option<String> {
-    let names: Vec<&str> = elems.iter().map(|n| n.as_deref().filter(|n| *n != ARRAY && !n.contains('\'')).unwrap_or("")).collect();
+    let names: Vec<&str> = elems.iter().map(|n| n.as_deref().filter(|n| !is_ptr_name(n) && !n.contains('\'')).unwrap_or("")).collect();
     names.iter().any(|n| !n.is_empty()).then(|| format!("({})", names.join(",")))
 }
 
 /// The name of the value type `ty`, when the IR loses it.
 /// N40: what any `T[]` is called here. [`Lowerer::told`] does not tell it.
+/// N42: of which elements may follow ([`made_of`]), as it does `*`, what a
+/// pointer is called.
 const ARRAY: &str = "[]";
+
+/// A name that tells an array or a pointer, which show as nothing.
+fn is_ptr_name(n: &str) -> bool {
+    n.starts_with(ARRAY) || n.starts_with('*')
+}
+
+/// What a type parameter that is a pointer or an array is here.
+type PtrName<'a> = &'a dyn Fn(&str) -> Option<(String, String)>;
+
+/// N42: the symbol and the name of the `Type` of `ty`, a pointer's or an
+/// array's too. `None` for what has none.
+pub(super) fn type_key(ty: &AstType, src: &str, t: &StructTable, env: &[(String, IrType)], ptr: PtrName) -> Option<(String, String)> {
+    let with = |inner: &AstType, end: String| type_key(inner, src, t, env, ptr).map(|(k, n)| (k + &end, n + &end));
+    match ty {
+        AstType::Pointer { inner, .. } => return with(inner, "*".into()),
+        AstType::Array { inner, rank, .. } => return with(inner, format!("[{}]", ",".repeat(*rank as usize - 1))),
+        AstType::Sized { inner, .. } => {
+            // (`int[2][3]`: two of three.)
+            let (mut at, mut of, mut dims) = (lower_ty_env(ty, src, t, env), &**inner, String::new());
+            loop {
+                let IrType::Struct(id) = at else { return None };
+                let (el, n) = *t.sized_info.get(&id)?;
+                dims += &format!("[{n}]");
+                let AstType::Sized { inner, .. } = of else { break };
+                (at, of) = (el, inner);
+            }
+            return with(of, dims);
+        }
+        AstType::Tuple { elems, names, .. } => {
+            let mut all = Vec::new();
+            for (i, e) in elems.iter().enumerate() {
+                let (k, n) = type_key(e, src, t, env, ptr)?;
+                let end = names.get(i).copied().flatten().map_or_else(String::new, |s| format!(" {}", s.text(src)));
+                all.push((k + &end, n + &end));
+            }
+            let (k, n): (Vec<_>, Vec<_>) = all.into_iter().unzip();
+            return Some((format!("({})", k.join(",")), format!("({})", n.join(", "))));
+        }
+        AstType::Function { params, return_ty, is_delegate, .. } => {
+            let all = params.iter().chain([&**return_ty]).map(|p| type_key(p, src, t, env, ptr)).collect::<Option<Vec<_>>>()?;
+            let word = if *is_delegate { "delegate" } else { "function" };
+            let (k, mut n): (Vec<_>, Vec<_>) = all.into_iter().unzip();
+            let ret = n.pop()?;
+            return Some((format!("{word}({})", k.join(",")), format!("{word} {ret}({})", n.join(", "))));
+        }
+        AstType::Path { segments, .. } if segments.last().is_some_and(|s| s.name.text(src) == "void") => return Some(("void".into(), "void".into())),
+        _ => {}
+    }
+    if let AstType::Path { segments, .. } = ty
+        && let [seg] = segments.as_slice()
+        && env.iter().any(|(n, _)| n == seg.name.text(src))
+        && let Some(of) = ptr(seg.name.text(src))
+    {
+        return Some(of);
+    }
+    let r = lower_ty_env(ty, src, t, env);
+    let spec = |s: ValueTypeSpec| (s.0, newbf_ir::user_name(&s.1).into_owned());
+    if let IrType::Ref(id) = r {
+        return Some((type_global_name(&t.prefixes[id.0 as usize]), shown_name(t, id.0 as usize)));
+    }
+    if r.is_int()
+        && let Some(n) = name_of_targ(r).or_else(|| name_of_ty(ty, src, t))
+    {
+        return Some(spec(if t.enums.contains_key(n.as_str()) { enum_type_spec(t, &n) } else { named_type_spec(&n).or_else(|| value_type_spec(t, r))? }));
+    }
+    value_type_spec(t, r).map(spec)
+}
+
+/// What a type argument `ty` that is a pointer or an array is called.
+fn made_of(ty: &AstType, src: &str, t: &StructTable, env: &[(String, IrType)]) -> Option<String> {
+    let of = || type_key(ty, src, t, env, &|_| None).map_or_else(String::new, |(k, n)| format!("{k}|{n}"));
+    match ty {
+        AstType::Array { .. } => Some(format!("{ARRAY}{}", of())),
+        AstType::Pointer { .. } => Some(format!("*{}", of())),
+        _ => None,
+    }
+}
 
 pub(super) fn name_of_ty(ty: &AstType, src: &str, t: &StructTable) -> Option<String> {
     // (Where it begins is not where its block does: `gives_freed_array`.)
@@ -417,7 +496,7 @@ impl Lowerer<'_> {
         if let AstType::Tuple { elems, .. } = ty {
             return tuple_name(&elems.iter().map(|e| self.told(self.ty_name(e, src), None)).collect::<Vec<_>>());
         }
-        name_of_ty(ty, src, self.structs)
+        made_of(ty, src, self.structs, self.env).or_else(|| name_of_ty(ty, src, self.structs))
     }
 
     fn ty_targs(&self, ty: &AstType, src: &str) -> Vec<Option<String>> {
@@ -455,7 +534,7 @@ impl Lowerer<'_> {
     /// do not agree.
     pub(super) fn told(&self, name: Option<String>, at: Option<(Span, &str)>) -> Option<String> {
         let name = name?;
-        let Some(p) = name.strip_prefix('\'') else { return Some(name).filter(|n| n != ARRAY) };
+        let Some(p) = name.strip_prefix('\'') else { return Some(name).filter(|n| !is_ptr_name(n)) };
         if let Some(n) = self.env.iter().find(|(n, _)| n == p).and_then(|(_, t)| name_of_targ(*t)) {
             return Some(n);
         }
@@ -464,7 +543,7 @@ impl Lowerer<'_> {
             let t = &mut *t.borrow_mut();
             let names = t.before.get(&key).cloned().unwrap_or_default();
             t.asked.insert(key);
-            names.into_iter().map(|n| if n == ARRAY { String::new() } else { n }).collect::<BTreeSet<_>>()
+            names.into_iter().map(|n| if is_ptr_name(&n) { String::new() } else { n }).collect::<BTreeSet<_>>()
         });
         // (`int64` and `int` look the same: where both are meant, `int`.)
         if names.iter().all(|n| matches!(n.as_str(), "" | "int64")) || names.iter().all(|n| matches!(n.as_str(), "" | "uint64")) {
@@ -496,7 +575,7 @@ impl Lowerer<'_> {
         let Some(n) = self.raw_name(e, src) else { return false };
         match n.strip_prefix('\'') {
             Some(p) => self.stands_for_array(p, e, src),
-            None => n == ARRAY,
+            None => n.starts_with(ARRAY),
         }
     }
 
@@ -508,11 +587,38 @@ impl Lowerer<'_> {
             t.asked.insert(key);
             names
         });
-        let arrays = names.contains(ARRAY);
-        if arrays && names.len() > 1 {
+        let arrays = names.iter().any(|n| n.starts_with(ARRAY));
+        if arrays && names.iter().any(|n| !n.starts_with(ARRAY)) {
             self.diag_at(e.span(), src, &format!("`{p}` is an array here and a pointer elsewhere, which are one type in NewBF's generics: it cannot tell which to free"));
         }
         arrays
+    }
+
+    /// N42: the same of any `p` the IR does not tell from another.
+    pub(super) fn targ_type(&self, p: &str) -> Option<(String, String)> {
+        if self.lookup_generic_param(p)? == IrType::Ptr {
+            return self.ptr_targ(p).ok().flatten();
+        }
+        let n = self.told(Some(format!("'{p}")), None)?;
+        let s = if self.structs.enums.contains_key(n.as_str()) { enum_type_spec(self.structs, &n) } else { named_type_spec(&n)? };
+        Some((s.0, newbf_ir::user_name(&s.1).into_owned()))
+    }
+
+    /// N42: the `Type` of the pointer or the array that the type parameter
+    /// `p` is here; `Err` where it is several.
+    pub(super) fn ptr_targ(&self, p: &str) -> Result<Option<(String, String)>, ()> {
+        let Some(key) = self.targ_key(p) else { return Ok(None) };
+        let names = TARG_NAMES.with(|t| {
+            let t = &mut *t.borrow_mut();
+            let names = t.before.get(&key).cloned().unwrap_or_default();
+            t.asked.insert(key);
+            names
+        });
+        if names.len() > 1 {
+            return Err(());
+        }
+        let of = names.first().and_then(|n| n.strip_prefix(ARRAY).or_else(|| n.strip_prefix('*'))?.split_once('|'));
+        Ok(of.map(|(k, n)| (k.to_string(), n.to_string())))
     }
 
     /// The local `local` is the field `field` of `id`.

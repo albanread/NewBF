@@ -56,14 +56,29 @@ struct Type {
 	public int32 GetSize() { return this.mSize; }
 	// N32: mFlags bit 0 class, bit 1 primitive, bit 2 union, bit 3 enum
 	// (the non-class Types come from `typeof` of a primitive, a value struct
-	// or an enum, one global each).
-	public int32 Size { get { return this.mSize; } }
+	// or an enum, one global each). N42: bit 4 pointer, bit 5 array, bit 7
+	// tuple, bit 8 array of a fixed size, bit 9 an enum whose cases hold
+	// values. A variable of a class or an array holds a reference, which is
+	// what `Size` is of.
+	public int32 Size { get { return (this.mFlags & 1) != 0 ? 8 : this.mSize; } }
 	public bool IsPrimitive { get { return (this.mFlags & 2) != 0; } }
 	public bool IsUnion { get { return (this.mFlags & 4) != 0; } }
-	public bool IsEnum { get { return (this.mFlags & 8) != 0; } }
-	public bool IsValueType { get { return (this.mFlags & 1) == 0; } }
+	public bool IsEnum { get { return (this.mFlags & (8 | 512)) != 0; } }
+	public bool IsTypedPrimitive { get { return (this.mFlags & 8) != 0; } }
+	public bool IsValueType { get { return (this.mFlags & (1 | 16 | 256)) == 0; } }
 	public bool IsObject { get { return (this.mFlags & 1) != 0; } }
-	public bool IsStruct { get { return (this.mFlags & 15) == 0; } }
+	public bool IsStruct { get { return (this.mFlags & (1 | 2 | 8 | 16 | 256)) == 0; } }
+	public bool IsPointer { get { return (this.mFlags & 16) != 0; } }
+	public bool IsArray { get { return (this.mFlags & 32) != 0; } }
+	public bool IsSizedArray { get { return (this.mFlags & 256) != 0; } }
+	public bool IsTuple { get { return (this.mFlags & 128) != 0; } }
+	public bool IsNullable { get { return (this.mFlags & 64) != 0; } }
+	// Of a primitive type, by its name.
+	public bool IsFloatingPoint { get { return IsPrimitive && (mName[0] == 'f' || mName[0] == 'd'); } }
+	public bool IsChar { get { return IsPrimitive && mName[0] == 'c'; } }
+	public bool IsInteger { get { return IsPrimitive && (mName[0] == 'i' || mName[0] == 'u'); } }
+	public bool IsIntegral { get { return IsInteger || IsChar; } }
+	public bool IsSigned { get { return IsPrimitive && (mName[0] == 'i' || IsFloatingPoint); } }
 	// N22: the byte size of an instance (a class: its whole object, header
 	// included), what a custom allocator is asked for.
 	public int InstanceSize { get { return this.mSize; } }

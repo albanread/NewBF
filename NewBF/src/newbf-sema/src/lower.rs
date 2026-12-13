@@ -3985,7 +3985,17 @@ fn value_type_spec(structs: &StructTable, t: IrType) -> Option<ValueTypeSpec> {
         IrType::Float { bits: 64 } => ("double", 8),
         IrType::Struct(id) if !structs.is_func(id) => {
             let i = id.0 as usize;
-            let flags = if structs.unions.contains(&id) { 4 } else { 0 };
+            let flags = if structs.unions.contains(&id) {
+                4
+            } else if nullable_named(structs, t).is_some() {
+                64
+            } else if structs.enum_cases.contains_key(&id) {
+                512
+            } else if structs.sized_info.contains_key(&id) {
+                256
+            } else {
+                128 * u32::from(structs.defs[i].name.starts_with("$tuple$"))
+            };
             let name = shown_name(structs, i);
             return Some((type_global_name(&structs.prefixes[i]), name, Some(id), 0, flags));
         }
@@ -5551,7 +5561,15 @@ fn collect_insts_expr<'a>(
             inner, src, generics, gmethods, t, seen, monos, env, cur_owner, locals,
         ),
         // `sizeof(List<int>)` instantiates the type it names.
-        Expr::TypeOf { ty, .. } | Expr::SizeOf { ty, .. } | Expr::OffsetOf { ty, .. } => use_in_type(ty, src, generics, gmethods, t, seen, monos, env),
+        Expr::TypeOf { ty, .. } | Expr::SizeOf { ty, .. } | Expr::OffsetOf { ty, .. } => {
+            // (N42: `typeof(List<int>[])`.)
+            let mut of = ty;
+            while let AstType::Pointer { inner, .. } | AstType::Array { inner, .. } = of {
+                of = inner;
+            }
+            use_in_type(of, src, generics, gmethods, t, seen, monos, env);
+            use_in_type(ty, src, generics, gmethods, t, seen, monos, env);
+        }
         Expr::Unary { operand, .. }
         | Expr::PostInc { operand, .. }
         | Expr::PostDec { operand, .. }
@@ -16102,6 +16120,8 @@ struct Lowerer<'a> {
     /// N37: the `(.)obj` whose type's name is known, and the name an enum or
     /// a character has.
     cast_name: Option<(Span, Option<String>)>,
+    /// N42: a comparison of a `typeof` with that of a type that is no pointer.
+    typeof_side: Option<Span>,
     box_line: u32,
     left_early: bool,
     /// In-scope local (nested) functions: name → (emitted symbol, return type,
@@ -16290,6 +16310,7 @@ impl<'a> Lowerer<'a> {
             want: None,
             written_targs: None,
             cast_name: None,
+            typeof_side: None,
             box_line: 0,
             left_early: false,
             local_fns: HashMap::default(),
@@ -23160,6 +23181,12 @@ impl<'a> Lowerer<'a> {
         {
             return (Value::bool((a == b) == (op == AstBin::Eq)), IrType::Bool);
         }
+        // N42: `typeof(T) == typeof(int)`, where `T` is several pointers: none.
+        let plain = |e: &Expr| matches!(strip_parens(e), Expr::TypeOf { ty: AstType::Path { segments, .. }, .. }
+            if segments.last().is_some_and(|s| self.lookup_generic_param(s.name.text(src)).is_none()));
+        if matches!(op, AstBin::Eq | AstBin::Ne) && (plain(lhs) || plain(rhs)) {
+            self.typeof_side = Some(at);
+        }
         // N35: `"A" + "B"` and `cName + "C"` are constants; two constant
         // texts are one object when they are equal.
         if matches!(op, AstBin::Add | AstBin::Eq | AstBin::Ne)
@@ -28566,6 +28593,14 @@ impl<'a> Lowerer<'a> {
                 return (self.fb.global_addr(g), result_ty);
             }
         }
+        // N42: a tuple, and an array of a fixed size, by what is in it.
+        if let (AstType::Tuple { .. } | AstType::Sized { .. }, IrType::Struct(id)) = (ty, resolved)
+            && let Some((key, name)) = names::type_key(ty, src, self.structs, self.env, &|p| self.targ_type(p))
+        {
+            let flags = if matches!(ty, AstType::Tuple { .. }) { 128 } else { 256 };
+            let g = note_value_type((format!("{key}$vtype"), name, Some(id), 0, flags));
+            return (self.fb.global_addr(g), result_ty);
+        }
         if let Some(r) = self.value_type_of(resolved, result_ty) {
             return r;
         }
@@ -28579,9 +28614,31 @@ impl<'a> Lowerer<'a> {
         {
             self.diag_at(ty.span(), src, &format!("the type `{}` does not exist in the current context", seg.name.text(src)));
         }
-        // N38: it was the unknown type, the same for all of them.
-        if matches!(ty, AstType::Pointer { .. } | AstType::Array { .. }) {
-            self.diag_at(ty.span(), src, "`typeof` of a pointer or an array is not supported");
+        // N42: `typeof(int*)`, `typeof(int[])`, and of the `T` that is one.
+        let made = match ty {
+            AstType::Pointer { .. } | AstType::Array { .. } | AstType::Function { .. } => Some(names::type_key(ty, src, self.structs, self.env, &|p| self.targ_type(p))),
+            AstType::Path { segments, .. } if resolved == IrType::Ptr && segments.len() == 1 => {
+                let n = segments[0].name.text(src);
+                self.lookup_generic_param(n).and_then(|_| match self.ptr_targ(n) {
+                    Ok(of) => of.map(Some),
+                    Err(()) => Some(None),
+                })
+            }
+            _ => None,
+        };
+        match made {
+            Some(Some((key, name))) => {
+                let flags = match ty {
+                    AstType::Function { is_delegate, .. } => i32::from(*is_delegate) as u32,
+                    _ if name.ends_with('*') => 16,
+                    _ => 1 | 32,
+                };
+                let g = note_value_type((format!("{key}$vtype"), name, None, 8, flags));
+                return (self.fb.global_addr(g), result_ty);
+            }
+            Some(None) if self.typeof_side.is_some_and(|s| s.file == ty.span().file && s.lo <= ty.span().lo && s.hi >= ty.span().hi) => {}
+            Some(None) => self.diag_at(ty.span(), src, "NewBF does not tell which pointer or array this is the `typeof` of"),
+            None => {}
         }
         // Non-class / unresolved → the registry sentinel (never null).
         (self.fb.global_addr(TYPE_UNKNOWN_GLOBAL.to_string()), result_ty)
