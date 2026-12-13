@@ -15,7 +15,14 @@ const OWNER: i128 = 1;
 const TYPE: i128 = 2;
 const STATIC: i128 = 3;
 const CALLABLE: i128 = 4;
+const CREATE: i128 = 5;
+const NAME: i128 = 6;
 const PARAM: i128 = 16;
+const INTERFACE: i128 = 4096;
+/// An answer that begins with it is a text, and no global's name.
+const TEXT: char = '\u{1}';
+/// And one that begins with this is what that function gives.
+const CALL: char = '\u{2}';
 
 /// The global of the `Type` of `ty`, which the source names `named`. `None`
 /// for what has none: a pointer, an array, a delegate, an interface.
@@ -57,7 +64,13 @@ fn query_fn(name: &str, answers: &[(i128, String)], invoke: Option<&dyn Fn(&mut 
         });
     }
     for (what, global) in answers {
-        case(&mut fb, *what, &|fb| fb.global_addr(global.clone()));
+        case(&mut fb, *what, &|fb| match global.strip_prefix(TEXT) {
+            Some(text) => Value::str(text.to_string()),
+            None => match global.strip_prefix(CALL) {
+                Some(f) => fb.call(f, Vec::new(), IrType::Ptr),
+                None => fb.global_addr(global.clone()),
+            },
+        });
     }
     fb.ret(Some(Value::Const(Const::Null)));
     fb.finish()
@@ -166,8 +179,39 @@ fn methods_of(structs: &StructTable, m: &mut Module, id: StructId, owner: &str) 
     methods
 }
 
+/// N43: the function that makes an object of the class `id` with its
+/// constructor without arguments, if it has one or needs none.
+fn create_fn(structs: &StructTable, m: &mut Module, emitted: &HashSet<String>, id: StructId) -> Option<String> {
+    let i = id.0 as usize;
+    if !matches!(structs.kinds[i], StructKind::Ref) || structs.abstracts.contains(&id) {
+        return None;
+    }
+    let ctors = &structs.ctors[i];
+    let plain = ctors.iter().find(|c| c.params.len() == 1);
+    if plain.is_none() && !ctors.is_empty() || plain.is_some_and(|c| !emitted.contains(&c.full_name)) {
+        return None;
+    }
+    let name = format!("{}$create", structs.prefixes[i]);
+    let none = HashMap::default();
+    let fb = FunctionBuilder::new(name.clone(), Vec::new(), IrType::Ptr);
+    let mut lw = Lowerer::new(fb, IrType::Ptr, &none, structs, &[], None, "", &mut m.alloc_sites);
+    let p = lw.create_object(id);
+    lw.ret(Some(p));
+    let f = lw.fb.finish();
+    m.add_function(f);
+    Some(name)
+}
+
+/// What the program asks of types, beside their members.
+#[derive(Default, Clone, Copy)]
+struct Asks {
+    names: bool,
+    interfaces: bool,
+    create: bool,
+}
+
 /// What a type answers: its base class, and its type arguments.
-fn type_query(structs: &StructTable, m: &mut Module, id: StructId) -> Option<String> {
+fn type_query(structs: &StructTable, m: &mut Module, id: StructId, asks: Asks, emitted: &HashSet<String>) -> Option<String> {
     let i = id.0 as usize;
     let object = structs.object.filter(|o| *o != id && matches!(structs.kinds[i], StructKind::Ref) && !is_interface(structs, id));
     let mut answers = Vec::new();
@@ -180,11 +224,33 @@ fn type_query(structs: &StructTable, m: &mut Module, id: StructId) -> Option<Str
             answers.extend(type_global(structs, *ty, names::targ_name(structs, &key, k)).map(|g| (PARAM + k as i128, g)));
         }
     }
+    if asks.names {
+        answers.push((NAME, format!("{TEXT}{}", full_shown_name(structs, id.0 as usize))));
+    }
+    if asks.interfaces {
+        let mut all: Vec<StructId> = Vec::new();
+        let mut of = Some(id);
+        while let Some(at) = of {
+            all.extend(&structs.iface_bases[at.0 as usize]);
+            of = structs.bases[at.0 as usize];
+        }
+        let mut k = 0;
+        while k < all.len() {
+            let i = all[k];
+            let more: Vec<StructId> = structs.iface_bases[i.0 as usize].iter().copied().filter(|b| !all.contains(b)).collect();
+            all.extend(more);
+            answers.push((INTERFACE + k as i128, note_value_type(interface_type_spec(structs, i))));
+            k += 1;
+        }
+    }
+    let make = if asks.create { create_fn(structs, m, emitted, id) } else { None };
+    answers.extend(make.map(|f| (CREATE, format!("{CALL}{f}"))));
     if answers.is_empty() {
         return None;
     }
     let name = format!("{}$about", structs.prefixes[i]);
-    m.add_function(query_fn(&name, &answers, None));
+    let f = query_fn(&name, &answers, None);
+    m.add_function(f);
     Some(name)
 }
 
@@ -210,9 +276,17 @@ fn calls(structs: &StructTable, m: &Module, names: &[&str]) -> bool {
 
 pub(super) fn emit(structs: &StructTable, m: &mut Module) {
     let tables = calls(structs, m, &["GetFields", "GetField", "GetMethods", "GetMethod"]);
-    if !tables && !calls(structs, m, &["get_BaseType", "GetGenericArg", "get_IsGenericType", "get_GenericParamCount"]) {
+    let asks = Asks {
+        names: calls(structs, m, &["GetFullName"]),
+        interfaces: calls(structs, m, &["ImplementsInterface"]),
+        create: calls(structs, m, &["CreateObject"]),
+    };
+    let more = asks.names || asks.interfaces || asks.create;
+    let bases = ["get_BaseType", "IsSubtypeOf", "GetGenericArg", "get_IsGenericType", "get_GenericParamCount"];
+    if !tables && !more && !calls(structs, m, &bases) {
         return;
     }
+    let emitted: HashSet<String> = if asks.create { m.funcs.iter().map(|f| f.name.clone()).collect() } else { HashSet::default() };
     let wanted = structs.reflected.borrow().clone();
     let wants = |id: StructId, bit: ReflectPolicy| tables && (wanted.contains(&id) || structs.policies[id.0 as usize].has(bit));
     let mut metas = std::mem::take(&mut m.type_meta);
@@ -228,19 +302,19 @@ pub(super) fn emit(structs: &StructTable, m: &mut Module) {
             tm.methods = methods_of(structs, m, id, &owner);
         }
         // Every derived class tells its base: an object may be one.
-        if wanted.contains(&id) || structs.bases[id.0 as usize].is_some() {
-            tm.query = type_query(structs, m, id);
+        if more || wanted.contains(&id) || structs.bases[id.0 as usize].is_some() {
+            tm.query = type_query(structs, m, id, asks, &emitted);
         }
     }
     m.type_meta = metas;
     // The value structs; a type met on the way is only named.
     let mut structs_told: Vec<(StructId, String)> = VALUE_TYPES
         .with(|v| v.borrow().iter().filter_map(|t| Some((t.struct_id?, t.global.clone()))).collect());
-    structs_told.retain(|(id, _)| wanted.contains(id) || structs.policies[id.0 as usize].0 != ReflectPolicy::TYPE.0);
+    structs_told.retain(|(id, _)| more || wanted.contains(id) || structs.policies[id.0 as usize].0 != ReflectPolicy::TYPE.0);
     for (id, owner) in structs_told {
         let fields = if wants(id, ReflectPolicy::FIELDS) { fields_of(structs, m, id, &owner) } else { Vec::new() };
         let methods = if wants(id, ReflectPolicy::METHODS) { methods_of(structs, m, id, &owner) } else { Vec::new() };
-        let query = type_query(structs, m, id);
+        let query = type_query(structs, m, id, asks, &emitted);
         VALUE_TYPES.with(|v| {
             if let Some(t) = v.borrow_mut().iter_mut().find(|t| t.global == owner) {
                 (t.fields, t.methods, t.query) = (fields, methods, query);

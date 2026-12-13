@@ -99,7 +99,7 @@ static int this[int i] => i;
 		{ Math.Sqrt("a"); }                                          // refuse: no `Sqrt` takes (String)
 		{ let q = Math.PI + "a"; }                                   // refuse: `Math` has no member `PI`
 		{ File.ReadAllText(3); }                                     // refuse: `ReadAllText` takes 2 or 3 arguments, not 1
-		{ let q = File.ReadAllText("a", s); int r = q; }             // refuse: cannot convert `Result<bool, FileError>` to `int`
+		{ let q = File.ReadAllText("a", s); int r = q; }             // refuse: cannot convert `Result<void, FileError>` to `int`
 		{ DateTime q = 3; }                                          // refuse: cannot convert `int` to `DateTime`
 		{ let q = DateTime.Now.Foo; }                                // refuse: `DateTime` has no member `Foo`
 		{ Random q = scope .("a"); }                                 // refuse: cannot convert `String` to `int`

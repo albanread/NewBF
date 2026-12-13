@@ -519,6 +519,8 @@ pub fn corlib_seam_symbols() -> Vec<(&'static str, usize)> {
         ("newbf_file_close", newbf_file_close as *const () as usize),
         ("newbf_path_kind", newbf_path_kind as *const () as usize),
         ("newbf_path_delete", newbf_path_delete as *const () as usize),
+        ("newbf_path_move", newbf_path_move as *const () as usize),
+        ("newbf_path_time", newbf_path_time as *const () as usize),
         ("newbf_dir_create", newbf_dir_create as *const () as usize),
         ("newbf_dir_open", newbf_dir_open as *const () as usize),
         ("newbf_dir_next", newbf_dir_next as *const () as usize),
@@ -744,6 +746,36 @@ pub unsafe extern "C" fn newbf_path_delete(p: *const u8, len: i32, dir: i32) -> 
         Ok(()) => 0,
         Err(e) => io_code(&e),
     }
+}
+
+/// Give a file or a directory another name, over a file that has it: 0, or an
+/// error code. From one file system to another a file is copied.
+///
+/// # Safety
+/// `from` must point to `from_len` readable bytes and `to` to `to_len`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn newbf_path_move(from: *const u8, from_len: i32, to: *const u8, to_len: i32) -> i64 {
+    let (Some(from), Some(to)) = (path_of(from, from_len), path_of(to, to_len)) else { return -3 };
+    let mut r = std::fs::rename(&from, &to);
+    if matches!(&r, Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices) && from.is_file() {
+        r = std::fs::copy(&from, &to).and_then(|_| std::fs::remove_file(&from));
+    }
+    match r {
+        Ok(()) => 0,
+        Err(e) => io_code(&e),
+    }
+}
+
+/// When the file or directory was last written, in ticks of 100 ns from the
+/// year 1 (UTC), or -1.
+///
+/// # Safety
+/// `p` must point to `len` readable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn newbf_path_time(p: *const u8, len: i32) -> i64 {
+    let time = path_of(p, len).and_then(|pb| std::fs::metadata(pb).ok()).and_then(|m| m.modified().ok());
+    let Some(since) = time.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()) else { return -1 };
+    UNIX_EPOCH_SECONDS * 10_000_000 + (since.as_nanos() / 100) as i64
 }
 
 /// Create a directory and any missing parents: 0, or an error code.

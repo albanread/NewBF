@@ -16,7 +16,10 @@ namespace System
 		public const int32 cType = 2;
 		public const int32 cStatic = 3;
 		public const int32 cCallable = 4;
+		public const int32 cCreate = 5;
+		public const int32 cName = 6;
 		public const int32 cParam = 16;
+		public const int32 cInterface = 4096;
 
 		public static void* Ask(void* query, int32 what)
 		{
@@ -59,6 +62,8 @@ namespace System
 		public Type mType;
 		// The value, or its address when it is larger than this.
 		int[2] mData;
+		// Puts the value at an address in an object (N43).
+		function Object(void*) mBox;
 
 		public Type VariantType { get { return mType; } }
 		public bool HasValue { get { return mType != null; } }
@@ -90,7 +95,25 @@ namespace System
 		public static Variant Create<T>(T val)
 		{
 			T copy = val;
-			return CreateFromPtr(typeof(T), &copy);
+			Variant v = CreateFromPtr(typeof(T), &copy);
+			v.mBox = => Box<T>;
+			return v;
+		}
+
+		static Object Box<T>(void* p) => new box *(T*)p;
+
+		// The value in an object of its own, which its user deletes; `.Err`
+		// where it is an object already.
+		public Result<Object> GetBoxed()
+		{
+			if (mType == null || IsObject) return .Err;
+			if (mBox != null) return .Ok(mBox(DataPtr));
+			if (mType == typeof(int)) return .Ok(Box<int>(DataPtr));
+			if (mType == typeof(int32)) return .Ok(Box<int32>(DataPtr));
+			if (mType == typeof(double)) return .Ok(Box<double>(DataPtr));
+			if (mType == typeof(float)) return .Ok(Box<float>(DataPtr));
+			if (mType == typeof(bool)) return .Ok(Box<bool>(DataPtr));
+			return .Err;
 		}
 
 		public T Get<T>()
@@ -132,6 +155,43 @@ namespace System
 		{
 			for (int32 i < mMethodCount) if (mMethods[i].Name == name) return .Ok(mMethods[i]);
 			return .Err;
+		}
+
+		// Whether this is `type`, or derived from it.
+		public bool IsSubtypeOf(Type type)
+		{
+			Type t = this;
+			while (t != null)
+			{
+				if (t == type) return true;
+				t = t.BaseType;
+			}
+			return false;
+		}
+
+		public bool ImplementsInterface(Type checkInterface)
+		{
+			for (int32 i = 0; true; i++)
+			{
+				Type t = ReflectCalls.AskType(mQuery, ReflectCalls.cInterface + i);
+				if (t == null) return false;
+				if (t == checkInterface) return true;
+			}
+		}
+
+		// An object of this class, made by its constructor without arguments;
+		// `.Err` where there is none. Who asks for it deletes it.
+		public Result<Object> CreateObject()
+		{
+			void* p = ReflectCalls.Ask(mQuery, ReflectCalls.cCreate);
+			if (p == null) return .Err;
+			return .Ok(Internal.UnsafeCastToObject(p));
+		}
+
+		public void GetFullName(String strBuffer)
+		{
+			void* p = ReflectCalls.Ask(mQuery, ReflectCalls.cName);
+			strBuffer.Append(p == null ? mName : (char8*)p);
 		}
 
 		public bool IsGenericType { get { return GetGenericArg(0) != null; } }

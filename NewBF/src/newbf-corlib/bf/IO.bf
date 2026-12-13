@@ -4,17 +4,22 @@
 // Copyright (c) 2019 BeefyTech LLC) — `File.ReadAllText(path, outText)`,
 // `File.WriteAllText(path, text)`, `File.Exists`, `File.Delete`,
 // `StreamReader.Open` + `ReadLine(outStr)`, `StreamWriter.Create` +
-// `Write` / `WriteLine` — with two NewBF differences: results are
-// `Result<bool, FileError>` (upstream `Result<void, …>`; a `void` payload
-// does not monomorphize yet, and `case .Ok` / `case .Err(let e)` read the
-// same), and `Directory.GetFiles(path, outList)` fills a `List<String>` of
-// full paths (the caller owns the strings) where upstream enumerates
-// `FileFindEntry`s. Every OS call is a newbf-runtime function (Rust std::fs:
-// Win32 on Windows, libc on POSIX); none is a libc name here.
+// `Write` / `WriteLine` — and N43 so do the results: `Result<void, FileError>`
+// where upstream's is that or a `Platform.BfpFileResult`. Of its own it has
+// `Directory.GetFiles(path, outList)`, which fills a `List<String>` of full
+// paths (the caller owns the strings). What fewer programs use is in
+// FileMore.bf. Every OS call is a newbf-runtime function (Rust std::fs: Win32
+// on Windows, libc on POSIX); none is a libc name here.
+enum FileOpenError { Unknown, NotFound, NotFile, SharingViolation }
+enum FileReadError { Unknown, Timeout }
+enum FileWriteError { Unknown, Timeout }
 enum FileError {
-	case NotFound;
-	case AccessDenied;
 	case Unknown;
+	case OpenError(FileOpenError);
+	case ReadError(FileReadError);
+	case WriteError(FileWriteError);
+	case SeekError;
+	case PipeListening;
 }
 
 class FileIO {
@@ -33,9 +38,8 @@ class FileIO {
 	[LinkName("newbf_dir_next")] public static extern int32 DirNext(int64 h, char8* buf, int32 cap, int32* isDir);
 	[LinkName("newbf_dir_close")] public static extern void DirClose(int64 h);
 
-	public static FileError ErrOf(int64 code) {
+	public static FileOpenError ErrOf(int64 code) {
 		if (code == -1) { return .NotFound; }
-		if (code == -2) { return .AccessDenied; }
 		return .Unknown;
 	}
 	public static int32 Kind(StringView path) {
@@ -43,9 +47,9 @@ class FileIO {
 	}
 	// Append every entry of `path` whose kind matches (`wantDir`) to `outPaths`
 	// as `path/name`.
-	public static Result<bool, FileError> List(StringView path, List<String> outPaths, bool wantDir) {
+	public static Result<void, FileError> List(StringView path, List<String> outPaths, bool wantDir) {
 		int64 h = FileIO.DirOpen(path.Ptr, (int32)path.Length);
-		if (h <= 0) { return .Err(FileIO.ErrOf(h)); }
+		if (h <= 0) { return .Err(.OpenError(FileIO.ErrOf(h))); }
 		char8* buf = Internal.Malloc(1024);
 		int32* isDir = Internal.Malloc(4);
 		int32 n = FileIO.DirNext(h, buf, 1024, isDir);
@@ -56,7 +60,7 @@ class FileIO {
 				if (path.Length > 0 && path[path.Length - 1] != '/' && path[path.Length - 1] != '\\') {
 					full.Append('/');
 				}
-				for (int32 i = 0; i < n; i++) { full.Append(buf[i]); }
+				full.Append(StringView(buf, n));
 				outPaths.Add(full);
 			}
 			n = FileIO.DirNext(h, buf, 1024, isDir);
@@ -64,7 +68,7 @@ class FileIO {
 		Internal.Free(buf);
 		Internal.Free(isDir);
 		FileIO.DirClose(h);
-		return .Ok(true);
+		return .Ok;
 	}
 }
 
@@ -72,14 +76,15 @@ class File {
 	public static bool Exists(StringView path) {
 		return FileIO.Kind(path) == 1;
 	}
-	public static Result<bool, FileError> Delete(StringView path) {
+	// (N43: a file that is not there is as good as deleted, as upstream.)
+	public static Result<void, FileError> Delete(StringView path) {
 		int64 r = FileIO.Delete(path.Ptr, (int32)path.Length, 0);
-		if (r < 0) { return .Err(FileIO.ErrOf(r)); }
-		return .Ok(true);
+		if (r < -1) { return .Err(.OpenError(FileIO.ErrOf(r))); }
+		return .Ok;
 	}
 	// Append the whole file's text to `outText`.
 	// N38: `\r\n` reads as `\n` unless `preserveLineEnding` (upstream's rule).
-	public static Result<bool, FileError> ReadAllText(StringView path, String outText, bool preserveLineEnding) {
+	public static Result<void, FileError> ReadAllText(StringView path, String outText, bool preserveLineEnding) {
 		int start = outText.Length;
 		if (ReadAllText(path, outText) case .Err(let e)) { return .Err(e); }
 		if (!preserveLineEnding) {
@@ -87,34 +92,34 @@ class File {
 			outText.RemoveToEnd(start);
 			for (let c in text.RawChars) { if (c != '\r') { outText.Append(c); } }
 		}
-		return .Ok(true);
+		return .Ok;
 	}
-	public static Result<bool, FileError> ReadAllText(StringView path, String outText) {
+	public static Result<void, FileError> ReadAllText(StringView path, String outText) {
 		int64 h = FileIO.Open(path.Ptr, (int32)path.Length, 0);
-		if (h <= 0) { return .Err(FileIO.ErrOf(h)); }
+		if (h <= 0) { return .Err(.OpenError(FileIO.ErrOf(h))); }
 		char8* buf = Internal.Malloc(4096);
 		int64 n = FileIO.Read(h, buf, 4096);
 		while (n > 0) {
-			for (int i = 0; i < n; i++) { outText.Append(buf[i]); }
+			outText.Append(StringView(buf, n));
 			n = FileIO.Read(h, buf, 4096);
 		}
 		Internal.Free(buf);
 		FileIO.Close(h);
-		if (n < 0) { return .Err(FileIO.ErrOf(n)); }
-		return .Ok(true);
+		if (n < 0) { return .Err(.ReadError(.Unknown)); }
+		return .Ok;
 	}
-	public static Result<bool, FileError> WriteAllText(StringView path, StringView text) {
+	public static Result<void, FileError> WriteAllText(StringView path, StringView text) {
 		return File.WriteAllText(path, text, false);
 	}
-	public static Result<bool, FileError> WriteAllText(StringView path, StringView text, bool doAppend) {
+	public static Result<void, FileError> WriteAllText(StringView path, StringView text, bool doAppend) {
 		int32 mode = 1;
 		if (doAppend) { mode = 2; }
 		int64 h = FileIO.Open(path.Ptr, (int32)path.Length, mode);
-		if (h <= 0) { return .Err(FileIO.ErrOf(h)); }
+		if (h <= 0) { return .Err(.OpenError(FileIO.ErrOf(h))); }
 		int64 w = FileIO.Write(h, text.Ptr, (int32)text.Length);
 		FileIO.Close(h);
-		if (w < 0) { return .Err(FileIO.ErrOf(w)); }
-		return .Ok(true);
+		if (w < 0) { return .Err(.WriteError(.Unknown)); }
+		return .Ok;
 	}
 }
 
@@ -122,23 +127,23 @@ class Directory {
 	public static bool Exists(StringView path) {
 		return FileIO.Kind(path) == 2;
 	}
-	public static Result<bool, FileError> CreateDirectory(StringView path) {
+	public static Result<void, FileError> CreateDirectory(StringView path) {
 		int64 r = FileIO.CreateDir(path.Ptr, (int32)path.Length);
-		if (r < 0) { return .Err(FileIO.ErrOf(r)); }
-		return .Ok(true);
+		if (r < 0) { return .Err(.OpenError(FileIO.ErrOf(r))); }
+		return .Ok;
 	}
 	// Remove an empty directory.
-	public static Result<bool, FileError> Delete(StringView path) {
+	public static Result<void, FileError> Delete(StringView path) {
 		int64 r = FileIO.Delete(path.Ptr, (int32)path.Length, 1);
-		if (r < 0) { return .Err(FileIO.ErrOf(r)); }
-		return .Ok(true);
+		if (r < 0) { return .Err(.OpenError(FileIO.ErrOf(r))); }
+		return .Ok;
 	}
 	// The files (not directories) directly in `path`, as `path/name`, in the
 	// order the OS lists them. The caller owns the added strings.
-	public static Result<bool, FileError> GetFiles(StringView path, List<String> outFiles) {
+	public static Result<void, FileError> GetFiles(StringView path, List<String> outFiles) {
 		return FileIO.List(path, outFiles, false);
 	}
-	public static Result<bool, FileError> GetDirectories(StringView path, List<String> outDirs) {
+	public static Result<void, FileError> GetDirectories(StringView path, List<String> outDirs) {
 		return FileIO.List(path, outDirs, true);
 	}
 
@@ -151,7 +156,7 @@ class Directory {
 	public static void GetCurrentDirectory(String outPath) { Path.Known(1, outPath); }
 
 	// Delete `path` and all it holds.
-	public static Result<bool, FileError> DelTree(StringView path) {
+	public static Result<void, FileError> DelTree(StringView path) {
 		if (path.Length <= 2) { return .Err(.Unknown); }
 		if (path[0] != '/' && path[0] != '\\' && path[1] != ':') { return .Err(.Unknown); }
 		for (let e in Directory.EnumerateDirectories(path)) {
@@ -165,7 +170,7 @@ class Directory {
 			if (File.Delete(p) case .Err(let err)) { return .Err(err); }
 		}
 		Directory.Delete(path);
-		return .Ok(true);
+		return .Ok;
 	}
 }
 
@@ -233,45 +238,49 @@ struct FileEnumerator : IEnumerator<FileFindEntry> {
 	public void Dispose() { delete this.mList; }
 }
 
-// Line-by-line text input over a file.
+// Line-by-line text input over a file, or (N43) over a Stream.
 class StreamReader {
 	int64 mHandle;
+	Stream mStream;
+	public bool mOwnsStream;
 	char8* mBuf;
 	int mPos;
 	int mLen;
 
-	public this() {
-		this.mHandle = 0;
-		this.mBuf = Internal.Malloc(4096);
-		this.mPos = 0;
-		this.mLen = 0;
-	}
+	public this() { this.mBuf = Internal.Malloc(4096); }
+	public this(Stream stream) : this() { this.mStream = stream; }
 	public ~this() {
 		this.Close();
 		Internal.Free(this.mBuf);
 	}
 
-	public Result<bool, FileError> Open(StringView path) {
+	public Result<void, FileOpenError> Open(StringView path) {
 		this.Close();
 		int64 h = FileIO.Open(path.Ptr, (int32)path.Length, 0);
 		if (h <= 0) { return .Err(FileIO.ErrOf(h)); }
 		this.mHandle = h;
 		this.mPos = 0;
 		this.mLen = 0;
-		return .Ok(true);
+		return .Ok;
 	}
 	public void Close() {
 		if (this.mHandle > 0) {
 			FileIO.Close(this.mHandle);
 			this.mHandle = 0;
 		}
+		if (this.mOwnsStream) { delete this.mStream; }
+		this.mStream = null;
 	}
 
 	// Refill the buffer when it is used up; false at end of file.
 	bool Fill() {
 		if (this.mPos < this.mLen) { return true; }
-		if (this.mHandle <= 0) { return false; }
-		int64 n = FileIO.Read(this.mHandle, this.mBuf, 4096);
+		int64 n = 0;
+		if (this.mStream != null) {
+			if (this.mStream.TryRead(Span<uint8>((uint8*)this.mBuf, 4096)) case .Ok(let got)) { n = got; }
+		} else if (this.mHandle > 0) {
+			n = FileIO.Read(this.mHandle, this.mBuf, 4096);
+		}
 		if (n <= 0) { return false; }
 		this.mPos = 0;
 		this.mLen = n;
@@ -283,24 +292,39 @@ class StreamReader {
 	}
 
 	// Append the next line (without `\n` / `\r\n`) to `outStr`; `.Err` at end.
-	public Result<bool> ReadLine(String outStr) {
+	public Result<void> ReadLine(String outStr) {
 		if (!this.Fill()) { return .Err; }
 		while (this.Fill()) {
-			char8 c = this.mBuf[this.mPos];
-			this.mPos = this.mPos + 1;
-			if (c == '\n') { return .Ok(true); }
-			if (c != '\r') { outStr.Append(c); }
+			int at = this.mPos;
+			while (at < this.mLen && this.mBuf[at] != '\n' && this.mBuf[at] != '\r') { at++; }
+			outStr.Append(StringView(this.mBuf + this.mPos, at - this.mPos));
+			this.mPos = at;
+			if (at < this.mLen) {
+				this.mPos++;
+				if (this.mBuf[at] == '\r' && this.Fill() && this.mBuf[this.mPos] == '\n') { this.mPos++; }
+				return .Ok;
+			}
 		}
-		return .Ok(true);
+		return .Ok;
 	}
 
 	// Append the rest of the file to `outStr`.
-	public Result<bool> ReadToEnd(String outStr) {
+	public Result<void> ReadToEnd(String outStr) {
 		while (this.Fill()) {
-			outStr.Append(this.mBuf[this.mPos]);
-			this.mPos = this.mPos + 1;
+			outStr.Append(StringView(this.mBuf + this.mPos, this.mLen - this.mPos));
+			this.mPos = this.mLen;
 		}
-		return .Ok(true);
+		return .Ok;
+	}
+
+	public Result<char8> Peek() {
+		if (!this.Fill()) { return .Err; }
+		return .Ok(this.mBuf[this.mPos]);
+	}
+	public Result<char8> Read() {
+		if (!this.Fill()) { return .Err; }
+		this.mPos++;
+		return .Ok(this.mBuf[this.mPos - 1]);
 	}
 }
 
@@ -452,29 +476,29 @@ class FileStream : Stream {
 	bool mWrites;
 
 	public ~this() { this.Close(); }
-	Result<bool, FileError> OpenAs(StringView path, int32 mode, int32 access) {
+	Result<void, FileOpenError> OpenAs(StringView path, int32 mode, int32 access) {
 		this.Close();
 		int64 h = FileIO.OpenAs(path.Ptr, (int32)path.Length, mode, access);
 		if (h <= 0) { return .Err(FileIO.ErrOf(h)); }
 		this.mHandle = h;
 		this.mReads = (access & 1) != 0;
 		this.mWrites = (access & 2) != 0;
-		return .Ok(true);
+		return .Ok;
 	}
 	// An empty file of that name, to write and to read.
-	public Result<bool, FileError> Create(StringView path) { return OpenAs(path, 2, 3); }
-	public Result<bool, FileError> Create(StringView path, FileAccess access) { return OpenAs(path, 2, (int32)access); }
+	public Result<void, FileOpenError> Create(StringView path) { return OpenAs(path, 2, 3); }
+	public Result<void, FileOpenError> Create(StringView path, FileAccess access) { return OpenAs(path, 2, (int32)access); }
 	// A file that is there: to read and to write, or where that is not allowed
 	// to read.
-	public Result<bool, FileError> Open(StringView path) {
+	public Result<void, FileOpenError> Open(StringView path) {
 		if (OpenAs(path, 3, 3) case .Err(let e)) {
-			if (e != .AccessDenied) { return .Err(e); }
+			if (e == .NotFound) { return .Err(e); }
 			return OpenAs(path, 3, 1);
 		}
-		return .Ok(true);
+		return .Ok;
 	}
-	public Result<bool, FileError> Open(StringView path, FileAccess access) { return OpenAs(path, 3, (int32)access); }
-	public Result<bool, FileError> Open(StringView path, FileMode mode, FileAccess access) {
+	public Result<void, FileOpenError> Open(StringView path, FileAccess access) { return OpenAs(path, 3, (int32)access); }
+	public Result<void, FileOpenError> Open(StringView path, FileMode mode, FileAccess access) {
 		return OpenAs(path, (int32)mode, (int32)access);
 	}
 	public override Result<void> Close() {
@@ -530,17 +554,17 @@ class StreamWriter {
 	public ~this() { this.Close(); }
 
 	// Create (or truncate) `path` for writing.
-	public Result<bool, FileError> Create(StringView path) {
+	public Result<void, FileOpenError> Create(StringView path) {
 		return this.Open(path, false);
 	}
-	public Result<bool, FileError> Open(StringView path, bool doAppend) {
+	public Result<void, FileOpenError> Open(StringView path, bool doAppend) {
 		this.Close();
 		int32 mode = 1;
 		if (doAppend) { mode = 2; }
 		int64 h = FileIO.Open(path.Ptr, (int32)path.Length, mode);
 		if (h <= 0) { return .Err(FileIO.ErrOf(h)); }
 		this.mHandle = h;
-		return .Ok(true);
+		return .Ok;
 	}
 	public void Close() {
 		if (this.mHandle > 0) {
@@ -549,27 +573,23 @@ class StreamWriter {
 		}
 	}
 
-	public Result<bool, FileError> Write(String s) {
-		if (this.mStream != null) {
-			if (this.mStream.WriteStrUnsized(s) case .Err) { return .Err(.Unknown); }
-			return .Ok(true);
-		}
-		if (this.mHandle <= 0) { return .Err(.Unknown); }
-		int64 w = FileIO.Write(this.mHandle, s.Ptr(), (int32)s.Length());
-		if (w < 0) { return .Err(FileIO.ErrOf(w)); }
-		return .Ok(true);
+	public Result<void> Write(StringView s) {
+		if (this.mStream != null) { return this.mStream.WriteStrUnsized(s); }
+		if (this.mHandle <= 0) { return .Err; }
+		if (FileIO.Write(this.mHandle, s.Ptr, (int32)s.Length) < 0) { return .Err; }
+		return .Ok;
 	}
-	public Result<bool, FileError> WriteLine(String s) {
-		if (this.Write(s) case .Err(let e)) { return .Err(e); }
-		String nl = scope String("\n");
-		return this.Write(nl);
+	public Result<void> WriteLine() { return this.Write("\n"); }
+	public Result<void> WriteLine(StringView s) {
+		if (this.Write(s) case .Err) { return .Err; }
+		return this.Write("\n");
 	}
-	public Result<bool, FileError> Write(StringView fmt, params FormatArg[] args) {
+	public Result<void> Write(StringView fmt, params FormatArg[] args) {
 		String s = scope String();
 		NumberFormat.AppendFormat(s, fmt, args);
 		return this.Write(s);
 	}
-	public Result<bool, FileError> WriteLine(StringView fmt, params FormatArg[] args) {
+	public Result<void> WriteLine(StringView fmt, params FormatArg[] args) {
 		String s = scope String();
 		NumberFormat.AppendFormat(s, fmt, args);
 		s.Append('\n');
@@ -607,12 +627,12 @@ class Path {
 		outName.Append(path.Substring(NameStart(path)));
 	}
 	// The directory of `path`, without its last separator (the root keeps it).
-	public static Result<bool> GetDirectoryPath(StringView path, String outDir) {
+	public static Result<void> GetDirectoryPath(StringView path, String outDir) {
 		int i = NameStart(path);
 		if (i == 0) { return .Err; }
 		while (i > 1 && IsSep(path[i - 1]) && path[i - 2] != ':') { i--; }
 		outDir.Append(path.Substring(0, i));
-		return .Ok(true);
+		return .Ok;
 	}
 	public static void GetFileNameWithoutExtension(StringView path, String outName) {
 		StringView name = path.Substring(NameStart(path));
@@ -636,9 +656,11 @@ class Path {
 	public static bool IsPathRooted(StringView path) {
 		return path.Length >= 1 && IsSep(path[0]) || path.Length >= 2 && path[1] == ':';
 	}
-	public static void Combine(String target, StringView a) {
-		if (target.Length > 0 && !IsSep(target[target.Length - 1])) { target.Append('/'); }
-		target.Append(a);
+	public static void Combine(String target, params StringView[] components) {
+		for (let a in components) {
+			if (target.Length > 0 && !IsSep(target[target.Length - 1])) { target.Append('/'); }
+			target.Append(a);
+		}
 	}
 	// `relPath` as seen from the directory `relTo`, its `.` and `..` worked out.
 	public static void GetAbsolutePath(StringView relPath, StringView relTo, String outPath) {

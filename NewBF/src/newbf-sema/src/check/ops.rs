@@ -175,6 +175,21 @@ impl<'a> Index<'a> {
         if enums(l) && enums(r) && l != r && !self.may_have(l, op.as_str()) && !self.may_have(r, op.as_str()) && !self.may_have(l, "==") && !self.may_have(r, "==") {
             return true;
         }
+        // N43: two `Result`s have no order (they stopped the program), nor have
+        // what may be null and what has no order itself.
+        if matches!(op, BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge) {
+            let of = |t: &Ty| match t {
+                Ty::Nullable(t) => Some((**t).clone()),
+                _ => None,
+            };
+            if of(l).is_some() || of(r).is_some() {
+                let (l, r) = (of(l).unwrap_or_else(|| l.clone()), of(r).unwrap_or_else(|| r.clone()));
+                return matches!(l, Ty::Named(..)) && matches!(r, Ty::Named(..)) && self.no_binary(op, &l, &r);
+            }
+            if l == r && self.is_corlib(l, "Result") && matches!(l, Ty::Named(_, a) if matches!(a.first(), Some(Ty::Named(..)))) {
+                return true;
+            }
+        }
         let (Some(a), Some(b)) = (self.kind(l), self.kind(r)) else { return false };
         // (Our `StringView` is a `String` where one is wanted, and so is no
         // place to look for an operator; nor is `String` beside a number.)
@@ -366,6 +381,38 @@ impl<'a> Index<'a> {
         loose
     }
 
+    /// N43: an enum of numbers that the program declares.
+    pub fn own_enum(&self, t: &Ty) -> bool {
+        matches!(t, Ty::Named(i, _) if self.decls[*i].is(newbf_parser::TypeKind::Enum) && self.files[self.decls[*i].file].user && !self.has_payload(*i))
+    }
+
+    /// The name of that enum's operator that makes one of `v`.
+    pub fn enum_made_by(&self, v: &Val, to: &Ty, cast: bool) -> Option<String> {
+        let Ty::Named(i, _) = to else { return None };
+        let mut loose = None;
+        for p in &self.decls[*i].parts {
+            let src = self.src(p.file);
+            for m in &p.td.members {
+                let Member::Method { modifiers, name, return_ty, params, .. } = m else { continue };
+                if !makes_enum(m, src) || !cast && (super::ty::has(modifiers, newbf_parser::Modifier::Explicit) || name.text(src).contains("explicit")) {
+                    continue;
+                }
+                let here = self.place_in(*i, *p);
+                let takes = self.ty(&params[0].ty, &here);
+                if self.ty(return_ty, &here) != *to {
+                    continue;
+                }
+                if takes == v.ty {
+                    return Some(enum_operator_name(*name));
+                }
+                if loose.is_none() && self.converts(v, &takes, None) == Tri::Yes {
+                    loose = Some(enum_operator_name(*name));
+                }
+            }
+        }
+        loose
+    }
+
     /// The same of one operand, or of two.
     pub fn symbol_gives(&self, sym: &str, of: &[&Ty]) -> Option<Ty> {
         // Those of the operands' own types before any that they convert to.
@@ -425,6 +472,15 @@ pub fn enum_operator_symbol(name: &str) -> Option<&str> {
 /// N41: the corlib's files are not edited: `TimeSpan`'s `-` has this name there
 /// too, the one such operator it has.
 const CORLIB_MINUS: &str = "__nboperator_minus";
+
+/// N43: whether `m` is an operator that makes one type of another
+/// (`operator Col(bool b)`, `Col operator implicit(bool b)`).
+pub fn makes_enum(m: &Member, src: &str) -> bool {
+    let Member::Method { name, params, generic_params, .. } = m else { return false };
+    params.len() == 1
+        && generic_params.is_empty()
+        && name.text(src).strip_prefix("operator").is_some_and(|s| s.trim().starts_with(|c: char| c.is_alphabetic() || c == '_'))
+}
 
 /// What the operator of an enum whose name is at `name` is called.
 pub fn enum_operator_name(name: newbf_lexer::Span) -> String {

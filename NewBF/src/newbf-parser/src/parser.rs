@@ -1020,7 +1020,7 @@ impl<'a> Parser<'a> {
     fn can_be_generic_base(e: &Expr) -> bool {
         matches!(
             e,
-            Expr::Ident(_) | Expr::Member { .. } | Expr::Generic { .. }
+            Expr::Ident(_) | Expr::DotIdent { .. } | Expr::Member { .. } | Expr::Generic { .. }
         )
     }
 
@@ -4340,6 +4340,8 @@ impl<'a> Parser<'a> {
         if self.at_kw(Keyword::This) && self.nth_kind(1) == TokenKind::LBracket {
             let name = self.bump().span;
             let index_params = self.bracketed_params();
+            // N43: `T* this[int i] mut => …;`
+            let is_mut = self.mut_before_arrow();
             let accessors = if self.eat(TokenKind::LBrace) {
                 let mut accs = Vec::new();
                 while !self.at(TokenKind::RBrace) && !self.at(TokenKind::Eof) {
@@ -4358,7 +4360,7 @@ impl<'a> Parser<'a> {
                 vec![Accessor {
                     span: acc_span,
                     attributes: Vec::new(),
-                    modifiers: Vec::new(),
+                    modifiers: is_mut.into_iter().collect(),
                     kind: AccessorKind::Get,
                     body: MethodBody::Expr(e),
                 }]
@@ -4467,6 +4469,8 @@ impl<'a> Parser<'a> {
         // Explicit-interface indexer: `Ret IFoo.this[params] { … }`.
         if self.at(TokenKind::LBracket) {
             let index_params = self.bracketed_params();
+            // N43: `T* this[int i] mut => …;`
+            let is_mut = self.mut_before_arrow();
             let accessors = if self.eat(TokenKind::LBrace) {
                 let mut accs = Vec::new();
                 while !self.at(TokenKind::RBrace) && !self.at(TokenKind::Eof) {
@@ -4485,7 +4489,7 @@ impl<'a> Parser<'a> {
                 vec![Accessor {
                     span: acc_span,
                     attributes: Vec::new(),
-                    modifiers: Vec::new(),
+                    modifiers: is_mut.into_iter().collect(),
                     kind: AccessorKind::Get,
                     body: MethodBody::Expr(e),
                 }]
@@ -4550,7 +4554,9 @@ impl<'a> Parser<'a> {
                 }
             }
             // Expression-bodied property: `Type Name => expr;`
-            TokenKind::FatArrow => {
+            // (N43: `Type Name mut => expr;` as well.)
+            TokenKind::FatArrow | TokenKind::Keyword(Keyword::Mut) if self.at(TokenKind::FatArrow) || self.nth_kind(1) == TokenKind::FatArrow => {
+                let is_mut = self.mut_before_arrow();
                 self.bump();
                 let e = self.expr();
                 let accessor_span = self.finish(lo);
@@ -4564,7 +4570,7 @@ impl<'a> Parser<'a> {
                     accessors: vec![Accessor {
                         span: accessor_span,
                         attributes: Vec::new(),
-                        modifiers: Vec::new(),
+                        modifiers: is_mut.into_iter().collect(),
                         kind: AccessorKind::Get,
                         body: MethodBody::Expr(e),
                     }],
@@ -4829,6 +4835,11 @@ impl<'a> Parser<'a> {
             Keyword::This => ParamModifier::This,
             _ => return None,
         })
+    }
+
+    /// The `mut` of `int P mut => …;`.
+    fn mut_before_arrow(&mut self) -> Option<(Modifier, Span)> {
+        (self.at_kw(Keyword::Mut) && self.nth_kind(1) == TokenKind::FatArrow).then(|| (Modifier::Mut, self.bump().span))
     }
 
     fn accessor(&mut self) -> Accessor {

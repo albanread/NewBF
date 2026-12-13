@@ -67,11 +67,10 @@ class Program {
 
 		Expect(File.Delete(a) case .Ok, 15);
 		Expect(!File.Exists(a), 16);
-		switch (File.Delete(a)) {
-		case .Ok: Expect(false, 17);
-		case .Err(let e): Expect(e == .NotFound, 18);
-		}
+		// (N43: as upstream, a file that is not there is as good as deleted.)
+		Expect(File.Delete(a) case .Ok, 17);
 		String missing = scope String();
+		Expect(File.ReadAllText(a, missing) case .Err(.OpenError(.NotFound)), 18);
 		Expect(File.ReadAllText(a, missing) case .Err, 19);
 		File.Delete(b);
 		Expect(Directory.Delete(dir) case .Ok, 20);

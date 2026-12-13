@@ -175,10 +175,11 @@ impl UsingIndex {
     /// fields and methods that do.
     pub(crate) fn carriers<'i>(&'i self, want: &'i str) -> impl Iterator<Item = (String, Option<(bool, &'i str)>, &'i AttrText)> {
         let is = move |a: &AttrText| a.name == want || format!("{}Attribute", a.name) == want;
-        let mut all: Vec<(&String, &TInfo)> = self.types.iter().filter(|(_, i)| !i.generic).collect();
+        let mut all: Vec<(&String, &TInfo)> = self.types.iter().filter(|(p, i)| !i.generic || !p.contains('.')).collect();
         all.sort_by_key(|(p, _)| *p);
         all.into_iter().flat_map(move |(path, i)| {
-            let full = join(&i.ns, path);
+            // (N43: `Box<` is any `Box<…>`.)
+            let full = join(&i.ns, path) + if i.generic { "<" } else { "" };
             let own = full.clone();
             (i.attrs.iter().filter(move |a| is(a)).map(move |a| (own.clone(), None, a)))
                 .chain(i.member_attrs.iter().filter(move |(_, _, a)| is(a)).map(move |(m, n, a)| (full.clone(), Some((*m, n.as_str())), a)))

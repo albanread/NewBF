@@ -62,6 +62,7 @@ pub fn prelude() -> &'static [(&'static str, &'static str)] {
         ("Reflection.bf", include_str!("../bf/Reflection.bf")),
         // N38: the fields and methods of a type at run time, and `Variant`.
         ("Reflect.bf", include_str!("../bf/Reflect.bf")),
+        ("CustomAttributes.bf", include_str!("../bf/CustomAttributes.bf")),
         // System.Compiler — the comptime emission surface (comptime-breadth
         // §3.2, CB-T3). A `static class` whose `EmitTypeBody(text)` call sema
         // rewrites to the `__newbf_ct_emit` host shim; rides the prelude like
@@ -92,10 +93,13 @@ pub fn prelude() -> &'static [(&'static str, &'static str)] {
         ("ScopeCStr.bf", include_str!("../bf/ScopeCStr.bf")),
         ("MethodApply.bf", include_str!("../bf/MethodApply.bf")),
         ("IO.bf", include_str!("../bf/IO.bf")),
+        ("FileMore.bf", include_str!("../bf/FileMore.bf")),
+        ("FileTime.bf", include_str!("../bf/FileTime.bf")),
         ("MemoryStream.bf", include_str!("../bf/MemoryStream.bf")),
         ("TimeSpan.bf", include_str!("../bf/TimeSpan.bf")),
         // N42: the time of day; the environment's variables.
         ("DateTime.bf", include_str!("../bf/DateTime.bf")),
+        ("StopwatchSpan.bf", include_str!("../bf/StopwatchSpan.bf")),
         ("EnvironmentMore.bf", include_str!("../bf/EnvironmentMore.bf")),
         // N4/DE-T0: the `event` backing store (verbs hand-emitted in sema).
         ("Delegate.bf", include_str!("../bf/Delegate.bf")),
@@ -154,20 +158,29 @@ pub fn left_out_unless(file: &str) -> Option<&'static [&'static str]> {
         "FormatObjects.bf" => &["params"],
         "FormatOwn.bf" => &["IFormattable", ":Q}", "DateTime"],
         "Random.bf" => &["Random", "gRand"],
-        "Diagnostics.bf" => &["Debug", "Stopwatch"],
+        "Diagnostics.bf" => &["Debug", "Stopwatch", ".Elapsed.", ".Elapsed)", ".Elapsed;", ".Elapsed,", ".Elapsed ", ".Elapsed}"],
         "Threading.bf" => &["Thread", "Monitor", "WaitEvent"],
-        "Interlocked.bf" => &["Interlocked"],
+        "Interlocked.bf" => &["Interlocked", "Volatile"],
         "IO.bf" => &["File", "Directory", "Stream", "Path", "Environment", "Encoding"],
+        "FileMore.bf" => &[
+            "File.ReadAll(", "File.WriteAll(", "WriteAllLines", "File.Move", "File.Copy", "Directory.Move", "StreamReader", "GetRelativePath",
+            "GetTempFileName", "HasExtension", "IsDirectorySeparatorChar",
+        ],
+        "FileTime.bf" => &["GetLastWriteTime"],
         "MemoryStream.bf" => &["MemoryStream"],
-        "TimeSpan.bf" => &["TimeSpan", "DateTime", "DayOfWeek"],
-        "DateTime.bf" => &["DateTime", "DayOfWeek"],
+        "TimeSpan.bf" => &[
+            "TimeSpan", "DateTime", "DayOfWeek", "GetLastWriteTime", ".Elapsed.", ".Elapsed)", ".Elapsed;", ".Elapsed,", ".Elapsed ", ".Elapsed}",
+        ],
+        "StopwatchSpan.bf" => &[".Elapsed.", ".Elapsed)", ".Elapsed;", ".Elapsed,", ".Elapsed ", ".Elapsed}"],
+        "DateTime.bf" => &["DateTime", "DayOfWeek", "GetLastWriteTime"],
         "EnvironmentMore.bf" => &["EnvironmentVariable", "Environment.Exit"],
         "ProgramArgs.bf" => &["String[]"],
         "BumpAllocator.bf" => &["BumpAllocator", "ListWithAlloc", "StringWithAlloc"],
         "Reflect.bf" => &[
-            "GetMethods", "GetFields", "GetField(\"", "GetMethod(\"", "Variant", "BaseType", "GetGenericArg",
+            "GetMethods", "GetFields", "GetField(\"", "GetMethod(\"", "CustomAttribute<", "CustomAttributes<", "Variant", "BaseType", "IsSubtypeOf", "ImplementsInterface", "CreateObject", "GetFullName", "GetGenericArg",
             "IsGenericType", "GenericParamCount",
         ],
+        "CustomAttributes.bf" => &["CustomAttributes<"],
         "ComptimeInfo.bf" => &["GetField", "GetMethod", "ComptimeFieldInfo", "ComptimeMethodInfo", "MethodError"],
         "Array.bf" => &["Array."],
         // (IO.bf and EnumNames.bf use it.)
@@ -209,6 +222,10 @@ pub const LIBRARIES: &[(&str, &str, &str)] = &[("System.Linq", "Linq.bf", includ
 /// Methods of our `List` that upstream's has not.
 pub const LIST_OWN: &[&str] = &["First", "Last", "Reverse", "Map", "Filter", "Fold"];
 
+/// N43: files of the prelude that count as the program's own for the list
+/// below: what they name is there where they are.
+pub const NAMING: &[&str] = &["FileMore.bf", "FileTime.bf"];
+
 /// N38: methods of the prelude that neither it nor the compiler calls. A
 /// program whose text has none of these names is compiled without them: most
 /// programs use few, and lowering them all is a good part of a small compile.
@@ -247,7 +264,7 @@ mod tests {
         let (mut bf, mut rs) = (Vec::new(), Vec::new());
         read(&here.join("bf"), "bf", &mut bf);
         // (A library counts as a file of the program that asks for it.)
-        bf.retain(|(file, _)| !super::LIBRARIES.iter().any(|(_, f, _)| f == file));
+        bf.retain(|(file, _)| !super::LIBRARIES.iter().any(|(_, f, _)| f == file) && !super::NAMING.contains(&file.as_str()));
         read(&here.join(".."), "rs", &mut rs);
         let word = |c: char| c.is_alphanumeric() || c == '_';
         let is_word = |text: &str, at: usize, n: usize| {

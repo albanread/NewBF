@@ -19,7 +19,7 @@ use newbf_lexer::{FileId, Span, Token, TokenKind, lex};
 use newbf_parser::{CompUnit, Item, Member, Type, TypeDecl, TypeKind};
 
 use crate::check::NOTE;
-use crate::const_type::{each_type, generic_args};
+use crate::const_type::{each_type, generic_args, is_const_where};
 
 type Edits = Vec<(usize, usize, String)>;
 
@@ -217,6 +217,15 @@ pub(crate) fn tokens_with_holes(src: &str, lo: usize, hi: usize, out: &mut Vec<T
     }
 }
 
+/// The constraints of `td` that make a parameter a constant.
+fn const_wheres(td: &TypeDecl, src: &str) -> String {
+    let mut out = String::new();
+    for w in td.constraints.iter().filter(|w| is_const_where(w, src)) {
+        out += &format!("where {} : const {} ", w.name.text(src), w.constraints[0].span().text(src));
+    }
+    out
+}
+
 fn file_edits(src: &str, unit: &CompUnit, lifts: &[Lift], out: &mut Edits) {
     let mut toks: Vec<Token> = Vec::new();
     tokens_with_holes(src, 0, src.len(), &mut toks);
@@ -235,6 +244,14 @@ fn file_edits(src: &str, unit: &CompUnit, lifts: &[Lift], out: &mut Edits) {
             for m in &td.members {
                 if let Member::Nested(n) = m {
                     decls.insert(n.name.lo as usize);
+                    // N43: a constant is one in the type of its own as well.
+                    if lifts.iter().any(|l| l.outer == name && l.arity == args.len() && l.inner == n.name.text(src))
+                        && let consts = const_wheres(td, src)
+                        && !consts.is_empty()
+                        && let Some(open) = toks.iter().find(|t| t.span.lo > n.name.hi && t.kind == TokenKind::LBrace)
+                    {
+                        out.push((open.span.lo as usize, open.span.lo as usize, consts));
+                    }
                 }
             }
         }

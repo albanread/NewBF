@@ -10,7 +10,9 @@ extension String {
 	public StringSplitEnumerator Split(StringView separator) { return StringSplitEnumerator(this, separator, 0x7FFFFFFF, StringSplitOptions.None); }
 	public StringSplitEnumerator Split(StringView separator, int count) { return StringSplitEnumerator(this, separator, count, StringSplitOptions.None); }
 	public StringSplitEnumerator Split(StringView separator, StringSplitOptions options) { return StringSplitEnumerator(this, separator, 0x7FFFFFFF, options); }
-	public StringSplitEnumerator Split(params char8[] separators) { return StringSplitEnumerator(this, separators); }
+	public StringSplitEnumerator Split(params char8[] separators) { return StringSplitEnumerator(this, Span<char8>(separators), 0x7FFFFFFF, StringSplitOptions.None); }
+	public StringSplitEnumerator Split(Span<char8> separators, StringSplitOptions options) { return StringSplitEnumerator(this, separators, 0x7FFFFFFF, options); }
+	public StringSplitEnumerator Split(Span<char8> separators, int count, StringSplitOptions options = .None) { return StringSplitEnumerator(this, separators, count, options); }
 }
 
 extension StringView {
@@ -23,7 +25,9 @@ extension StringView {
 	public StringSplitEnumerator Split(StringView separator) { return StringSplitEnumerator(this, separator, 0x7FFFFFFF, StringSplitOptions.None); }
 	public StringSplitEnumerator Split(StringView separator, int count) { return StringSplitEnumerator(this, separator, count, StringSplitOptions.None); }
 	public StringSplitEnumerator Split(StringView separator, StringSplitOptions options) { return StringSplitEnumerator(this, separator, 0x7FFFFFFF, options); }
-	public StringSplitEnumerator Split(params char8[] separators) { return StringSplitEnumerator(this, separators); }
+	public StringSplitEnumerator Split(params char8[] separators) { return StringSplitEnumerator(this, Span<char8>(separators), 0x7FFFFFFF, StringSplitOptions.None); }
+	public StringSplitEnumerator Split(Span<char8> separators, StringSplitOptions options) { return StringSplitEnumerator(this, separators, 0x7FFFFFFF, options); }
+	public StringSplitEnumerator Split(Span<char8> separators, int count, StringSplitOptions options = .None) { return StringSplitEnumerator(this, separators, count, options); }
 }
 
 enum StringSplitOptions { None = 0, RemoveEmptyEntries = 1 }
@@ -58,12 +62,13 @@ struct StringSplitEnumerator : IEnumerator<StringView> {
 		mSkipEmpty = options != .None;
 		mMatchPos = -1;
 	}
-	public this(StringView text, char8[] separators) {
+	public this(StringView text, Span<char8> separators, int count, StringSplitOptions options) {
 		this = default;
 		mText = text;
-		mMaxCount = 0x7FFFFFFF;
+		mMaxCount = count;
+		mSkipEmpty = options != .None;
 		mMatchPos = -1;
-		for (int i = 0; i < separators.Count; i++) {
+		for (int i = 0; i < separators.Length; i++) {
 			int c = (int)(uint8)separators[i];
 			mSet[c >> 6] |= (uint64)1 << (c & 63);
 		}
