@@ -4,6 +4,7 @@
 // Count, and `foreach` over the elements. The implementation is our own, the
 // same open addressing as Dictionary: `GetHashCode()` to place, `==` to match.
 class HashSet<T> {
+	public typealias Enumerator = HashSetEnumerator<T>;
 	T* mItems;
 	int32* mState;     // 0 = empty, 1 = full, 2 = removed (tombstone)
 	int mCount;
@@ -144,6 +145,10 @@ struct HashSetEnumerator<T> {
 			this.mIndex = this.mIndex + 1;
 		}
 		return this.mIndex < this.mCap;
+	}
+	public Result<T> GetNext() {
+		if (this.MoveNext()) { return .Ok(this.Current); }
+		return .Err;
 	}
 	public T Current { get { return this.mItems[this.mIndex]; } }
 	public void Dispose() { }

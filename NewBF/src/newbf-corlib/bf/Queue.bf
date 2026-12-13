@@ -2,6 +2,7 @@
 // .Queue, BeefLibs, MIT, Copyright (c) 2019 BeefyTech LLC). The code is our
 // own: a ring of `mCap` slots, the first item at `mHead`.
 class Queue<T> {
+	public typealias Enumerator = QueueEnumerator<T>;
 	T* mItems;
 	int mCap;
 	int mHead;
@@ -99,6 +100,10 @@ struct QueueEnumerator<T> {
 
 	public this(Queue<T> q) { mQueue = q; mIndex = -1; }
 	public bool MoveNext() mut { mIndex = mIndex + 1; return mIndex < mQueue.Count; }
+	public Result<T> GetNext() mut {
+		if (this.MoveNext()) { return .Ok(this.Current); }
+		return .Err;
+	}
 	public T Current { get { return mQueue[mIndex]; } }
 	public int Index { get { return mIndex; } }
 	public int Count { get { return mQueue.Count; } }

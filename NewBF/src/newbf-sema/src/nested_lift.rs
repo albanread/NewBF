@@ -84,6 +84,14 @@ fn find(td: &TypeDecl, src: &str, lifts: &mut Vec<Lift>) {
         })
         .collect();
     let mut on: HashSet<&str> = td.generic_params.iter().map(|g| g.name.text(src)).collect();
+    // (N40: `typealias Less = delegate bool(T a, T b);` names them as well.)
+    for m in &td.members {
+        if let Member::TypeAlias { name, target, .. } = m
+            && words(target.span().text(src)).iter().any(|w| on.contains(w))
+        {
+            on.insert(name.text(src));
+        }
+    }
     let mut hit = vec![false; nested.len()];
     loop {
         let before = on.len();

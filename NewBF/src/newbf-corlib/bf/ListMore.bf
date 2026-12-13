@@ -60,6 +60,33 @@ extension List<T> {
 	public void CopyTo(List<T> other) {
 		for (int i = 0; i < this.mCount; i++) { other.Add(this.mItems[i]); }
 	}
+	/// Room for `addSize` more items, which the list counts at once: where
+	/// the first of them is. (`GrowUnitialized` is upstream's older name.)
+	public T* GrowUninitialized(int addSize) {
+		this.Reserve(this.mCount + addSize);
+		this.mCount += addSize;
+		return this.mItems + (this.mCount - addSize);
+	}
+	public T* GrowUnitialized(int addSize) { return this.GrowUninitialized(addSize); }
+	public void Insert(int index, Span<T> items) {
+		Runtime.Assert((uint)index <= (uint)this.mCount, "List.Insert: no such index");
+		this.Reserve(this.mCount + items.Length);
+		for (int i = this.mCount - 1; i >= index; i--) { this.mItems[i + items.Length] = this.mItems[i]; }
+		for (int i = 0; i < items.Length; i++) { this.mItems[index + i] = items.Ptr[i]; }
+		this.mCount += items.Length;
+	}
+	/// The last items take the place of those taken out.
+	public void RemoveRangeFast(int index, int count) {
+		Runtime.Assert(index >= 0 && count >= 0 && index + count <= this.mCount, "List: the range removed is not in it");
+		int after = this.mCount - (index + count);
+		int moved = count < after ? count : after;
+		for (int i = 0; i < moved; i++) { this.mItems[index + i] = this.mItems[this.mCount - moved + i]; }
+		this.mCount -= count;
+	}
+	public void Set(Span<T> span) {
+		this.mCount = 0;
+		this.Insert(0, span);
+	}
 	public void SetAll(T value) {
 		for (int i = 0; i < this.mCount; i++) { this.mItems[i] = value; }
 	}

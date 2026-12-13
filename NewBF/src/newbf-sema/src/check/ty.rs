@@ -730,6 +730,12 @@ impl<'a> Index<'a> {
         if let [i] = used[..] { Ok(i) } else { Err(Found::Maybe) }
     }
 
+    /// Whether `using ns;` stands where `at`, a namespace of `file`, sees it.
+    pub fn uses(&self, file: usize, at: &str, ns: &str) -> bool {
+        let here = |o: &str| o.is_empty() || at.strip_prefix(o).is_some_and(|r| r.is_empty() || r.starts_with('.'));
+        self.files[file].usings.iter().any(|(o, u)| u == ns && here(o))
+    }
+
     /// N40: the type `name` nested in a generic type that has that type's
     /// parameters now (nested_lift.rs), and is meant by its name alone.
     fn lifted(&self, name: &str, n: usize) -> Option<usize> {

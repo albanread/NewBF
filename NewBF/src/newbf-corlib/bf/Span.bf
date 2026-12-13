@@ -17,6 +17,8 @@
 //     upstream's `[Friend]GetRef(0)` / `mLength`.
 struct Span<T>
 {
+	public typealias Enumerator = SpanEnumerator<T>;
+	public typealias ReverseEnumerator = SpanReverseEnumerator<T>;
 	protected T* mPtr;
 	protected int mLength;
 

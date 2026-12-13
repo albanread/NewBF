@@ -184,6 +184,12 @@ class List<T> : IEnumerable<T> {
 		}
 		return -1;
 	}
+	public int IndexOf(T value, int index) {
+		for (int i = index; i < this.mCount; i++) {
+			if (this.mItems[i] == value) { return i; }
+		}
+		return -1;
+	}
 	// Whether `value` occurs anywhere in the list.
 	public bool Contains(T value) {
 		return this.IndexOf(value) >= 0;

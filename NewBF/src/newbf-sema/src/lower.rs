@@ -391,6 +391,8 @@ struct StructTable {
     /// N8: `Type.field` → whether that field is a `T[]` array (so `delete
     /// obj.mItems` frees the block from its length header).
     array_fields: HashMap<String, bool>,
+    /// N40: the same of one type (two may have one name).
+    own_array_fields: HashMap<(StructId, String), bool>,
     /// Payload (tagged-union) enums — `enum Opt { Some(int32), None }`: the enum
     /// name -> the value-struct id backing it (`{$disc:i32, $p0, $p1, …}`). The
     /// enum type lowers to `Struct(id)`; a case constructs/matches that struct.
@@ -508,6 +510,13 @@ struct StructTable {
     /// N7: the type whose method body holds each `$lambdaN`, so the lambda's
     /// body resolves that type's bare statics (`(v) => { sSeen += v; }`).
     lambda_owner: HashMap<String, String>,
+    /// N40: a lambda met where type parameters are bound is a function of its
+    /// own for each binding: per `$lambdaN`, the symbols, with the binding and
+    /// the type it is written in. (One body served them all, as the last
+    /// instance wanted it.)
+    lambda_variants: RefCell<HashMap<String, Vec<LambdaVariant>>>,
+    /// N40: the bodies being collected are a generic type's or method's.
+    in_template: bool,
     /// N29: the inline lambdas written in a generic method's body: one no
     /// monomorph reached is not emitted (its body may name the method's local
     /// functions, which exist only in a monomorph).
@@ -2522,7 +2531,19 @@ fn register_literal_tuples(e: &Expr, src: &str, t: &mut StructTable) {
         }
         Expr::Member { base, .. } => register_literal_tuples(base, src, t),
         Expr::Paren { inner, .. } => register_literal_tuples(inner, src, t),
-        Expr::Unary { operand, .. } => register_literal_tuples(operand, src, t),
+        Expr::Unary { operand, .. } | Expr::Cast { operand, .. } | Expr::Prefix { operand, .. } => register_literal_tuples(operand, src, t),
+        Expr::Named { value, .. } => register_literal_tuples(value, src, t),
+        Expr::Ternary { cond, then, els, .. } => {
+            for e in [cond, then, els] {
+                register_literal_tuples(e, src, t);
+            }
+        }
+        Expr::Index { base, args, .. } => {
+            register_literal_tuples(base, src, t);
+            for a in args {
+                register_literal_tuples(a, src, t);
+            }
+        }
         Expr::Binary { lhs, rhs, .. } => {
             register_literal_tuples(lhs, src, t);
             register_literal_tuples(rhs, src, t);
@@ -3509,7 +3530,7 @@ fn iface_own_slots(
         if let Member::Property { ty, name, accessors, modifiers, index_params, explicit_iface: None, .. } = m
             && !modifiers.iter().any(|(mo, _)| matches!(mo, Modifier::Static))
         {
-            let pty = lower_ty_env(ty, src, t, env);
+            let pty = prop_ty(ty, src, t, env);
             for acc in accessors {
                 if accessor_is_mut_twin(accessors, acc) {
                     continue;
@@ -6829,6 +6850,7 @@ fn fill_fields_at(
                 }
                 None => lower_ty_env(ty, src, t, env),
             };
+            t.own_array_fields.insert((id, name.text(src).to_string()), matches!(ty, AstType::Array { .. }));
             elems.push(pointer_elem_env(ty, src, t, env));
             fields.push(FieldDef {
                 name: name.text(src).to_string(),
@@ -6886,7 +6908,8 @@ fn fill_fields_at(
             if !accessors.iter().any(|a| matches!(a.body, MethodBody::None)) {
                 continue;
             }
-            let pty = lower_ty_env(ty, src, t, env);
+            let pty = prop_ty(ty, src, t, env);
+            t.own_array_fields.insert((id, name.text(src).to_string()), matches!(ty, AstType::Array { .. }));
             elems.push(pointer_elem_env(ty, src, t, env));
             fields.push(FieldDef {
                 name: if is_ref_auto_prop(modifiers, accessors) {
@@ -7342,7 +7365,7 @@ fn fill_members_at(
                         }
                     }
                 }
-                let pty = lower_ty_env(ty, src, t, env);
+                let pty = prop_ty(ty, src, t, env);
                 // N20: `this[params int[] indices]`: a variadic indexer.
                 let idx_variadic = index_params
                     .last()
@@ -7795,7 +7818,7 @@ fn append_extension_fields(
             if !accessors.iter().any(|a| matches!(a.body, MethodBody::None)) {
                 continue;
             }
-            let pty = lower_ty_env(ty, src, t, env);
+            let pty = prop_ty(ty, src, t, env);
             let pelem = pointer_elem_env(ty, src, t, env);
             t.field_elems[id.0 as usize].push(pelem);
             t.defs[id.0 as usize].fields.push(FieldDef {
@@ -7933,7 +7956,7 @@ fn collect_lambdas<'a>(
     }
 }
 
-/// N16: one type's lambdas, and those of its (non-generic) nested types.
+/// N16: one type's lambdas, and those of its nested types.
 fn collect_lambdas_type<'a>(
     td: &'a TypeDecl,
     src: &'a str,
@@ -7943,9 +7966,7 @@ fn collect_lambdas_type<'a>(
 ) {
     let _sg = crate::scope::enter_decl(td);
     for m in &td.members {
-        if let Member::Nested(n) = m
-            && n.generic_params.is_empty()
-        {
+        if let Member::Nested(n) = m {
             collect_lambdas_type(n, src, structs, emits, inline);
         }
     }
@@ -7956,12 +7977,25 @@ fn collect_lambdas_type<'a>(
             Member::Method { generic_params, .. } => !generic_params.is_empty(),
             _ => false,
         };
+        structs.in_template = generic || !td.generic_params.is_empty();
         let before = inline.len();
         let bodies: Vec<&'a MethodBody> = match m {
             Member::Property { accessors, .. } => accessors.iter().map(|a| &a.body).collect(),
             Member::Method { body, .. } => vec![body],
             _ => Vec::new(),
         };
+        // N40: an instance field's initializer, and its destructor. (A static
+        // field's are in a method the pre-pass wrote.)
+        if let Member::Field { modifiers, init, dtor, .. } = m
+            && !modifiers.iter().any(|(m, _)| matches!(m, Modifier::Static | Modifier::Const))
+        {
+            if let Some(e) = init {
+                collect_lambdas_expr(e, src, structs, inline);
+            }
+            if let Some(d) = dtor {
+                collect_lambdas_stmt(d, src, structs, emits, inline);
+            }
+        }
         for b in bodies {
             match b {
                 MethodBody::Expr(e) => collect_lambdas_expr(e, src, structs, inline),
@@ -8001,6 +8035,7 @@ fn collect_lambdas_type<'a>(
             }
         }
     }
+    structs.in_template = false;
     let owner = crate::scope::reg_name(td, src);
     let names: Vec<String> = emits[e0..]
         .iter()
@@ -8009,6 +8044,10 @@ fn collect_lambdas_type<'a>(
         .collect();
     for n in names {
         crate::scope::note_body(&n);
+        // (N40: nor one in a generic type nothing makes an instance of.)
+        if !td.generic_params.is_empty() {
+            structs.template_lambdas.insert(n.clone());
+        }
         structs.lambda_owner.insert(n, owner.clone());
     }
 }
@@ -8040,7 +8079,7 @@ fn collect_lambdas_stmt<'a>(
                     body,
                 }),
             ..
-        } if lparams.len() == tparams.len() => {
+        } if lparams.len() == tparams.len() && !structs.in_template => {
             let name = format!("$lambda{}", structs.lambda_names.len());
             let ret = lower_ty_env(return_ty, src, structs, &[]);
             // Lambda params are untyped; the target `function R(P)` supplies the
@@ -8073,7 +8112,9 @@ fn collect_lambdas_stmt<'a>(
                     body,
                 }),
             ..
-        } if delegate_sig_of(dty, src, structs, &[]).is_some_and(|(_, p)| p.len() == lparams.len()) => {
+        } if !structs.in_template
+            && delegate_sig_of(dty, src, structs, &[]).is_some_and(|(_, p)| p.len() == lparams.len()) =>
+        {
             let (ret, ptys) = delegate_sig_of(dty, src, structs, &[]).unwrap();
             let name = format!("$lambda{}", structs.lambda_names.len());
             let param_pairs: Vec<(String, IrType)> =
@@ -11068,7 +11109,7 @@ fn collect_static_init_edit(td: &TypeDecl, owner: &str, src: &str, cx: &mut GenC
             && modifiers.iter().any(|(mo, _)| matches!(mo, Modifier::Static | Modifier::Const))
             && (!is_literal_init(e) || !matches!(e, Expr::Null(_)) && !is_number_ty(ty, src))
         {
-            let sp = e.span();
+            let sp = strip_parens(e).span();
             body.push_str(&format!("{} = {}; ", name.text(src), &src[sp.lo as usize..sp.hi as usize]));
         }
         if let Member::Property { name, ty, init: Some(e), .. } = m
@@ -12004,6 +12045,7 @@ fn lower_all(all: &[SourceFile<'_>]) -> Module {
     // Emit each collected lambda as a free function `$lambdaN() -> R { body }`.
     // An expression body (`=> e`) returns `e`; a block body lowers as-is.
     for (name, ret, params, body, lsrc) in &lambda_emits {
+        for (name, env, owner) in &lambda_variants(&structs, name) {
         if lam_done.contains(name) || !(final_pass || structs.lambda_captures.borrow().contains_key(name)) {
             continue;
         }
@@ -12028,9 +12070,10 @@ fn lower_all(all: &[SourceFile<'_>]) -> Module {
         // call passes a `null` target). This is the one callee ABI behind the
         // single uniform calling convention (`code(target, args…)`).
         if let Some(func) =
-            emit_closure(name, *ret, params, &caps, &mb, lsrc, &structs, &mut m.alloc_sites)
+            emit_closure(name, *ret, params, &caps, &mb, lsrc, &structs, env, *owner, &mut m.alloc_sites)
         {
             m.add_function(func);
+        }
         }
     }
     // FV-T6b: emit each INLINE-arg lambda. Its `(ret, ptys)` were recorded by the
@@ -12041,6 +12084,7 @@ fn lower_all(all: &[SourceFile<'_>]) -> Module {
     // lambda that was never reached as a typed call arg has no recorded sig — it
     // emits paramless (a degenerate but well-typed body; it is never called).
     for (name, pspans, body, lsrc) in &inline_lambda_emits {
+        for (name, env, owner) in &lambda_variants(&structs, name) {
         if lam_done.contains(name) || !(final_pass || structs.lambda_captures.borrow().contains_key(name)) {
             continue;
         }
@@ -12099,9 +12143,12 @@ fn lower_all(all: &[SourceFile<'_>]) -> Module {
             &mb,
             lsrc,
             &structs,
+            env,
+            *owner,
             &mut m.alloc_sites,
         ) {
             m.add_function(func);
+        }
         }
     }
     for (sym, ret, params, body, lsrc, rsig) in &local_fn_emits {
@@ -14593,7 +14640,7 @@ fn lower_type_at(
                 if this_ty.is_none() && !is_static {
                     continue;
                 }
-                let ret = lower_ty_env(ty, src, structs, env);
+                let ret = prop_ty(ty, src, structs, env);
                 // Index of the synthesized backing field (instance auto-props
                 // only); `None` for computed or static properties.
                 let backing = format!("{}$prop", nm);
@@ -14665,7 +14712,7 @@ fn lower_type_at(
                         && matches!(acc.body, MethodBody::None)
                         && let (Some(oid), Some(idx)) = (owner_id, bidx)
                     {
-                        let pty = lower_ty_env(ty, src, structs, env);
+                        let pty = prop_ty(ty, src, structs, env);
                         let mut fb = FunctionBuilder::new(
                             format!("{new_prefix}get_{nm}{}{mt}", indexer_suffix(index_params, src)),
                             vec![IrParam {
@@ -14685,7 +14732,7 @@ fn lower_type_at(
                     if matches!(acc.kind, AccessorKind::Set)
                         && !matches!(acc.body, MethodBody::None)
                     {
-                        let pty = lower_ty_env(ty, src, structs, env);
+                        let pty = prop_ty(ty, src, structs, env);
                         let full_name = format!("{new_prefix}set_{nm}{}{mt}", indexer_suffix(index_params, src));
                         if let Some(func) = lower_method(
                             full_name,
@@ -14715,7 +14762,7 @@ fn lower_type_at(
                         && matches!(acc.body, MethodBody::None)
                         && let (Some(oid), Some(idx)) = (owner_id, bidx)
                     {
-                        let pty = lower_ty_env(ty, src, structs, env);
+                        let pty = prop_ty(ty, src, structs, env);
                         let mut fb = FunctionBuilder::new(
                             format!("{new_prefix}set_{nm}{}{mt}", indexer_suffix(index_params, src)),
                             vec![
@@ -14911,7 +14958,8 @@ fn lower_method(
             // N18: `~ delete _` of a `T[]` field frees the array's block.
             let simple = structs.defs[id.0 as usize].name.split('$').next().unwrap_or("");
             let simple = simple.rsplit('.').next().unwrap_or("");
-            if structs.array_fields.get(&format!("{simple}.{fname}")).copied().unwrap_or(false) {
+            let own = structs.own_array_fields.get(&(id, fname.trim_end_matches("$prop").to_string()));
+            if own.copied().unwrap_or_else(|| structs.array_fields.get(&format!("{simple}.{fname}")).copied().unwrap_or(false)) {
                 lw.array_locals.insert("_".to_string());
             }
             if let Some(sig) = structs.events.get(&(id, fname)) {
@@ -15046,6 +15094,22 @@ fn lower_method(
     Some(lw.fb.finish())
 }
 
+/// N40: a lambda's symbol under a binding of type parameters, the binding,
+/// and the type it is written in.
+type LambdaVariant = (String, Vec<(String, IrType)>, Option<StructId>);
+
+/// N40: what is emitted of the collected lambda `name`: it, and one for each
+/// binding of type parameters it was met under (itself then only where
+/// it was met under none: a mixin's).
+fn lambda_variants(structs: &StructTable, name: &str) -> Vec<LambdaVariant> {
+    let mut all = structs.lambda_variants.borrow().get(name).cloned().unwrap_or_default();
+    if all.is_empty() || structs.lambda_captures.borrow().contains_key(name) {
+        let owner = structs.lambda_owner.get(name).and_then(|o| structs.by_name.raw(o)).copied();
+        all.push((name.to_string(), Vec::new(), owner));
+    }
+    all
+}
+
 /// Emit a lambda as a `$self`-leading function `$lambdaN($self, params…) -> ret`.
 /// `$self` (param 0) is the function value's `target` — for a *capturing* lambda
 /// it's the env pointer `[cap0 | cap1 …]` (FV-T3: the env holds ONLY captures, no
@@ -15062,6 +15126,10 @@ fn emit_closure(
     body: &MethodBody,
     src: &str,
     structs: &StructTable,
+    // N40: the type parameters bound where it was met, and the type it is
+    // written in.
+    env: TyEnv,
+    owner: Option<StructId>,
     // MS-T7: the module's site table — a closure body may itself contain a user
     // `new` whose site must be recorded. The lambda's own enclosing "function"
     // name is its `$lambdaN` symbol; the file name is unknown here (`""`).
@@ -15095,10 +15163,9 @@ fn emit_closure(
     // MS-T7: closure bodies have no user source file name; their `new`s (if any)
     // are named `<$lambdaN> @ :line` — best-effort, and the line is `0` because we
     // pass no per-alloc span from inside a closure body's `new` lowering yet.
-    let owner = structs.lambda_owner.get(name).and_then(|o| structs.by_name.raw(o)).copied();
     // N40: names mean there what they mean in the type it is written in.
-    let _sg = crate::scope::enter_body(name);
-    let mut lw = Lowerer::new(fb, ret, &empty, structs, &[], owner, "", alloc_sites);
+    let _sg = crate::scope::enter_body(name.split('{').next().unwrap_or(name));
+    let mut lw = Lowerer::new(fb, ret, &empty, structs, env, owner, "", alloc_sites);
 
     // Captures: bind each name to its env address `$self[i]`. The env (the
     // `target`) now holds ONLY captures — slot 0 is the first capture, not a
@@ -17220,10 +17287,15 @@ impl<'a> Lowerer<'a> {
                 {
                     let ret = lower_value_ty(return_ty, src, self.structs, self.env);
                     let ptys = fn_param_tys(ret, params, src, self.structs, self.env);
+                    if let Some(Expr::Lambda { span, .. }) = init
+                        && let Some(sym) = self.lambda_sym(span)
+                    {
+                        self.structs.inline_lambda_sigs.borrow_mut().insert(sym, (ret, ptys.clone()));
+                    }
                     self.fn_sigs.insert(name.text(src).to_string(), (ret, ptys));
                     // N13: a lambda behind it binds its `ref` params by address.
                     if let Some(Expr::Lambda { span, .. }) = init.as_ref().map(lambda_core)
-                        && let Some(sym) = self.structs.lambda_names.get(span)
+                        && let Some(sym) = self.lambda_sym(span)
                     {
                         let elems: Vec<Option<IrType>> = params
                             .iter()
@@ -17233,9 +17305,14 @@ impl<'a> Lowerer<'a> {
                     }
                 } else if let Some(sig) = ty.as_ref().and_then(|t| delegate_sig_of(t, src, self.structs, self.env)) {
                     // N4/DE-T1: a named-delegate local is callable like `function`.
+                    if let Some(Expr::Lambda { span, .. }) = init
+                        && let Some(sym) = self.lambda_sym(span)
+                    {
+                        self.structs.inline_lambda_sigs.borrow_mut().insert(sym, sig.clone());
+                    }
                     self.fn_sigs.insert(name.text(src).to_string(), sig);
                     if let Some(Expr::Lambda { span, .. }) = init.as_ref().map(lambda_core)
-                        && let Some(sym) = self.structs.lambda_names.get(span)
+                        && let Some(sym) = self.lambda_sym(span)
                         && let Some(refs) = ty.as_ref().and_then(|t| fn_ty_refs(t, src, self.structs, self.env))
                     {
                         self.structs.lambda_ref_params.borrow_mut().insert(sym.clone(), refs);
@@ -18647,6 +18724,23 @@ impl<'a> Lowerer<'a> {
         Some(ar.into_iter().next().unwrap_or(base))
     }
 
+    /// N40: the symbol of the lambda at `span`: its `$lambdaN`, or under a
+    /// type-parameter env one per env.
+    fn lambda_sym(&self, span: &Span) -> Option<String> {
+        let base = self.structs.lambda_names.get(span)?;
+        if self.env.is_empty() {
+            return Some(base.clone());
+        }
+        let tys: Vec<String> = self.env.iter().map(|(n, t)| format!("{n}={t:?}")).collect();
+        let sym = format!("{base}{{{}}}", tys.join(","));
+        let mut all = self.structs.lambda_variants.borrow_mut();
+        let of = all.entry(base.clone()).or_default();
+        if !of.iter().any(|v| v.0 == sym) {
+            of.push((sym.clone(), self.env.to_vec(), self.cur_type));
+        }
+        Some(sym)
+    }
+
     /// N17: the symbol of the local function declared at `name`: its
     /// `$localfn{N}`, or under a type-parameter env one variant per env.
     fn lf_sym(&self, name: &Span) -> Option<String> {
@@ -19528,7 +19622,7 @@ impl<'a> Lowerer<'a> {
             // N35: `scope => dlg`, a delegate value again.
             || matches!(expr, Expr::Ident(n) if self.fn_sigs.contains_key(n.text(src)) && self.lookup(n.text(src)).is_some())
             || self.delegate_field_of(expr, src).is_some();
-        if ok && let Some(n) = self.structs.lambda_names.get(&operand.span()) {
+        if ok && let Some(n) = self.lambda_sym(&operand.span()) {
             self.structs.method_ref_lambdas.borrow_mut().insert(n.clone());
         }
         ok.then_some(expr)
@@ -20279,7 +20373,7 @@ impl<'a> Lowerer<'a> {
             Expr::Lambda {
                 span, params, body, ..
             } => {
-                let Some(name) = self.structs.lambda_names.get(span).cloned() else {
+                let Some(name) = self.lambda_sym(span) else {
                     return (undef(IrType::I64), IrType::I64);
                 };
                 let mut caps = self.detect_captures(body, params, src);
@@ -20518,6 +20612,7 @@ impl<'a> Lowerer<'a> {
                             !self.is_type_name_expr(base, src)
                                 && self.expr_struct_id(base, src).is_none_or(|id| self.method_in_chain(id, "Invoke").is_none())
                         }
+                        e @ Expr::Cast { .. } => src[e.span().lo as usize..].starts_with(crate::check::NOTE) && self.expr_struct_id(base, src).is_none(),
                         _ => false,
                     }
                 {
@@ -24253,6 +24348,16 @@ impl<'a> Lowerer<'a> {
                     .as_ref()
                     .map(|t| lower_value_ty(t, body_src, self.structs, &env)),
             };
+            let place_elem = self.ptr_elem_of(a, src);
+            // N40: whether the parameter is an array is the argument's. (A field
+            // or local emptied by `DeleteAndNullify!` was freed as a pointer.)
+            let was = self.array_locals.contains(&p.name);
+            arrays.push((p.name.clone(), was));
+            if matches!(p.ty, Some(AstType::Array { .. })) || self.is_array_expr(a, src) {
+                self.array_locals.insert(p.name.clone());
+            } else {
+                self.array_locals.remove(&p.name);
+            }
             // N15: a param the body assigns, bound to a caller local, is that
             // local (the body writes through, as upstream's mixins do).
             if let Expr::Ident(n) = a
@@ -24260,7 +24365,7 @@ impl<'a> Lowerer<'a> {
                 && body_assigns_param(&def.body, &p.name, body_src)
                 && declared.is_none_or(|d| d == lty)
             {
-                self.bind(&p.name, lslot, lty, None);
+                self.bind(&p.name, lslot, lty, if lty == IrType::Ptr { place_elem } else { None });
                 continue;
             }
             // N40: and so is a field or an element (`DeleteAndNullify!(a[0])`).
@@ -24275,14 +24380,6 @@ impl<'a> Lowerer<'a> {
                     }
                     _ => self.diag_at(a.span(), src, &format!("the mixin `{name}` assigns this argument, and it is not a place")),
                 }
-            }
-            // N40: whether the parameter is an array is the argument's.
-            let was = self.array_locals.contains(&p.name);
-            arrays.push((p.name.clone(), was));
-            if matches!(p.ty, Some(AstType::Array { .. })) || self.is_array_expr(a, src) {
-                self.array_locals.insert(p.name.clone());
-            } else {
-                self.array_locals.remove(&p.name);
             }
             let (v, t) = declared
                 .and_then(|target| self.lower_arg_targeted(target, a, src))
@@ -27041,7 +27138,7 @@ impl<'a> Lowerer<'a> {
                     Some(BareName::Field) => return self.expr_struct_id(&implicit_this_member(*s), src),
                     // N21: an aggregate static (`sArr[i]`, `sPt.mX`).
                     Some(BareName::Static(_, t)) => t,
-                    _ => return None,
+                    _ => self.prop_gives(self.cur_type?, s.text(src))?,
                 },
             },
             Expr::Member { base, name, conditional, .. } => {
@@ -27051,8 +27148,10 @@ impl<'a> Lowerer<'a> {
                 }
                 let owner = self.expr_struct_id(base, src)?;
                 let fname = name.text(src);
-                let fidx = field_pos(self.structs, owner, fname)?;
-                let fty = self.structs.defs[owner.0 as usize].fields[fidx].ty;
+                let fty = match field_pos(self.structs, owner, fname) {
+                    Some(i) => self.structs.defs[owner.0 as usize].fields[i].ty,
+                    None => self.prop_gives(owner, fname)?,
+                };
                 // N29: a value read through `?.` is a `T?`.
                 if *conditional { self.qdot_result_ty(fty) } else { fty }
             }
@@ -27077,6 +27176,13 @@ impl<'a> Lowerer<'a> {
             IrType::Struct(id) | IrType::Ref(id) => Some(id),
             _ => None,
         }
+    }
+
+    /// N40: the type of the property `name` of `owner`. (`Items[0].mX = 1` of a
+    /// property changed a copy of the item.)
+    fn prop_gives(&self, owner: StructId, name: &str) -> Option<IrType> {
+        let c = self.structs.methods[owner.0 as usize].get(&format!("get_{name}"))?;
+        c.iter().find(|m| m.params.len() == m.is_instance as usize).map(|m| m.ret)
     }
 
     /// Resolve the base of a member access to `(body_pointer, struct_id)`.
@@ -28362,7 +28468,8 @@ impl<'a> Lowerer<'a> {
                     let n = &self.structs.defs[id.0 as usize].name;
                     let simple = n.split('$').next().unwrap_or(n);
                     let simple = simple.rsplit('.').next().unwrap_or(simple);
-                    match self.structs.array_fields.get(&format!("{simple}.{}", name.text(src))) {
+                    let own = self.structs.own_array_fields.get(&(id, name.text(src).to_string()));
+                    match own.or_else(|| self.structs.array_fields.get(&format!("{simple}.{}", name.text(src)))) {
                         Some(v) => return *v,
                         None => cur = self.structs.bases[id.0 as usize],
                     }
@@ -29824,7 +29931,7 @@ impl<'a> Lowerer<'a> {
             // (`scope [&] (x) => …`, `new () => …`).
             let e = lambda_core(a);
             if let Expr::Lambda { span, .. } = e
-                && let Some(sym) = self.structs.lambda_names.get(span)
+                && let Some(sym) = self.lambda_sym(span)
                 && let Some(Some((ret, ptys))) = param_fn_sigs.get(i)
             {
                 self.structs
@@ -29853,7 +29960,7 @@ impl<'a> Lowerer<'a> {
         };
         // Look through `(x => …)` and `new`/`scope` of a lambda.
         if let Expr::Lambda { span, .. } = lambda_core(e)
-            && let Some(sym) = self.structs.lambda_names.get(span)
+            && let Some(sym) = self.lambda_sym(span)
         {
             self.structs
                 .inline_lambda_sigs
@@ -29883,8 +29990,8 @@ impl<'a> Lowerer<'a> {
     /// A `function` field holds a code address, so its lambda captures nothing.
     fn refuse_captures(&self, value: &Expr, src: &str) {
         if let Expr::Lambda { span, .. } = lambda_core(value)
-            && let Some(sym) = self.structs.lambda_names.get(span)
-            && let Some((n, _)) = self.structs.lambda_captures.borrow().get(sym).and_then(|c| c.first())
+            && let Some(sym) = self.lambda_sym(span)
+            && let Some((n, _)) = self.structs.lambda_captures.borrow().get(&sym).and_then(|c| c.first())
         {
             let what = if n == "this" || n.starts_with('$') { "an enclosing method's".to_string() } else { format!("`{n}`") };
             self.diag_at(*span, src, &format!("a `function` is a code address and cannot capture {what}: make the field a delegate"));
@@ -34167,6 +34274,18 @@ fn generic_callee_name<'b>(base: &'b Expr, src: &'b str) -> Option<&'b str> {
         Expr::Ident(s) => Some(s.text(src)),
         Expr::Member { name, .. } => Some(name.text(src)),
         _ => None,
+    }
+}
+
+/// N40: what a property holds: a delegate with what it is bound to, as a field
+/// does. (It was the code alone.)
+fn prop_ty(ty: &AstType, src: &str, t: &StructTable, env: TyEnv) -> IrType {
+    if matches!(ty, AstType::Function { is_delegate: true, .. })
+        || (env_param(ty, src, env).is_none() && delegate_sig_of(ty, src, t, env).is_some())
+    {
+        IrType::Struct(t.func_struct)
+    } else {
+        lower_ty_env(ty, src, t, env)
     }
 }
 

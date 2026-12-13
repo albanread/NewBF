@@ -585,7 +585,8 @@ impl<'a> Parser<'a> {
                 kw,
                 PrefixKw::New | PrefixKw::Scope | PrefixKw::Append | PrefixKw::Box
             ) {
-                while self.at(TokenKind::Star) {
+                // (N40: not the `*` of `scope C().Count() * 2`.)
+                while self.at(TokenKind::Star) && !calls(&operand) {
                     self.bump();
                 }
                 // Constructor args after a pointer-suffixed allocation
@@ -611,8 +612,12 @@ impl<'a> Parser<'a> {
                     }
                 }
             }
+            let span = self.finish(lo);
+            if matches!(kw, PrefixKw::New | PrefixKw::Scope) && self.made_first(&operand) {
+                return made(operand, span, kw, qualifier);
+            }
             return Expr::Prefix {
-                span: self.finish(lo),
+                span,
                 kw,
                 qualifier,
                 operand: Box::new(operand),
@@ -620,6 +625,20 @@ impl<'a> Parser<'a> {
         }
         let primary = self.primary();
         self.postfix(primary)
+    }
+
+    /// N40: whether `new C().F()` is what follows a `new`: the object is made,
+    /// and then asked. (`new C()..F()` stays whole: it is the object.)
+    fn made_first(&self, e: &Expr) -> bool {
+        match e {
+            Expr::Call { callee, .. } => self.made_first(callee),
+            Expr::Generic { base, .. } => self.made_first(base),
+            Expr::Member { base, name, .. } => {
+                calls(base) && !self.src[..name.lo as usize].trim_end().ends_with("..") && (self.made_first(base) || !asked(base))
+            }
+            Expr::Index { base, .. } => calls(base) && (self.made_first(base) || !asked(base)),
+            _ => false,
+        }
     }
 
     /// N40: the element type of `new char8*[n]`, `new Rect?[n]`,
@@ -5040,6 +5059,44 @@ pub fn parse_file_with_trivia(src: &str, file: FileId) -> (CompUnit, Vec<Token>,
     let mut p = Parser::new_with_trivia(src, file);
     let unit = p.comp_unit();
     (unit, p.trivia, p.diagnostics)
+}
+
+/// Whether a call is in the chain `e`.
+fn calls(e: &Expr) -> bool {
+    match e {
+        Expr::Call { .. } => true,
+        Expr::Member { base, .. } | Expr::Index { base, .. } | Expr::Generic { base, .. } => calls(base),
+        _ => false,
+    }
+}
+
+/// Whether something is asked of what a call in the chain `e` gives.
+fn asked(e: &Expr) -> bool {
+    match e {
+        Expr::Call { callee, .. } => calls(callee),
+        Expr::Member { base, .. } | Expr::Index { base, .. } | Expr::Generic { base, .. } => calls(base),
+        _ => false,
+    }
+}
+
+/// `new C().F()`: the `new` is of `C()`.
+fn made(e: Expr, all: Span, kw: PrefixKw, qualifier: Option<Span>) -> Expr {
+    let from = |s: Span| Span { lo: all.lo, ..s };
+    match e {
+        Expr::Call { span, callee, args } if calls(&callee) => {
+            Expr::Call { span: from(span), callee: Box::new(made(*callee, all, kw, qualifier)), args }
+        }
+        Expr::Member { span, base, name, conditional } if calls(&base) => {
+            Expr::Member { span: from(span), base: Box::new(made(*base, all, kw, qualifier)), name, conditional }
+        }
+        Expr::Generic { span, base, args } if calls(&base) => {
+            Expr::Generic { span: from(span), base: Box::new(made(*base, all, kw, qualifier)), args }
+        }
+        Expr::Index { span, base, args } if calls(&base) => {
+            Expr::Index { span: from(span), base: Box::new(made(*base, all, kw, qualifier)), args }
+        }
+        e => Expr::Prefix { span: from(e.span()), kw, qualifier, operand: Box::new(e) },
+    }
 }
 
 #[cfg(test)]

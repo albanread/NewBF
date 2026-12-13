@@ -282,6 +282,10 @@ struct KeyEnumerator<K, V> {
 		}
 		return this.mIndex < this.mCap;
 	}
+	public Result<K> GetNext() {
+		if (this.MoveNext()) { return .Ok(this.Current); }
+		return .Err;
+	}
 	public K Current { get { return this.mKeys[this.mIndex]; } }
 	public void Dispose() { }
 }
@@ -298,6 +302,10 @@ struct ValueEnumerator<K, V> {
 			this.mIndex = this.mIndex + 1;
 		}
 		return this.mIndex < this.mCap;
+	}
+	public Result<V> GetNext() {
+		if (this.MoveNext()) { return .Ok(this.Current); }
+		return .Err;
 	}
 	public V Current { get { return this.mValues[this.mIndex]; } }
 	public void Dispose() { }

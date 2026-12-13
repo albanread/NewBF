@@ -156,7 +156,7 @@ pub fn left_out_unless(file: &str) -> Option<&'static [&'static str]> {
         ],
         "ListMore.bf" => &[
             "Capacity", "AddFront", "FindIndex", "LastIndexOf", "RemoveAll", "GetAndRemove", "GetRange", "Resize", "CopyTo",
-            "SetAll", "BinarySearch", "ClearAndDeleteItems",
+            "SetAll", "BinarySearch", "ClearAndDeleteItems", "GrowUnin", "GrowUnit", ".Insert(", "RemoveRangeFast", ".Set(",
         ],
         "DictionaryMore.bf" => &["GetValue", "ContainsValue", "GetAndRemove", "TryGet("],
         "DictionaryAlt.bf" => &["KeyAlt", "ValueAlt", "GetAlt", "RefAlt", "RemoveAlt", "TryAddAlt"],
@@ -168,6 +168,9 @@ pub fn left_out_unless(file: &str) -> Option<&'static [&'static str]> {
         _ => return None,
     })
 }
+
+/// Methods of our `List` that upstream's has not.
+pub const LIST_OWN: &[&str] = &["First", "Last", "Reverse", "Map", "Filter", "Fold"];
 
 /// N38: methods of the prelude that neither it nor the compiler calls. A
 /// program whose text has none of these names is compiled without them: most
