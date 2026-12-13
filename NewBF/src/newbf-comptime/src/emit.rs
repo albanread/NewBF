@@ -658,7 +658,16 @@ fn run_generators(module: &IrModule) -> Result<Vec<(i32, String)>, String> {
     // $ct_emit_run() { gen0(); gen1(); … }  — a void wrapper that calls each
     // generator with no user args (the §3.3 invocation recipe).
     let mut wb = FunctionBuilder::new("$ct_emit_run", vec![], IrType::Void);
-    for job in &jobs {
+    if !sandbox.funcs.iter().any(|f| f.name == "__newbf_ct_at") {
+        let k = newbf_ir::Param { name: None, ty: IrType::I32 };
+        sandbox.declare_extern("__newbf_ct_at", vec![k], IrType::Void);
+    }
+    GENERATORS.with(|g| {
+        let at = |j: &&newbf_ir::EmitJob| (module.comptime_places.get(&j.symbol).cloned(), j.symbol.clone());
+        *g.borrow_mut() = jobs.iter().map(at).collect();
+    });
+    for (k, job) in jobs.iter().enumerate() {
+        wb.call("__newbf_ct_at", vec![Value::int(k as i128, IrType::I32)], IrType::Void);
         if job.owner_qual_name == MIXIN_JOB
             && let Some(k) = module.emit_jobs.iter().position(|j| j == *job)
         {
@@ -677,6 +686,8 @@ fn run_generators(module: &IrModule) -> Result<Vec<(i32, String)>, String> {
     // wins over the process-search generator → no duplicate-definition error).
     jit.add_absolute_symbol("__newbf_ct_emit", __newbf_ct_emit as *const () as usize)
         .map_err(|e| format!("comptime: binding __newbf_ct_emit failed: {e}"))?;
+    jit.add_absolute_symbol("__newbf_ct_at", __newbf_ct_at as *const () as usize)
+        .map_err(|e| format!("comptime: binding __newbf_ct_at failed: {e}"))?;
     // CR-T0: bind the diagnostic marker too, so a generator that hits the
     // `Compiler.EmitTypeBody` bad-arg path (a `__newbf_ct_emit_error` call) resolves
     // and surfaces a diagnostic rather than failing to JIT-link. Sema declares the
@@ -697,6 +708,7 @@ fn run_generators(module: &IrModule) -> Result<Vec<(i32, String)>, String> {
     let run: extern "C" fn() = unsafe { std::mem::transmute(addr) };
     newbf_ir::phase_time("  comptime: generators jit", t);
     run();
+    newbf_llvm::set_fault_message(None);
 
     // CR-T0: a malformed `Compiler.EmitTypeBody` argument pushed a diagnostic into
     // the error sink. Surface it as an emission error (loud — never a silent
@@ -709,6 +721,20 @@ fn run_generators(module: &IrModule) -> Result<Vec<(i32, String)>, String> {
     }
 
     Ok(drain_emit_sink())
+}
+
+thread_local! {
+    /// The generators being run: where each is, and its symbol.
+    static GENERATORS: std::cell::RefCell<Vec<(Option<String>, String)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// N41: the generator `k` runs next, so a fault is its error.
+extern "C" fn __newbf_ct_at(k: i32) {
+    GENERATORS.with(|g| {
+        if let Some((at, name)) = g.borrow().get(k as usize) {
+            std::mem::forget(crate::eval::FaultPlace::new(at.as_ref(), name));
+        }
+    });
 }
 
 /// N34: whether no function `jobs` reach has a reachable undefined operand.

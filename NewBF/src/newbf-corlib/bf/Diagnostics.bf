@@ -1,5 +1,4 @@
-// NewBF corlib — System.Diagnostics and System.Threading (N38): Debug,
-// Stopwatch and Thread.Sleep. Stopwatch is ported from Beef's corlib
+// NewBF corlib — System.Diagnostics (N38): Debug and Stopwatch. Stopwatch is ported from Beef's corlib
 // (Diagnostics/Stopwatch.bf), which contains portions of code released by
 // Microsoft under the MIT licence.
 // Left out of a program that names none of them.
@@ -62,8 +61,3 @@ class Stopwatch {
 	public int64 ElapsedMilliseconds { get { return ElapsedMicroseconds / 1000; } }
 }
 
-class Thread {
-	[LinkName("newbf_sleep_ms")] static extern void SleepMs(int32 ms);
-
-	public static void Sleep(int32 ms) { SleepMs(ms); }
-}

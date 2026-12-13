@@ -85,6 +85,7 @@ fn compile_and_run_aot(file: &str) -> i32 {
     let (obj, exe) = temp_paths(&dir, &format!("newbf_aotpar_{pid}_{stem}"));
 
     emit_object(&module, &obj).expect("emit object");
+    newbf_llvm::build_runtime_for_tests();
     link_executable(&[&obj], &exe, &[]).expect("link exe");
 
     let status = Command::new(&exe)
@@ -263,6 +264,7 @@ fn aot_matches_jit_across_run_corpus() {
             failures.push(format!("{name}: emit object: {e}"));
             continue;
         }
+        newbf_llvm::build_runtime_for_tests();
         if let Err(e) = link_executable(&[&obj], &exe, &[]) {
             failures.push(format!("{name}: link: {e}"));
             let _ = std::fs::remove_file(&obj);

@@ -12,6 +12,6 @@ class Program {
 		char8 last = s.CharAt(len - 1);  // '2' = 50
 		delete who;
 		delete s;
-		return len * 90 + last + 1;      // 1080 + 50 + 1 = 1131
+		return len * 90 + (int32)last + 1;      // 1080 + 50 + 1 = 1131
 	}
 }

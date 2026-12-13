@@ -12,7 +12,7 @@ class Program {
 		s.Append('!');
 		int32 sum = 0;
 		for (int32 i = 0; i < s.Length(); i++) {
-			sum = sum + s.CharAt(i);
+			sum = sum + (int32)s.CharAt(i);
 		}
 		int32 r = (int32)(s.Length() * 1000 + sum);
 		delete s;

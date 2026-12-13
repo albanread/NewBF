@@ -65,6 +65,7 @@ fn compiles_a_hello_world_that_prints() {
     };
 
     newbf_llvm::emit_object(&module, &obj).expect("emit object");
+    newbf_llvm::build_runtime_for_tests();
     newbf_llvm::link_executable(&[obj.as_path()], &exe, &[]).expect("link exe");
     let out = std::process::Command::new(&exe).output().expect("run exe");
 

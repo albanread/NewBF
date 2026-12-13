@@ -48,7 +48,7 @@ pub(crate) struct Refusal {
 
 impl Refusal {
     pub fn text(&self) -> String {
-        format!("{}:{}: error: {}", self.file, self.line, self.message)
+        format!("{}:{}: error: {}", self.file, self.line, newbf_ir::user_name(&self.message))
     }
 }
 
@@ -67,6 +67,11 @@ pub(crate) struct Edit {
 }
 
 pub(crate) use newbf_parser::NOTE;
+
+/// N41: a field each thread has for itself.
+pub(crate) fn is_thread_static(m: &newbf_parser::Member, src: &str) -> bool {
+    matches!(m, newbf_parser::Member::Field { attributes, .. } if ty::attr_named(attributes, src, "ThreadStatic"))
+}
 
 /// `text` without the types noted in it.
 pub(crate) fn without_notes(text: &str) -> String {

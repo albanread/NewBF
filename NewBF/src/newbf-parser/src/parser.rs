@@ -777,6 +777,17 @@ impl<'a> Parser<'a> {
                         conditional: true,
                     };
                 }
+                // N41: `a?[i]` (written together, as upstream's `?[` is): the
+                // index of a member `?` of `a`, which only an index follows.
+                TokenKind::Question if self.nth_kind(1) == TokenKind::LBracket && self.toks[self.pos + 1].span.lo == self.toks[self.pos].span.hi => {
+                    let name = self.bump().span;
+                    e = Expr::Member {
+                        span: self.finish(lo),
+                        base: Box::new(e),
+                        name,
+                        conditional: true,
+                    };
+                }
                 // `global::Foo` / `A::B` — `::` namespace qualifier,
                 // treated like `.` for parsing.
                 TokenKind::ColonColon => {
@@ -1919,6 +1930,8 @@ impl<'a> Parser<'a> {
                 // `using_stmt.rs` writes instead.)
                 let resource = if self.at_kw(Keyword::Var) || self.at_kw(Keyword::Let) {
                     self.local(false)
+                } else if let Some(s) = self.try_typed_local_init(false) {
+                    s
                 } else {
                     let at = self.start();
                     let expr = self.expr();
@@ -2561,9 +2574,17 @@ impl<'a> Parser<'a> {
             self.restore(save);
         }
 
+        // N41: `for (Link<K, V> l = first; …)`: its `<` is no bound.
+        let declares = {
+            let save = self.save();
+            let _ = self.ty();
+            let yes = self.diagnostics.len() == save.diag_len && self.at(TokenKind::Ident) && self.nth_kind(1) == TokenKind::Assign;
+            self.restore(save);
+            yes
+        };
         // Beef count-loop without a type: `for (var? name < EXPR)` — e.g.
         // `for (let i < 2)`. The name directly precedes `<`.
-        {
+        if !declares {
             let save = self.save();
             let _ = self.eat_kw(Keyword::Var) || self.eat_kw(Keyword::Let);
             if self.at(TokenKind::Ident) && matches!(self.nth_kind(1), TokenKind::Lt | TokenKind::Le) {

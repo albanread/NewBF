@@ -39,6 +39,21 @@ static class Runtime
 			IndexFail(i, n, at);
 	}
 
+	// N41: the same before `a / r` and `a % r`.
+	static void CheckDivisor(int r, char8* at)
+	{
+		if (r == 0)
+			DivisionFail(at);
+	}
+
+	static void DivisionFail(char8* at)
+	{
+		String s = scope String();
+		s.Append(at);
+		s.Append(": error: division by zero");
+		FatalError(s);
+	}
+
 	static void CheckIndexOf(Index i, int n, char8* at)
 	{
 		CheckIndex(i.Get(n), n, at);

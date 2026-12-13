@@ -251,6 +251,11 @@ pub struct Module {
     /// list is what tells the fold pass which functions are compile-time only.
     /// Empty for any module without `[Comptime]` methods.
     pub comptime: Vec<String>,
+    /// N41: where each call of one of those is written (`file:line`), by the
+    /// file and the offset of the call's span; and where a generator is, by its
+    /// symbol. Said when the method stops with a fault.
+    pub comptime_calls: std::collections::HashMap<(u32, u32), String>,
+    pub comptime_places: std::collections::HashMap<String, String>,
     /// Per-type reflection metadata, one [`TypeMeta`] per reflectable type.
     /// **Default empty** — a program with no reflectable types pays nothing.
     /// Populated by sema (RF-T3); emitted as Type globals by the backend
@@ -327,6 +332,8 @@ impl Module {
             vtables: Vec::new(),
             globals: Vec::new(),
             comptime: Vec::new(),
+            comptime_calls: std::collections::HashMap::new(),
+            comptime_places: std::collections::HashMap::new(),
             type_meta: Vec::new(),
             emit_jobs: Vec::new(),
             alloc_sites: Vec::new(),

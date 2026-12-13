@@ -38,7 +38,6 @@ struct StringView {
 	public this(StringView s, int offset, int length) { this.mPtr = s.mPtr + offset; this.mLength = length; }
 	public this(char8[] s, int offset, int length) { this.mPtr = (char8*)s + offset; this.mLength = length; }
 	public this(char8* ptr) { this.mPtr = ptr; this.mLength = StringView.CStrLen(ptr); }
-	public this(Span<uint8> data) { this.mPtr = (char8*)data.Ptr; this.mLength = data.Length; }
 	public this(char8* ptr, int length) {
 		this.mPtr = ptr;
 		this.mLength = length;

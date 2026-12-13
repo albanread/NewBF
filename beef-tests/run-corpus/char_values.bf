@@ -28,7 +28,7 @@ class Program
 		T(s, "rd3");
 		s.AppendF($"{'a'.ToUpper} {c.ToUpper} {'X'.ToLower} {'z' - 'a'}");
 		T(s, "A Q x 25");
-		int k = '-' - 48;
+		int k = (int)'-' - 48;
 		s.AppendF("{} {{}} {,3:X}", k, 10);
 		T(s, "-3 {}   A");
 		c += 2;

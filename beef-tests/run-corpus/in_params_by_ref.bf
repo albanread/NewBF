@@ -25,7 +25,7 @@ class Program {
 	static void ByRef(Big b) { var p = &b; p.mData[0] += 100; }
 	[CallingConvention(.Cdecl)]
 	static void ByVal(Big b) { var p = &b; p.mData[0] += 100; }
-	static int Read(in Small s, in int8 k, in char8* text, in Empty e, in String str) => s.Sum + k + text[0] + str.Length;
+	static int Read(in Small s, in int8 k, in char8* text, in Empty e, in String str) => s.Sum + k + (int)text[0] + str.Length;
 	static int Wide(in int n) => n + 1;
 
 	public static int32 Main() {

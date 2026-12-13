@@ -118,8 +118,9 @@ fn compile_to_main(src: &str, path: &str) -> extern "C" fn() -> i32 {
     }];
     // CB-T4: `run_emission` analyzes + lowers internally (a no-op fast path for
     // generator-free programs, which the guard corpus all are).
-    let (module, _emit) =
+    let (mut module, _emit) =
         newbf_comptime::run_emission(&files).expect("comptime emission succeeds");
+    newbf_comptime::fold_comptime(&mut module).expect("comptime calls fold");
     // Leak the JIT so the JIT'd code memory stays mapped for the whole process
     // lifetime (we never tear it down — the process exits right after the run).
     let jit = Box::leak(Box::new(

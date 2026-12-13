@@ -50,7 +50,7 @@ class Program {
 		s.Append('!');
 
 		int sum = 0;
-		for (int i = 0; i < s.Length(); i++) { sum = sum + s.CharAt(i); }
+		for (int i = 0; i < s.Length(); i++) { sum = sum + (int)s.CharAt(i); }
 		int r = s.Length() * 1000 + sum;
 		delete s;
 		return (int32)r;

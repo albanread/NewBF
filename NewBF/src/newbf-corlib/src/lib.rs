@@ -23,11 +23,15 @@ pub fn prelude() -> &'static [(&'static str, &'static str)] {
         // N40: the parts of them, of List, of Dictionary and of Math that few
         // programs name.
         ("TextMore.bf", include_str!("../bf/TextMore.bf")),
+        ("StringBytes.bf", include_str!("../bf/StringBytes.bf")),
+        ("TrimChar.bf", include_str!("../bf/TrimChar.bf")),
         ("Primitives.bf", include_str!("../bf/Primitives.bf")),
         // N27: System.Interop's C type aliases (c_int, c_long, …).
         ("Interop.bf", include_str!("../bf/Interop.bf")),
         ("Format.bf", include_str!("../bf/Format.bf")),
         ("FormatObjects.bf", include_str!("../bf/FormatObjects.bf")),
+        // N41: IFormattable.
+        ("FormatOwn.bf", include_str!("../bf/FormatOwn.bf")),
         // System.Reflection.FieldInfo — a reflected field's metadata (RF-T6). A
         // value `struct` whose layout mirrors the emitted `%struct.FieldInfo`.
         // `Type.mFields` is `FieldInfo*`, so it must register BEFORE `Type.bf`.
@@ -87,6 +91,8 @@ pub fn prelude() -> &'static [(&'static str, &'static str)] {
         ("Mixins.bf", include_str!("../bf/Mixins.bf")),
         ("MethodApply.bf", include_str!("../bf/MethodApply.bf")),
         ("IO.bf", include_str!("../bf/IO.bf")),
+        ("MemoryStream.bf", include_str!("../bf/MemoryStream.bf")),
+        ("TimeSpan.bf", include_str!("../bf/TimeSpan.bf")),
         // N4/DE-T0: the `event` backing store (verbs hand-emitted in sema).
         ("Delegate.bf", include_str!("../bf/Delegate.bf")),
         // N6: Action / Action<T…> / Func<…> / Predicate<T> (generic delegates).
@@ -127,6 +133,9 @@ pub fn prelude() -> &'static [(&'static str, &'static str)] {
         ("ArrayMore.bf", include_str!("../bf/ArrayMore.bf")),
         ("BumpAllocator.bf", include_str!("../bf/BumpAllocator.bf")),
         ("Diagnostics.bf", include_str!("../bf/Diagnostics.bf")),
+        // N41: System.Threading.
+        ("Threading.bf", include_str!("../bf/Threading.bf")),
+        ("Interlocked.bf", include_str!("../bf/Interlocked.bf")),
     ]
 }
 
@@ -138,9 +147,14 @@ pub fn left_out_unless(file: &str) -> Option<&'static [&'static str]> {
         "Numerics.bf" => &["float4", "int32_4", "bool4"],
         "RefCounted.bf" => &["RefCounted"],
         "FormatObjects.bf" => &["params"],
+        "FormatOwn.bf" => &["IFormattable", ":Q}"],
         "Random.bf" => &["Random", "gRand"],
-        "Diagnostics.bf" => &["Debug", "Stopwatch", "Thread"],
+        "Diagnostics.bf" => &["Debug", "Stopwatch"],
+        "Threading.bf" => &["Thread", "Monitor", "WaitEvent"],
+        "Interlocked.bf" => &["Interlocked"],
         "IO.bf" => &["File", "Directory", "Stream", "Path", "Environment", "Encoding"],
+        "MemoryStream.bf" => &["MemoryStream"],
+        "TimeSpan.bf" => &["TimeSpan"],
         "ProgramArgs.bf" => &["String[]"],
         "BumpAllocator.bf" => &["BumpAllocator", "ListWithAlloc", "StringWithAlloc"],
         "Reflect.bf" => &[
@@ -154,15 +168,17 @@ pub fn left_out_unless(file: &str) -> Option<&'static [&'static str]> {
         "ArrayMore.bf" => &[".CopyTo(", ".IndexOf", ".Contains", ".SetAll(", ".CArray("],
         "Pool.bf" | "Handle.bf" => &["Pool", "Handle"],
         "HashSet.bf" => &["HashSet"],
-        "IDisposable.bf" => &["IDisposable"],
+        "IDisposable.bf" => &["IDisposable", "Monitor", "Thread", "WaitEvent"],
         "Queue.bf" => &["Queue"],
         "Probe.bf" => &["Probe"],
         "Option.bf" => &["Option"],
         "TextMore.bf" => &[
             "PadLeft", "PadRight", ".Join(", "IsWhiteSpace", "IsNullOrWhiteSpace", "IndexOfAny", "DecodedChars", "Quote",
             "UTF8Enumerator", "char32", "RemoveFrom", "RemoveToEnd", ".Adjust(", "EndPtr", ".IsNull",
-            "TrueString", "FalseString",
+            "TrueString", "FalseString", "IFormattable", ":Q}",
         ],
+        "StringBytes.bf" => &["Span", "uint8", "ToRawData"],
+        "TrimChar.bf" => &["Trim(", "TrimStart(", "TrimEnd("],
         "ListMore.bf" => &[
             "Capacity", "AddFront", "Reversed", "FindIndex", "LastIndexOf", "RemoveAll", "GetAndRemove", "GetRange", "Resize", "CopyTo",
             "SetAll", "BinarySearch", "ClearAndDeleteItems", "GrowUnin", "GrowUnit", ".Insert(", "RemoveRangeFast", ".Set(",

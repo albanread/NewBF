@@ -601,6 +601,89 @@ array, a delegate or an interface cannot be called this way
 `Delete`, `Directory.*`, `StreamReader`, `StreamWriter`, and `Path.GetTempPath`.
 These calls return `Result<bool, FileError>`.
 
+**Streams in memory, and lengths of time** (N41, `record_stream.bf`):
+`MemoryStream`, `FixedMemoryStream` and upstream's `Stream` (`Read<T>()`,
+`Write(v)`, `Peek<T>()`, `WriteStrSized32`, `Align`, `CopyTo`, `Position`,
+`Length`), of which a program may derive its own: `TryRead` and `TryWrite` give
+a `Result<int>`. A `FileStream` is read or written from its start: it has no
+`Length` yet, and setting its `Position` stops the program. `TimeSpan` is
+upstream's, but as text it has the invariant form alone (`1.02:03:04.0050000`).
+
+## Rules that N41 made as strict as upstream's
+
+- **A character and a number give a character** (`'a' + 1` is a `char8`), so
+  `int n = c + 1` and `sum + s[i]` need a cast: `(int)c`, `s[i] - '0'` (two
+  characters give a number, and can be neither added nor multiplied). `IndexOf`, `Count` and `Length` are `int`: an
+  `int32` takes one with a cast.
+- **A type out of sight is refused**: one in a namespace needs the `using` or
+  the full name. (The corlib's own are found without.)
+- **A result of `Result` that is an error and that nobody looks at stops the
+  program**; `.IgnoreError()` says that it is meant. So does `.Value` of an
+  empty `T?`, and a cast of one to `T`.
+- **Division of whole numbers by 0** is an error for a constant, stops the
+  program where the checks are on, and is the processor's answer (0 on Arm)
+  where they are off.
+- **At compile time** a fault of the program (an index out of range, a
+  `FatalError`, a null) is an error of the call that started it.
+- **An extension's method replaces its type's** of the same parameters, for the
+  type's own code as well; `base.M()` in it calls the one replaced. One that
+  would replace a method of the corlib is refused, and so are two extensions
+  that replace one method.
+- **Of generic methods that differ in `where`**, the narrower clause that is met
+  wins, and a type's own method wins over an extension method of `this T`.
+
+`a?[i]` and `a?.b[i]` are null when `a` is (`null_index.bf`). `(c ? "" : view)`
+and `a ?? new .(3)` take the type of the other side (`joined_types.bf`).
+`s.Trim('-')` takes off a character.
+
+## Threads
+
+`using System.Threading;` (N41; `threads_basic.bf`, `threads_sync.bf`,
+`threads_alloc.bf`). As upstream's:
+
+```beef
+static int32 sDone;
+
+Thread t = new Thread(new () => { Work(); Interlocked.Increment(ref sDone); });
+t.Start(false);    // false: this code deletes `t`
+t.Join();
+delete t;
+
+new Thread(new => Work).Start();   // deletes itself when it is done
+
+Monitor m = scope .();
+using (m.Enter()) { … }            // the thread that is in it may enter again
+if (m.TryEnter(50)) { …; m.Exit(); }
+
+WaitEvent e = scope .();
+e.Set();        // lets one waiter through; `e.Set(true)`: all, until `Reset`
+e.WaitFor(100); // false after 100 ms
+```
+
+- The thread owns its delegate and deletes it. `Start()` leaves the thread
+  to delete itself, so nothing else may touch it afterwards; `Start(false)`
+  leaves it to you. Deleting one of the first kind by hand stops the program,
+  as upstream's debug build does, also when it was never started.
+- `Main`'s return waits for every thread that is not `IsBackground`, after
+  the statics are destroyed (upstream's order). A thread that may outlive
+  `Main` must not use a static that has a `~`.
+- There is no `lock` statement, as there is none in Beef: `using` a monitor.
+- `Interlocked` has `Load`, `Store`, `Exchange`, `CompareExchange(ref x,
+  comparand, value)`, `CompareStore`, `Fence`, and `Add`, `Sub`, `And`, `Or`,
+  `Xor`, `Nand`, `Min`, `Max`, `Increment`, `Decrement`, which give the new
+  value; `ExchangeAdd` and its like give the old one. Any type of 1, 2, 4 or 8
+  bytes will do. An ordering may be given; every step is sequentially
+  consistent all the same. `Min` and `Max` go by the type's sign (upstream's
+  compare any integer as unsigned).
+- `[ThreadStatic]` gives each thread a variable that starts as the constant
+  the field starts as.
+- `Console.WriteLine` writes its line in one piece. The collections, like
+  upstream's, are not for several threads at once without a monitor, and
+  neither is `gRand`.
+- Not there: `Suspend`, `Resume`, `Abort`, exit notifications, thread pools.
+  `Priority` is kept and not passed on. A `[Comptime]` method can't start a
+  thread.
+
 ## C symbols the corlib links
 
 A call to a name that resolves to nothing is an error with `file:line`
@@ -625,14 +708,24 @@ the ROSLIN table.
 - `sqrt`, `sqrtf`, `pow`, `powf`, `fma`, `fmaf`, `floor`, `floorf`, `ceil`, `ceilf`, `round`, `roundf` — libm (Math.bf)
 - `sin`, `sinf`, `cos`, `cosf`, `tan`, `tanf`, `atan2`, `atan2f`, `exp`, `expf`, `log`, `logf` — libm (Math.bf)
 - `acos`, `acosf`, `asin`, `asinf`, `atan`, `atanf`, `cbrt`, `cbrtf`, `cosh`, `coshf`, `sinh`, `sinhf`, `tanh`, `tanhf`, `log10`, `log10f`, `trunc`, `truncf` — libm (MathMore.bf)
-- `newbf_console_write`, `newbf_console_write_error`, `newbf_console_read_byte` — runtime console (Console.bf)
+- `newbf_console_write`, `newbf_console_write_line`, `newbf_console_write_error`, `newbf_console_read_byte` — runtime console (Console.bf)
 - `newbf_f64_format`, `newbf_f64_parse`, `newbf_f32_parse` — runtime number formatting (Format.bf)
 - `newbf_file_open`, `newbf_file_read`, `newbf_file_write`, `newbf_file_close` — runtime files (IO.bf)
 - `newbf_path_kind`, `newbf_path_delete`, `newbf_known_path`, `newbf_program_arg`, `newbf_process_id` — runtime paths and the program's arguments (IO.bf, ProgramArgs.bf)
-- `newbf_tick_micros`, `newbf_sleep_ms` — runtime clock (Diagnostics.bf, Random.bf)
+- `newbf_tick_micros`, `newbf_sleep_ms` — runtime clock (Diagnostics.bf, Random.bf, Threading.bf)
+- `newbf_thread_new`, `newbf_thread_run`, `newbf_thread_join`, `newbf_thread_alive`, `newbf_thread_id`, `newbf_thread_background`, `newbf_thread_release`, `newbf_thread_yield` — runtime threads (Threading.bf)
+- `newbf_monitor_new`, `newbf_monitor_enter`, `newbf_monitor_exit`, `newbf_monitor_release` — runtime monitors (Threading.bf)
+- `newbf_event_new`, `newbf_event_set`, `newbf_event_reset`, `newbf_event_wait`, `newbf_event_release` — runtime wait events (Threading.bf)
+- `newbf_atomic_load`, `newbf_atomic_store`, `newbf_atomic_cas`, `newbf_atomic_rmw`, `newbf_atomic_fence` — runtime atomics (Interlocked.bf)
 - `newbf_dir_create`, `newbf_dir_open`, `newbf_dir_next`, `newbf_dir_close` — runtime directories (IO.bf)
 - `__newbf_ct_emit` — the comptime emit shim (Compiler.bf)
 <!-- corlib-linkname-end -->
+
+Beside these the compiler itself calls `newbf_alloc`, `newbf_free`, and, in a
+program that has threads or thread statics, `newbf_threads_wait` (where `Main`
+returns) and `newbf_thread_static` (for each use of a `[ThreadStatic]` field).
+`Interlocked` and `newbf_thread_static` are plain calls: no thread-local
+storage of the object format and no atomic helper of the C library is used.
 
 **Aggregate statics** (N21, `static_aggregate.bf`): a `static` struct or
 fixed-size array field (`static int[8] sArr = .(1, 2);`, `static Pt sP;`)
@@ -1001,14 +1094,14 @@ past the end stop a program only where the memory guard is on.
   error). `Variant` (N38) has `Create`, `Get<T>`, `VariantType` and `Dispose`.
 - **Loud, not supported** (N38): the destructor of an allocation
   (`new () => … ~ …`), `typeof` of a pointer or an array.
-- **Refused or not found, though valid** (N40): an allocator given by a mixin
-  (`new:ScopedAlloc! X()`); `?[`; an operator of an enum, `d++`, whose value is
-  used; `new T[n]*(elements)`; a conversion operator declared by a plain enum;
-  `base.M()` in an extension that replaces `M`; a generic extension whose
-  parameters have other names than the type's; a generic type used with both
-  arrays and pointers that deletes its `T`; an argument left out before
-  `params`. The corlib has no `MemoryStream`, no `TimeSpan`, and no way to
-  start a thread.
+- **Refused or not found, though valid** (N40, N41): an allocator given by a
+  mixin (`new:ScopedAlloc! X()`); `new T[n]*(elements)`; `x++` of an enum's own
+  operator as a value, where `x` calls something; `?[` on what a call gives
+  (put it in a variable first); a conversion operator declared by a plain enum;
+  a generic extension whose parameters have other names than the type's; a
+  generic type used with both arrays and pointers that deletes its `T`; an
+  extension that adds constructors to a corlib type. The corlib has no
+  `SplitList`.
 - **`case let i as int`** is an error that says so (it compiled before N40 and
   was never true).
 - **`[Bitfield]`**: positions `Auto`, `Bits`, `BitsAt`, `ValueRange`

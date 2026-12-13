@@ -166,6 +166,8 @@ pub fn fold_comptime(module: &mut IrModule) -> Result<(), String> {
                     None => {
                         // Evaluate at the call's own result width (CB-T1's
                         // width-correct `eval_const`), not the i64-only wrapper.
+                        let at = module.funcs[fi].insts[ii].span.and_then(|s| module.comptime_calls.get(&(s.file.0, s.lo)));
+                        let _at = crate::eval::FaultPlace::new(at.or(module.comptime_places.get(&callee.name)), &callee.name);
                         let v = eval_call(module, &callee.name, &consts, result_ty)?;
                         memo.insert(key, (v, result_ty));
                         v

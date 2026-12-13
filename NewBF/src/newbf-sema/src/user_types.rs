@@ -103,6 +103,41 @@ pub(crate) fn rename(prelude: &[CompUnit], prelude_src: &[(&str, &str)], files: 
         .collect()
 }
 
+/// N41: `global::Pool` is the top level's `Pool` where another is nearer: that
+/// type gets a name of its own everywhere it is meant, and the word goes (the
+/// parser does not keep it). Nothing is done where no other has the name.
+pub(crate) fn rooted_edits(files: &[(&str, &CompUnit)]) -> Vec<Vec<(usize, usize, String)>> {
+    let none = || files.iter().map(|_| Vec::new()).collect();
+    let mut said: HashSet<&str> = HashSet::default();
+    for (src, _) in files {
+        for (i, w) in src.match_indices("global::") {
+            let rest = src[i + w.len()..].trim_start();
+            said.insert(&rest[..rest.find(|c: char| !c.is_alphanumeric() && c != '_').unwrap_or(rest.len())]);
+        }
+    }
+    if said.is_empty() {
+        return none();
+    }
+    let mut decls: Vec<Decl> = Vec::new();
+    for (fi, (src, unit)) in files.iter().enumerate() {
+        collect(&unit.items, "", src, fi, &mut decls);
+    }
+    decls.retain(|d| said.contains(d.name.as_str()));
+    let nearer: HashSet<(String, usize)> =
+        decls.iter().filter(|d| !d.ns.is_empty() || d.outer.is_some()).map(|d| (d.name.clone(), d.arity)).collect();
+    let mut n = 0;
+    for d in &mut decls {
+        if d.ns.is_empty() && d.outer.is_none() && nearer.contains(&(d.name.clone(), d.arity)) {
+            n += 1;
+            d.new_name = Some(format!("{}{USER_MARK}9{n}", d.name));
+        }
+    }
+    if n == 0 {
+        return none();
+    }
+    files.iter().enumerate().map(|(fi, (src, unit))| file_edits(fi, src, unit, &decls)).collect()
+}
+
 /// Whether `src` names something through `System.` outside a `using` or
 /// `namespace`.
 fn says_system(src: &str) -> bool {
@@ -284,6 +319,9 @@ impl File<'_> {
             // `Option.Some(1)`, `nameof(List)`.
             fits = self.decls.iter().filter(|d| d.name == name).collect();
         }
+        if qual == Some("global::") {
+            return fits.into_iter().find(|d| d.ns.is_empty() && d.outer.is_none());
+        }
         if let Some(q) = qual {
             return fits.into_iter().find(|d| match &d.outer {
                 Some(o) => o == q,
@@ -417,6 +455,7 @@ fn file_edits(fi: usize, src: &str, unit: &CompUnit, decls: &[Decl]) -> Vec<(usi
                 _ => "",
             }),
             K::Dot | K::QuestionDot | K::DotDot => continue,
+            K::ColonColon if i > 1 && toks[i - 2].span.text(src) == "global" => Some("global::"),
             _ => None,
         };
         let arity = if kind(i + 1) == K::Lt { generic_args(&toks, i + 1).map_or(0, |(a, _)| a.len()) } else { 0 };

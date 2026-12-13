@@ -66,9 +66,9 @@ pub(super) struct Cand<'a> {
 pub(super) struct Checker<'a, 'x> {
     pub ix: &'x Index<'a>,
     pub out: Vec<Refusal>,
-    edits: Vec<super::Edit>,
+    pub edits: Vec<super::Edit>,
     /// The number of the program's first file.
-    first: usize,
+    pub first: usize,
     /// The edits that go with the own names of methods told apart by their
     /// `where` clauses (by the type and the name of them), and those of them
     /// that a call means for which only lowering, with the type arguments
@@ -647,7 +647,7 @@ impl<'a, 'x> Checker<'a, 'x> {
                     self.same_read.insert((self.place.file, name.lo));
                 }
                 if !named
-                    && (same || !constraints.is_empty())
+                    && (same || !generic_params.is_empty())
                     && let Some((k, of)) = self.ix.mem_of(m, id).and_then(|x| self.twin(&x))
                 {
                     self.twin_edits.push((self.edits.len()..self.edits.len() + 1, (of, self.text(*name))));
@@ -745,6 +745,10 @@ impl<'a, 'x> Checker<'a, 'x> {
         for p in params {
             self.known_type(&p.ty);
             let Some(n) = p.name else { continue };
+            // N41: a `mut` one is the caller's variable.
+            if let Some((ParamModifier::Mut, at)) = p.modifier {
+                self.put(at, "ref".into());
+            }
             if fixed && matches!(p.modifier, Some((ParamModifier::Out, _))) {
                 self.outs.push(self.text(n));
             }
@@ -803,7 +807,16 @@ impl<'a, 'x> Checker<'a, 'x> {
                 self.locals.truncate(n);
             }
             Stmt::Expr { expr, .. } => {
-                self.expr(expr, &Ty::Unknown);
+                let v = self.expr(expr, &Ty::Unknown);
+                // N41: a type may say what is done with a value nobody takes
+                // (the error of a `Result` stops the program).
+                if let (Expr::Call { .. }, Ty::Named(..)) = (expr, &v.ty)
+                    && self.quiet == 0
+                    && !self.ix.members(&v.ty, "ReturnValueDiscarded").0.is_empty()
+                    && let Some(w) = self.written(&v.ty)
+                {
+                    self.wrap(expr.span(), format!("({}{w}*/", super::NOTE), ")).ReturnValueDiscarded()");
+                }
             }
             Stmt::Local { span, is_let, ty, name, init } => self.local(*span, *is_let, ty.as_ref(), *name, init.as_ref()),
             Stmt::Locals { decls, .. } => {
@@ -992,8 +1005,10 @@ impl<'a, 'x> Checker<'a, 'x> {
                 return;
             }
             (Some(t), _) => {
-                self.known_type(t);
-                let want = self.ix.ty(t, &self.place);
+                let want = self.decltype(t).unwrap_or_else(|| {
+                    self.known_type(t);
+                    self.ix.ty(t, &self.place)
+                });
                 let v = init.map(|e| self.want(e, &want));
                 let mut val = Val::of(want);
                 if kind == LocalKind::Let {
@@ -1221,11 +1236,24 @@ impl<'a, 'x> Checker<'a, 'x> {
     }
 
     fn check(&mut self, v: &Val, to: &Ty, at: Span) {
-        if self.quiet > 0 || self.ix.converts(v, to, self.place.decl) != Tri::No {
+        if self.quiet > 0 || self.ix.converts(v, to, self.place.decl) != Tri::No && !self.any_to_prim(&v.ty, to) {
             return;
         }
         let message = self.no_conversion(v, to);
         self.refuse(at, message);
+    }
+
+    /// N41: a `T` that can be anything is no truth and no number.
+    fn any_to_prim(&self, from: &Ty, to: &Ty) -> bool {
+        let (Ty::Param(p), Ty::Prim(_)) = (from, to) else { return false };
+        // (`where bool : operator implicit T` is asked of `bool`.)
+        let free = |ws: &[newbf_parser::WhereClause], file: usize| ws.iter().all(|w| !w.span.text(self.ix.src(file)).contains("operator"));
+        let around = self.ix.chain(self.place.decl).all(|i| self.ix.decls[i].parts.iter().all(|p| free(&p.td.constraints, p.file)));
+        !self.method.nested
+            && self.place.gps.iter().any(|g| **g == **p)
+            && self.asked_of(p).is_empty()
+            && around
+            && matches!(self.of, Some(Member::Method { constraints, .. }) if free(constraints, self.place.file))
     }
 
     pub fn no_conversion(&self, v: &Val, to: &Ty) -> String {
@@ -1383,9 +1411,12 @@ impl<'a, 'x> Checker<'a, 'x> {
             }
             Expr::Ident(s) => self.name(*s),
             Expr::This(_) => self.this(),
-            Expr::Base(_) => match self.place.decl.and_then(|d| self.ix.base_class(d)) {
+            Expr::Base(at) => match self.base_of_extension(*at) {
                 Some(t) => Val::of(t),
-                None => Val::unknown(),
+                None => match self.place.decl.and_then(|d| self.ix.base_class(d)) {
+                    Some(t) => Val::of(t),
+                    None => Val::unknown(),
+                },
             },
             Expr::Paren { inner, .. } => self.expr(inner, want),
             Expr::Unary { op, operand, .. } => self.unary(*op, operand, want),
@@ -1401,9 +1432,18 @@ impl<'a, 'x> Checker<'a, 'x> {
                 if let Some((of, call, ..)) = self.ix.enum_operator(op, &[&v.ty])
                     && let Some(of) = self.written(&of)
                 {
+                    // (The place is written twice.)
+                    if self.text(operand.span()).contains(['(', '=']) || self.text(operand.span()).contains("++") || self.text(operand.span()).contains("--") {
+                        self.refuse(e.span(), format!("NewBF takes the enum's own `{op}` only after a plain place: put what it calls or changes in a variable first"));
+                        return Val::of(v.ty);
+                    }
                     let before = self.before(e.span());
                     if !(before.is_empty() || before.ends_with([';', '{', '}', ')', ':']) || before.ends_with("else")) {
-                        self.refuse(e.span(), format!("NewBF takes the enum's own `{op}` after a name only as a statement: write `{op}` before it, or on a line of its own"));
+                        // Its value is what the variable was.
+                        let (Some(t), text) = (self.written(&v.ty), self.text(operand.span())) else { return v };
+                        self.wrap(e.span(), format!("Internal.PutAfter<{t}>(ref "), "");
+                        self.put(Span { lo: operand.span().hi, ..e.span() }, format!(", {of}.{call}({text}))"));
+                        return Val::of(v.ty);
                     }
                     let text = self.text(operand.span());
                     self.edit(e.span().lo, format!("{text} = {of}.{call}("));
@@ -1464,7 +1504,10 @@ impl<'a, 'x> Checker<'a, 'x> {
                 let vals: Vec<Val> = args.iter().map(|a| self.expr(a, &Ty::Unknown)).collect();
                 self.mixin_gives(callee, type_args, args, &vals, span.hi)
             }
-            Expr::Index { base, args, .. } => self.index(base, args),
+            Expr::Index { base, args, .. } => {
+                let v = self.index(base, args);
+                self.maybe_null(e, v)
+            }
             Expr::Member { base, name, conditional, .. } => {
                 let b = self.base_expr(base);
                 self.stays_null(base, *name, *conditional);
@@ -1518,11 +1561,15 @@ impl<'a, 'x> Checker<'a, 'x> {
             }
             Expr::OffsetOf { .. } => Val { constant: true, ..Val::of(Ty::Prim(Prim::Int)) },
             Expr::SizeOf { ty, .. } => {
-                self.known_type(ty);
+                if self.decltype(ty).is_none() {
+                    self.known_type(ty);
+                }
                 Val { constant: true, ..Val::of(Ty::Prim(Prim::Int)) }
             }
             Expr::TypeOf { ty, .. } => {
-                self.known_type(ty);
+                if self.decltype(ty).is_none() {
+                    self.known_type(ty);
+                }
                 Val::of(self.ix.corlib_ty("Type"))
             }
             Expr::Block { stmts, value, span } => {
@@ -1612,7 +1659,7 @@ impl<'a, 'x> Checker<'a, 'x> {
         }
     }
 
-    fn this(&self) -> Val {
+    pub fn this(&self) -> Val {
         let Some(id) = self.place.decl else { return Val::unknown() };
         let args: Vec<Ty> = self.ix.decls[id].gps.iter().map(|g| Ty::Param((*g).into())).collect();
         // `this` in an extension of `int` is the number.
@@ -1827,6 +1874,24 @@ impl<'a, 'x> Checker<'a, 'x> {
             v.k = None;
             v.constant = true;
         }
+        // N41: two characters are compared or subtracted, not added (`n + c + c`
+        // was the number and the characters, less 256 until it fitted).
+        if let (Ty::Prim(a), Ty::Prim(b)) = (&l.ty, &r.ty)
+            && a.is_char()
+            && b.is_char()
+            && matches!(op, BinOp::Add | BinOp::Mul | BinOp::Div | BinOp::Mod | BinOp::BitXor)
+        {
+            let t = self.ix.show(&l.ty);
+            self.refuse(lhs.span(), format!("`{}` takes no two characters (`{t}`): write `(int)` before one that is meant as a number", op.as_str()));
+        }
+        // (Lowering has `n + c` as a number.)
+        if let (Ty::Prim(t), Ty::Prim(a)) = (&v.ty, &l.ty)
+            && t.is_char()
+            && a.is_int()
+            && let Some(t) = self.written(&v.ty)
+        {
+            self.wrap(Span { hi: rhs.span().hi, ..lhs.span() }, format!("(({t})("), "))");
+        }
         v
     }
 
@@ -2032,11 +2097,27 @@ impl<'a, 'x> Checker<'a, 'x> {
         matches!(e, Expr::Ident(s) if self.after_word(*s, "let") || self.after_word(*s, "var"))
     }
 
-    fn index(&mut self, base: &'a Expr, args: &'a [Expr]) -> Val {
-        let b = self.base_expr(base);
-        if asks_null(base) {
-            self.refuse(base.span(), "NewBF cannot index what a `?.` gives: put it in a variable first".to_string());
+    /// Whether lowering has a value of the type `t` as a plain number.
+    fn is_erased(&self, t: &Ty) -> bool {
+        match t {
+            Ty::Named(i, _) => self.ix.decls[*i].is(TypeKind::Enum) && !self.ix.has_payload(*i),
+            Ty::Prim(p) => p.is_char() || matches!(p, Prim::I64 | Prim::U64),
+            _ => false,
         }
+    }
+
+    fn index(&mut self, base: &'a Expr, args: &'a [Expr]) -> Val {
+        // `a?[i]`, and `a?.b[i]`, which lowering reads as `a?.b?[i]`.
+        let base = match base {
+            Expr::Member { base: of, name, conditional: true, .. } if self.text(*name) == "?" => &**of,
+            _ => {
+                if asks_null(base) {
+                    self.edit(base.span().hi, "?".into());
+                }
+                base
+            }
+        };
+        let b = self.base_expr(base);
         self.note(base, &b.ty);
         let mut cands: Vec<Cand<'a>> = Vec::new();
         if let Ty::Named(..) = &b.ty {
@@ -2073,6 +2154,13 @@ impl<'a, 'x> Checker<'a, 'x> {
         if let (Ty::Array(t, 1), [Expr::Binary { op: BinOp::Range | BinOp::ClosedRange, .. }]) = (&b.ty, args)
             && let Some(s) = self.ix.generic_here(&["Span"], vec![(**t).clone()], &self.place)
         {
+            if self.is_erased(t)
+                && let Some(w) = self.written(&s)
+                && let Some(n) = self.src[args[0].span().hi as usize..].find(']')
+            {
+                let hi = args[0].span().hi + n as u32 + 1;
+                self.wrap(Span { hi, ..base.span() }, format!("(({w})("), "))");
+            }
             return Val::of(s);
         }
         match &b.ty {
@@ -2420,6 +2508,16 @@ impl<'a, 'x> Checker<'a, 'x> {
         }
     }
 
+    /// N41: the type `decltype(e)` stands for, written in its place.
+    pub fn decltype(&mut self, t: &'a Type) -> Option<Ty> {
+        let Type::Computed { kind: newbf_parser::ComputedKind::Decltype, expr, span } = t else { return None };
+        let v = self.quietly(|c| c.expr(expr, &Ty::Unknown));
+        let w = self.written(&v.ty)?;
+        self.put(*span, w);
+        self.ix.decltypes.borrow_mut().insert((span.file.0, span.lo), v.ty.clone());
+        Some(v.ty)
+    }
+
     /// The `T` of `new T[n]`.
     fn elem_type(&mut self, e: &'a Expr) -> Ty {
         match e {
@@ -2668,6 +2766,9 @@ impl<'a, 'x> Checker<'a, 'x> {
             return self.member_val(&m);
         }
         let t = self.type_name(n);
+        if matches!(t, Some(Ty::Named(..))) {
+            self.in_sight(s, 0);
+        }
         self.write_self(s, t.as_ref());
         match t {
             Some(t) if matches!(t, Ty::Named(..)) && self.unalias(s, s, &t) => Val::of(Ty::Meta(Rc::new(t))),
@@ -2882,6 +2983,7 @@ impl<'a, 'x> Checker<'a, 'x> {
                 let t = self.type_name(self.text(*s));
                 self.write_self(*s, t.as_ref());
                 if let Some(t @ Ty::Named(..)) = &t {
+                    self.in_sight(*s, 0);
                     self.unalias(*s, *s, t);
                 }
                 t
@@ -2899,12 +3001,14 @@ impl<'a, 'x> Checker<'a, 'x> {
                 if !dotted(base, self.src, &mut path) {
                     return None;
                 }
+                let n = args.len();
                 let args: Vec<Ty> = args.iter().map(|a| self.ix.ty(a, &self.place)).collect();
                 let t = self.ix.generic_here(&path, args, &self.place);
                 if let Some(Ty::Named(id, args)) = &t {
                     self.met_by(*id, args, base.span());
                 }
                 if let (Some(t @ Ty::Named(..)), Expr::Ident(s)) = (&t, &**base) {
+                    self.in_sight(*s, n);
                     self.unalias(e.span(), *s, t);
                 }
                 t
@@ -3559,7 +3663,8 @@ impl<'a, 'x> Checker<'a, 'x> {
         // `F(b)` of an `int[3]`, beside `F(int[])` and `F(Span<int>)`.
         if cands.len() > 1 {
             for (k, a) in args.iter().enumerate() {
-                if matches!(vals[k].ty, Ty::Sized(..))
+                // (An enum's array is its number's in lowering.)
+                if matches!(&vals[k].ty, Ty::Sized(..)) | matches!(&vals[k].ty, Ty::Array(t, 1) if self.is_erased(t))
                     && let Some(to @ Ty::Named(id, _)) = self.param_at(&cands[i], args, k)
                     && self.ix.decls[id].name == "Span"
                     && let Some(t) = self.written(&to)
@@ -3569,6 +3674,7 @@ impl<'a, 'x> Checker<'a, 'x> {
             }
         }
         self.accessible(&m, name, &on);
+        self.left_before_params(&cands[i], args, span);
         let twin = self.twin(&cands[i].mem);
         if self.quiet == 0 && self.ix.same_names.contains(n) {
             self.same_read.insert((self.place.file, name.lo));
@@ -3592,6 +3698,17 @@ impl<'a, 'x> Checker<'a, 'x> {
             }
             if has(modifiers, Modifier::Ref) && cands[i].ret.is_unknown() {
                 return Val::unknown();
+            }
+        }
+        // N41: what a `mut` parameter is given goes by address, with the word
+        // or without it.
+        for (p, a) in cands[i].params.iter().zip(args) {
+            if matches!(p.modifier, Some((ParamModifier::Mut, _))) {
+                match a {
+                    Expr::Prefix { kw: PrefixKw::Mut, span, .. } => self.put(Span { hi: span.lo + 3, ..*span }, "ref".into()),
+                    Expr::Prefix { .. } => {}
+                    _ => self.wrap(a.span(), "ref (".into(), ")"),
+                }
             }
         }
         let c = &cands[i];
@@ -3640,6 +3757,9 @@ impl<'a, 'x> Checker<'a, 'x> {
 
     fn call_value(&mut self, f: &'a Expr, t: &Ty, args: &'a [Expr]) -> Val {
         if let Ty::Event(d) = t {
+            if matches!(&**d, Ty::Fn { outs, .. } if outs.1) {
+                return self.call_value(f, &(**d).clone(), args);
+            }
             if let Ty::Fn { ret, params, .. } = &**d
                 && params.len() == args.len()
             {
@@ -3683,6 +3803,48 @@ impl<'a, 'x> Checker<'a, 'x> {
         };
         if !known && !args.iter().any(|a| self.by_ref_arg(a)) && let Some(t) = self.written(t) {
             self.wrap(f.span(), format!("{}{t}*/", super::NOTE), ")");
+        }
+        // N41: what a `params T[]` at the end takes is made an array here.
+        // (Lowering makes the `Span<T>` of one.)
+        if outs.1
+            && let Some(Ty::Array(elem, 1)) = params.last()
+            && args.len() + 1 >= params.len()
+        {
+            let fixed = params.len() - 1;
+            for (a, p) in args.iter().zip(params[..fixed].iter()) {
+                self.want(a, if self.by_ref_arg(a) { &Ty::Unknown } else { p });
+            }
+            let rest = &args[fixed..];
+            if let [Expr::Prefix { kw: PrefixKw::Params, operand, span, .. }] = rest {
+                self.want(operand, &params[fixed]);
+                self.put(Span { hi: operand.span().lo, ..*span }, String::new());
+                return Val::of((**ret).clone());
+            }
+            let vals: Vec<Val> = rest.iter().map(|a| self.expr(a, elem)).collect();
+            if let [v] = &vals[..]
+                && v.ty == params[fixed]
+            {
+                return Val::of((**ret).clone());
+            }
+            for (a, v) in rest.iter().zip(&vals) {
+                self.check(v, elem, a.span());
+            }
+            if let Some(t) = self.written(elem) {
+                match (rest, args.last()) {
+                    ([first, .., last], _) | ([first @ last], _) => {
+                        self.edit(first.span().lo, format!("scope {t}[]("));
+                        self.edit(last.span().hi, ")".into());
+                    }
+                    ([], Some(a)) => self.edit(a.span().hi, format!(", scope {t}[0]")),
+                    ([], None) => {
+                        let at = f.span().hi as usize;
+                        if let Some(n) = self.src[at..].find('(') {
+                            self.edit((at + n + 1) as u32, format!("scope {t}[0]"));
+                        }
+                    }
+                }
+            }
+            return Val::of((**ret).clone());
         }
         let fits = params.len() == args.len();
         for (i, a) in args.iter().enumerate() {
@@ -3831,7 +3993,11 @@ impl<'a, 'x> Checker<'a, 'x> {
             None => k,
         };
         if Self::variadic(c) && i + 1 >= c.params.len() {
-            return None;
+            // N41: `F(scope .(1, 2), scope .(3))` of `F(params int[][] rows)`.
+            return match c.tys.last() {
+                Some(Ty::Array(t, _)) if args.len() > c.params.len() && matches!(**t, Ty::Array(..)) => Some((**t).clone()),
+                _ => None,
+            };
         }
         c.tys.get(i).cloned()
     }
@@ -4102,7 +4268,16 @@ impl<'a, 'x> Checker<'a, 'x> {
             "var" => return Tri::Yes,
             _ => {}
         }
-        let Ty::Named(b, _) = self.ix.ty(k, at).subst(map) else { return Tri::Maybe };
+        let named = self.ix.ty(k, at).subst(map);
+        if !matches!(named, Ty::Named(..))
+            && let Ty::Prim(p) = t
+            && let Type::Path { segments, .. } = k
+            && let Some(of) = segments.last()
+            && let Some(b) = p.is_a(of.name.text(src))
+        {
+            return is(b);
+        }
+        let Ty::Named(b, _) = named else { return Tri::Maybe };
         if let Some(of) = self.sequence_kind(b) {
             return self.sequence(t, of).0;
         }
@@ -4131,8 +4306,16 @@ impl<'a, 'x> Checker<'a, 'x> {
     fn is_printed(&self, t: &Ty) -> bool {
         match t {
             Ty::Array(..) | Ty::Tuple(_) => true,
+            Ty::Nullable(of) => matches!(**of, Ty::Prim(_)) || self.is_printed(of),
             // (A `char8*` is text.)
             Ty::Ptr(of) => **of != Ty::Prim(Prim::C8),
+            // N41: a `Result<int>` or an `int?`, though it converts to its value.
+            Ty::Named(_, of)
+                if self.ix.is_corlib(t, "Result")
+                    && of.first().is_some_and(|t| matches!(t, Ty::Prim(_)) || self.is_printed(t)) =>
+            {
+                true
+            }
             Ty::Named(i, _) => {
                 let d = &self.ix.decls[*i];
                 let text = self.ix.corlib_ty("StringView");
@@ -4494,7 +4677,7 @@ impl<'a, 'x> Checker<'a, 'x> {
         }
         let shape = |m: &Mem<'a>| {
             let Member::Method { generic_params, params, modifiers, constraints, explicit_iface: None, return_ty, name, .. } = m.m else { return None };
-            if generic_params.is_empty() || constraints.is_empty() || has(modifiers, Modifier::Virtual) || has(modifiers, Modifier::Override) {
+            if generic_params.is_empty() || has(modifiers, Modifier::Virtual) || has(modifiers, Modifier::Override) {
                 return None;
             }
             // (Without what a call has told of its type parameters.)
@@ -4506,23 +4689,28 @@ impl<'a, 'x> Checker<'a, 'x> {
             let map: Vec<(&str, Ty)> = c.gps.iter().copied().zip(numbered.iter().map(|n| Ty::Param(n.as_str().into()))).collect();
             let tys: Vec<Ty> = c.tys.iter().map(|t| t.subst(&map)).collect();
             let refs: Vec<bool> = params.iter().map(|p| p.modifier.is_some()).collect();
-            Some((c.gps.len(), tys, refs, (m.part.file, name.lo)))
+            Some((c.gps.len(), tys, refs, (m.part.file, name.lo), constraints.is_empty()))
         };
         let Member::Method { name, .. } = m.m else { return None };
         if !self.ix.files[m.part.file].user {
             return None;
         }
         let me = shape(m)?;
+        // (One of them may ask for nothing: it takes what the others don't.)
+        let mut asks = false;
         let mut all: Vec<(usize, u32)> = self
             .ix
             .own(m.owner, &[], name.text(self.ix.src(m.part.file)))
             .iter()
             .filter_map(shape)
             .filter(|s| (s.0, &s.1, &s.2) == (me.0, &me.1, &me.2))
-            .map(|s| s.3)
+            .map(|s| {
+                asks |= !s.4;
+                s.3
+            })
             .collect();
         all.sort();
-        if all.len() < 2 { None } else { Some((all.iter().position(|p| *p == me.3)?, m.owner)) }
+        if all.len() < 2 || !asks { None } else { Some((all.iter().position(|p| *p == me.3)?, m.owner)) }
     }
 
     /// Which of them is meant depends on a type parameter here.
@@ -4537,18 +4725,26 @@ impl<'a, 'x> Checker<'a, 'x> {
     fn asks_more(&self, a: &Cand<'a>, b: &Cand<'a>) -> bool {
         let of = |c: &Cand<'a>| {
             let Member::Method { constraints, .. } = c.mem.m else { return Vec::new() };
+            let mut place = self.ix.place_in(c.mem.owner, c.mem.part);
+            place.gps.extend(c.gps.iter().copied());
             let src = self.ix.src(c.mem.part.file);
             let all = constraints.iter().flat_map(|w| {
                 let at = c.gps.iter().position(|g| *g == w.name.text(src));
-                w.constraints.iter().map(move |k| (at, k.span().text(src).trim()))
+                let place = place.clone();
+                w.constraints.iter().map(move |k| (at, k.span().text(src).trim(), self.ix.ty(k, &place)))
             });
-            all.filter(|(_, k)| !matches!(*k, "var" | "concrete")).collect::<Vec<_>>()
+            all.filter(|(_, k, _)| !matches!(*k, "var" | "concrete")).collect::<Vec<_>>()
         };
         let (a, b) = (of(a), of(b));
-        let said = |(i, k): &(Option<usize>, &str)| {
-            a.iter().any(|(j, l)| i == j && (k == l || *k == "struct" && matches!(*l, "enum" | "struct*")))
+        // (An interface is asked for by one that has it, too.)
+        let has = |l: &Ty, k: &Ty| matches!((l, k), (Ty::Named(l, _), Ty::Named(k, _)) if l != k && self.ix.derives(*l, *k) == Tri::Yes);
+        type Asked<'a> = (Option<usize>, &'a str, Ty);
+        let covers = |a: &[Asked<'a>], b: &[Asked<'a>]| {
+            b.iter().all(|(i, k, t)| {
+                a.iter().any(|(j, l, u)| i == j && (k == l || has(u, t) || *k == "struct" && matches!(*l, "enum" | "struct*")))
+            })
         };
-        b.iter().all(said) && a != b && a.len() >= b.len()
+        covers(&a, &b) && !covers(&b, &a)
     }
 
     /// N40: an array given for a `T` whose `GetEnumerator()` the method calls,
@@ -4692,6 +4888,29 @@ impl<'a, 'x> Checker<'a, 'x> {
         Some(ret)
     }
 
+    /// N41: `F(1)` of `F(int a, int b = 5, params int[] c)`: lowering takes
+    /// the arguments before the `params` as they are, so the 5 is written.
+    fn left_before_params(&mut self, c: &Cand<'a>, args: &[Expr], span: Span) {
+        let fixed = c.params.len().saturating_sub(1);
+        if !Self::variadic(c) || args.len() >= fixed || args.iter().any(|a| matches!(a, Expr::Named { .. })) {
+            return;
+        }
+        let src = self.ix.src(c.mem.part.file);
+        let plain = |e: &Expr| match e {
+            Expr::Unary { op: UnOp::Neg, operand, .. } => matches!(**operand, Expr::Int(_) | Expr::Float(_)),
+            e => matches!(e, Expr::Int(_) | Expr::Float(_) | Expr::Char(_) | Expr::Str(_) | Expr::Bool(_) | Expr::Null(_)),
+        };
+        let given: Option<Vec<&str>> = c.params[args.len()..fixed]
+            .iter()
+            .map(|p| p.default.as_ref().filter(|d| plain(d)).map(|d| d.span().text(src)))
+            .collect();
+        if let Some(given) = given
+            && self.text(span).ends_with(')')
+        {
+            self.edit(span.hi - 1, format!("{}{}", if args.is_empty() { "" } else { ", " }, given.join(", ")));
+        }
+    }
+
     /// `F(x)` of a generic `F`, where lowering would choose or infer
     /// otherwise: the type arguments are written behind the name.
     fn infer_targs(&mut self, cands: &[Cand<'a>], i: usize, name: Span, args: &[Expr], vals: &[Val], twins: bool) {
@@ -4750,7 +4969,10 @@ impl<'a, 'x> Checker<'a, 'x> {
             },
             _ => false,
         });
-        if !(twins || by_where || by_lambda || lambda || beside || made || bound.iter().any(|t| erased(t))) {
+        // (The type's own goes before an extension method for any type.)
+        let own = self.ix.ext_methods.contains(self.text(name)) && !has(modifiers(c.mem.m), Modifier::Static);
+        // (A local that a lambda captured has no type where instances are made.)
+        if !(twins || own || self.method.nested || by_where || by_lambda || lambda || beside || made || bound.iter().any(|t| erased(t))) {
             return;
         }
         if let Some(list) = bound.iter().map(|t| self.written(t)).collect::<Option<Vec<_>>>() {

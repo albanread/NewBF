@@ -309,3 +309,112 @@ fn changing_a_text_constant_stops_the_program() {
         }
     }
 }
+
+/// N41: a `T?` without a value stops the program where its `Value` is read or
+/// it is cast to a `T`; one with a value goes on.
+#[cfg(unix)]
+#[test]
+fn a_null_value_stops_the_program() {
+    let src = std::fs::read_to_string(guard_corpus_dir().join("null_value.bf")).expect("program");
+    for (k, text) in [src.clone(), src.replace("Find(a, 2)", "Find(a, 8)")].iter().enumerate() {
+        let path = std::env::temp_dir().join(format!("newbf_null_{}_{k}.bf", std::process::id()));
+        std::fs::write(&path, text).expect("write");
+        let out = Command::new(env!("CARGO_BIN_EXE_guard_runner")).arg("run").arg(&path).output().expect("runs");
+        let _ = std::fs::remove_file(&path);
+        let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(text.contains("Value requested for null nullable.") && !out.status.success(), "case {k} got:\n{text}");
+        assert!(text.lines().any(|l| l == "1") == (k == 0) && !text.contains("not reached"), "case {k} got:\n{text}");
+    }
+}
+
+/// N41: the error of a `Result` that nobody takes stops the program.
+#[cfg(unix)]
+#[test]
+fn an_ignored_error_stops_the_program() {
+    let src = std::fs::read_to_string(guard_corpus_dir().join("unhandled_result.bf")).expect("program");
+    for (which, want) in ["", "", "", "Unhandled error in result", "Unhandled error in result:\n odd"].iter().enumerate() {
+        let path = std::env::temp_dir().join(format!("newbf_result_{}_{which}.bf", std::process::id()));
+        std::fs::write(&path, src.replace("Test(0)", &format!("Test({which})"))).expect("write");
+        let out = Command::new(env!("CARGO_BIN_EXE_guard_runner")).arg("run").arg(&path).output().expect("runs");
+        let _ = std::fs::remove_file(&path);
+        let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert_eq!(out.status.success(), want.is_empty(), "case {which} got:\n{text}");
+        assert!(text.contains(want), "case {which}: wanted `{want}`, got:\n{text}");
+    }
+}
+
+/// N41: a fault on a thread that the program started is reported, once and
+/// whole, also when several threads have one at the same time.
+#[cfg(unix)]
+#[test]
+fn faults_on_other_threads_are_told() {
+    let src = std::fs::read_to_string(guard_corpus_dir().join("thread_faults.bf")).expect("program");
+    let wants = [
+        "ran",
+        "Program.Test @",
+        "CRASH DUMP",
+        "A monitor can be exited only by the thread that is in it",
+        "The thread was started before",
+        "Program.Test @",
+        "double free",
+        "A thread with AutoDelete set is deleted only by itself",
+    ];
+    for (which, want) in wants.iter().enumerate() {
+        let path = std::env::temp_dir().join(format!("newbf_threads_{}_{which}.bf", std::process::id()));
+        std::fs::write(&path, src.replace("Test(0)", &format!("Test({which})"))).expect("write");
+        let out = Command::new(env!("CARGO_BIN_EXE_guard_runner")).arg("run").arg(&path).output().expect("runs");
+        let _ = std::fs::remove_file(&path);
+        let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert_eq!(out.status.success(), which == 0, "case {which} got:\n{text}");
+        assert!(text.contains(want) && text.contains("\nend") == (which == 0), "case {which}: wanted `{want}`, got:\n{text}");
+        let reports = text.matches("CRASH DUMP").count();
+        assert_eq!(reports, usize::from(!matches!(which, 0 | 6)), "case {which} got:\n{text}");
+        assert_eq!(text.matches("last freed address").count(), reports, "case {which}: a whole report, got:\n{text}");
+    }
+}
+
+/// N41: a `[Comptime]` method that faults is an error at its call.
+#[cfg(unix)]
+#[test]
+fn a_fault_at_compile_time_is_an_error_with_its_place() {
+    let src = std::fs::read_to_string(guard_corpus_dir().join("comptime_fault.bf")).expect("program");
+    for (k, (call, want)) in [
+        ("Good(1)", ""),
+        ("Fatal(2)", ""),
+        ("Fatal(3)", "a null pointer, or a fatal error"),
+        ("Null(1)", "a null pointer, or a fatal error"),
+        ("Divide(0)", "a null pointer, or a fatal error"),
+        ("Deep(1)", "a bad address, or calls without end"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let path = std::env::temp_dir().join(format!("newbf_ct_{}_{k}.bf", std::process::id()));
+        std::fs::write(&path, src.replace("int n = Good(1)", &format!("int n = {call}"))).expect("write");
+        let out = Command::new(env!("CARGO_BIN_EXE_guard_runner")).arg("run").arg(&path).output().expect("runs");
+        let _ = std::fs::remove_file(&path);
+        let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert_eq!(out.status.code(), Some(i32::from(!want.is_empty())), "{call} got:\n{text}");
+        if !want.is_empty() {
+            let name = call.split('(').next().unwrap_or("");
+            let msg = format!("_{k}.bf:14: error: the [Comptime] method `Program.{name}` stopped: {want}");
+            assert!(text.contains(&msg) && !text.contains("CRASH"), "{call}: wanted `{msg}`, got:\n{text}");
+        }
+    }
+}
+
+/// N41: a division by zero names its line on every machine (Arm gives 0).
+#[cfg(unix)]
+#[test]
+fn a_division_by_zero_stops_the_program_and_names_its_line() {
+    for (k, what) in ["return 10 / z;", "int8 k = 7; k %= (int8)z; return k;", "uint32 u = 7; return u / (uint32)z;", "double d = 1; return d / z > 5 ? 0 : 1;"].iter().enumerate() {
+        let path = std::env::temp_dir().join(format!("newbf_div_{}_{k}.bf", std::process::id()));
+        let src = format!("using System;\nclass Program {{\n\tstatic int F(int z) {{ {what} }}\n\tpublic static int32 Main() {{ return (int32)F(0); }}\n}}\n");
+        std::fs::write(&path, src).expect("write");
+        let out = Command::new(env!("CARGO_BIN_EXE_guard_runner")).arg("run").arg(&path).output().expect("runs");
+        let _ = std::fs::remove_file(&path);
+        let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert_eq!(out.status.success(), k == 3, "case {k} got:\n{text}");
+        assert!(k == 3 || text.contains(&format!("_{k}.bf:3: error: division by zero")), "case {k} got:\n{text}");
+    }
+}

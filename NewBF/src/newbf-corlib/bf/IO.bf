@@ -307,24 +307,129 @@ class Encoding {
 	public static Encoding UTF8 { get { return sUtf8; } }
 }
 
-// N38: bytes in and out (upstream's Stream; FileStream below).
+// N38: bytes in and out; N41: ported from upstream's IO/Stream.bf (Copyright
+// (c) 2019 BeefyTech LLC, MIT), without its asynchronous half.
 abstract class Stream {
-	public abstract Result<int, FileError> TryRead(Span<uint8> data);
-	public abstract Result<int, FileError> TryWrite(Span<uint8> data);
-	public virtual void Close() { }
+	public enum SeekKind { Absolute, Relative, FromEnd }
 
-	public Result<bool, FileError> Write(StringView s) {
-		if (TryWrite(Span<uint8>((uint8*)s.Ptr, s.Length)) case .Err(let e)) { return .Err(e); }
-		return .Ok(true);
+	public abstract int64 Position { get; set; }
+	public abstract int64 Length { get; }
+	public abstract bool CanRead { get; }
+	public abstract bool CanWrite { get; }
+	public bool IsEmpty { get { return Length == 0; } }
+
+	// (Upstream has the absolute kind only, and stops at another.)
+	public virtual Result<void> Seek(int64 pos, SeekKind seekKind = .Absolute) {
+		if (seekKind != .Absolute) { Runtime.FatalError("Stream.Seek takes an absolute position"); }
+		Position = pos;
+		return .Ok;
 	}
-	public Result<bool, FileError> Write(Span<uint8> data) {
-		if (TryWrite(data) case .Err(let e)) { return .Err(e); }
-		return .Ok(true);
+	public abstract Result<int> TryRead(Span<uint8> data);
+	public abstract Result<int> TryWrite(Span<uint8> data);
+	public abstract Result<void> Close();
+	public virtual Result<void> Flush() { return .Ok; }
+	public virtual Result<void> SetLength(int64 length) { return .Err; }
+
+	// What comes next, without moving on.
+	public Result<T> Peek<T>() where T : struct {
+		T val = ?;
+		int size = 0;
+		if (TryRead(Span<uint8>((uint8*)&val, sizeof(T))) case .Ok(let n)) { size = n; } else { return .Err; }
+		Position = Position - size;
+		if (size != sizeof(T)) { return .Err; }
+		return .Ok(val);
+	}
+	public Result<T> Read<T>() where T : struct {
+		T val = ?;
+		if (TryRead(Span<uint8>((uint8*)&val, sizeof(T))) case .Ok(let n)) {
+			if (n == sizeof(T)) { return .Ok(val); }
+		}
+		return .Err;
+	}
+	public Result<void> Write<T>(T value) where T : struct {
+		T val = value;
+		return All(Span<uint8>((uint8*)&val, sizeof(T)));
+	}
+	public Result<void> Write(StringView s) { return All(Span<uint8>((uint8*)s.Ptr, s.Length)); }
+	public Result<void> Write(Span<uint8> data) { return All(data); }
+	Result<void> All(Span<uint8> data) {
+		if (TryWrite(data) case .Ok(let n)) {
+			if (n == data.Length) { return .Ok; }
+		}
+		return .Err;
+	}
+	public void Skip(int64 count) { Seek(Position + count, .Absolute); }
+	// `count` bytes of one value.
+	public void Write(uint8 byte, int64 count) {
+		for (int64 i = 0; i < count; i++) {
+			uint8 b = byte;
+			if (TryWrite(Span<uint8>(&b, 1)) case .Err) { return; }
+		}
+	}
+
+	// A text: its length as an `int32`, then its bytes.
+	public Result<void> WriteStrSized32(StringView val) {
+		if (Write<int32>((int32)val.Length) case .Err) { return .Err; }
+		return WriteStrUnsized(val);
+	}
+	public Result<void> WriteBytesSized32(Span<uint8> val) {
+		if (Write<int32>((int32)val.Length) case .Err) { return .Err; }
+		return All(val);
+	}
+	public Result<void> WriteStrUnsized(StringView val) { return All(Span<uint8>((uint8*)val.Ptr, val.Length)); }
+	public Result<void> ReadStrSized32(int size, String output) {
+		if (size < 0) { return .Err; }
+		for (int i = 0; i < size; i++) {
+			uint8 b = 0;
+			switch (TryRead(Span<uint8>(&b, 1))) {
+			case .Ok(let n): if (n == 0) { return .Ok; }
+			case .Err: return .Err;
+			}
+			output.Append((char8)b);
+		}
+		return .Ok;
+	}
+	public Result<void> ReadStrSized32(String output) {
+		if (Read<int32>() case .Ok(let size)) { return ReadStrSized32(size, output); }
+		return .Err;
+	}
+	// Up to a 0, which is read and left out.
+	public Result<void> ReadStrC(String output) {
+		while (true) {
+			if (Read<char8>() case .Ok(let c)) {
+				if (c == '\0') { return .Ok; }
+				output.Append(c);
+			} else { return .Err; }
+		}
+	}
+
+	// On to a multiple of `alignSize`, writing zeros past the end.
+	public void Align(int alignSize) {
+		int64 pos = Position;
+		int64 length = Length;
+		int64 wantPos = (pos + alignSize - 1) / alignSize * alignSize;
+		if (pos == wantPos) { return; }
+		if (wantPos < length) { Position = wantPos; return; }
+		if (length > pos) { Position = length; pos = length; }
+		Write(0, wantPos - pos);
+	}
+	public virtual Result<int> CopyTo(Stream destStream) {
+		uint8[4096] buffer = ?;
+		int totalBytes = 0;
+		while (true) {
+			int readBytes = 0;
+			if (TryRead(Span<uint8>(&buffer[0], 4096)) case .Ok(let n)) { readBytes = n; } else { return .Err; }
+			if (readBytes <= 0) { return .Ok(totalBytes); }
+			if (destStream.TryWrite(Span<uint8>(&buffer[0], readBytes)) case .Err) { return .Err; }
+			totalBytes += readBytes;
+		}
 	}
 }
 
 class FileStream : Stream {
 	int64 mHandle;
+	int64 mAt;
+	bool mWrites;
 
 	public ~this() { this.Close(); }
 	Result<bool, FileError> OpenAs(StringView path, int32 mode) {
@@ -332,23 +437,38 @@ class FileStream : Stream {
 		int64 h = FileIO.Open(path.Ptr, (int32)path.Length, mode);
 		if (h <= 0) { return .Err(FileIO.ErrOf(h)); }
 		this.mHandle = h;
+		this.mWrites = mode != 0;
 		return .Ok(true);
 	}
 	public Result<bool, FileError> Create(StringView path) { return OpenAs(path, 1); }
 	// For reading.
 	public Result<bool, FileError> Open(StringView path) { return OpenAs(path, 0); }
-	public override void Close() {
+	public override Result<void> Close() {
 		if (this.mHandle > 0) { FileIO.Close(this.mHandle); }
 		this.mHandle = 0;
+		this.mAt = 0;
+		return .Ok;
 	}
-	public override Result<int, FileError> TryRead(Span<uint8> data) {
+	// NewBF cannot move in a file yet: it is read or written from its start.
+	public override int64 Position {
+		get { return this.mAt; }
+		set { if (value != this.mAt) { Runtime.FatalError("NewBF's FileStream cannot change its Position yet"); } }
+	}
+	public override int64 Length {
+		get { Runtime.FatalError("NewBF's FileStream does not know its Length yet"); }
+	}
+	public override bool CanRead { get { return this.mHandle > 0 && !this.mWrites; } }
+	public override bool CanWrite { get { return this.mHandle > 0 && this.mWrites; } }
+	public override Result<int> TryRead(Span<uint8> data) {
 		int64 n = FileIO.Read(this.mHandle, (char8*)data.Ptr, (int32)data.Length);
-		if (n < 0) { return .Err(FileIO.ErrOf(n)); }
+		if (n < 0) { return .Err; }
+		this.mAt += n;
 		return .Ok(n);
 	}
-	public override Result<int, FileError> TryWrite(Span<uint8> data) {
+	public override Result<int> TryWrite(Span<uint8> data) {
 		int64 n = FileIO.Write(this.mHandle, (char8*)data.Ptr, (int32)data.Length);
-		if (n < 0) { return .Err(FileIO.ErrOf(n)); }
+		if (n < 0) { return .Err; }
+		this.mAt += n;
 		return .Ok(n);
 	}
 }
@@ -383,7 +503,10 @@ class StreamWriter {
 	}
 
 	public Result<bool, FileError> Write(String s) {
-		if (this.mStream != null) { return this.mStream.Write(s); }
+		if (this.mStream != null) {
+			if (this.mStream.WriteStrUnsized(s) case .Err) { return .Err(.Unknown); }
+			return .Ok(true);
+		}
 		if (this.mHandle <= 0) { return .Err(.Unknown); }
 		int64 w = FileIO.Write(this.mHandle, s.Ptr(), (int32)s.Length());
 		if (w < 0) { return .Err(FileIO.ErrOf(w)); }

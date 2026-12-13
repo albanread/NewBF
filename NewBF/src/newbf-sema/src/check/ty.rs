@@ -31,6 +31,24 @@ pub(super) enum Prim {
 }
 
 impl Prim {
+    /// N41: whether upstream's type of this number has the interface `name`,
+    /// if that is one of those that only the number types have.
+    pub fn is_a(self, name: &str) -> Option<bool> {
+        let signed = matches!(self, Prim::I8 | Prim::I16 | Prim::I32 | Prim::I64);
+        let unsigned = matches!(self, Prim::U8 | Prim::U16 | Prim::U32 | Prim::U64 | Prim::UInt);
+        let float = matches!(self, Prim::F32 | Prim::F64);
+        let int = signed || unsigned || self == Prim::Int;
+        Some(match name {
+            "IInteger" => int,
+            "IFloating" => float,
+            "INumeric" => int || float,
+            "ISigned" => signed || float,
+            "IUnsigned" => unsigned,
+            "ICharacter" => matches!(self, Prim::C8 | Prim::C16 | Prim::C32),
+            _ => return None,
+        })
+    }
+
     pub fn of(name: &str) -> Option<Prim> {
         Some(match name {
             "bool" => Prim::Bool,
@@ -136,13 +154,14 @@ impl Prim {
 }
 
 /// The types of all the parameters of a function type that has a `ref` or an
-/// `out` one, for what `out var x` declares. It does not tell two types apart.
+/// `out` one, for what `out var x` declares, and whether the last is a
+/// `params` one. It does not tell two types apart.
 #[derive(Clone, Debug)]
-pub struct Outs(pub Rc<[Ty]>);
+pub struct Outs(pub Rc<[Ty]>, pub bool);
 
 impl Default for Outs {
     fn default() -> Self {
-        Outs(Rc::new([]))
+        Outs(Rc::new([]), false)
     }
 }
 
@@ -218,7 +237,7 @@ impl Ty {
             Ty::Tuple(e) => Ty::Tuple(e.iter().map(|(n, t)| (n.clone(), t.subst(map))).collect()),
             Ty::Fn { dlg, ret, params, outs } => {
                 let all = |l: &[Ty]| l.iter().map(|t| t.subst(map)).collect();
-                Ty::Fn { dlg: *dlg, ret: sub(ret), params: all(params), outs: Outs(all(&outs.0)) }
+                Ty::Fn { dlg: *dlg, ret: sub(ret), params: all(params), outs: Outs(all(&outs.0), outs.1) }
             }
             _ => self.clone(),
         }
@@ -324,6 +343,8 @@ pub(super) struct Index<'a> {
     /// N40: what the type parameters of the method being read are, for a
     /// `decltype(default(T).M())` in what it gives.
     pub bound: std::cell::RefCell<Vec<(&'a str, Ty)>>,
+    /// N41: what each `decltype(e)` read so far is, by its file and its place.
+    pub decltypes: std::cell::RefCell<HashMap<(u32, u32), Ty>>,
     /// Member positions by name, for each type met.
     members: std::cell::RefCell<HashMap<usize, Rc<HashMap<&'a str, Vec<(usize, usize)>>>>>,
 }
@@ -749,6 +770,32 @@ impl<'a> Index<'a> {
         if let [i] = used[..] { Ok(i) } else { Err(Found::Maybe) }
     }
 
+    /// N41: the namespace of the only type `name` with `n` arguments, when
+    /// nothing at `at` lets it be named without it.
+    pub fn out_of_sight(&self, name: &str, n: usize, at: &Place<'a>) -> Option<&str> {
+        if at.gps.contains(&name) || self.chain(at.decl).any(|i| self.decls[i].gps.contains(&name)) {
+            return None;
+        }
+        let i = self.lookup(name, n, at).ok()?;
+        let d = &self.decls[i];
+        let ns: &str = &d.ns;
+        let of_globals = |o: usize| self.decls[o].name.starts_with('{');
+        if ns.is_empty() || ns == "System" || ns.starts_with("System.") || !self.files[d.file].user || !d.outer.is_none_or(of_globals) {
+            return None;
+        }
+        // (`P2.Program`, where `P2` is a namespace before it is that type.)
+        let space = |ns: &str| ns == name || ns.strip_prefix(name).is_some_and(|r| r.starts_with('.'));
+        if self.decls.iter().any(|d| space(&d.ns)) {
+            return None;
+        }
+        let around = at.ns.strip_prefix(ns).is_some_and(|r| r.is_empty() || r.starts_with('.'));
+        let used = self.files[at.file].usings.iter().any(|(o, u)| {
+            let here = o.is_empty() || at.ns.strip_prefix(&**o).is_some_and(|r| r.is_empty() || r.starts_with('.'));
+            here && (**u == *ns || ns.strip_suffix(&**u).is_some_and(|r| r.ends_with('.')))
+        });
+        (!around && !used).then_some(ns)
+    }
+
     /// Whether `using ns;` stands where `at`, a namespace of `file`, sees it.
     pub fn uses(&self, file: usize, at: &str, ns: &str) -> bool {
         let here = |o: &str| o.is_empty() || at.strip_prefix(o).is_some_and(|r| r.is_empty() || r.starts_with('.'));
@@ -875,9 +922,17 @@ impl<'a> Index<'a> {
                 ret: sub(return_ty),
                 // (A `ref` parameter is not told apart here.)
                 params: params.iter().map(|p| if self.by_ref(p, src) { Ty::Unknown } else { (*sub(p)).clone() }).collect(),
-                outs: if params.iter().any(|p| self.by_ref(p, src)) { Outs(params.iter().map(|p| (*sub(p)).clone()).collect()) } else { Outs::default() },
+                outs: Outs(
+                    if params.iter().any(|p| self.by_ref(p, src)) { params.iter().map(|p| (*sub(p)).clone()).collect() } else { Rc::new([]) },
+                    params.last().is_some_and(|p| src[..p.span().lo as usize].trim_end().ends_with("params")),
+                ),
             },
-            Type::Computed { kind: newbf_parser::ComputedKind::Decltype, expr, .. } => return self.given_by_default(expr, src),
+            Type::Computed { kind: newbf_parser::ComputedKind::Decltype, expr, span } => {
+                return match self.decltypes.borrow().get(&(span.file.0, span.lo)) {
+                    Some(t) => Found::Ty(t.clone()),
+                    None => self.given_by_default(expr, src),
+                };
+            }
             _ => return Found::Maybe,
         })
     }
@@ -1071,11 +1126,15 @@ impl<'a> Index<'a> {
                     Found::Ty(t) => t.subst(&map),
                     _ => Ty::Unknown,
                 };
+                let by_ref = |p: &Param| !matches!(p.modifier, None | Some((newbf_parser::ParamModifier::Params, _)));
                 Found::Ty(Ty::Fn {
                     dlg: *dlg,
                     ret: Rc::new(t(ret)),
-                    params: params.iter().map(|p| if p.modifier.is_some() { Ty::Unknown } else { t(&p.ty) }).collect(),
-                    outs: if params.iter().any(|p| p.modifier.is_some()) { Outs(params.iter().map(|p| t(&p.ty)).collect()) } else { Outs::default() },
+                    params: params.iter().map(|p| if by_ref(p) { Ty::Unknown } else { t(&p.ty) }).collect(),
+                    outs: Outs(
+                        if params.iter().any(by_ref) { params.iter().map(|p| t(&p.ty)).collect() } else { Rc::new([]) },
+                        params.last().is_some_and(|p| matches!(p.modifier, Some((newbf_parser::ParamModifier::Params, _)))),
+                    ),
                 })
             }
         }

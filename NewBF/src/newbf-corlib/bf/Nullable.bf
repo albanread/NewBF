@@ -17,6 +17,24 @@ namespace System
 
 		public T Value
 		{
+			get
+			{
+				if (!mHasValue) { Runtime.FatalError("Value requested for null nullable."); }
+				return mValue;
+			}
+		}
+
+		public ref T ValueRef
+		{
+			get mut
+			{
+				if (!mHasValue) { Runtime.FatalError("Value requested for null nullable."); }
+				return ref mValue;
+			}
+		}
+
+		public T ValueOrDefault
+		{
 			get { return mValue; }
 		}
 
@@ -26,6 +44,17 @@ namespace System
 				return false;
 			outValue = mValue;
 			return true;
+		}
+
+		public bool TryGetValue(out T outValue)
+		{
+			outValue = mValue;
+			return mHasValue;
+		}
+
+		public override void ToString(String str)
+		{
+			if (mHasValue) { str.AppendF("{}", mValue); } else { str.Clear(); }
 		}
 
 		public T GetValueOrDefault()

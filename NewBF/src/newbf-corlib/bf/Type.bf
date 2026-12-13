@@ -73,6 +73,8 @@ struct Type {
 	public void* mTypeClassVData { get { return null; } }
 	// The dense runtime type-id (stable per type; distinct across types).
 	public int32 GetTypeId() { return this.mTypeId; }
+	// N41: a `Type` as the key of a dictionary.
+	public int GetHashCode() { return this.mTypeId; }
 	// The number of reflected fields (0 unless the type is [Reflect(.Fields)]).
 	public int32 GetFieldCount() { return this.mFieldCount; }
 	// The number of reflected methods (0 unless [Reflect(.Methods)]).

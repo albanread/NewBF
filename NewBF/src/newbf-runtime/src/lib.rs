@@ -34,11 +34,14 @@
 
 mod crash_dump;
 pub mod guard;
+mod threads;
+
+pub use threads::*;
 
 #[cfg(windows)]
 pub use crash_dump::ensure_stack_overflow_reserve_this_thread;
 pub use crash_dump::{
-    install_crash_handler, newbf_install_crash_handler, note_free, note_memory_guard_installed,
+    install_crash_handler, newbf_install_crash_handler, set_fault_message, note_free, note_memory_guard_installed,
     update_guard_metrics,
 };
 
@@ -272,6 +275,44 @@ pub unsafe extern "C" fn newbf_console_write(buf: *const u8, len: i32) {
     }
 }
 
+/// N41: [`newbf_console_write`] of the bytes and a line end, in one call to
+/// the system: a line that one thread writes is not broken by another's.
+///
+/// # Safety
+/// `buf` must point to `len` readable bytes (or `len <= 0`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn newbf_console_write_line(buf: *const u8, len: i32) {
+    let len = if buf.is_null() { 0 } else { len.max(0) as usize };
+    const END: &[u8; 1] = b"\n";
+    #[cfg(unix)]
+    unsafe {
+        let parts = [
+            libc::iovec { iov_base: if len == 0 { END.as_ptr() } else { buf } as *mut _, iov_len: len },
+            libc::iovec { iov_base: END.as_ptr() as *mut _, iov_len: 1 },
+        ];
+        let n = loop {
+            let n = libc::writev(1, parts.as_ptr(), 2);
+            if n >= 0 || *libc_errno() != libc::EINTR {
+                break n;
+            }
+        };
+        // A pipe with little room takes a part: the rest as before.
+        if n >= 0 && (n as usize) < len {
+            newbf_console_write(buf.add(n as usize), (len - n as usize) as i32);
+        }
+        if n >= 0 && (n as usize) <= len {
+            newbf_console_write(END.as_ptr(), 1);
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let mut line = Vec::with_capacity(len + 1);
+        line.extend_from_slice(unsafe { core::slice::from_raw_parts(if len == 0 { END.as_ptr() } else { buf }, len) });
+        line.push(b'\n');
+        unsafe { newbf_console_write(line.as_ptr(), line.len() as i32) };
+    }
+}
+
 #[cfg(unix)]
 unsafe fn libc_errno() -> *mut i32 {
     #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -465,7 +506,9 @@ pub extern "C" fn newbf_console_read_byte() -> i32 {
 /// beyond `newbf_console_write`, so a JIT host binds them all as absolute
 /// symbols in one loop (AOT links them from the staticlib).
 pub fn corlib_seam_symbols() -> Vec<(&'static str, usize)> {
-    vec![
+    let mut all = threads::symbols();
+    all.extend([
+        ("newbf_console_write_line", newbf_console_write_line as *const () as usize),
         ("newbf_f64_format", newbf_f64_format as *const () as usize),
         ("newbf_f64_parse", newbf_f64_parse as *const () as usize),
         ("newbf_f32_parse", newbf_f32_parse as *const () as usize),
@@ -486,7 +529,8 @@ pub fn corlib_seam_symbols() -> Vec<(&'static str, usize)> {
         ("newbf_sleep_ms", newbf_sleep_ms as *const () as usize),
         ("newbf_console_write_error", newbf_console_write_error as *const () as usize),
         ("newbf_process_id", newbf_process_id as *const () as usize),
-    ]
+    ]);
+    all
 }
 
 // ──────────────────────────────────────────────────────────────────── //
@@ -546,7 +590,8 @@ pub unsafe extern "C" fn newbf_file_read(h: i64, buf: *mut u8, cap: i32) -> i64 
     if h <= 0 || buf.is_null() || cap <= 0 {
         return -3;
     }
-    let f = unsafe { &mut *(h as *mut std::fs::File) };
+    // `&File`, not `&mut`: two threads may use one file.
+    let mut f = unsafe { &*(h as *const std::fs::File) };
     let dst = unsafe { core::slice::from_raw_parts_mut(buf, cap as usize) };
     loop {
         match f.read(dst) {
@@ -567,7 +612,7 @@ pub unsafe extern "C" fn newbf_file_write(h: i64, buf: *const u8, len: i32) -> i
     if h <= 0 || len < 0 || (buf.is_null() && len > 0) {
         return -3;
     }
-    let f = unsafe { &mut *(h as *mut std::fs::File) };
+    let mut f = unsafe { &*(h as *const std::fs::File) };
     let src = unsafe { core::slice::from_raw_parts(buf, len as usize) };
     match f.write_all(src) {
         Ok(()) => len as i64,

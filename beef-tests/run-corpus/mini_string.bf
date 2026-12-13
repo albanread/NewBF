@@ -34,7 +34,7 @@ class Program {
 
 		int32 sum = 0;
 		for (int32 i = 0; i < s.Length(); i++) {
-			sum = sum + s.CharAt(i);
+			sum = sum + (int32)s.CharAt(i);
 		}
 		int32 r = s.Length() * 1000 + sum;
 		delete s;

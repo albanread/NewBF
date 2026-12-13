@@ -19,6 +19,8 @@ struct FormatArg {
 	public String mStr;
 	public bool mOwned;
 	public char8* mCStr;
+	/// N41: what a format with text calls instead (FormatOwn.bf), or null.
+	public void* mOwn;
 }
 
 class NumberFormat {
@@ -364,7 +366,17 @@ class NumberFormat {
 		for (int p = item.Length(); p < -align; p++) { outStr.Append(' '); }
 	}
 
+	static void FormatOwnTo(String outStr, FormatArg a, String spec) {
+		FormatArg b = a;
+		function void(String, FormatArg*, String) own = (.)a.mOwn;
+		own(outStr, &b, spec);
+	}
+
 	public static void FormatArgTo(String outStr, FormatArg a, String spec) {
+		if (a.mOwn != null && spec.Length() > 0) {
+			NumberFormat.FormatOwnTo(outStr, a, spec);
+			return;
+		}
 		if (a.mKind == 0) {
 			NumberFormat.FormatInt(outStr, a.mInt, false, a.mBits, spec);
 		} else if (a.mKind == 1) {
@@ -467,7 +479,12 @@ class NumberFormat {
 				if (idx >= args.Count) { BadHoles(fmt); }
 				i = i + 1;   // the closing '}'
 				item.Clear();
-				NumberFormat.FormatArgTo(item, args[idx], spec);
+				// (Upstream asks a formatter for a width too.)
+				if (align != 0 && args[idx].mOwn != null) {
+					NumberFormat.FormatOwnTo(item, args[idx], spec);
+				} else {
+					NumberFormat.FormatArgTo(item, args[idx], spec);
+				}
 				if (!left) {
 					for (int p = item.Length(); p < align; p++) { outStr.Append(' '); }
 				}
