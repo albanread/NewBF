@@ -11,7 +11,7 @@
 // N32: `Index` and `IndexRange` are in Index.bf.
 namespace System
 {
-	struct Range
+	struct Range : IEnumerable<int>
 	{
 		public int mStart;
 		public int mEnd;
@@ -75,6 +75,11 @@ namespace System
 		{
 			mStart = 0;
 			mEnd = 0;
+		}
+
+		public static operator IndexRange(Range list)
+		{
+			return IndexRange(Index.MakeFromFront(list.mStart), Index.MakeFromFront(list.mEnd), false);
 		}
 
 		public Enumerator GetEnumerator()
@@ -160,7 +165,7 @@ namespace System
 		}
 	}
 
-	struct ClosedRange
+	struct ClosedRange : IEnumerable<int>
 	{
 		public int mStart;
 		public int mEnd;
@@ -224,6 +229,11 @@ namespace System
 		{
 			mStart = 0;
 			mEnd = 0;
+		}
+
+		public static operator IndexRange(ClosedRange list)
+		{
+			return IndexRange(Index.MakeFromFront(list.mStart), Index.MakeFromFront(list.mEnd), true);
 		}
 
 		public Enumerator GetEnumerator()

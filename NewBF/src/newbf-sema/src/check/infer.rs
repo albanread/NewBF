@@ -972,6 +972,14 @@ impl<'a, 'x> Checker<'a, 'x> {
                     e => e,
                 };
                 let mut it = self.expr(iter, &Ty::Unknown);
+                // (Lowering counts through a range that is written here.)
+                let mut written = iter;
+                while let Expr::Paren { inner, .. } = written {
+                    written = inner;
+                }
+                if matches!(written, Expr::Binary { op: BinOp::Range | BinOp::ClosedRange, .. }) {
+                    it = Val::unknown();
+                }
                 // `for (let x in int[?](1, 2))`: an array on the stack.
                 if let Expr::Call { callee, .. } = iter
                     && let Expr::Index { base, span, args } = &**callee
@@ -1909,7 +1917,7 @@ impl<'a, 'x> Checker<'a, 'x> {
             }
             UnOp::FromEnd => {
                 self.expr(operand, &Ty::Unknown);
-                Val::unknown()
+                Val::of(self.ix.corlib_ty("Index"))
             }
             UnOp::PreInc | UnOp::PreDec => {
                 let v = self.expr(operand, &Ty::Unknown);
@@ -2010,8 +2018,22 @@ impl<'a, 'x> Checker<'a, 'x> {
                 };
             }
             BinOp::Range | BinOp::ClosedRange => {
-                self.expr(lhs, &Ty::Unknown);
-                self.expr(rhs, &Ty::Unknown);
+                let l = self.expr(lhs, &Ty::Unknown);
+                let r = self.expr(rhs, &Ty::Unknown);
+                // N42: a value of its own, but for `1...`, `...^2`.
+                let place = |e: &'a Expr| {
+                    let mut e = e;
+                    while let Expr::Paren { inner, .. } = e {
+                        e = inner;
+                    }
+                    matches!(e, Expr::Unary { op: UnOp::FromEnd, .. }) || e.span().lo == e.span().hi
+                };
+                if place(lhs) || place(rhs) {
+                    return Val::of(self.ix.corlib_ty("IndexRange"));
+                }
+                if [&l, &r].iter().all(|v| matches!(v.ty, Ty::Prim(p) if p.is_int())) {
+                    return Val::of(self.ix.corlib_ty(if op == BinOp::Range { "Range" } else { "ClosedRange" }));
+                }
                 return Val::unknown();
             }
             _ => {}
@@ -2391,6 +2413,35 @@ impl<'a, 'x> Checker<'a, 'x> {
             }
             return Val::of(s);
         }
+        // N42: `let i = ^1; a[i]`.
+        if let ([a], [v], Ty::Array(_, 1) | Ty::Sized(..)) = (args, &vals[..], &b.ty)
+            && self.ix.is_corlib(&v.ty, "Index")
+            && !matches!(a, Expr::Unary { op: UnOp::FromEnd, .. } | Expr::Paren { .. })
+        {
+            let again = self.text(base.span());
+            if again.contains(['(', '+', '-', '[']) {
+                self.refuse(a.span(), format!("an `Index` into `{again}`: give that a name first"));
+            } else {
+                self.wrap(a.span(), "(".into(), &format!(").Get({again}.Count)"));
+            }
+        }
+        // N42: `let r = 1..<3; a[r]`: a view of those as well.
+        if let ([a], [v]) = (args, &vals[..])
+            && ["Range", "ClosedRange", "IndexRange"].iter().any(|n| self.ix.is_corlib(&v.ty, n))
+            && !matches!(a, Expr::Binary { .. } | Expr::Paren { .. })
+        {
+            if let Ty::Array(t, 1) = &b.ty
+                && let Some(s) = self.ix.generic_here(&["Span"], vec![(**t).clone()], &self.place)
+                && let Some(w) = self.written(&s)
+            {
+                self.wrap(base.span(), format!("(({w})("), "))");
+                self.wrap(a.span(), "(IndexRange)(".into(), ")");
+                return Val::of(s);
+            }
+            if ["String", "StringView", "List", "Span"].iter().any(|n| self.ix.is_corlib(&b.ty, n)) {
+                self.wrap(a.span(), "(IndexRange)(".into(), ")");
+            }
+        }
         match &b.ty {
             Ty::Array(t, _) | Ty::Ptr(t) | Ty::Sized(t, _) => {
                 for (a, v) in args.iter().zip(&vals) {
@@ -2406,14 +2457,20 @@ impl<'a, 'x> Checker<'a, 'x> {
                         self.check(v, &Ty::Prim(Prim::Int), a.span());
                     }
                 }
-                if matches!(vals.first(), Some(v) if matches!(v.ty, Ty::Prim(p) if p.is_int() || p.is_char())) {
+                if matches!(vals.first(), Some(v) if matches!(v.ty, Ty::Prim(p) if p.is_int() || p.is_char()) || self.ix.is_corlib(&v.ty, "Index")) {
                     Val::of((**t).clone())
                 } else {
                     Val::unknown()
                 }
             }
             Ty::Named(..) => {
-                self.choose(&cands, &vals).map_or_else(Val::unknown, |i| Val::of(cands[i].ret.clone()))
+                // (`s[1...3]`: an `Index` beside an `IndexRange` leaves it open.)
+                if matches!(base, Expr::Str(_)) {
+                    self.wrap(base.span(), "((String)(".into(), "))");
+                }
+                let range = |t: &Ty| ["Range", "ClosedRange", "IndexRange"].iter().any(|n| self.ix.is_corlib(t, n));
+                let by_range = || cands.iter().position(|c| matches!(&vals[..], [v] if range(&v.ty)) && self.ix.is_corlib(&c.tys[0], "IndexRange"));
+                self.choose(&cands, &vals).or_else(by_range).map_or_else(Val::unknown, |i| Val::of(cands[i].ret.clone()))
             }
             _ => Val::unknown(),
         }
@@ -4933,6 +4990,17 @@ impl<'a, 'x> Checker<'a, 'x> {
             && ok.iter().all(|&i| !self.ix.files[cands[i].mem.part.file].user);
         if !ok.iter().all(|&i| plain(i)) || !floats && !ok.iter().any(|&i| !cands[i].gps.is_empty()) {
             return None;
+        }
+        // N42: what becomes a span is added as one, as upstream.
+        if let &[a, b] = ok
+            && let ([x], [y], [v]) = (&cands[a].tys[..], &cands[b].tys[..], vals)
+            && !self.ix.files[cands[a].mem.part.file].user
+        {
+            for (i, span, any) in [(a, x, y), (b, y, x)] {
+                if self.ix.is_corlib(span, "Span") && matches!(any, Ty::Param(_)) && self.ix.converts(v, span, self.place.decl) == Tri::Yes {
+                    return Some(i);
+                }
+            }
         }
         let better = |a: usize, b: usize| {
             let (mut yes, mut alike) = (false, true);

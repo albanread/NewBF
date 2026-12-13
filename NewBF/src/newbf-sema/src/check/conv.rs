@@ -98,6 +98,9 @@ impl<'a> Index<'a> {
         if self.is_corlib(to, "Object") {
             return if *from == Ty::Void { No } else { Yes };
         }
+        if self.is_corlib(to, "IndexRange") && (self.is_corlib(from, "Range") || self.is_corlib(from, "ClosedRange")) {
+            return Yes;
+        }
         if *from == Ty::Void || *to == Ty::Void {
             // `return Close();` in a method that gives a `Result<void>`.
             return if self.is_corlib(to, "Result") { Maybe } else { No };

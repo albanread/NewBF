@@ -28844,6 +28844,11 @@ impl<'a> Lowerer<'a> {
                     }
                 }
             },
+            // N42: `((String)o)[1...2]`.
+            Expr::Cast { ty, .. } if !matches!(ty, AstType::Var(_)) => match lower_value_ty(ty, src, self.structs, self.env) {
+                t @ IrType::Ref(_) => t,
+                _ => return None,
+            },
             _ => return None,
         };
         match ty {
