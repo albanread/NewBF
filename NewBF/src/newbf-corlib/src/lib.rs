@@ -197,6 +197,10 @@ pub fn left_out_unless(file: &str) -> Option<&'static [&'static str]> {
     })
 }
 
+/// N42: libraries that a program names by their namespace; they are compiled
+/// as files of the program.
+pub const LIBRARIES: &[(&str, &str, &str)] = &[("System.Linq", "Linq.bf", include_str!("../bf/Linq.bf"))];
+
 /// Methods of our `List` that upstream's has not.
 pub const LIST_OWN: &[&str] = &["First", "Last", "Reverse", "Map", "Filter", "Fold"];
 

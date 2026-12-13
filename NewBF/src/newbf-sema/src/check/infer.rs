@@ -1991,13 +1991,20 @@ impl<'a, 'x> Checker<'a, 'x> {
                 return Val::of(bool_ty);
             }
             BinOp::As => {
-                self.expr(lhs, &Ty::Unknown);
+                let v = self.expr(lhs, &Ty::Unknown);
                 let mut t = self.type_expr(rhs).unwrap_or(Ty::Unknown);
+                // N42: `v as int[]` of a `T v`: where `T` is that.
+                if let (Ty::Param(_), Ty::Array(..), Some(p), Some(w)) = (&v.ty, &t, self.written(&v.ty), self.written(&t)) {
+                    let at = Span { hi: rhs.span().hi, ..lhs.span() };
+                    self.wrap(lhs.span(), format!("(typeof({p}) == typeof({w}) ? ({w})("), &format!(") : ({w})null)"));
+                    self.put(Span { lo: lhs.span().hi, ..at }, String::new());
+                    return Val::of(t);
+                }
                 // (The parser leaves the `?` of `x as Col?` out.)
                 if !t.is_unknown() && self.src.get(rhs.span().hi as usize..).is_some_and(|s| s.trim_start().starts_with('?')) {
                     t = Ty::Nullable(Rc::new(t));
                 }
-                return if self.is_class(&t) || matches!(t, Ty::Nullable(_)) { Val::of(t) } else { Val::unknown() };
+                return if self.is_class(&t) || matches!(t, Ty::Nullable(_) | Ty::Array(..)) { Val::of(t) } else { Val::unknown() };
             }
             BinOp::NullCoalesce => {
                 let l = self.expr(lhs, want);
@@ -3509,6 +3516,8 @@ impl<'a, 'x> Checker<'a, 'x> {
                 }
                 t
             }
+            // N42: `v as int[]`.
+            Expr::Index { base, args, .. } if args.is_empty() => Some(Ty::Array(Rc::new(self.type_expr(base)?), 1)),
             // N42: `scope decltype(x)()`.
             Expr::Call { callee, args, span } if matches!(&**callee, Expr::Ident(s) if self.text(*s) == "decltype") && args.len() == 1 => {
                 let v = self.quietly(|c| c.expr(&args[0], &Ty::Unknown));
@@ -3905,7 +3914,8 @@ impl<'a, 'x> Checker<'a, 'x> {
                     && !conditional
                     && !through_type
                     && self.ix.ext_methods.contains(n)
-                    && self.ix.members(&self.ix.corlib_ty("Array"), n).0.is_empty()
+                    // (`Array.Reverse(a)` is another.)
+                    && self.ix.members(&self.ix.corlib_ty("Array"), n).0.iter().all(|m| matches!(m.m, Member::Method { modifiers, .. } if has(modifiers, Modifier::Static)))
                     && let Some(v) = self.extension_call(base, *name, args, &t, &targs, callee)
                 {
                     return v;
@@ -4109,7 +4119,9 @@ impl<'a, 'x> Checker<'a, 'x> {
         if let Some(k) = args.iter().position(|a| self.before(a.span()).ends_with(".."))
             && let Some(t) = cands[i].tys.get(k)
         {
-            self.given_ty = Some(t.subst(&self.bind_targs(&cands[i], &vals)));
+            let t = t.subst(&self.bind_targs(&cands[i], &vals));
+            self.made_given(&args[k], &t);
+            self.given_ty = Some(t);
         }
         self.name_texts(&cands, i, args, &vals);
         // Lowering goes by the types alone, not by what a constant fits.
@@ -4471,7 +4483,15 @@ impl<'a, 'x> Checker<'a, 'x> {
             _ => false,
         };
         // The lambdas last: what they take may come from the others.
+        let mut fit = fit;
         for last in [false, true] {
+            // (N42: those that the others do not fit are not meant.)
+            if last && args.iter().any(lambda) {
+                let left: Vec<usize> = fit.iter().copied().filter(|&i| self.meets(&cands[i], &vals) != Tri::No).collect();
+                if !left.is_empty() {
+                    fit = left;
+                }
+            }
             for (k, a) in args.iter().enumerate().filter(|(_, a)| lambda(a) == last) {
                 let mut w = None;
                 for &i in &fit {
@@ -4504,7 +4524,7 @@ impl<'a, 'x> Checker<'a, 'x> {
                     a => a,
                 };
                 let mut w = w.unwrap_or(Ty::Unknown);
-                if (last || self.before(v.span()).ends_with("=>")) && w.is_unknown() && fit.len() > 1 {
+                if (last || self.before(v.span()).ends_with("=>")) && w == Ty::Unknown && fit.len() > 1 {
                     w = self.suited(cands, &fit, args, k, v, &vals);
                 }
                 // (What a `T` or a `(K, V)` is has the types it has alone.)
@@ -5047,7 +5067,7 @@ impl<'a, 'x> Checker<'a, 'x> {
             }
             // (What a `T` is here may meet the other as well.)
             let sure = ok.iter().all(|&i| self.meets(&cands[i], vals) != Tri::Maybe);
-            sure && self.asks_more(x, y)
+            sure && (self.asks_more(x, y) || self.goes_over(x, y))
         };
         (0..ok.len()).find(|&a| (0..ok.len()).all(|b| a == b || better(a, b))).map(|a| ok[a])
     }
@@ -5337,21 +5357,28 @@ impl<'a, 'x> Checker<'a, 'x> {
             let src = self.ix.src(c.mem.part.file);
             let mut at = self.ix.place_in(c.mem.owner, c.mem.part);
             at.gps.extend(c.gps.iter().copied());
-            for w in constraints {
-                let Some(t) = out.iter().find(|(n, _)| *n == w.name.text(src)).map(|(_, t)| t.clone()) else { continue };
-                for k in &w.constraints {
-                    let k = self.ix.ty(k, &at).subst(&c.mem.map);
-                    if matches!(k, Ty::Fn { .. }) {
-                        bind_to(&k, &t, &c.gps, &mut out);
-                    }
-                    let Ty::Named(b, a) = k else { continue };
-                    if let Some(of) = self.sequence_kind(b) {
-                        if let (Some(p), (_, Some(e))) = (a.first(), self.sequence(&t, of)) {
-                            bind_to(p, &e, &c.gps, &mut out);
+            // (N42: one may wait for what a later one tells.)
+            for _ in 0..3 {
+                let before = out.len();
+                for w in constraints {
+                    let Some(t) = out.iter().find(|(n, _)| *n == w.name.text(src)).map(|(_, t)| t.clone()) else { continue };
+                    for k in &w.constraints {
+                        let k = self.ix.ty(k, &at).subst(&c.mem.map);
+                        if matches!(k, Ty::Fn { .. }) {
+                            bind_to(&k, &t, &c.gps, &mut out);
                         }
-                    } else if let Some(Ty::Named(_, x)) = self.seen_as(&t, b, 0) {
-                        a.iter().zip(x.iter()).for_each(|(a, b)| bind_to(a, b, &c.gps, &mut out));
+                        let Ty::Named(b, a) = k else { continue };
+                        if let Some(of) = self.sequence_kind(b) {
+                            if let (Some(p), (_, Some(e))) = (a.first(), self.sequence(&t, of)) {
+                                bind_to(p, &e, &c.gps, &mut out);
+                            }
+                        } else if let Some(Ty::Named(_, x)) = self.seen_as(&t, b, 0) {
+                            a.iter().zip(x.iter()).for_each(|(a, b)| bind_to(a, b, &c.gps, &mut out));
+                        }
                     }
+                }
+                if out.len() == before || out.len() == c.gps.len() {
+                    break;
                 }
             }
         }
@@ -5537,6 +5564,27 @@ impl<'a, 'x> Checker<'a, 'x> {
         }
     }
 
+    /// N42: whether `a` takes an `IEnumerable` where `b` takes an
+    /// `IEnumerator`, and nowhere the other way: what is both is gone over
+    /// from its start.
+    fn goes_over(&self, a: &Cand<'a>, b: &Cand<'a>) -> bool {
+        let kinds = |c: &Cand<'a>| -> Vec<Option<bool>> {
+            let Member::Method { constraints, .. } = c.mem.m else { return Vec::new() };
+            let mut place = self.ix.place_in(c.mem.owner, c.mem.part);
+            place.gps.extend(c.gps.iter().copied());
+            let src = self.ix.src(c.mem.part.file);
+            let of = |t: &Ty| {
+                let Ty::Param(p) = t else { return None };
+                let asked = constraints.iter().filter(|w| w.name.text(src) == &**p).flat_map(|w| &w.constraints);
+                asked.filter_map(|k| if let Ty::Named(b, _) = self.ix.ty(k, &place) { self.sequence_kind(b) } else { None }).next()
+            };
+            c.tys.iter().map(of).collect()
+        };
+        let (a, b) = (kinds(a), kinds(b));
+        let over = |a: &[Option<bool>], b: &[Option<bool>]| a.iter().zip(b).any(|p| p == (&Some(false), &Some(true)));
+        a.len() == b.len() && over(&a, &b) && !over(&b, &a)
+    }
+
     /// Whether `a` asks for all that `b` does, and more.
     fn asks_more(&self, a: &Cand<'a>, b: &Cand<'a>) -> bool {
         let of = |c: &Cand<'a>| {
@@ -5578,6 +5626,18 @@ impl<'a, 'x> Checker<'a, 'x> {
         if let Some(span) = self.ix.generic_here(&["Span"], vec![(**of).clone()], &self.place) {
             self.wrap(e.span(), format!("((Span<{t}>)("), "))");
             *v = Val::of(span);
+        }
+    }
+
+    /// N42: `l.Add(.. .(3))`: lowering makes it before it knows the method.
+    fn made_given(&mut self, a: &'a Expr, t: &Ty) {
+        if let Expr::Call { callee, .. } = a
+            && let Expr::DotIdent { name, span } = &**callee
+            && self.text(*name) == "."
+            && matches!(t, Ty::Named(id, _) if self.ix.decls[*id].is_value())
+            && let Some(t) = self.written(t)
+        {
+            self.put(*span, t);
         }
     }
 
@@ -5666,7 +5726,9 @@ impl<'a, 'x> Checker<'a, 'x> {
         if let Some(k) = args.iter().position(|a| self.before(a.span()).ends_with(".."))
             && let Some(t) = c.tys.get(k + 1)
         {
-            self.given_ty = Some(t.subst(&map));
+            let t = t.subst(&map);
+            self.made_given(&args[k], &t);
+            self.given_ty = Some(t);
         }
         let twin = self.twin(&c.mem);
         let told = |g: &&str| c.tys.iter().any(|t| t.names(g));

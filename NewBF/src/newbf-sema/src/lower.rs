@@ -11994,6 +11994,18 @@ fn drop_members(members: &mut Vec<Member>, src: &str, names: &HashSet<&str>) {
 
 pub fn lower_program(files: &[SourceFile<'_>], _program: &Program) -> Module {
     LOWER_DIAGS.with(|d| d.borrow_mut().clear());
+    // N42: the libraries it names (not where it brings its own).
+    let wanted = newbf_corlib::LIBRARIES.iter().filter(|(ns, ..)| {
+        files.iter().any(|f| f.src.contains(&format!("using {ns};"))) && !files.iter().any(|f| f.src.contains(&format!("namespace {ns}")))
+    });
+    let units: Vec<(&str, &str, CompUnit)> =
+        wanted.map(|(_, name, src)| (*name, *src, parse_file(src, FileId(9_000)).0)).collect();
+    let all: Vec<SourceFile<'_>> = files
+        .iter()
+        .map(|f| SourceFile { file: f.file, src: f.src, unit: f.unit, name: f.name })
+        .chain(units.iter().map(|(name, src, unit)| SourceFile { file: FileId(9_000), src, unit, name }))
+        .collect();
+    let files = &all[..];
     // Prepend the corlib prelude as source — parsed, then composed at the AST
     // and lowered once with the user program (STDLIB.md). The prelude units are
     // owned here for the duration of lowering.
@@ -18449,6 +18461,16 @@ impl<'a> Lowerer<'a> {
                 // N28: `if (x case .B(out v))` assigns `v` only when it
                 // matches (upstream); elsewhere an `out` is always assigned.
                 let whole_case = matches!(strip_parens(cond), Expr::Binary { op: AstBin::Case, .. });
+                // N42: `if (typeof(T) == typeof(String))`: in an instance for
+                // another type what is in it is not compiled, as upstream.
+                if let Some(holds) = self.known_types(cond, src) {
+                    match (holds, els) {
+                        (true, _) => self.embedded(then, src),
+                        (false, Some(e)) => self.embedded(e, src),
+                        _ => {}
+                    }
+                    return;
+                }
                 let saved_outs = std::mem::take(&mut self.pending_case_outs);
                 self.case_out_defer = whole_case;
                 self.expect(cond, IrType::Bool);
@@ -18884,6 +18906,18 @@ impl<'a> Lowerer<'a> {
                         get_enum = "GetRefEnumerator";
                         self.expr(operand, src)
                     }
+                    // N42: by its enumerator's `GetNextRef()`.
+                    Expr::Prefix { kw: PrefixKw::Ref, operand, .. }
+                        if self.expr_struct_id(operand, src).is_some_and(|id| {
+                            let of = &self.structs.methods;
+                            of[id.0 as usize].get("GetEnumerator").and_then(|c| pick_overload(c, &[], true)).is_some_and(
+                                |g| matches!(g.ret, IrType::Struct(e) | IrType::Ref(e) if of[e.0 as usize].contains_key("GetNextRef") && !of[e.0 as usize].contains_key("MoveNext")),
+                            )
+                        }) =>
+                    {
+                        get_enum = "GetNextRef";
+                        self.expr(operand, src)
+                    }
                     _ => self.expr(iter, src),
                 };
                 // N38: a body that says `@x` has the enumerator itself.
@@ -19183,6 +19217,15 @@ impl<'a> Lowerer<'a> {
                     && let [elem_ty] = ptys.as_slice()
                 {
                     let elem_ty = *elem_ty;
+                    // N42: `in ref`: the places it gives.
+                    let by_ref = (get_enum == "GetNextRef")
+                        .then(|| pick_overload(self.structs.methods[cid.0 as usize].get("GetNextRef")?, &[], true).cloned())
+                        .flatten();
+                    let (gn, rid) = match by_ref {
+                        Some(MethodSig { ret: IrType::Struct(r), .. }) => (by_ref.clone().unwrap(), r),
+                        _ => (gn, rid),
+                    };
+                    let by_ref = by_ref.is_some();
                     self.scopes.push(HashMap::default());
                     let this_v = if let IrType::Struct(_) = coll_ty {
                         let e_slot = self.fb.alloca(coll_ty);
@@ -19233,8 +19276,13 @@ impl<'a> Lowerer<'a> {
                     self.terminated = true;
                     self.switch(body_b);
                     let pa = self.fb.field_addr(r_slot.clone(), rid, 1);
-                    let elem = self.fb.load(pa, elem_ty);
-                    self.fb.store(var_slot.clone(), elem);
+                    if by_ref {
+                        let place = self.fb.load(pa, IrType::Ptr);
+                        self.bind_foreach(*name, place, elem_ty, src);
+                    } else {
+                        let elem = self.fb.load(pa, elem_ty);
+                        self.fb.store(var_slot.clone(), elem);
+                    }
                     self.loops.push((cont, exit, self.scope_allocs.len()));
                     self.foreach_body(*name, var_ty, body, src);
                     self.loops.pop();
@@ -21739,7 +21787,15 @@ impl<'a> Lowerer<'a> {
             Expr::Binary { op, lhs, rhs, .. } => self.binary(*op, lhs, rhs, src),
             Expr::Ternary {
                 cond, then, els, ..
-            } => self.ternary(cond, then, els, src),
+            } => {
+                // (What `v as int[]` of a `T v` is written as.)
+                if matches!(strip_parens(els), Expr::Cast { operand, .. } if matches!(**operand, Expr::Null(_)))
+                    && let Some(holds) = self.known_types(cond, src)
+                {
+                    return self.expr(if holds { then } else { els }, src);
+                }
+                self.ternary(cond, then, els, src)
+            }
             Expr::Assign {
                 op, target, value, ..
             } => self.assign(*op, target, value, src),
@@ -31190,6 +31246,39 @@ impl<'a> Lowerer<'a> {
                 let n = base.span().text(src);
                 self.diag_at(base.span(), src, &format!("which `{n}` is meant here depends on what `{}` is, and there is a closer one for this type, which NewBF cannot choose here", a.span().text(src)));
             }
+        }
+    }
+
+    /// N42: what a condition of `typeof(A) == typeof(B)` is, where both types
+    /// are known here.
+    fn known_types(&mut self, e: &Expr, src: &str) -> Option<bool> {
+        match e {
+            Expr::Paren { inner, .. } => self.known_types(inner, src),
+            Expr::Unary { op: UnOp::Not, operand, .. } => self.known_types(operand, src).map(|b| !b),
+            Expr::Binary { op: AstBin::And, lhs, rhs, .. } => match (self.known_types(lhs, src), self.known_types(rhs, src)) {
+                (Some(false), _) | (_, Some(false)) => Some(false),
+                (Some(true), Some(true)) => Some(true),
+                _ => None,
+            },
+            Expr::Binary { op: AstBin::Or, lhs, rhs, .. } => match (self.known_types(lhs, src), self.known_types(rhs, src)) {
+                (Some(true), _) | (_, Some(true)) => Some(true),
+                (Some(false), Some(false)) => Some(false),
+                _ => None,
+            },
+            Expr::Binary { op: op @ (AstBin::Eq | AstBin::Ne), lhs, rhs, .. }
+                if [lhs, rhs].iter().all(|e| matches!(strip_parens(e), Expr::TypeOf { .. })) =>
+            {
+                let mut told = |e: &Expr| match self.expr(e, src).0 {
+                    Value::Inst(id) => match self.fb.inst_kind(id) {
+                        newbf_ir::InstKind::GlobalAddr { name } => Some(name.clone()),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let (a, b) = (told(lhs)?, told(rhs)?);
+                Some((a == b) == (*op == AstBin::Eq))
+            }
+            _ => None,
         }
     }
 

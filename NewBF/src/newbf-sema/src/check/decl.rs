@@ -391,9 +391,52 @@ impl<'a> Checker<'a, '_> {
         }
     }
 
+    /// N42: the method of the type itself that `base.M()` means in `m` of an
+    /// extension for some type arguments only (`where T : IDisposable`).
+    fn root_of(&self, m: &'a Member, id: usize, part: Part<'a>) -> Option<&'a Member> {
+        let root = *self.ix.decls[id].parts.first()?;
+        let calls = matches!(m, Member::Method { .. }) && m.span().text(self.ix.files[part.file].src).contains("base.");
+        if !calls || part.td.kind != TypeKind::Extension || part.td.constraints.is_empty() || !self.ix.files[root.file].user {
+            return None;
+        }
+        let old = self.same_in(m, id, part, root)?;
+        let bound = [Modifier::Virtual, Modifier::Abstract, Modifier::Override];
+        (!bound.iter().any(|b| has(modifiers(old), *b)) && matches!(old, Member::Method { generic_params, .. } if generic_params.is_empty())).then_some(old)
+    }
+
+    /// That one gets the name `base.M` is compiled as, and one of its own name
+    /// that calls it, for the types that the extension is not for.
+    fn keep_root(&mut self, m: &'a Member, id: usize, part: Part<'a>) {
+        let Some(old @ Member::Method { name, params, body, .. }) = self.root_of(m, id, part) else { return };
+        let root = self.ix.decls[id].parts[0];
+        let again = |x: &Part<'a>| !std::ptr::eq(x.td, part.td) && x.td.members.iter().any(|y| self.root_of(y, id, *x).is_some_and(|o| std::ptr::eq(o, old)));
+        if self.quiet > 0 || self.ix.decls[id].parts.iter().take_while(|p| !std::ptr::eq(p.td, part.td)).any(again) {
+            return;
+        }
+        let src = self.ix.files[root.file].src;
+        let at = match body {
+            newbf_parser::MethodBody::Block(b) => b.span().lo,
+            newbf_parser::MethodBody::Expr(e) => src[..e.span().lo as usize].rfind("=>").unwrap_or(0) as u32,
+            _ => return,
+        };
+        let n = name.text(src);
+        let hidden = self.hidden_name(n, id, root);
+        let word = |p: &Param| match p.modifier {
+            Some((newbf_parser::ParamModifier::Ref, _)) => "ref ",
+            Some((newbf_parser::ParamModifier::Out, _)) => "out ",
+            _ => "",
+        };
+        let args: Vec<String> = params.iter().filter_map(|p| Some(format!("{}{}", word(p), p.name?.text(src)))).collect();
+        let head = &src[old.span().lo as usize..at as usize];
+        let edit = |at: u32, over: u32, text: String| super::Edit { file: root.file - self.first, at, order: 1 << 41, over, text };
+        let edits = [edit(name.lo, name.hi - name.lo, hidden.clone()), edit(old.span().hi, 0, format!(" {head} => {hidden}({});", args.join(", ")))];
+        self.edits.extend(edits);
+    }
+
     /// Give what the extension `part` hides another name.
     fn hide_roots(&mut self, id: usize, part: Part<'a>) {
         for m in &part.td.members {
+            self.keep_root(m, id, part);
             // Of two extensions neither is nearer: upstream can't choose at a
             // call. (Two of the same text are the same whichever it is, and a
             // generator's later rounds say the same method with another body.)
@@ -453,7 +496,8 @@ impl<'a> Checker<'a, '_> {
         let n = &name[..name.find(|c: char| !c.is_alphanumeric() && c != '_').unwrap_or(name.len())];
         let lo = at.hi + (rest.len() - name.len()) as u32;
         let named = |m: &&'a Member| matches!(m, Member::Method { name, .. } | Member::Property { name, .. } if self.text(*name) == n);
-        let (_, hidden) = part.td.members.iter().filter(named).find_map(|m| self.hidden_by(m, id, part))?;
+        let root = part.td.members.iter().filter(named).find_map(|m| self.root_of(m, id, part).map(|old| (old, self.ix.decls[id].parts[0])));
+        let (_, hidden) = part.td.members.iter().filter(named).find_map(|m| self.hidden_by(m, id, part)).or(root)?;
         let hidden = self.hidden_name(n, id, hidden);
         self.put(at, "this".into());
         self.put(Span { lo, hi: lo + n.len() as u32, ..at }, hidden);
