@@ -39,8 +39,8 @@ struct LayoutAttribute : Attribute, IComptimeTypeApply
 		int ok = 0;
 		for (let field in type.GetFields())
 		{
-			if (n == 0 && field.Name == "mA" && field.FieldType == typeof(int32) && field.MemberOffset == 0) ok |= 1;
-			if (n == 1 && field.Name == "mB" && field.FieldType == typeof(double) && field.MemberOffset == 8) ok |= 2;
+			if (n == 0 && field.Name == "mA" && field.FieldType == typeof(int32) && field.MemberOffset == 8) ok |= 1;
+			if (n == 1 && field.Name == "mB" && field.FieldType == typeof(double) && field.MemberOffset == 0) ok |= 2;
 			if (n == 2 && field.Name == "sCount" && !field.IsInstanceField && field.FieldType != typeof(double)) ok |= 4;
 			n++;
 		}

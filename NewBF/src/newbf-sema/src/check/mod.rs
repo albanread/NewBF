@@ -121,20 +121,41 @@ pub(crate) fn edited(src: &str, edits: &[Edit], file: usize) -> Option<String> {
     Some(out)
 }
 
+thread_local! {
+    static WARNINGS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+pub(crate) fn warn(message: String) {
+    WARNINGS.with(|w| {
+        let mut all = w.borrow_mut();
+        if !all.contains(&message) {
+            all.push(message);
+        }
+    });
+}
+
+/// N42: what the last program that was lowered on this thread is warned of:
+/// `file:line: warning: …`. None of it keeps the program from being built.
+pub fn take_warnings() -> Vec<String> {
+    WARNINGS.with(|w| std::mem::take(&mut *w.borrow_mut()))
+}
+
 /// Check the program's files against what the language allows.
 pub(crate) fn check(prelude: &[(&str, &str)], units: &[CompUnit], files: &[SourceFile<'_>]) -> (Vec<Refusal>, Vec<Edit>) {
     let mut ix = ty::Index::default();
     for ((name, src), unit) in prelude.iter().zip(units) {
-        ix.add_file(name, src, unit, false);
+        ix.add_file(name, src, unit, false, 0);
     }
     for f in files {
-        ix.add_file(f.name, f.src, f.unit, true);
+        ix.add_file(f.name, f.src, f.unit, true, crate::projects::project_of(f.file));
     }
     ix.finish();
     let mut c = infer::Checker::new(&ix);
     for at in prelude.len()..prelude.len() + files.len() {
         c.file(at, &files[at - prelude.len()].unit.items);
     }
+    crate::lower::set_vias(std::mem::take(&mut c.vias));
+    WARNINGS.with(|w| *w.borrow_mut() = std::mem::take(&mut c.warnings));
     c.finish()
 }
 
@@ -159,13 +180,13 @@ pub fn check_report(files: &[SourceFile<'_>], corlib: &[SourceFile<'_>], its_bod
         .collect();
     let mut ix = ty::Index::default();
     for ((name, src), unit) in prelude.iter().zip(&units) {
-        ix.add_file(name, src, unit, false);
+        ix.add_file(name, src, unit, false, 0);
     }
     for f in corlib {
-        ix.add_file(f.name, f.src, f.unit, false);
+        ix.add_file(f.name, f.src, f.unit, false, 0);
     }
     for f in files {
-        ix.add_file(f.name, f.src, f.unit, true);
+        ix.add_file(f.name, f.src, f.unit, true, crate::projects::project_of(f.file));
     }
     ix.finish();
     let mut c = infer::Checker::new(&ix);

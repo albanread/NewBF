@@ -37,3 +37,24 @@ static class ArrayOps {
 		Copy<T>((T*)array, array.Count, from, (T*)to + at, to.Count - at, length);
 	}
 }
+
+// The same of a fixed-size array (N42), as upstream's SizedArray.
+static class SizedOps {
+	public static int IndexOf<T>(Span<T> array, T value) {
+		for (int i = 0; i < array.Length; i++) {
+			if (array[i] == value) { return i; }
+		}
+		return -1;
+	}
+	public static int IndexOfStrict<T>(Span<T> array, T value) {
+		for (int i = 0; i < array.Length; i++) {
+			if (array[i] === value) { return i; }
+		}
+		return -1;
+	}
+	public static bool Contains<T>(Span<T> array, T value) { return IndexOf<T>(array, value) >= 0; }
+	public static bool ContainsStrict<T>(Span<T> array, T value) { return IndexOfStrict<T>(array, value) >= 0; }
+	public static void SetAll<T>(Span<T> array, T value) {
+		for (int i = 0; i < array.Length; i++) { array[i] = value; }
+	}
+}

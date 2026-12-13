@@ -514,6 +514,9 @@ fn compile(input: &str, output: Option<&str>) {
     // round/byte cap or a generated-code analyze diagnostic is reported and fails
     // the compile rather than producing a binary from a non-converged or
     // malformed emission.
+    for w in newbf_sema::take_warnings() {
+        eprintln!("compile: {w}");
+    }
     if !emit.diagnostics.is_empty() {
         for d in &emit.diagnostics {
             eprintln!("compile: {d}");
@@ -649,6 +652,9 @@ fn run(input: &str) {
             std::process::exit(1);
         }
     };
+    for w in newbf_sema::take_warnings() {
+        eprintln!("run: {w}");
+    }
     if !emit.diagnostics.is_empty() {
         for d in &emit.diagnostics {
             eprintln!("run: {d}");

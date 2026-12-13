@@ -67,6 +67,38 @@ class Object {
 	public int GetHashCode() { return 0; }
 }
 
+// N42: `new [&] () => A ~ B`. The captures of the first lambda begin with
+// their size, whose low bit tells that the address of a `B` follows them.
+static class __NewBFLambdaEnd {
+	struct End { public delegate void() mCall; }
+	static End** Place(void* captures) { return (End**)((uint8*)captures + 8 + (*(int*)captures & ~7)); }
+	public static T Of<T>(T of, delegate void() end) {
+		T f = of;
+		End* e = new End();
+		e.mCall = end;
+		*Place((uint8*)((void**)&f)[1] - 1) = e;
+		return f;
+	}
+	public static void Free(void* captures) {
+		if ((*(int*)captures & 1) != 0) {
+			End* e = *Place(captures);
+			e.mCall();
+			delete e.mCall;
+			delete e;
+		}
+		delete (uint8*)captures;
+	}
+}
+
+// N42: the elements of `new T[n]*(a, b)`.
+static class __NewBFFill {
+	public static T* Of<T>(T* p, T[] v) {
+		for (int i < v.Count) p[i] = v[i];
+		delete v;
+		return p;
+	}
+}
+
 // N30: `append T[n]*` in a constructor. Upstream puts the block inside the
 // object; NewBF allocates it zeroed, links it to the class's hidden chain
 // field (`head`), and that field's destructor frees the chain with the

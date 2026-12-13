@@ -56,6 +56,23 @@ impl<'a> Checker<'a, '_> {
     }
 
     pub fn accessible(&mut self, m: &Mem<'a>, name: Span, through: &Ty) {
+        // N42: a type and its extension may each declare a field of one name,
+        // but nothing that sees both can say which it means.
+        if self.ix.decls[m.owner].parts.len() > 1 && matches!(m.m, Member::Field { .. }) {
+            let n = super::ty::member_name(m.m, self.ix.src(m.part.file)).unwrap_or("");
+            let all = self.ix.own(m.owner, &[], n);
+            if let [a, b, ..] = &all.iter().filter(|m| matches!(m.m, Member::Field { .. })).collect::<Vec<_>>()[..]
+                && !std::ptr::eq(a.part.td, b.part.td)
+            {
+                let place = |m: &Mem<'a>| {
+                    let f = &self.ix.files[m.part.file];
+                    format!("{}:{}", f.name, crate::lower::line_of(f.src, m.m.span()))
+                };
+                let message = format!("ambiguous: `{}` has a field `{n}` at {} and another at {}", self.ix.decls[m.owner].name, place(a), place(b));
+                self.refuse(name, message);
+                return;
+            }
+        }
         if self.can_use(m, through) || self.is_friend(name) {
             return;
         }
@@ -277,6 +294,9 @@ impl<'a> Checker<'a, '_> {
         let mut seen: Vec<&str> = Vec::new();
         for a in arms {
             for p in a.pattern.iter().chain(&a.extra) {
+                if crate::lower::when_pattern(p, self.src) {
+                    continue;
+                }
                 let (name, args) = match p {
                     Expr::DotIdent { name, .. } | Expr::Member { name, .. } | Expr::Ident(name) => (self.text(*name), &[][..]),
                     Expr::Call { callee, args, .. } => match &**callee {

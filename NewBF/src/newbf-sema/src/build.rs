@@ -318,6 +318,7 @@ impl Builder {
                     name,
                     generic_params,
                     params,
+                    constraints: _,
                     body,
                 } => {
                     let ret = self.lower_type(&Type::Error(*name), f);

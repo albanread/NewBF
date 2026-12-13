@@ -68,6 +68,12 @@ extension StringView {
 	}
 	public void RemoveToEnd(int start) mut { this.mLength = start; }
 	public void Adjust(int by) mut { this.mPtr = this.mPtr + by; this.mLength = this.mLength - by; }
+	public StringView Slice(int index) { return StringView(this.mPtr + index, this.mLength - index); }
+	public StringView Slice(int index, int length) { return StringView(this.mPtr + index, length); }
+	public void CopyTo(Span<char8> destination) {
+		Runtime.Assert(destination.Length >= this.mLength, "StringView.CopyTo: no room");
+		Internal.MemMove(destination.Ptr, this.mPtr, this.mLength);
+	}
 	public char8* EndPtr { get { return this.mPtr + this.mLength; } }
 	public bool IsNull { get { return this.mPtr == null; } }
 	public bool IsWhiteSpace {

@@ -10,8 +10,7 @@
 //     `mPtr`/`mLength` (it binds `ref` elements and `@x` in place); the
 //     Enumerator below serves code that calls `GetEnumerator()` itself.
 //   - No `IEnumerable<T>` base yet (NewBF's interface returns a heap
-//     enumerator; a struct would need its result boxed), no Sort, no
-//     Index/IndexRange indexers, no OptSpan.
+//     enumerator; a struct would need its result boxed), no OptSpan.
 //   - A heap `T[]` in NewBF is a pointer to its first element with the count
 //     just before it, so `(T*)(void*)array` and `array.Count` replace
 //     upstream's `[Friend]GetRef(0)` / `mLength`.
@@ -196,6 +195,39 @@ struct Span<T>
 		T* dst = array.Ptr;
 		for (int i = 0; i < count; i++)
 			dst[i + arrayIndex] = mPtr[i + index];
+	}
+
+	// N42: in place; two that are equal keep their order.
+	public void Sort(delegate int(T a, T b) comp) {
+		int n = this.mLength;
+		if (n < 2) { return; }
+		T* at = this.mPtr;
+		T* to = (T*)Internal.Malloc(n * strideof(T));
+		for (int width = 1; width < n; width *= 2) {
+			for (int lo = 0; lo < n; lo += width * 2) {
+				int mid = lo + width < n ? lo + width : n;
+				int hi = mid + width < n ? mid + width : n;
+				int a = lo;
+				int b = mid;
+				for (int k = lo; k < hi; k++) {
+					if (a < mid && (b >= hi || comp(at[b], at[a]) >= 0)) { to[k] = at[a]; a++; }
+					else { to[k] = at[b]; b++; }
+				}
+			}
+			for (int k = 0; k < n; k++) { at[k] = to[k]; }
+		}
+		Internal.Free(to);
+	}
+	public void Reverse() {
+		int i = 0;
+		int j = this.mLength - 1;
+		while (i < j) {
+			T v = this.mPtr[i];
+			this.mPtr[i] = this.mPtr[j];
+			this.mPtr[j] = v;
+			i++;
+			j--;
+		}
 	}
 
 	public Span<uint8> ToRawData()

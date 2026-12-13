@@ -402,6 +402,7 @@ impl<'a> Parser<'a> {
                             | TokenKind::Semicolon
                             | TokenKind::RBracket
                             | TokenKind::RBrace
+                            | TokenKind::Eof
                     )
                 {
                     self.bump(); // ?
@@ -564,7 +565,8 @@ impl<'a> Parser<'a> {
                 } else
                 if matches!(self.kind(), TokenKind::Ident | TokenKind::Keyword(_)) {
                     self.bump();
-                    Some(q)
+                    // (N42: `new:ScopedAlloc! T()`, with its `!`.)
+                    if matches!(kw, PrefixKw::New) && self.eat(TokenKind::Bang) { Some(self.finish(q.lo)) } else { Some(q) }
                 } else {
                     self.error("expected qualifier after `:`");
                     None
@@ -572,7 +574,7 @@ impl<'a> Parser<'a> {
             } else {
                 None
             };
-            let operand = if matches!(kw, PrefixKw::New | PrefixKw::Scope | PrefixKw::Append)
+            let mut operand = if matches!(kw, PrefixKw::New | PrefixKw::Scope | PrefixKw::Append)
                 && let Some(elem) = self.try_elem_type()
             {
                 self.postfix(elem)
@@ -591,10 +593,20 @@ impl<'a> Parser<'a> {
                 }
                 // Constructor args after a pointer-suffixed allocation
                 // type: `append uint8[size]*(?)`.
+                // N42: elements are kept: a call of the `T[n]*`, whose span
+                // has the star.
                 if self.at(TokenKind::LParen) {
+                    let star = self.finish(lo);
                     self.bump();
-                    let _ = self.arg_list(TokenKind::RParen);
+                    let args = self.arg_list(TokenKind::RParen);
                     self.expect(TokenKind::RParen, "`)` to close allocation args");
+                    if !matches!(&args[..], [] | [Expr::Ident(_)]) || matches!(&args[..], [Expr::Ident(s)] if s.text(self.src) != "?") {
+                        if let Expr::Index { span, .. } = &mut operand {
+                            span.hi = star.hi;
+                            let span = Span { hi: self.finish(lo).hi, ..*span };
+                            operand = Expr::Call { span, callee: Box::new(operand), args };
+                        }
+                    }
                 }
                 // Object/collection initializer: `new T() { a = 1, b }`.
                 if self.at(TokenKind::LBrace) {
@@ -604,6 +616,22 @@ impl<'a> Parser<'a> {
                 // `scope [&]() => {…} ~ { b++ };` — runs on scope exit. Block
                 // or expression form.
                 // N38: the lowering finds it in the span, and refuses it.
+                // N42: that of a lambda is kept: `~` called with the lambda and
+                // one of what follows, which the check pass writes out.
+                let lambda = matches!(kw, PrefixKw::New | PrefixKw::Scope) && matches!(operand, Expr::Lambda { .. });
+                if lambda && !self.in_field_init && self.at(TokenKind::Tilde) {
+                    let made = Expr::Prefix { span: self.finish(lo), kw, qualifier, operand: Box::new(operand) };
+                    let tilde = self.bump().span;
+                    let dlo = self.start();
+                    let body = if self.at(TokenKind::LBrace) {
+                        self.block()
+                    } else {
+                        let expr = self.expr();
+                        Stmt::Expr { span: self.finish(dlo), expr }
+                    };
+                    let after = Expr::Lambda { span: self.finish(dlo), params: Vec::new(), body: Box::new(body) };
+                    return Expr::Call { span: self.finish(lo), callee: Box::new(Expr::Ident(tilde)), args: vec![made, after] };
+                }
                 if !self.in_field_init && self.eat(TokenKind::Tilde) {
                     if self.at(TokenKind::LBrace) {
                         self.skip_balanced(TokenKind::LBrace, TokenKind::RBrace);
@@ -1481,7 +1509,9 @@ impl<'a> Parser<'a> {
                         "int" | "uint" | "int8" | "int16" | "int32" | "int64" | "uint8" | "uint16"
                         | "uint32" | "uint64" | "float" | "double" | "bool" | "char8" | "char16"
                         | "char32" | "void"));
-            let commit = Self::can_start_unary(self.kind())
+            // (N42: `(f[1])()` is a call; nothing is cast.)
+            let called = self.at(TokenKind::LParen) && self.nth_kind(1) == TokenKind::RParen && self.nth_kind(2) != TokenKind::FatArrow;
+            let commit = !called && Self::can_start_unary(self.kind())
                 || (definite
                     && matches!(
                         self.kind(),
@@ -1506,6 +1536,19 @@ impl<'a> Parser<'a> {
             }
         }
         self.restore(save);
+        if matches!(ty, Type::Path { .. }) && could_be_cast {
+            // N42: `(f)()` calls `f`.
+            self.bump(); // (
+            let inner = self.expr();
+            if matches!(inner, Expr::Ident(_) | Expr::Member { .. })
+                && self.eat(TokenKind::RParen)
+                && self.at(TokenKind::LParen)
+                && self.nth_kind(1) == TokenKind::RParen
+            {
+                return inner;
+            }
+            self.restore(save);
+        }
         // N29: `(int32 a, float b)(2, 3.0f)` — a tuple type (names allowed)
         // applied to a tuple of values: a cast that builds the tuple.
         {
@@ -1573,6 +1616,10 @@ impl<'a> Parser<'a> {
         // `(x) => …` — single-param lambda.
         if self.at(TokenKind::FatArrow) {
             return self.lambda_body(lo, Self::lambda_param_names(std::slice::from_ref(&inner)));
+        }
+        // (N42: `((f))()`, which the check pass may make of `(f)()`.)
+        if self.at(TokenKind::LParen) && matches!(inner, Expr::Paren { .. }) {
+            return inner;
         }
         Expr::Paren {
             span: self.finish(lo),
@@ -2090,7 +2137,9 @@ impl<'a> Parser<'a> {
         let lo = self.start();
         let save = self.save();
         let return_ty = self.ty();
-        if self.diagnostics.len() > save.diag_len || !self.at(TokenKind::Ident) {
+        // (N42: `(void)F();` is a call: there is no tuple of one.)
+        let cast = matches!(&return_ty, Type::Tuple { elems, .. } if elems.len() == 1);
+        if cast || self.diagnostics.len() > save.diag_len || !self.at(TokenKind::Ident) {
             self.restore(save);
             return None;
         }
@@ -2178,7 +2227,9 @@ impl<'a> Parser<'a> {
         let save = self.save();
         let ty = self.ty();
         // Demand: no errors, current is Ident, next is `=`/`;`/`,`/`)`.
-        if self.diagnostics.len() > save.diag_len || !self.at(TokenKind::Ident) {
+        // (N42: `(void)n;` is a cast: there is no tuple of one.)
+        let cast = matches!(&ty, Type::Tuple { elems, .. } if elems.len() == 1);
+        if cast || self.diagnostics.len() > save.diag_len || !self.at(TokenKind::Ident) {
             self.restore(save);
             return None;
         }
@@ -2254,6 +2305,8 @@ impl<'a> Parser<'a> {
             let pattern = if self.eat_kw(Keyword::Case) {
                 let cast = (self.at_kw(Keyword::Let) || self.at_kw(Keyword::Var))
                     && self.nth_kind(2) == TokenKind::Keyword(Keyword::As);
+                // N42: `case when <condition>:`, also as one of several.
+                let only = self.eat_kw(Keyword::When);
                 let first = if cast {
                     let e = self.unary();
                     self.pattern_as();
@@ -2267,6 +2320,7 @@ impl<'a> Parser<'a> {
                         break;
                     }
                     let before = self.pos;
+                    self.eat_kw(Keyword::When);
                     let e = self.expr();
                     if self.pos == before {
                         break;
@@ -2275,7 +2329,7 @@ impl<'a> Parser<'a> {
                 }
                 // Optional `when <guard>` clause: `case .Circle(let x, let y)
                 // when x == 10:`. Captured so lowering can gate the arm on it.
-                if self.eat_kw(Keyword::When) {
+                if !only && self.eat_kw(Keyword::When) {
                     guard = Some(self.expr());
                 }
                 Some(first)
@@ -4112,7 +4166,7 @@ impl<'a> Parser<'a> {
             } else {
                 Vec::new()
             };
-            let _ = self.where_clauses();
+            let constraints = self.where_clauses();
             let body = self.method_body();
             return Member::Mixin {
                 span: self.finish(lo),
@@ -4121,6 +4175,7 @@ impl<'a> Parser<'a> {
                 name,
                 generic_params,
                 params,
+                constraints,
                 body,
             };
         }
@@ -5038,7 +5093,15 @@ fn interp_expr_len(hole: &str) -> usize {
                     return i; // format separator
                 }
             }
-            b',' if depth == 0 => return i,
+            // (N42: another begins the next of `Pair<K, V>.sCount`'s.)
+            b',' if depth == 0 => {
+                let rest = hole[i + 1..].trim_start();
+                let rest = rest.strip_prefix(['-', '+']).unwrap_or(rest);
+                let after = rest.trim_start_matches(|c: char| c.is_ascii_digit());
+                if after.len() < rest.len() && (after.trim().is_empty() || after.trim_start().starts_with(':')) {
+                    return i;
+                }
+            }
             _ => {}
         }
         i += 1;

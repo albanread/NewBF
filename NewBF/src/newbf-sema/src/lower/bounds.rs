@@ -158,7 +158,7 @@ impl Lowerer<'_> {
                 _ => None,
             };
             if let Some(f) = field
-                && let Some(i) = self.structs.defs[id.0 as usize].fields.iter().position(|d| d.name == f)
+                && let Some(i) = self.structs.defs[id.0 as usize].fields.iter().rposition(|d| d.name == f)
             {
                 return Some((id, i as u32));
             }

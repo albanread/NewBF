@@ -1,7 +1,7 @@
 // expect: 0
 // N37: an implicit box is the block's own: one made in a loop, a condition or
 // a `=>` body is right for as long as it is used, and is freed. A `scope`
-// object of an `if` in a loop is freed once, one of a `=>` body at all.
+// object of an `if` in a loop goes with the `if`, one of a `=>` body at all.
 using System;
 using System.Collections;
 enum E { A, B }
@@ -18,7 +18,7 @@ class Program {
 	static int One() => Use(scope D(5));
 	static int32 Cond() {
 		int t = 0;
-		for (int i < 3) { if (i == 0) t += Use(scope D(i + 1)); if (sLive != (i == 0 ? 1 : 0)) return 20; }
+		for (int i < 3) { if (i == 0) t += Use(scope D(i + 1)); if (sLive != 0) return 20; }
 		for (int i < 4) { int z = i == 1 ? Use(scope D(i)) : 0; t += z; }
 		if (sLive != 0 || t != 2) return 21;
 		if (One() != 5 || sLive != 0) return 22;

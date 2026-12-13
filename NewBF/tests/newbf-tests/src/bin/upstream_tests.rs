@@ -273,14 +273,18 @@ fn bf_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+/// The projects that the one in `dir` names as dependencies.
+fn named(dir: &Path, root: &Path) -> Vec<PathBuf> {
+    let toml = std::fs::read_to_string(dir.join("BeefProj.toml")).unwrap_or_default();
+    let Some(line) = toml.lines().find_map(|l| l.trim().strip_prefix("Dependencies")) else { return Vec::new() };
+    let names = line.trim_start_matches([' ', '=', '{']).split(',').filter_map(|d| d.split('=').next());
+    names.map(|n| root.join(n.trim())).filter(|dep| dep != dir && dep.join("src").is_dir()).collect()
+}
+
 /// The projects the one in `dir` depends on, each before what needs it.
 fn dependencies(dir: &Path, root: &Path, out: &mut Vec<PathBuf>) {
-    let toml = std::fs::read_to_string(dir.join("BeefProj.toml")).unwrap_or_default();
-    let Some(line) = toml.lines().find_map(|l| l.trim().strip_prefix("Dependencies")) else { return };
-    let names = line.trim_start_matches([' ', '=', '{']).split(',').filter_map(|d| d.split('=').next());
-    for n in names {
-        let dep = root.join(n.trim());
-        if dep != dir && dep.join("src").is_dir() && !out.contains(&dep) {
+    for dep in named(dir, root) {
+        if !out.contains(&dep) {
             dependencies(&dep, root, out);
             out.push(dep);
         }
@@ -307,8 +311,23 @@ fn child(path: &Path, skip: usize) {
     };
     let own = std::mem::take(&mut paths);
     let mut deps = Vec::new();
-    dependencies(&project, &root.unwrap_or_default(), &mut deps);
-    deps.iter().for_each(|d| bf_files(&d.join("src"), &mut paths));
+    let root = root.unwrap_or_default();
+    dependencies(&project, &root, &mut deps);
+    // N42: which project each file is in. The corlib is 0; the one that is
+    // tested comes last, and the shim, which all of them may use, is in 0.
+    let mut of = Vec::new();
+    for (i, d) in deps.iter().enumerate() {
+        bf_files(&d.join("src"), &mut paths);
+        of.resize(paths.len(), i as u16 + 1);
+    }
+    let last = deps.len() as u16 + 1;
+    let at = |d: &PathBuf| deps.iter().position(|x| x == d).map(|i| i as u16 + 1);
+    let mut needs = vec![Vec::new()];
+    needs.extend(deps.iter().map(|d| named(d, &root).iter().filter_map(at).collect()));
+    needs.push((1..last).collect());
+    of.resize(paths.len() + own.len(), last);
+    of.push(0);
+    newbf_sema::set_projects(&of.iter().enumerate().map(|(i, p)| (FileId(i as u32), *p)).collect::<Vec<_>>(), &needs);
     let own_at = paths.len()..paths.len() + own.len();
     paths.extend(own);
     let mut texts: Vec<(String, String)> = Vec::new();

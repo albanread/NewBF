@@ -191,6 +191,8 @@ pub(super) enum Ty {
     Fn { dlg: bool, ret: Rc<Ty>, params: Rc<[Ty]>, outs: Outs },
     /// A type parameter.
     Param(Rc<str>),
+    /// N42: the number given to a `const` parameter (`Matrix<int, 3>`).
+    Const(i128),
     /// A type itself, where an expression names one (`Foo.Bar`).
     Meta(Rc<Ty>),
     /// `Event<D>` or `event D`: only what its handlers are is known.
@@ -205,6 +207,18 @@ impl Ty {
             Ty::Ptr(t) | Ty::Array(t, _) | Ty::Sized(t, _) | Ty::Nullable(t) => t.is_unknown(),
             Ty::Tuple(e) => e.iter().any(|(_, t)| t.is_unknown()),
             Ty::Fn { ret, params, .. } => ret.is_unknown() || params.iter().any(Ty::is_unknown),
+            _ => false,
+        }
+    }
+
+    /// The same, but the code's own type parameters are known.
+    pub fn is_open(&self) -> bool {
+        match self {
+            Ty::Unknown | Ty::Meta(_) | Ty::Event(_) => true,
+            Ty::Named(_, a) => a.iter().any(Ty::is_open),
+            Ty::Ptr(t) | Ty::Array(t, _) | Ty::Sized(t, _) | Ty::Nullable(t) => t.is_open(),
+            Ty::Tuple(e) => e.iter().any(|(_, t)| t.is_open()),
+            Ty::Fn { ret, params, .. } => ret.is_open() || params.iter().any(Ty::is_open),
             _ => false,
         }
     }
@@ -294,6 +308,8 @@ pub(super) struct File<'a> {
     pub name: &'a str,
     pub src: &'a str,
     pub user: bool,
+    /// N42: whose declarations these are (`projects.rs`).
+    pub project: u16,
     /// `using Ns;`: the namespace it stands in, and `Ns`.
     usings: Vec<(Rc<str>, String)>,
     /// `using static Type;`
@@ -340,11 +356,18 @@ pub(super) struct Index<'a> {
     /// [`Index::shape`], what the parameters of each are.
     pub same: HashMap<(&'a str, String), Vec<String>>,
     pub same_names: crate::fxmap::HashSet<&'a str>,
+    /// N42: the names that a type of the program hides of a base's, or has
+    /// beside an interface's own (`int IFace.M()`), and those of them generic
+    /// code asks of a type parameter, each with the type it asks them of.
+    pub hidden: crate::fxmap::HashSet<&'a str>,
     /// N40: what the type parameters of the method being read are, for a
     /// `decltype(default(T).M())` in what it gives.
     pub bound: std::cell::RefCell<Vec<(&'a str, Ty)>>,
     /// N41: what each `decltype(e)` read so far is, by its file and its place.
     pub decltypes: std::cell::RefCell<HashMap<(u32, u32), Ty>>,
+    /// N42: the project of the code that is read: what others declare that it
+    /// does not depend on is not there for it.
+    pub from: std::cell::Cell<u16>,
     /// Member positions by name, for each type met.
     members: std::cell::RefCell<HashMap<usize, Rc<HashMap<&'a str, Vec<(usize, usize)>>>>>,
 }
@@ -398,9 +421,9 @@ pub(super) fn modifiers(m: &Member) -> &[(Modifier, Span)] {
 }
 
 impl<'a> Index<'a> {
-    pub fn add_file(&mut self, name: &'a str, src: &'a str, unit: &'a CompUnit, user: bool) {
+    pub fn add_file(&mut self, name: &'a str, src: &'a str, unit: &'a CompUnit, user: bool, project: u16) {
         let file = self.files.len();
-        self.files.push(File { name, src, user, usings: Vec::new(), statics: Vec::new() });
+        self.files.push(File { name, src, user, project, usings: Vec::new(), statics: Vec::new() });
         self.items(&unit.items, "", file);
     }
 
@@ -546,6 +569,38 @@ impl<'a> Index<'a> {
             }
         }
         self.find_same();
+        self.find_hidden();
+    }
+
+    fn find_hidden(&mut self) {
+        let mut found: Vec<&'a str> = Vec::new();
+        for (i, d) in self.decls.iter().enumerate() {
+            let Some(td) = d.td() else { continue };
+            if !self.files[d.file].user || td.kind == TypeKind::Interface || td.bases.is_empty() && d.parts.len() < 2 {
+                continue;
+            }
+            let base = self.base_class(i);
+            for p in &d.parts {
+                let src = self.files[p.file].src;
+                for m in &p.td.members {
+                    let (name, explicit) = match m {
+                        Member::Method { name, explicit_iface, .. } | Member::Property { name, explicit_iface, .. } => (name, explicit_iface.is_some()),
+                        Member::Field { name, .. } => (name, false),
+                        _ => continue,
+                    };
+                    let n = name.text(src);
+                    if !n.starts_with(|c: char| c.is_alphabetic() || c == '_') || n == "this" || found.contains(&n) {
+                        continue;
+                    }
+                    let hides = explicit && self.own(i, &[], n).len() > 1
+                        || !has(modifiers(m), Modifier::Override) && base.as_ref().is_some_and(|b| !self.methods(b, n).is_empty());
+                    if hides {
+                        found.push(n);
+                    }
+                }
+            }
+        }
+        self.hidden = found.into_iter().collect();
     }
 
     fn find_same(&mut self) {
@@ -611,8 +666,15 @@ impl<'a> Index<'a> {
         };
         let at = self.place_in(owner, part);
         let mut out = String::new();
+        // N42: which of those that take a delegate (or a function) a lambda is
+        // for, only this pass can say: each has a name of its own.
+        let takes = params.iter().any(|p| matches!(self.ty(&p.ty, &at), Ty::Fn { .. }));
+        if takes && lowered && !params.iter().any(|p| matches!(p.modifier, Some((ParamModifier::Params, _)))) {
+            return Some("with a delegate".into());
+        }
         for p in params {
             match p.modifier {
+                Some((ParamModifier::This, _)) if takes => {}
                 Some((ParamModifier::This | ParamModifier::ThisRef | ParamModifier::Params, _)) => return None,
                 Some((k, _)) => out.push_str(&format!("{k:?} ")),
                 None => {}
@@ -933,6 +995,10 @@ impl<'a> Index<'a> {
                     None => self.given_by_default(expr, src),
                 };
             }
+            Type::ConstArg { value, .. } => match self.const_int(value, at, &|_| None, 0) {
+                Some(n) => Ty::Const(n),
+                None => return Found::Maybe,
+            },
             _ => return Found::Maybe,
         })
     }
@@ -1100,6 +1166,13 @@ impl<'a> Index<'a> {
         found(id, args)
     }
 
+    /// Whether `t`, or what it derives from, declares a type called `n`.
+    pub fn nests(&self, t: &Ty, n: &str) -> bool {
+        let Ty::Named(id, _) = t else { return false };
+        let of = self.bases_deep(*id);
+        self.by_name.get(n).is_some_and(|l| l.iter().any(|&i| self.decls[i].outer.is_some_and(|o| o == *id || of.contains(&o))))
+    }
+
     /// The type a declaration is, with these arguments: an alias is what it
     /// names.
     pub fn decl_ty(&self, id: usize, args: Vec<Ty>) -> Found {
@@ -1170,7 +1243,9 @@ impl<'a> Index<'a> {
     pub fn own(&self, id: usize, args: &[Ty], name: &str) -> Vec<Mem<'a>> {
         let Some(at) = self.own_members(id).get(name).cloned() else { return Vec::new() };
         let d = &self.decls[id];
+        let from = self.from.get();
         at.into_iter()
+            .filter(|(pi, _)| from == 0 || crate::projects::sees(from, self.files[d.parts[*pi].file].project))
             .map(|(pi, mi)| {
                 let part = d.parts[pi];
                 let src = self.files[part.file].src;
@@ -1405,6 +1480,7 @@ impl<'a> Index<'a> {
                 format!("{} {}({})", if *dlg { "delegate" } else { "function" }, self.show(ret), list(params))
             }
             Ty::Param(n) => n.to_string(),
+            Ty::Const(n) => n.to_string(),
             Ty::Meta(t) => self.show(t),
             Ty::Event(t) => format!("Event<{}>", self.show(t)),
         }

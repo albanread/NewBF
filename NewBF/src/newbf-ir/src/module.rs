@@ -242,6 +242,10 @@ pub struct Module {
     /// opaque storage of `size` bytes aligned to `align` and addresses field
     /// `i` at byte `offsets[i]`. Default empty.
     pub explicit_layouts: std::collections::HashMap<u32, ExplicitLayout>,
+    /// N42: the size of an object of each class (and of each struct), by
+    /// struct index, without the room at its end: upstream's `InstanceSize`,
+    /// and what an allocation of a class asks for.
+    pub inst_sizes: std::collections::HashMap<u32, u64>,
     pub funcs: Vec<Function>,
     pub vtables: Vec<VtableDef>,
     pub globals: Vec<GlobalDef>,
@@ -328,6 +332,7 @@ impl Module {
             name: name.into(),
             structs: Vec::new(),
             explicit_layouts: std::collections::HashMap::new(),
+            inst_sizes: std::collections::HashMap::new(),
             funcs: Vec::new(),
             vtables: Vec::new(),
             globals: Vec::new(),

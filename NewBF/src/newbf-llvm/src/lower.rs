@@ -244,18 +244,21 @@ impl<'ctx> Codegen<'ctx, '_> {
         }
         for (i, s) in ir.structs.iter().enumerate() {
             let st = self.struct_types[i];
-            // N20: opaque storage, `align`-sized words up to the stride.
+            // N20: opaque storage: `align`-sized words, and what is left of
+            // the size (N42: no more, for a store writes all of it, and the
+            // fields of a struct over this one lie behind its last byte).
             if let Some(l) = self.explicit.get(&(i as u32)) {
                 let a = l.align.clamp(1, 16);
-                let words = l.size.div_ceil(a);
-                let word = match a {
+                let word = |a: u64| match a {
                     1 => self.ctx.i8_type(),
                     2 => self.ctx.i16_type(),
                     4 => self.ctx.i32_type(),
                     8 => self.ctx.i64_type(),
                     _ => self.ctx.i128_type(),
                 };
-                st.set_body(&[word.array_type(words as u32).into()], false);
+                let mut body: Vec<BasicTypeEnum<'ctx>> = vec![word(a).array_type((l.size / a) as u32).into()];
+                body.extend([8, 4, 2, 1].into_iter().filter(|w| l.size % a & w != 0).map(|w| BasicTypeEnum::from(word(w))));
+                st.set_body(&body, false);
                 continue;
             }
             let fields: Vec<BasicTypeEnum<'ctx>> =
@@ -609,6 +612,12 @@ impl<'ctx> Codegen<'ctx, '_> {
             (private(method_ty.const_array(&infos), ".methodinfo"), infos.len() as u32)
         };
 
+        let inst_size = |id: newbf_ir::StructId, other: u32| {
+            let known = ir.inst_sizes.get(&id.0).map(|s| *s as u32);
+            let st = || self.struct_types.get(id.0 as usize).map(|st| self.target_data.get_abi_size(st) as u32);
+            known.or_else(st).unwrap_or(other)
+        };
+
         // The Type global pointers in dense-id order (for the registry table).
         let mut table_entries: Vec<PointerValue<'ctx>> = Vec::with_capacity(metas.len());
 
@@ -617,11 +626,7 @@ impl<'ctx> Codegen<'ctx, '_> {
 
             // The object instance size (the backend `get_size`), as an i32. The
             // struct id is into `ir.structs`, built 1:1 in `struct_types`.
-            let size = self
-                .struct_types
-                .get(tm.struct_id.0 as usize)
-                .map(|st| self.target_data.get_abi_size(st) as u32)
-                .unwrap_or(0);
+            let size = inst_size(tm.struct_id, 0);
 
             // Policy-gated FieldInfo array. Emitted ONLY when policy.has(FIELDS);
             // else `mFields` is null + count 0 (the strip differential). The
@@ -770,11 +775,7 @@ impl<'ctx> Codegen<'ctx, '_> {
         // typeof(float)`; ids past the registry table, no fields.
         for vt in &ir.value_types {
             let size = match vt.struct_id {
-                Some(id) => self
-                    .struct_types
-                    .get(id.0 as usize)
-                    .map(|st| self.target_data.get_abi_size(st) as u32)
-                    .unwrap_or(vt.size),
+                Some(id) => inst_size(id, vt.size),
                 None => vt.size,
             };
             let name_ptr = self.emit_cstr(&vt.name);

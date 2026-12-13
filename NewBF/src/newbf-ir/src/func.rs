@@ -177,6 +177,11 @@ impl FunctionBuilder {
         self.insts.len()
     }
 
+    /// N42: what the instruction `id` is.
+    pub fn inst_kind(&self, id: InstId) -> &InstKind {
+        &self.insts[id.0 as usize].kind
+    }
+
     /// N32: the number of blocks created so far.
     pub fn block_count(&self) -> usize {
         self.blocks.len()

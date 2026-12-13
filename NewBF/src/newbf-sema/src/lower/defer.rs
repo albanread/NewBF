@@ -49,8 +49,8 @@ pub(super) struct DeferList {
     cells: Vec<ScopeAlloc>,
 }
 
-enum DeferSite {
-    Run { st: Box<Stmt>, file: String, src: std::rc::Rc<str>, scopes: Vec<HashMap<String, Binding>>, kept: Vec<(Value, IrType)> },
+pub(super) enum DeferSite {
+    Run { st: Box<Stmt>, file: String, src: std::rc::Rc<str>, scopes: Vec<HashMap<String, Binding>>, kept: Vec<(Value, IrType)>, told: Box<Told> },
     /// An object of this class, or a closure's env, that the node keeps.
     Free(Option<StructId>),
     /// One of the block's own.
@@ -59,8 +59,9 @@ enum DeferSite {
 
 enum Target {
     Block,
+    Braces,
     Method,
-    Mixin,
+    Frame(usize),
 }
 
 /// The source with the names of kept values after it.
@@ -74,12 +75,12 @@ impl Lowerer<'_> {
     /// in a loop may come before the `defer::` that has already run.
     pub(super) fn prepare_defers(&mut self, body: &Stmt, src: &str) {
         let text = body.span().text(src);
-        if text.contains("defer:") || text.contains("defer :") {
+        if ["defer:", "defer :", "!::"].iter().any(|w| text.contains(w)) {
             self.defer_list(1, self.scopes.len() + 1);
         }
     }
 
-    fn defer_list(&mut self, frame: usize, scopes: usize) -> usize {
+    pub(super) fn defer_list(&mut self, frame: usize, scopes: usize) -> usize {
         if let Some(i) = self.defer_lists.iter().position(|l| l.frame == frame) {
             return i;
         }
@@ -98,18 +99,30 @@ impl Lowerer<'_> {
             Some(r) => {
                 let r = r.trim_start();
                 let word = r.split(|c: char| !(c.is_alphanumeric() || c == '_')).next().unwrap_or("");
-                if word != "mixin" {
-                    self.diag_at(whole, src, &format!("`defer:{word}` is not supported yet: `defer` waits for the end of its block, `defer::` for the end of the method"));
-                    return;
+                // N42: `defer:scope`: the braces around it.
+                if word == "scope" {
+                    return self.lower_defer_to(Target::Braces, whole, body, src);
                 }
-                if self.mixin_stack.is_empty() { Target::Method } else { Target::Mixin }
+                match self.frame_named(word) {
+                    Some(f) => Target::Frame(f),
+                    None => {
+                        let what = if word == "mixin" { "the scope that a mixin is called in, and this is no mixin".into() } else { format!("the end of what is labeled `{word}`, and nothing around it is") };
+                        self.diag_at(whole, src, &format!("`defer:{word}` waits for {what}"));
+                        return;
+                    }
+                }
             }
         };
+        self.lower_defer_to(target, whole, body, src);
+    }
+
+    fn lower_defer_to(&mut self, target: Target, whole: Span, body: &Stmt, src: &str) {
         let here = self.scope_allocs.len().saturating_sub(1);
         let (frame, scopes) = match target {
             Target::Block => (here, 0),
+            Target::Braces => (here - usize::from(self.no_braces == Some(here)), 0),
             Target::Method => (1.min(here), 0),
-            Target::Mixin => self.mixin_stack.last().map_or((here, 0), |m| (m.frame, m.scopes)),
+            Target::Frame(f) => (f, 0),
         };
         let wide = frame < here || self.defer_lists.iter().any(|l| l.frame == here && !l.sites.is_empty());
         let mut kept = Kept { src: String::new(), locals: Vec::new() };
@@ -132,11 +145,14 @@ impl Lowerer<'_> {
             return;
         }
         let li = self.defer_list(frame, scopes);
+        if frame != here {
+            self.adopt_frame(frame);
+        }
         let kept: Vec<(Value, IrType)> = kept.locals.iter().filter_map(|n| self.lookup(n)).collect();
         // A block reads the variables of the scope it waits for; a call reads
         // what it kept. What is bound to an address computed here is not
         // there at the end.
-        let depth = self.defer_lists[li].scopes;
+        let depth = if matches!(target, Target::Frame(_)) { 0 } else { self.defer_lists[li].scopes };
         let is_block = matches!(body, Stmt::Block { .. });
         let mut names: Vec<HashMap<String, Binding>> = self.scopes.clone();
         if is_block && depth > 0 {
@@ -147,7 +163,8 @@ impl Lowerer<'_> {
         }
         let vals = kept.iter().map(|(slot, t)| (self.fb.load(slot.clone(), *t), *t)).collect();
         let file = if self.file_name.is_empty() { file_of_src(src) } else { self.file_name.clone() };
-        self.add_node(li, vals, DeferSite::Run { st: Box::new(st), file, src: text, scopes: names, kept });
+        let told = Box::new(self.locals_told());
+        self.add_node(li, vals, DeferSite::Run { st: Box::new(st), file, src: text, scopes: names, kept, told });
     }
 
     /// What `scope::` in an inner block made joins the method's list, when it
@@ -161,7 +178,10 @@ impl Lowerer<'_> {
     /// After a statement of the block that has the list: its `scope`
     /// allocations join the list too.
     pub(super) fn adopt_allocs(&mut self) {
-        let here = self.scope_allocs.len() - 1;
+        self.adopt_frame(self.scope_allocs.len() - 1);
+    }
+
+    pub(super) fn adopt_frame(&mut self, here: usize) {
         let Some(li) = self.defer_lists.iter().position(|l| l.frame == here && !l.sites.is_empty()) else { return };
         let from = self.defer_lists[li].at.0;
         let frame = &mut self.scope_allocs[here].1;
@@ -195,7 +215,7 @@ impl Lowerer<'_> {
     }
 
     /// Add a node to the list: the one before, the site, the values.
-    fn add_node(&mut self, li: usize, vals: Vec<(Value, IrType)>, site: DeferSite) {
+    pub(super) fn add_node(&mut self, li: usize, vals: Vec<(Value, IrType)>, site: DeferSite) {
         let mut size = Value::int(16, IrType::I64);
         let mut at = Vec::new();
         for (_, t) in &vals {
@@ -283,6 +303,10 @@ impl Lowerer<'_> {
         {
             return e.clone();
         }
+        // (`f.Invoke()` of a function or a delegate: its value.)
+        if matches!(e, Expr::Ident(n) if self.fn_sigs.contains_key(n.text(src))) {
+            return self.keep(e, kept, src);
+        }
         match self.ty_of(e, src) {
             Some(IrType::Ref(_) | IrType::Ptr) => self.keep(e, kept, src),
             Some(IrType::Struct(_)) => match e {
@@ -358,6 +382,12 @@ impl Lowerer<'_> {
         let text = std::mem::take(&mut kept.src);
         let named = self.enter_src(src);
         self.stmt(&st, &text);
+        // (What the check pass says is a function's or a delegate's type.)
+        if let Expr::Cast { ty, .. } = strip_parens(e)
+            && let Some(sig) = local_fn_sig_ty(ty, src, self.structs, self.env)
+        {
+            self.fn_sigs.insert(name.clone(), sig);
+        }
         self.leave_src(named);
         kept.src = text;
         kept.locals.push(name);
@@ -423,17 +453,15 @@ impl Lowerer<'_> {
             let mine = self.fb.cmp(CmpPred::Eq, which.clone(), Value::int(k as i128, IrType::I64));
             self.fb.cond_br(mine, run, next);
             self.fb.switch_to(run);
-            let (st, file, src, scopes, kept) = match s {
-                DeferSite::Run { st, file, src, scopes, kept } => (st, file, src, scopes, kept),
+            let (st, file, src, scopes, kept, told) = match s {
+                DeferSite::Run { st, file, src, scopes, kept, told } => (st, file, src, scopes, kept, told),
                 DeferSite::Free(id) => {
                     let a = self.fb.elem_addr(node.clone(), IrType::U8, Value::int(16, IrType::I64));
                     let obj = self.fb.load(a, IrType::Ptr);
                     self.fb.call("newbf_free", vec![node.clone()], IrType::Void);
                     match id {
                         Some(id) => self.emit_destroy(obj, id),
-                        None => {
-                            self.fb.call("newbf_free", vec![obj], IrType::Void);
-                        }
+                        None => free_env(&mut self.fb, self.structs, obj),
                     }
                     self.fb.br(l.drain);
                     self.fb.switch_to(next);
@@ -459,6 +487,7 @@ impl Lowerer<'_> {
             }
             self.fb.call("newbf_free", vec![node.clone()], IrType::Void);
             let scopes = std::mem::replace(&mut self.scopes, scopes);
+            let told = self.tell(*told);
             let loops = std::mem::take(&mut self.loops);
             self.scopes.push(HashMap::default());
             let lists = std::mem::take(&mut self.defer_lists);
@@ -479,6 +508,7 @@ impl Lowerer<'_> {
             self.defer_lists = lists;
             self.loops = loops;
             self.scopes = scopes;
+            self.tell(told);
             if !self.terminated {
                 self.fb.br(l.drain);
             }

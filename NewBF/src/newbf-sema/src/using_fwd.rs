@@ -80,6 +80,10 @@ pub(crate) struct TInfo {
     /// N34: every instance constructor the type declares: its parameters'
     /// text, the arguments that forward them, its parameter count.
     pub(crate) ctors: Vec<(String, String, usize)>,
+    /// N42: the namespace it is in.
+    pub(crate) ns: String,
+    /// N42: the attributes of its fields, and of its methods (`true`).
+    pub(crate) member_attrs: Vec<(bool, String, AttrText)>,
 }
 
 #[derive(Clone, Debug)]
@@ -147,20 +151,77 @@ fn forward_params(params: &[newbf_parser::Param], src: &str) -> Option<(String, 
     Some((ps.join(", "), args.join(", ")))
 }
 
+fn attr_texts(attributes: &[newbf_parser::Attribute], src: &str) -> Vec<AttrText> {
+    let mut out = Vec::new();
+    for a in attributes {
+        let AstType::Path { segments, .. } = &a.name else { continue };
+        let Some(last) = segments.last() else { continue };
+        let mut at = AttrText { name: last.name.text(src).to_string(), pos: Vec::new(), named: Vec::new() };
+        for x in &a.args {
+            match x {
+                newbf_parser::Expr::Assign { target, value, .. } => {
+                    at.named.push((target.span().text(src).to_string(), value.span().text(src).to_string()))
+                }
+                _ => at.pos.push(x.span().text(src).to_string()),
+            }
+        }
+        out.push(at);
+    }
+    out
+}
+
 impl UsingIndex {
+    /// N42: the types that carry the attribute `want`, by name, and the
+    /// fields and methods that do.
+    pub(crate) fn carriers<'i>(&'i self, want: &'i str) -> impl Iterator<Item = (String, Option<(bool, &'i str)>, &'i AttrText)> {
+        let is = move |a: &AttrText| a.name == want || format!("{}Attribute", a.name) == want;
+        let mut all: Vec<(&String, &TInfo)> = self.types.iter().filter(|(_, i)| !i.generic).collect();
+        all.sort_by_key(|(p, _)| *p);
+        all.into_iter().flat_map(move |(path, i)| {
+            let full = join(&i.ns, path);
+            let own = full.clone();
+            (i.attrs.iter().filter(move |a| is(a)).map(move |a| (own.clone(), None, a)))
+                .chain(i.member_attrs.iter().filter(move |(_, _, a)| is(a)).map(move |(m, n, a)| (full.clone(), Some((*m, n.as_str())), a)))
+        })
+    }
+
+    fn set_ns(&mut self, td: &TypeDecl, src: &str, prefix: &str, ns: &str) {
+        let path = join(prefix, td.name.text(src));
+        for m in &td.members {
+            if let Member::Nested(inner) = m {
+                self.set_ns(inner, src, &path, ns);
+            }
+        }
+        if td.kind != TypeKind::Extension
+            && let Some(i) = self.types.get_mut(&path)
+        {
+            i.ns = ns.to_string();
+        }
+    }
+
     pub(crate) fn build(inputs: &[(&str, &newbf_parser::CompUnit)]) -> UsingIndex {
         let mut ix = UsingIndex::default();
         for (fi, (src, unit)) in inputs.iter().enumerate() {
-            ix.walk_items(&unit.items, src, fi, "");
+            ix.walk_items(&unit.items, src, fi, "", "");
         }
         ix
     }
 
-    fn walk_items(&mut self, items: &[Item], src: &str, fi: usize, prefix: &str) {
+    fn walk_items(&mut self, items: &[Item], src: &str, fi: usize, prefix: &str, ns: &str) {
+        let mut ns = ns.to_string();
         for it in items {
             match it {
-                Item::Namespace { body: Some(body), .. } => self.walk_items(body, src, fi, prefix),
-                Item::Type(td) => self.add_type(td, src, fi, prefix),
+                Item::Namespace { body, path, .. } => {
+                    let inner = join(&ns, &squash(path.span().text(src)));
+                    match body {
+                        Some(body) => self.walk_items(body, src, fi, prefix, &inner),
+                        None => ns = inner,
+                    }
+                }
+                Item::Type(td) => {
+                    self.add_type(td, src, fi, prefix);
+                    self.set_ns(td, src, prefix, &ns);
+                }
                 _ => {}
             }
         }
@@ -187,19 +248,15 @@ impl UsingIndex {
         if !enum_getters(td, src, td.kind == TypeKind::Extension).is_empty() {
             self.any = true;
         }
-        for a in &td.attributes {
-            let AstType::Path { segments, .. } = &a.name else { continue };
-            let Some(last) = segments.last() else { continue };
-            let mut at = AttrText { name: last.name.text(src).to_string(), pos: Vec::new(), named: Vec::new() };
-            for x in &a.args {
-                match x {
-                    newbf_parser::Expr::Assign { target, value, .. } => {
-                        at.named.push((target.span().text(src).to_string(), value.span().text(src).to_string()))
-                    }
-                    _ => at.pos.push(x.span().text(src).to_string()),
-                }
-            }
-            info.attrs.push(at);
+        info.attrs = attr_texts(&td.attributes, src);
+        for m in &td.members {
+            let (method, names, attributes) = match m {
+                Member::Field { name, attributes, .. } => (false, name, attributes),
+                Member::Method { name, attributes, .. } => (true, name, attributes),
+                _ => continue,
+            };
+            let of = attr_texts(attributes, src).into_iter().map(|a| (method, names.text(src).to_string(), a));
+            info.member_attrs.extend(of);
         }
         let e = self.types.entry(path).or_default();
         if info.kind.is_some() {
@@ -211,6 +268,7 @@ impl UsingIndex {
         }
         e.own.extend(info.own);
         e.attrs.extend(info.attrs);
+        e.member_attrs.extend(info.member_attrs);
         e.methods.extend(info.methods);
         e.ctors.extend(info.ctors);
         e.names.extend(info.names);

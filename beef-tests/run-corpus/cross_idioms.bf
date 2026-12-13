@@ -34,7 +34,7 @@ class Program {
 		bz.Zi(); T("z", bz.Z == 9);
 		let dz = scope Dz(); T("dz", dz.Q == 6 && dz.AsB() == dz && (dz.AsB() as Dz) === dz); _ = dz.Ad(2);
 		T("us", dz.n == 2);
-		String sb = scope String()..Append("ab")..Append("cd"); T(sb, sb == "abcd"); T("szs", sizeof(Sz) == 9 && strideof(Sz) == 12 && alignof(Sz) == 4);
+		String sb = scope String()..Append("ab")..Append("cd"); T(sb, sb == "abcd"); T("szs", sizeof(Sz) == 6 && strideof(Sz) == 8 && alignof(Sz) == 4);
 		Object o = dz; if (let d2 = o as Dz) T("as", d2.n == 2);
 		else T("as", false);
 		if (o is Bz) { } else T("isb", false);

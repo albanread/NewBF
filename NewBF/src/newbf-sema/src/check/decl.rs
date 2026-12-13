@@ -377,8 +377,8 @@ impl<'a> Checker<'a, '_> {
     /// extension's `base.M` still finds it.
     fn hidden_name(&self, n: &str, id: usize, of: Part<'a>) -> String {
         match self.ix.decls[id].parts.iter().position(|p| std::ptr::eq(p.td, of.td)) {
-            None | Some(0) => format!("{n}__root"),
-            Some(k) => format!("{n}__root{k}"),
+            None => format!("{n}{}0", newbf_ir::ROOT_MARK),
+            Some(k) => format!("{n}{}{k}", newbf_ir::ROOT_MARK),
         }
     }
 
@@ -391,9 +391,52 @@ impl<'a> Checker<'a, '_> {
         }
     }
 
+    /// N42: the method of the type itself that `base.M()` means in `m` of an
+    /// extension for some type arguments only (`where T : IDisposable`).
+    fn root_of(&self, m: &'a Member, id: usize, part: Part<'a>) -> Option<&'a Member> {
+        let root = *self.ix.decls[id].parts.first()?;
+        let calls = matches!(m, Member::Method { .. }) && m.span().text(self.ix.files[part.file].src).contains("base.");
+        if !calls || part.td.kind != TypeKind::Extension || part.td.constraints.is_empty() || !self.ix.files[root.file].user {
+            return None;
+        }
+        let old = self.same_in(m, id, part, root)?;
+        let bound = [Modifier::Virtual, Modifier::Abstract, Modifier::Override];
+        (!bound.iter().any(|b| has(modifiers(old), *b)) && matches!(old, Member::Method { generic_params, .. } if generic_params.is_empty())).then_some(old)
+    }
+
+    /// That one gets the name `base.M` is compiled as, and one of its own name
+    /// that calls it, for the types that the extension is not for.
+    fn keep_root(&mut self, m: &'a Member, id: usize, part: Part<'a>) {
+        let Some(old @ Member::Method { name, params, body, .. }) = self.root_of(m, id, part) else { return };
+        let root = self.ix.decls[id].parts[0];
+        let again = |x: &Part<'a>| !std::ptr::eq(x.td, part.td) && x.td.members.iter().any(|y| self.root_of(y, id, *x).is_some_and(|o| std::ptr::eq(o, old)));
+        if self.quiet > 0 || self.ix.decls[id].parts.iter().take_while(|p| !std::ptr::eq(p.td, part.td)).any(again) {
+            return;
+        }
+        let src = self.ix.files[root.file].src;
+        let at = match body {
+            newbf_parser::MethodBody::Block(b) => b.span().lo,
+            newbf_parser::MethodBody::Expr(e) => src[..e.span().lo as usize].rfind("=>").unwrap_or(0) as u32,
+            _ => return,
+        };
+        let n = name.text(src);
+        let hidden = self.hidden_name(n, id, root);
+        let word = |p: &Param| match p.modifier {
+            Some((newbf_parser::ParamModifier::Ref, _)) => "ref ",
+            Some((newbf_parser::ParamModifier::Out, _)) => "out ",
+            _ => "",
+        };
+        let args: Vec<String> = params.iter().filter_map(|p| Some(format!("{}{}", word(p), p.name?.text(src)))).collect();
+        let head = &src[old.span().lo as usize..at as usize];
+        let edit = |at: u32, over: u32, text: String| super::Edit { file: root.file - self.first, at, order: 1 << 41, over, text };
+        let edits = [edit(name.lo, name.hi - name.lo, hidden.clone()), edit(old.span().hi, 0, format!(" {head} => {hidden}({});", args.join(", ")))];
+        self.edits.extend(edits);
+    }
+
     /// Give what the extension `part` hides another name.
     fn hide_roots(&mut self, id: usize, part: Part<'a>) {
         for m in &part.td.members {
+            self.keep_root(m, id, part);
             // Of two extensions neither is nearer: upstream can't choose at a
             // call. (Two of the same text are the same whichever it is, and a
             // generator's later rounds say the same method with another body.)
@@ -453,7 +496,8 @@ impl<'a> Checker<'a, '_> {
         let n = &name[..name.find(|c: char| !c.is_alphanumeric() && c != '_').unwrap_or(name.len())];
         let lo = at.hi + (rest.len() - name.len()) as u32;
         let named = |m: &&'a Member| matches!(m, Member::Method { name, .. } | Member::Property { name, .. } if self.text(*name) == n);
-        let (_, hidden) = part.td.members.iter().filter(named).find_map(|m| self.hidden_by(m, id, part))?;
+        let root = part.td.members.iter().filter(named).find_map(|m| self.root_of(m, id, part).map(|old| (old, self.ix.decls[id].parts[0])));
+        let (_, hidden) = part.td.members.iter().filter(named).find_map(|m| self.hidden_by(m, id, part)).or(root)?;
         let hidden = self.hidden_name(n, id, hidden);
         self.put(at, "this".into());
         self.put(Span { lo, hi: lo + n.len() as u32, ..at }, hidden);
@@ -463,6 +507,7 @@ impl<'a> Checker<'a, '_> {
     pub fn type_rules(&mut self, id: usize, part: Part<'a>) {
         let td: &'a newbf_parser::TypeDecl = part.td;
         self.hide_roots(id, part);
+        self.declared_twice(id, part);
         let was = self.place.decl;
         for b in &td.bases {
             self.asked_type(b, false);
@@ -478,10 +523,45 @@ impl<'a> Checker<'a, '_> {
         let args: Vec<Ty> = self.ix.decls[id].gps.iter().map(|g| Ty::Param((*g).into())).collect();
         let me = self.ix.named(id, args);
         let is_abstract = has(&td.modifiers, Modifier::Abstract);
+        // (The whole type is asked: what any project adds may be the answer.)
+        let from = self.ix.from.replace(0);
         if !is_abstract {
             self.abstract_left(&me, td.name);
         }
         self.interfaces_left(&me, td.name, is_abstract);
+        self.ix.from.set(from);
+    }
+
+    /// N42: two fields, or a field and a property, of one name in one body,
+    /// or in a type and an extension whose project sees the other (one that
+    /// says `new` has storage of its own, and one that nobody sees as well).
+    fn declared_twice(&mut self, id: usize, part: Part<'a>) {
+        let mut seen: crate::fxmap::HashSet<&'a str> = Default::default();
+        for m in &part.td.members {
+            let (what, name) = match m {
+                Member::Field { name, .. } => ("field", name),
+                Member::Property { name, explicit_iface: None, index_params, .. } if index_params.is_empty() => ("property", name),
+                Member::EnumCase { name, .. } => ("case", name),
+                _ => continue,
+            };
+            let n = self.text(*name);
+            if n.starts_with(|c: char| c.is_alphabetic() || c == '_') && !seen.insert(n) {
+                self.refuse(*name, format!("a {what} named `{n}` has already been declared in `{}`", self.text(part.td.name)));
+                continue;
+            }
+            if self.ix.decls[id].parts.len() < 2 || !matches!(m, Member::Field { .. }) || has(modifiers(m), Modifier::New) {
+                continue;
+            }
+            let me = self.ix.decls[id].parts.iter().position(|p| std::ptr::eq(p.td, part.td));
+            let first = self.ix.own(id, &[], n).into_iter().find(|o| {
+                matches!(o.m, Member::Field { .. }) && self.ix.decls[id].parts.iter().position(|p| std::ptr::eq(p.td, o.part.td)) < me
+            });
+            if let Some(o) = first {
+                let f = &self.ix.files[o.part.file];
+                let at = format!("{}:{}", f.name, crate::lower::line_of(f.src, o.m.span()));
+                self.refuse(*name, format!("a field named `{n}` has already been declared in `{}`, at {at}", self.ix.decls[id].name));
+            }
+        }
     }
 
     /// The abstract methods of the bases that nobody wrote.

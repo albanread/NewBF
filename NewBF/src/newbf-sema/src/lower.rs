@@ -36,6 +36,8 @@ mod bounds;
 mod defer;
 mod names;
 mod reflect;
+mod vias;
+pub(crate) use vias::set_vias;
 pub use bounds::set_bounds_checks;
 
 /// Whether a registered type is a value `struct` (inline aggregate), a `class`
@@ -198,6 +200,9 @@ struct StructTable {
     /// N23: per value struct, the interfaces it lists (transitively
     /// flattened); filled with the classes' `iface_bases`.
     struct_ifaces: HashMap<StructId, Vec<StructId>>,
+    /// N42: those of them that a struct has from its base, and the base that
+    /// declares each: its methods are the ones the interface means.
+    base_ifaces: HashMap<(StructId, StructId), StructId>,
     /// N23: value struct id -> its box class `S$box` (`$header`, `$value`),
     /// which implements the struct's interfaces through `$boxthunk`s.
     boxes: HashMap<StructId, StructId>,
@@ -210,6 +215,8 @@ struct StructTable {
     /// for it, and back: the name and the type of the value.
     val_boxes: HashMap<String, StructId>,
     box_vals: HashMap<StructId, (String, IrType)>,
+    /// N42: what the elements of the tuples in the boxes of a key are called.
+    tuple_boxes: RefCell<HashMap<String, std::collections::BTreeSet<String>>>,
     /// N19: the static-member prefixes `using static X;` brings into scope
     /// (`"Tests.Outer"` → `"Tests.Outer."` and `"Outer."`). Program-wide: a
     /// bare name falls back to them only when nothing else resolves it.
@@ -250,6 +257,12 @@ struct StructTable {
     unions: HashSet<StructId>,
     /// N40: what a value struct's `[CRepr]`, `[Packed(n)]` and `[Align(n)]` say.
     reprs: HashMap<StructId, Repr>,
+    /// N42: the program's own classes and structs whose fields upstream puts in
+    /// the order that leaves the least room between them: those that say
+    /// neither `[Ordered]` nor `[CRepr]` nor `[Packed]`.
+    own_order: HashSet<StructId>,
+    /// What `moves_fields` found, for this many fields.
+    moved: RefCell<HashMap<StructId, (usize, bool)>>,
     /// N20: every namespace segment declared (`namespace Tools.Sub` →
     /// `Tools`, `Sub`), so `Tools.Counter.sCount` drops its namespace.
     namespaces: HashSet<String>,
@@ -328,6 +341,8 @@ struct StructTable {
     /// same-name `pick_overload`. Filled from `Member::Method.explicit_iface`
     /// in IT-T2; read in IT-T3.
     explicit_impls: HashMap<(StructId, StructId, String), MethodSig>,
+    /// N42: the program has members marked by `vias.rs`.
+    has_vias: bool,
     /// Global per-interface vtable slot base: interface id -> first vtable slot
     /// every implementer reserves for it. Stable across all implementers.
     /// Computed in IT-T3 (`apply_itables`).
@@ -497,6 +512,8 @@ struct StructTable {
     /// N16: a generic local function, by its base `$localfn{N}` symbol: its
     /// type parameter names, return type and params (lowered per instance).
     gen_local_fns: HashMap<String, (Vec<String>, AstType, Vec<AstParam>)>,
+    /// N42: those whose bodies use their type parameters.
+    local_fn_generic: HashSet<Span>,
     /// N16: generic local function instances asked for by a call:
     /// `(base symbol, instance symbol, type arguments)`, emitted from a
     /// worklist (an instance's body may ask for more).
@@ -523,6 +540,8 @@ struct StructTable {
     lambda_variants: RefCell<HashMap<String, Vec<LambdaVariant>>>,
     /// N40: the program has a parameter that defaults to `Compiler.Caller…`.
     asks_caller: bool,
+    /// N42: the program has a delegate with a destructor (`new () => … ~ …`).
+    lambda_ends: bool,
     /// N40: the bodies being collected are a generic type's or method's.
     in_template: bool,
     /// N29: the inline lambdas written in a generic method's body: one no
@@ -672,6 +691,10 @@ struct MixinDef {
     within: Option<Span>,
     /// N40: the generic type it is a member of.
     template: Option<String>,
+    /// N42: where it is declared in its file, and which of its type parameters
+    /// have to be classes (`true`) or structs.
+    lo: u32,
+    refs: Vec<(String, bool)>,
     /// The mixin's simple name (the registry is keyed by this; stored here too so
     /// a `Vec<MixinDef>` value is self-describing).
     name: String,
@@ -848,6 +871,15 @@ enum DlgKey {
 }
 
 impl StructTable {
+    /// N42: the static field `name` of `id`, or of the nearest base class
+    /// that has one (`C.sCount` where `C : B` and `B` declares it).
+    fn static_up(&self, id: StructId, name: &str) -> Option<(String, IrType)> {
+        std::iter::successors(Some(id), |c| self.bases[c.0 as usize]).find_map(|c| {
+            let sym = format!("{}{name}", self.prefixes[c.0 as usize]);
+            self.statics.get(&sym).map(|t| (sym, *t))
+        })
+    }
+
     /// N35: whether `id` is a delegate value: `$Func` or a delegate type
     /// argument's struct.
     fn is_func(&self, id: StructId) -> bool {
@@ -1174,6 +1206,7 @@ impl StructTable {
         fill_iface_members(files, &monos, &mut t);
         collect_iface_bases(files, &monos, &mut t);
         mint_struct_boxes(&mut t);
+        t.lambda_ends = files.iter().any(|f| f.src.contains("__NewBFLambdaEnd.Of<"));
         t.asks_caller = files.iter().any(|f| f.src.contains("Compiler.Caller"));
         t.names_object = files.iter().any(|f| {
             // (N40: the corlib's that take one.)
@@ -1327,7 +1360,8 @@ impl StructTable {
             if differ == i32::MAX {
                 continue;
             }
-            let score = score as i32 - 512 * differ;
+            let shapes: Vec<ArgShape> = tys.iter().map(|t| ArgShape::Concrete(*t)).collect();
+            let score = score as i32 - 512 * differ - 1024 * pointers_to_classes(&c.params[1..], &shapes);
             if best.is_none_or(|(_, b)| score > b) {
                 best = Some((c, score));
             }
@@ -1391,7 +1425,7 @@ impl StructTable {
             if differ == i32::MAX {
                 continue;
             }
-            let raw = raw as i32 - 512 * differ;
+            let raw = raw as i32 - 512 * differ - 1024 * pointers_to_classes(formal, arg_shapes);
             if best.is_none_or(|(_, bs)| raw > bs) {
                 best = Some((c, raw));
             }
@@ -1827,7 +1861,7 @@ fn member_ty_of(t: &StructTable, owner: StructId, n: &str, this_ok: bool) -> Opt
     let mut cur = Some(owner);
     while let Some(id) = cur {
         let i = id.0 as usize;
-        if this_ok && let Some(f) = t.defs[i].fields.iter().find(|f| f.name == n) {
+        if this_ok && let Some(f) = t.defs[i].fields.iter().rev().find(|f| f.name == n) {
             return Some(f.ty);
         }
         if let Some(&ty) = t.statics.get(&format!("{}{n}", t.prefixes[i])) {
@@ -1842,7 +1876,10 @@ fn member_ty_of(t: &StructTable, owner: StructId, n: &str, this_ok: bool) -> Opt
             return Some(ty);
         }
     }
-    None
+    // N42: a global of a `static { }` block.
+    let all = t.using_statics.iter().filter(|(of, _)| of == "*");
+    let mut found = all.filter_map(|(_, p)| t.statics.get(&format!("{p}{n}")).copied());
+    found.next().filter(|ty| found.all(|o| o == *ty))
 }
 
 fn infer_targs(
@@ -2010,6 +2047,12 @@ fn index_type_generic_methods<'a>(
             }
             // Retained None bucket: bare cross-class static calls.
             out.entry((None, nm)).or_default().push((m, src));
+        }
+        // N42: and its generic mixins, as `M!`.
+        if let Member::Mixin { name, generic_params, .. } = m
+            && !generic_params.is_empty()
+        {
+            out.entry((None, format!("{}!", name.text(src)))).or_default().push((m, src));
         }
         if let Member::Nested(n) = m {
             index_type_generic_methods(n, src, t, out);
@@ -2597,13 +2640,25 @@ fn sized_ctor_type(callee: &Expr) -> Option<AstType> {
     let Expr::Index { span, base, args } = strip_parens(callee) else { return None };
     // N33: also `T[?](…)` (the parser's `?` placeholder; `sized_len` reads
     // the length recorded for it).
-    let (Expr::Ident(n), [size]) = (&**base, args.as_slice()) else { return None };
+    let [size] = args.as_slice() else { return None };
+    // N42: also `(int, String)[2](…)`, `List<int>[2](…)`.
+    fn named(e: &Expr) -> Option<AstType> {
+        Some(match e {
+            Expr::Ident(n) => AstType::Path { span: *n, segments: vec![TypeSeg { name: *n, args: vec![] }] },
+            Expr::Generic { .. } => ctor_type_path(e)?,
+            Expr::Tuple { span, elems } => {
+                AstType::Tuple { span: *span, elems: elems.iter().map(named).collect::<Option<_>>()?, names: vec![None; elems.len()] }
+            }
+            _ => return None,
+        })
+    }
+    let inner = Box::new(named(base)?);
     if !matches!(size, Expr::Int(_)) && size.span().hi.saturating_sub(size.span().lo) != 1 {
         return None;
     }
     Some(AstType::Sized {
         span: *span,
-        inner: Box::new(AstType::Path { span: *n, segments: vec![TypeSeg { name: *n, args: vec![] }] }),
+        inner,
         size: Box::new(size.clone()),
     })
 }
@@ -2666,8 +2721,11 @@ fn register_tuple_shape_named(etys: &[IrType], names: &[String], t: &mut StructT
 /// N30: the field index a member name selects on struct `id`: its own field
 /// of that name, or, on a named tuple, the element the name names.
 fn field_pos(t: &StructTable, id: StructId, name: &str) -> Option<usize> {
+    if t.has_vias && name.contains(newbf_ir::VIA_MARK) {
+        return vias::field_of(t, id, name);
+    }
     let def = &t.defs[id.0 as usize];
-    if let Some(i) = def.fields.iter().position(|f| f.name == name) {
+    if let Some(i) = def.fields.iter().rposition(|f| f.name == name) {
         return Some(i);
     }
     t.tuple_names.get(&id)?.iter().position(|n| n == name)
@@ -2850,6 +2908,9 @@ fn needs_explicit_layout(t: &StructTable, id: StructId) -> bool {
     if t.enum_cases.contains_key(&id) {
         return true;
     }
+    if std::iter::successors(Some(id), |c| t.bases[c.0 as usize]).any(|c| moves_fields(t, c)) {
+        return true;
+    }
     let mut cur = Some(id);
     while let Some(c) = cur {
         if !matches!(t.kinds[c.0 as usize], StructKind::Value) {
@@ -2865,6 +2926,96 @@ fn needs_explicit_layout(t: &StructTable, id: StructId) -> bool {
         cur = t.bases[c.0 as usize];
     }
     false
+}
+
+/// N42: whether the fields `id` itself declares do not lie in their order.
+fn moves_fields(t: &StructTable, id: StructId) -> bool {
+    if !t.own_order.contains(&id) {
+        return false;
+    }
+    let count = t.defs[id.0 as usize].fields.len();
+    let known = t.moved.borrow().get(&id).copied();
+    if let Some((n, moves)) = known
+        && n == count
+    {
+        return moves;
+    }
+    let moves = {
+        let nb = own_fields_from(t, id);
+        let of: Vec<(u64, u64)> = t.defs[id.0 as usize].fields[nb..].iter().map(|f| ty_layout(t, f.ty)).collect();
+        // (Of one alignment, there is nothing to move.)
+        of.iter().any(|f| f.1 != of[0].1) && {
+            let start = t.bases[id.0 as usize].map_or(0, |b| struct_layout(t, b).size);
+            fields_order(&of, start).iter().enumerate().any(|(i, k)| i != *k)
+        }
+    };
+    t.moved.borrow_mut().insert(id, (count, moves));
+    moves
+}
+
+/// N42: code outside of the program is given a struct whose fields do not lie
+/// as they are declared, which a struct for it has to say with `[CRepr]`.
+fn warn_moved_fields(params: &[newbf_parser::Param], at: Span, src: &str, file: &str, t: &StructTable, env: TyEnv) {
+    for p in params {
+        let ty = pointer_elem_env(&p.ty, src, t, env).unwrap_or_else(|| lower_ty_env(&p.ty, src, t, env));
+        if let IrType::Struct(id) = ty
+            && std::iter::successors(Some(id), |c| t.bases[c.0 as usize]).any(|c| moves_fields(t, c))
+        {
+            let (line, name) = (line_of(src, at), newbf_ir::user_name(&t.defs[id.0 as usize].name).into_owned());
+            crate::check::warn(format!(
+                "{file}:{line}: warning: the fields of `{name}` do not lie in the order they are declared in, as C's would: write `[CRepr]` before `struct {name}`"
+            ));
+        }
+    }
+}
+
+/// How many of the fields of `id` are those of its base.
+fn own_fields_from(t: &StructTable, id: StructId) -> usize {
+    let i = id.0 as usize;
+    t.bases[i].map_or(0, |b| t.defs[b.0 as usize].fields.len()).min(t.defs[i].fields.len())
+}
+
+/// N42: the order in which fields of these sizes and alignments lie from the
+/// byte `start` on, as upstream has it: the next one is always the first
+/// declared of the widest that would leave no room before it, and where any
+/// place does, those of the widest alignment go together.
+fn fields_order(of: &[(u64, u64)], start: u64) -> Vec<usize> {
+    let width = |a: u64| a.max(1).trailing_zeros() as usize;
+    let mut left: Vec<std::collections::VecDeque<usize>> = Vec::new();
+    for (i, f) in of.iter().enumerate() {
+        left.resize(left.len().max(width(f.1) + 1), Default::default());
+        left[width(f.1)].push_back(i);
+    }
+    let mut out = Vec::with_capacity(of.len());
+    let mut at = start;
+    while out.len() < of.len() {
+        while left.last().is_some_and(|w| w.is_empty()) {
+            left.pop();
+        }
+        let widest = left.len() - 1;
+        let mut w = (at.trailing_zeros() as usize).min(widest);
+        let mut any = false;
+        loop {
+            if let Some(i) = left[w].pop_front() {
+                out.push(i);
+                at = round_up(at, of[i].1) + of[i].0;
+                any = true;
+                if w != widest {
+                    break;
+                }
+            } else if w == 0 {
+                break;
+            } else {
+                w -= 1;
+            }
+        }
+        if !any {
+            let i = left.iter_mut().find_map(|w| w.pop_front()).expect("a field is left");
+            out.push(i);
+            at = round_up(at, of[i].1) + of[i].0;
+        }
+    }
+    out
 }
 
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -2932,11 +3083,7 @@ fn struct_layout(t: &StructTable, id: StructId) -> newbf_ir::ExplicitLayout {
         let align = align.max(da);
         return newbf_ir::ExplicitLayout { offsets, size, align };
     }
-    let base = match t.kinds[id.0 as usize] {
-        StructKind::Value => t.bases[id.0 as usize],
-        _ => None,
-    };
-    let (mut offsets, start, mut align, nb) = match base {
+    let (mut offsets, start, mut align, nb) = match t.bases[id.0 as usize] {
         Some(b) if needs_explicit_layout(t, id) => {
             let bl = struct_layout(t, b);
             let nb = t.defs[b.0 as usize].fields.len().min(fields.len());
@@ -2958,6 +3105,20 @@ fn struct_layout(t: &StructTable, id: StructId) -> newbf_ir::ExplicitLayout {
             let (fs, fa) = ty_layout(t, f.ty);
             offsets.push(off);
             size = size.max(off + fs);
+            align = align.max(fa);
+        }
+    } else if moves_fields(t, id) {
+        let of: Vec<(u64, u64)> = own.iter().map(|f| ty_layout(t, f.ty)).collect();
+        offsets.resize(nb + of.len(), 0);
+        // (Upstream puts what follows a struct in the room at that one's end.
+        // Here a copy of the struct may write to it.)
+        let mut off = start;
+        for i in fields_order(&of, start) {
+            let (fs, fa) = of[i];
+            off = round_up(off, fa);
+            offsets[nb + i] = off;
+            size = size.max(off + fs);
+            off += round_up(fs, fa);
             align = align.max(fa);
         }
     } else {
@@ -2985,6 +3146,7 @@ fn apply_inheritance(t: &mut StructTable) {
     for i in 0..t.defs.len() {
         compose_inheritance(StructId(i as u32), t, &mut composed);
     }
+    vias::add(t);
 }
 
 fn compose_inheritance(id: StructId, t: &mut StructTable, composed: &mut [bool]) {
@@ -3122,6 +3284,9 @@ fn vslot_of(t: &StructTable, id: StructId, name: &str, sig: &MethodSig) -> Optio
     }
     if slots.is_empty() || !sig.is_instance || t.hiding.contains(&sig.full_name) {
         return None;
+    }
+    if t.has_vias && name.contains(newbf_ir::VIA_MARK) {
+        return vias::slot_of(t, name, sig);
     }
     slots.get(&vslot_key(name, sig)).copied().or_else(|| {
         t.vimpls[id.0 as usize].iter().take(slots.len()).position(|f| *f == sig.full_name)
@@ -3552,9 +3717,8 @@ fn iface_own_slots(
                 params: ps,
                 is_instance: true,
                 variadic,
-                // Interface slot methods are non-generic and dispatched via
-                // the vtable, not target-typed for inline-lambda args.
-                param_fn_sigs: Vec::new(),
+                // (N42: for a lambda among the arguments.)
+                param_fn_sigs: params.iter().map(|p| param_fn_sig(p, src, t, env)).collect(),
                 defaults: param_default_texts(params, src), ins: in_params(params), elems: param_elems(params, src, t, env), mutates: modifiers.iter().any(|(mo, _)| matches!(mo, Modifier::Mut)) };
             slots.push((nm, sig, default_sym));
         }
@@ -3684,6 +3848,50 @@ fn collect_iface_bases(files: &[SourceFile<'_>], monos: &MonoList<'_>, t: &mut S
     }
 }
 
+/// N42: a struct has the interfaces of its base struct too.
+fn inherit_struct_ifaces(t: &mut StructTable) {
+    if t.struct_ifaces.is_empty() {
+        return;
+    }
+    let mut new: Vec<(StructId, StructId, StructId)> = Vec::new();
+    for i in (0..t.defs.len()).map(|i| StructId(i as u32)) {
+        if !matches!(t.kinds[i.0 as usize], StructKind::Value) {
+            continue;
+        }
+        let (mut cur, mut n) = (t.bases[i.0 as usize], 0);
+        let has = |new: &[(StructId, StructId, StructId)], f: StructId| {
+            t.struct_ifaces.get(&i).is_some_and(|v| v.contains(&f)) || new.iter().any(|(s, g, _)| (*s, *g) == (i, f))
+        };
+        while let Some(b) = cur
+            && n < 64
+        {
+            for &f in t.struct_ifaces.get(&b).into_iter().flatten() {
+                if !has(&new, f) {
+                    new.push((i, f, b));
+                }
+            }
+            (cur, n) = (t.bases[b.0 as usize], n + 1);
+        }
+    }
+    for (s, f, b) in new {
+        t.struct_ifaces.entry(s).or_default().push(f);
+        t.base_ifaces.insert((s, f), b);
+    }
+}
+
+/// The methods `name` of the first of `id` and its bases that has any: before
+/// [`apply_inheritance`].
+fn methods_up<'t>(t: &'t StructTable, id: StructId, name: &str) -> Option<&'t Vec<MethodSig>> {
+    let mut cur = Some(id);
+    while let Some(c) = cur {
+        if let Some(m) = t.methods[c.0 as usize].get(name) {
+            return Some(m);
+        }
+        cur = t.bases[c.0 as usize];
+    }
+    None
+}
+
 /// N23: boxing. Each value struct `S` that lists interfaces gets a class
 /// `S$box` = `{ $header, $value: S }` implementing them. Its methods are
 /// `$boxthunk`s of `S`'s instance methods that those interfaces name: each
@@ -3695,6 +3903,7 @@ fn collect_iface_bases(files: &[SourceFile<'_>], monos: &MonoList<'_>, t: &mut S
 /// an `int`, an enum, a delegate, a struct of no interface.
 fn mint_struct_boxes(t: &mut StructTable) {
     t.object = t.by_name.raw("Object").copied();
+    inherit_struct_ifaces(t);
     let mut sids: Vec<StructId> = t.struct_ifaces.keys().copied().collect();
     let mut asked: HashSet<StructId> = HashSet::default();
     for (key, elem) in EXTRA_BOXES.with(|e| e.borrow().clone()) {
@@ -3733,8 +3942,7 @@ fn mint_struct_boxes(t: &mut StructTable) {
         let implements = |i: &StructId| {
             t.imethods[i.0 as usize].iter().enumerate().all(|(k, (n, isig))| {
                 let formals = if isig.params.is_empty() { &[][..] } else { &isig.params[1..] };
-                t.methods[sid.0 as usize]
-                    .get(n)
+                methods_up(t, *t.base_ifaces.get(&(sid, *i)).unwrap_or(&sid), n)
                     .and_then(|c| pick_overload(c, formals, true))
                     .is_some_and(|m| m.is_instance && abi_sig_matches(m, isig))
                     || t.idefaults[i.0 as usize].get(k).is_some_and(|d| d.is_some())
@@ -3744,10 +3952,13 @@ fn mint_struct_boxes(t: &mut StructTable) {
         if ifaces.is_empty() && !asked.contains(&sid) {
             continue;
         }
-        let wanted: HashSet<String> = ifaces
-            .iter()
-            .flat_map(|i| t.imethods[i.0 as usize].iter().map(|(n, _)| n.clone()))
-            .collect();
+        // Each with the struct whose it is.
+        let mut wanted: HashMap<String, StructId> = HashMap::default();
+        for i in &ifaces {
+            for (n, _) in &t.imethods[i.0 as usize] {
+                wanted.entry(n.clone()).or_insert(*t.base_ifaces.get(&(sid, *i)).unwrap_or(&sid));
+            }
+        }
         let name = format!("{}$box", t.defs[sid.0 as usize].name);
         let bid = register_mono(t, &name, StructKind::Ref);
         t.defs[bid.0 as usize].fields = vec![
@@ -3757,16 +3968,15 @@ fn mint_struct_boxes(t: &mut StructTable) {
         t.field_elems[bid.0 as usize] = vec![None, None];
         t.iface_bases[bid.0 as usize] = ifaces;
         let mut ms: HashMap<String, Vec<MethodSig>> = HashMap::default();
-        for (n, cands) in &t.methods[sid.0 as usize] {
-            if !wanted.contains(n) {
-                continue;
-            }
+        for (n, of) in &wanted {
+            let Some(cands) = methods_up(t, *of, n) else { continue };
             let v: Vec<MethodSig> = cands
                 .iter()
                 .filter(|m| m.is_instance && !m.params.is_empty())
                 .map(|m| {
                     let mut m = m.clone();
-                    m.full_name = format!("{}$boxthunk", m.full_name);
+                    let own = t.methods[sid.0 as usize].get(n).is_some_and(|c| c.iter().any(|x| x.full_name == m.full_name));
+                    m.full_name = format!("{}$boxthunk{}", m.full_name, if own { String::new() } else { format!("${}", sid.0) });
                     m.params[0] = IrType::Ref(bid);
                     m
                 })
@@ -3804,7 +4014,17 @@ fn value_type_spec(structs: &StructTable, t: IrType) -> Option<ValueTypeSpec> {
         IrType::Float { bits: 64 } => ("double", 8),
         IrType::Struct(id) if !structs.is_func(id) => {
             let i = id.0 as usize;
-            let flags = if structs.unions.contains(&id) { 4 } else { 0 };
+            let flags = if structs.unions.contains(&id) {
+                4
+            } else if nullable_named(structs, t).is_some() {
+                64
+            } else if structs.enum_cases.contains_key(&id) {
+                512
+            } else if structs.sized_info.contains_key(&id) {
+                256
+            } else {
+                128 * u32::from(structs.defs[i].name.starts_with("$tuple$"))
+            };
             let name = shown_name(structs, i);
             return Some((type_global_name(&structs.prefixes[i]), name, Some(id), 0, flags));
         }
@@ -3902,7 +4122,19 @@ fn emit_box_texts(structs: &StructTable, m: &mut Module, string: StructId) -> Ha
         let none = HashMap::default();
         let mut lw = Lowerer::new(fb, IrType::Void, &none, structs, &[], None, "", &mut m.alloc_sites);
         let v = if en { Value::Param(0) } else { lw.fb.load(Value::Param(0), *ty) };
-        lw.append_value_text(v, *ty, en.then(|| key.clone()), &Value::Param(1), IrType::Struct(fa));
+        let names = structs.tuple_boxes.borrow().get(key).cloned().unwrap_or_default();
+        if names.len() > 1 {
+            let show = |n: &str| if n.is_empty() { "numbers".to_string() } else { format!("`{n}`") };
+            let all: Vec<String> = names.iter().map(|n| show(n)).collect();
+            LOWER_DIAGS.with(|d| {
+                d.borrow_mut().push(format!(
+                    "error: tuples of {} are put into `Object`s, which are one type there: NewBF cannot tell how to show them",
+                    all.join(" and of ")
+                ))
+            });
+        }
+        let name = if en { Some(key.clone()) } else { names.into_iter().next() };
+        lw.append_value_text(v, *ty, name, &Value::Param(1), IrType::Struct(fa));
         lw.ret(None);
         let f = lw.fb.finish();
         m.add_function(f);
@@ -3987,7 +4219,7 @@ fn emit_object_dispatch(structs: &StructTable, m: &mut Module) {
             let id = fb.load_type_id(Value::Param(0));
             let ty = fb.call("__newbf_type_by_id", vec![id], IrType::Ptr);
             let tid = structs.by_name.raw("Type").copied();
-            let ni = tid.and_then(|t| structs.defs[t.0 as usize].fields.iter().position(|f| f.name == "mName").map(|i| (t, i)));
+            let ni = tid.and_then(|t| structs.defs[t.0 as usize].fields.iter().rposition(|f| f.name == "mName").map(|i| (t, i)));
             if let Some((t, i)) = ni {
                 let p = fb.field_addr(ty, t, i as u32);
                 let n = fb.load(p, IrType::Ptr);
@@ -4040,7 +4272,7 @@ fn emit_box_thunks(structs: &StructTable, m: &mut Module) {
         names.sort();
         for n in names {
             for sig in &structs.methods[bid.0 as usize][n] {
-                let Some(orig) = sig.full_name.strip_suffix("$boxthunk") else { continue };
+                let Some((orig, _)) = sig.full_name.rsplit_once("$boxthunk") else { continue };
                 let params = sig.params.iter().map(|t| IrParam { name: None, ty: *t }).collect();
                 let mut fb = FunctionBuilder::new(sig.full_name.clone(), params, sig.ret);
                 let p = fb.field_addr(Value::Param(0), bid, 1);
@@ -4502,11 +4734,25 @@ fn record_method_inst<'a>(
     }
     // N40: a type argument's own instance first (`M<Box<int>>`), as
     // `record_inst` has it: it was a pointer where nothing else named it yet.
+    // N42: so a tuple's shape and its elements' (`M<(A, B)>`).
     fn open(a: &AstType, src: &str, t: &StructTable, env: TyEnv) -> bool {
         targ_is_abstract(a, src, t, env)
-            || matches!(a, AstType::Path { segments, .. } if segments.iter().any(|s| s.args.iter().any(|a| open(a, src, t, env))))
+            || match a {
+                AstType::Path { segments, .. } => segments.iter().any(|s| s.args.iter().any(|a| open(a, src, t, env))),
+                AstType::Tuple { elems, .. } => elems.iter().any(|a| open(a, src, t, env)),
+                AstType::Nullable { inner, .. } | AstType::Array { inner, .. } | AstType::Pointer { inner, .. } | AstType::Sized { inner, .. } => {
+                    open(inner, src, t, env)
+                }
+                _ => false,
+            }
+    }
+    if targs.iter().any(|a| open(a, src, t, env)) {
+        return;
     }
     for a in targs {
+        if matches!(a, AstType::Tuple { .. } | AstType::Nullable { .. } | AstType::Sized { .. } | AstType::Array { .. } | AstType::Pointer { .. }) {
+            use_in_type(a, src, generics, gmethods, t, seen, monos, env);
+        }
         if matches!(a, AstType::Path { segments, .. }
             if segments.iter().any(|s| !s.args.is_empty()) || segments.len() == 1 && t.alias_tpls.contains_key(segments[0].name.text(src)))
             && !open(a, src, t, env)
@@ -4849,8 +5095,12 @@ fn collect_insts_type<'a>(
     let _sg = crate::scope::enter_decl(td);
     for m in &td.members {
         match m {
-            Member::Field { ty, .. } => {
-                use_in_type(ty, src, generics, gmethods, t, seen, monos, env)
+            Member::Field { ty, init, .. } => {
+                use_in_type(ty, src, generics, gmethods, t, seen, monos, env);
+                // N42: `int* mP = Make<int>(3);`
+                if let Some(e) = init {
+                    collect_insts_expr(e, src, generics, gmethods, t, seen, monos, env, cur_owner, &mut Vec::new());
+                }
             }
             Member::EnumCase { payload, .. } => {
                 for p in payload {
@@ -5139,7 +5389,7 @@ fn collect_insts_stmt<'a>(
         Stmt::YieldReturn { value, .. } => collect_insts_expr(
             value, src, generics, gmethods, t, seen, monos, env, cur_owner, locals,
         ),
-        Stmt::LocalFunction { return_ty, generic_params, params, body, .. } => {
+        Stmt::LocalFunction { name, return_ty, generic_params, params, body, .. } => {
             if generic_params.is_empty() {
                 for ty in params.iter().map(|p| &p.ty).chain([return_ty]) {
                     use_in_type(ty, src, generics, gmethods, t, seen, monos, env);
@@ -5148,6 +5398,16 @@ fn collect_insts_stmt<'a>(
             let mark = locals.len();
             collect_insts_stmt(body, src, generics, gmethods, t, seen, monos, env, cur_owner, locals);
             locals.truncate(mark);
+            let told = match generic_params.as_slice() {
+                [] => Vec::new(),
+                _ => EXTRA_LOCALS.with(|e| e.borrow().iter().filter(|(at, _)| at == name).map(|(_, t)| t.clone()).collect::<Vec<_>>()),
+            };
+            for tys in told {
+                let mut env = env.to_vec();
+                env.extend(generic_params.iter().zip(&tys).filter_map(|(g, ty)| Some((g.name.text(src).to_string(), ty.found(t)?))));
+                collect_insts_stmt(body, src, generics, gmethods, t, seen, monos, &env, cur_owner, locals);
+                locals.truncate(mark);
+            }
         }
         Stmt::YieldBreak { .. } => {}
         Stmt::For {
@@ -5269,6 +5529,78 @@ fn collect_insts_gen_call<'a>(
     }
 }
 
+/// The type parameters that the checks found for a mixin's call, as a type:
+/// `M<int>` of `M!/*<int>*/(a)`.
+fn mixin_note(callee: &Expr, src: &str) -> Option<String> {
+    let after = src.get(callee.span().hi as usize..)?;
+    // (The note itself may have a `(`: a tuple.)
+    let at = after.get(..after.find('(')?)?.find("/*<")?;
+    after[at + 2..].split_once("*/").map(|(n, _)| format!("M{n}"))
+}
+
+/// N42: what the body of a generic mixin asks for where it is called, its type
+/// parameters as written there or as the checks found them (`M!/*<int>*/(a)`).
+#[allow(clippy::too_many_arguments)]
+fn collect_insts_mixin<'a>(
+    callee: &Expr,
+    type_args: &[AstType],
+    nargs: usize,
+    src: &'a str,
+    generics: &GenericDecls<'a>,
+    gmethods: &GenMethodDecls<'a>,
+    t: &mut StructTable,
+    seen: &mut Vec<String>,
+    monos: &mut MonoList<'a>,
+    env: &[(String, IrType)],
+    cur_owner: Option<StructId>,
+) {
+    let (Expr::Ident(name) | Expr::Member { name, .. }) = callee else { return };
+    let name = name.text(src);
+    let Some(all) = gmethods.get(&(None, format!("{name}!"))) else { return };
+    let after = src.get(callee.span().hi as usize..).unwrap_or("");
+    let notes = after.get(..after.find('(').unwrap_or(0)).unwrap_or("");
+    let noted = mixin_note(callee, src);
+    let told = notes.split_once("/*#").and_then(|(_, r)| r.split_once("*/")?.0.parse::<usize>().ok());
+    let tys: Vec<IrType> = match &noted {
+        _ if !type_args.is_empty() => type_args.iter().map(|a| targ_ty(a, src, t, env)).collect(),
+        Some(text) => match newbf_parser::parse_type(text, FileId(0)).0 {
+            AstType::Path { segments, .. } => {
+                segments.iter().flat_map(|s| &s.args).map(|a| targ_ty(a, text, t, env)).collect()
+            }
+            _ => return,
+        },
+        None => return,
+    };
+    let mut fits = all.iter().filter(|(m, _)| {
+        matches!(m, Member::Mixin { params, generic_params, .. } if generic_params.len() == tys.len() && (params.len() == nargs || told.is_none() && params.len() > nargs))
+    });
+    let one = fits.next();
+    if fits.next().is_some() && told.is_none() {
+        return;
+    }
+    for &(m, body_src) in one.into_iter().chain(fits) {
+        let Member::Mixin { params, generic_params, body, name: at, .. } = m else { continue };
+        let names: Vec<_> = tys.iter().map(|t| names::name_of_targ(*t)).collect();
+        let key = format!("mixin!{name}${}${}${names:?}", at.lo, type_codes(&tys));
+        if seen.contains(&key) {
+            continue;
+        }
+        seen.push(key);
+        let mut bound: Vec<(String, IrType)> = generic_params.iter().map(|g| g.name.text(body_src).to_string()).zip(tys.iter().copied()).collect();
+        bound.extend(env.iter().cloned());
+        let mut locals = param_locals(params, body_src, t, &bound);
+        match body {
+            MethodBody::Block(s) => {
+                collect_insts_stmt(s, body_src, generics, gmethods, t, seen, monos, &bound, cur_owner, &mut locals);
+            }
+            MethodBody::Expr(e) => {
+                collect_insts_expr(e, body_src, generics, gmethods, t, seen, monos, &bound, cur_owner, &mut locals);
+            }
+            MethodBody::None => {}
+        }
+    }
+}
+
 /// Walk an expression for generic instantiations in expression position —
 /// chiefly `new Name<Args>(…)` (where the `Name<Args>` is an `Expr::Generic`),
 /// so an instantiation reaches monomorphization even without a typed local.
@@ -5288,7 +5620,7 @@ fn collect_insts_expr<'a>(
     // N29: `new Own<int>()` / `scope A<float>.Map<int16>()` of a typealias
     // demands its target's monomorph.
     if let Expr::Prefix { kw: PrefixKw::New | PrefixKw::Scope, operand, .. } = e
-        && let Some(path) = ctor_type_path(operand, src)
+        && let Some(path) = ctor_type_path(operand)
         && let AstType::Path { segments, .. } = &path
         && segments.last().is_some_and(|l| t.alias_tpls.contains_key(l.name.text(src)))
     {
@@ -5329,12 +5661,21 @@ fn collect_insts_expr<'a>(
                     a, src, generics, gmethods, t, seen, monos, env, cur_owner, locals,
                 );
             }
+            collect_insts_mixin(callee, type_args, args.len(), src, generics, gmethods, t, seen, monos, env, cur_owner);
         }
         Expr::Paren { inner, .. } => collect_insts_expr(
             inner, src, generics, gmethods, t, seen, monos, env, cur_owner, locals,
         ),
         // `sizeof(List<int>)` instantiates the type it names.
-        Expr::TypeOf { ty, .. } | Expr::SizeOf { ty, .. } | Expr::OffsetOf { ty, .. } => use_in_type(ty, src, generics, gmethods, t, seen, monos, env),
+        Expr::TypeOf { ty, .. } | Expr::SizeOf { ty, .. } | Expr::OffsetOf { ty, .. } => {
+            // (N42: `typeof(List<int>[])`.)
+            let mut of = ty;
+            while let AstType::Pointer { inner, .. } | AstType::Array { inner, .. } = of {
+                of = inner;
+            }
+            use_in_type(of, src, generics, gmethods, t, seen, monos, env);
+            use_in_type(ty, src, generics, gmethods, t, seen, monos, env);
+        }
         Expr::Unary { operand, .. }
         | Expr::PostInc { operand, .. }
         | Expr::PostDec { operand, .. }
@@ -6303,8 +6644,9 @@ fn enum_pattern_args<'a>(pat: &'a Expr, src: &str) -> Option<(String, Vec<PatArg
             let args = args
                 .iter()
                 .map(|a| match a {
-                    Expr::Ident(s) if s.text(src) == "_" => PatArg::Skip,
-                    Expr::Ident(s) if s.text(src) != "default" => PatArg::Bind(*s),
+                    Expr::Ident(s) if matches!(s.text(src), "_" | "?") => PatArg::Skip,
+                    // N42: a name that is there already is a value to compare.
+                    Expr::Ident(s) if var_decl_before(*s, src) => PatArg::Bind(*s),
                     Expr::Prefix { kw: PrefixKw::Out, operand, .. } => PatArg::Out(operand),
                     Expr::Prefix { kw: PrefixKw::Ref, operand, .. } => PatArg::Ref(operand),
                     e => PatArg::Value(e),
@@ -6962,7 +7304,7 @@ fn fill_fields_at(
             }
             // N8: any other initializer runs in the type's `$finit`.
             else if let Some(e) = init
-                && !is_default_expr(e, src)
+                && (!is_default_expr(e, src) || matches!((e, ty), (Expr::Call { .. }, AstType::Nullable { .. })))
                 && !matches!(e, Expr::Ident(q) if q.text(src) == "?")
             {
                 t.field_init_dyn
@@ -7072,6 +7414,14 @@ fn fill_members_at(
             })
         {
             t.unions.insert(id);
+        }
+        let ordered = td.attributes.iter().any(|a| {
+            let n = a.name.span().text(src);
+            let n = n.rsplit('.').next().unwrap_or(n);
+            matches!(n.strip_suffix("Attribute").unwrap_or(n), "Ordered" | "CRepr" | "Packed" | "Union")
+        });
+        if !ordered && matches!(kind, StructKind::Value | StructKind::Ref) && crate::projects::project_of(td.name.file) != 0 {
+            t.own_order.insert(id);
         }
         // N40: `[CRepr]`, `[Packed]`, `[Align(16)]`.
         if matches!(kind, StructKind::Value) {
@@ -7885,7 +8235,7 @@ fn append_extension_fields(
             }
             // N9: any other initializer runs in this extension's `$finit$x…`.
             else if let Some(e) = init
-                && !is_default_expr(e, src)
+                && (!is_default_expr(e, src) || matches!((e, ty), (Expr::Call { .. }, AstType::Nullable { .. })))
                 && !matches!(e, Expr::Ident(q) if q.text(src) == "?")
             {
                 let suffix = ext_finit_suffix(td);
@@ -8712,6 +9062,11 @@ fn lambda_bodies_in<'a>(e: &'a Expr, out: &mut Vec<&'a Stmt>) {
     }
 }
 
+/// Whether the text of a body has `n` as a word.
+fn type_word(text: &str, n: &str) -> bool {
+    text.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| w == n)
+}
+
 fn collect_local_fns_stmt<'a>(
     stmt: &'a Stmt,
     src: &'a str,
@@ -8737,6 +9092,11 @@ fn collect_local_fns_stmt<'a>(
             let sym = format!("$localfn{}", structs.local_fn_syms.len());
             structs.local_fn_syms.insert(*name, sym.clone());
             let gnames = generic_params.iter().map(|g| g.name.text(src).to_string()).collect();
+            let gnames: Vec<String> = gnames;
+            let text = body.span().text(src);
+            if text.contains('<') && gnames.iter().any(|g| type_word(text, g)) {
+                structs.local_fn_generic.insert(*name);
+            }
             structs.gen_local_fns.insert(sym.clone(), (gnames, return_ty.clone(), params.clone()));
             emits.push((sym, IrType::Void, params, &**body, src, None));
             collect_local_fns_stmt(body, src, structs, emits);
@@ -8843,6 +9203,7 @@ fn collect_mixins_type(td: &TypeDecl, prefix: &str, src_file: usize, src: &str, 
                 name,
                 generic_params,
                 params,
+                constraints,
                 body,
                 ..
             } => {
@@ -8856,6 +9217,16 @@ fn collect_mixins_type(td: &TypeDecl, prefix: &str, src_file: usize, src: &str, 
                     src,
                     t,
                 );
+                if let Some(d) = t.mixins.get_mut(name.text(src)).and_then(|d| d.last_mut()) {
+                    for w in constraints {
+                        let kind = w.constraints.iter().find_map(|k| match k.span().text(src).trim() {
+                            "class" => Some(true),
+                            "struct" | "enum" | "struct*" => Some(false),
+                            _ => None,
+                        });
+                        d.refs.extend(kind.map(|k| (w.name.text(src).to_string(), k)));
+                    }
+                }
                 if !td.generic_params.is_empty()
                     && let Some(d) = t.mixins.get_mut(name.text(src)).and_then(|d| d.last_mut())
                 {
@@ -9002,6 +9373,12 @@ fn record_mixin(
     t.mixins.entry(name.clone()).or_default().push(MixinDef {
         name,
         within: None,
+        lo: match &body {
+            MethodBody::Block(s) => s.span().lo,
+            MethodBody::Expr(e) => e.span().lo,
+            MethodBody::None => 0,
+        },
+        refs: Vec::new(),
         template: None,
         owner,
         generic_params: gparams,
@@ -9262,7 +9639,7 @@ enum MixinDecline {
 /// MX-T3 expansion-depth ceiling (mixins.md §3.6/§10): a self/mutually-recursive
 /// mixin chain is bounded; on overflow the gate declines (graceful skip). Defined
 /// here so the predicate and MX-T3's `MixinFrame` share one constant.
-const MIXIN_MAX_DEPTH: usize = 64;
+const MIXIN_MAX_DEPTH: usize = 16;
 
 /// MX-T3: one active mixin splice on the `Lowerer.mixin_stack` (mixins.md §3.3
 /// step 3 / §3.6). The stack tracks the live splice chain so the depth guard can
@@ -9288,9 +9665,8 @@ struct MixinFrame {
     /// inside the body targets `self.loops.last()` (the caller's innermost loop).
     /// Snapshotted for MX-T4's empty-loop guard verification.
     caller_loops_len: usize,
-    /// N37: its `scope_allocs` frame, and how many name scopes reach into it.
-    frame: usize,
-    scopes: usize,
+    /// N42: the `scope_allocs` frame that `scope:mixin` in it means.
+    target: usize,
     /// The nesting depth of this splice (1 at the outermost mixin call, +1 per
     /// nested `Name!(…)` inside a spliced body). Bounded by `MIXIN_MAX_DEPTH`.
     depth: usize,
@@ -9574,11 +9950,15 @@ fn body_has_free_name(body: &MethodBody, params: &[MixinParam], body_src: &str) 
 /// resolve. The gate must treat `e` as bound (not a free name) or it would
 /// wrongly DECLINE the v1 `Try!` shape. We collect those `let`/`var` payload
 /// names from every condition's case-test pattern alongside the ordinary locals.
+/// N42: `n`, or all of `(k, v)`.
+fn bound_names(text: &str, out: &mut HashSet<String>) {
+    out.extend(text.split(|c: char| !(c.is_alphanumeric() || c == '_')).filter(|n| !n.is_empty()).map(String::from));
+    out.insert(text.to_string());
+}
+
 fn collect_body_local_names(stmt: &Stmt, src: &str, out: &mut HashSet<String>) {
     match stmt {
-        Stmt::Local { name, .. } => {
-            out.insert(name.text(src).to_string());
-        }
+        Stmt::Local { name, .. } => bound_names(name.text(src), out),
         // N16: a local function the body declares is bound in it, and so are
         // its params and locals (for its own body's names).
         Stmt::LocalFunction { name, params, body, .. } => {
@@ -9614,7 +9994,7 @@ fn collect_body_local_names(stmt: &Stmt, src: &str, out: &mut HashSet<String>) {
         }
         // N29: a `for (var v in …)` binds `v` for its body.
         Stmt::ForEach { name, body, .. } => {
-            out.insert(name.text(src).to_string());
+            bound_names(name.text(src), out);
             collect_body_local_names(body, src, out)
         }
         Stmt::For { init, init_extra, body, .. } => {
@@ -9642,6 +10022,12 @@ fn collect_body_local_names(stmt: &Stmt, src: &str, out: &mut HashSet<String>) {
 /// condition can take (`&&`/`||`/`!`/parens/`not case`), since a case-test can
 /// appear under those without changing that `e` is bound for the guarded branch.
 /// N38: the names a `switch` arm's pattern binds.
+/// N42: `case when n > 3:`: a condition in the place of a pattern.
+pub(crate) fn when_pattern(p: &Expr, src: &str) -> bool {
+    let before = src.get(..p.span().lo as usize).unwrap_or("").trim_end();
+    before.strip_suffix("when").is_some_and(|b| b.ends_with([' ', ',', '\t', '\n', '\r']))
+}
+
 fn pattern_names(p: &Expr, src: &str, out: &mut HashSet<String>) {
     for b in enum_pattern(p, src).into_iter().flat_map(|(_, binds)| binds) {
         out.insert(b.text(src).to_string());
@@ -9650,7 +10036,32 @@ fn pattern_names(p: &Expr, src: &str, out: &mut HashSet<String>) {
 }
 
 /// The names behind a `let` or a `var` in `e`.
-fn declared_names(e: &Expr, src: &str, out: &mut HashSet<String>) {
+/// N42: what the condition of an `if` declares that stays after it, as
+/// upstream: by an `out` argument or a pattern, before any `&&` or `||`.
+pub(crate) fn staying_names(cond: &Expr, src: &str) -> HashSet<String> {
+    let mut first = cond;
+    while let Expr::Paren { inner: e, .. }
+    | Expr::Unary { op: newbf_parser::UnOp::Not, operand: e, .. }
+    | Expr::Binary { op: AstBin::And | AstBin::Or, lhs: e, .. } = first
+    {
+        first = e;
+    }
+    let mut out = HashSet::default();
+    if !matches!(first, Expr::CondDecl { .. }) {
+        declared_names(first, src, &mut out);
+    }
+    out
+}
+
+/// What was told of the name `n` is told again, or nothing.
+fn told_back<T>(is: &mut HashMap<String, T>, was: &mut HashMap<String, T>, n: &str) {
+    match was.remove(n) {
+        Some(t) => is.insert(n.to_string(), t),
+        None => is.remove(n),
+    };
+}
+
+pub(crate) fn declared_names(e: &Expr, src: &str, out: &mut HashSet<String>) {
     let mut words = e.span().text(src).split(|c: char| !(c.is_alphanumeric() || c == '_')).filter(|w| !w.is_empty());
     while let Some(w) = words.next() {
         if matches!(w, "let" | "var")
@@ -10022,13 +10433,21 @@ const ATTR_BUILTIN_MARKERS: &[&str] = &[
 /// The declared fields of `id` (not a class's `$header`), with their physical
 /// index in the struct body (which the backend turns into an offset).
 fn reflected_fields(structs: &StructTable, id: StructId) -> Vec<FieldMeta> {
-    structs.defs[id.0 as usize]
-        .fields
-        .iter()
-        .enumerate()
-        .filter(|(_, f)| !f.name.starts_with('$'))
-        .map(|(idx, f)| FieldMeta { name: f.name.clone(), ty: f.ty, field_index: idx as u32, query: None })
-        .collect()
+    // (N42: as upstream lists them: the type's own first, then its base's; the
+    // field of a property `P { get; set; }` is called `prop__P`.)
+    let fields = &structs.defs[id.0 as usize].fields;
+    let mut to = fields.len();
+    let mut out = Vec::with_capacity(to);
+    for c in std::iter::successors(Some(id), |c| structs.bases[c.0 as usize]) {
+        let from = own_fields_from(structs, c).min(to);
+        out.extend(fields[from..to].iter().enumerate().filter(|(_, f)| !f.name.starts_with('$')).map(|(i, f)| {
+            let name = newbf_ir::user_name(&f.name);
+            let name = name.strip_suffix("$prop").map_or(name.to_string(), |p| format!("prop__{p}"));
+            FieldMeta { name, ty: f.ty, field_index: (from + i) as u32, query: None }
+        }));
+        to = from;
+    }
+    out
 }
 
 /// One `MethodMeta` per overload, sorted by `(name, symbol)` so the order is
@@ -10036,9 +10455,10 @@ fn reflected_fields(structs: &StructTable, id: StructId) -> Vec<FieldMeta> {
 fn reflected_methods(structs: &StructTable, id: StructId) -> Vec<MethodMeta> {
     let mut ms: Vec<MethodMeta> = structs.methods[id.0 as usize]
         .iter()
+        .filter(|(name, _)| !name.contains(newbf_ir::VIA_MARK))
         .flat_map(|(name, sigs)| {
             sigs.iter().map(|sig| MethodMeta {
-                name: name.clone(),
+                name: newbf_ir::user_name(name).into_owned(),
                 symbol: sig.full_name.clone(),
                 param_count: explicit_param_count(sig),
                 query: None,
@@ -10628,10 +11048,16 @@ pub(crate) fn walk_exprs<'a>(e: &'a Expr, f: &mut dyn FnMut(&'a Expr) -> bool) {
             walk_exprs(then, f);
             walk_exprs(els, f);
         }
-        Expr::Call { callee, args, .. } | Expr::Index { base: callee, args, .. } => {
+        Expr::Call { callee, args, .. } | Expr::MixinCall { callee, args, .. } | Expr::Index { base: callee, args, .. } => {
             walk_exprs(callee, f);
             args.iter().for_each(|x| walk_exprs(x, f));
         }
+        // N42: `$"{q.Place}"`.
+        Expr::Interp { parts, .. } => parts.iter().for_each(|p| {
+            if let InterpPart::Hole(x) = p {
+                walk_exprs(x, f);
+            }
+        }),
         Expr::Tuple { elems, .. } => elems.iter().for_each(|x| walk_exprs(x, f)),
         Expr::Lambda { body, .. } => for_each_stmt_expr(body, &mut |x| walk_exprs(x, f)),
         Expr::Block { stmts, value, .. } => {
@@ -11616,6 +12042,18 @@ fn drop_members(members: &mut Vec<Member>, src: &str, names: &HashSet<&str>) {
 
 pub fn lower_program(files: &[SourceFile<'_>], _program: &Program) -> Module {
     LOWER_DIAGS.with(|d| d.borrow_mut().clear());
+    // N42: the libraries it names (not where it brings its own).
+    let wanted = newbf_corlib::LIBRARIES.iter().filter(|(ns, ..)| {
+        files.iter().any(|f| f.src.contains(&format!("using {ns};"))) && !files.iter().any(|f| f.src.contains(&format!("namespace {ns}")))
+    });
+    let units: Vec<(&str, &str, CompUnit)> =
+        wanted.map(|(_, name, src)| (*name, *src, parse_file(src, FileId(9_000)).0)).collect();
+    let all: Vec<SourceFile<'_>> = files
+        .iter()
+        .map(|f| SourceFile { file: f.file, src: f.src, unit: f.unit, name: f.name })
+        .chain(units.iter().map(|(name, src, unit)| SourceFile { file: FileId(9_000), src, unit, name }))
+        .collect();
+    let files = &all[..];
     // Prepend the corlib prelude as source — parsed, then composed at the AST
     // and lowered once with the user program (STDLIB.md). The prelude units are
     // owned here for the duration of lowering.
@@ -11653,9 +12091,10 @@ pub fn lower_program(files: &[SourceFile<'_>], _program: &Program) -> Module {
     // `Outer<int>.Cursor` from `Outer<float>.Cursor` (no line moves).
     let mut lifted: Vec<Option<(String, CompUnit)>> = files.iter().map(|_| None).collect();
     let user: Vec<(&str, &CompUnit)> = files.iter().map(|f| (f.src, f.unit)).collect();
-    for k in 0..3 {
+    for k in 0..4 {
         let edits = match k {
             0 => crate::user_types::rooted_edits(&user),
+            1 => crate::iface_ext::static_default_edits(&stage_inputs(&user, &lifted)),
             _ => crate::nested_lift::lift_edits(&stage_inputs(&user, &lifted)),
         };
         for (i, e) in edits.into_iter().enumerate().filter(|(_, e)| !e.is_empty()) {
@@ -11747,6 +12186,7 @@ pub fn lower_program(files: &[SourceFile<'_>], _program: &Program) -> Module {
         .collect();
     newbf_ir::phase_time("  lower: prelude parse", t_lp);
     let t_rg = std::time::Instant::now();
+    crate::projects::set_files(prelude_units.len(), files.iter().map(|f| f.file));
     let mut gen_rewrites = rewrite_generators(&gen_inputs);
     // N41: a corlib file read again has the methods left out above again.
     for (i, src, unit) in &mut gen_rewrites {
@@ -11824,9 +12264,12 @@ pub fn lower_program(files: &[SourceFile<'_>], _program: &Program) -> Module {
     let mut extra_n: Vec<TupElem> = Vec::new();
     let mut extra_s: Vec<TupElem> = Vec::new();
     let mut extra_b: Vec<(String, TupElem)> = Vec::new();
+    let mut extra_l: Vec<(Span, Vec<TupElem>)> = Vec::new();
     names::targ_names_start();
     for round in 0.. {
         EXTRA_BOXES.with(|e| *e.borrow_mut() = extra_b.clone());
+        EXTRA_LOCALS.with(|e| *e.borrow_mut() = extra_l.clone());
+        MISSING_LOCALS.with(|e| e.borrow_mut().clear());
         MISSING_BOXES.with(|e| e.borrow_mut().clear());
         EXTRA_TUPLES.with(|e| *e.borrow_mut() = extra.clone());
         EXTRA_NULLABLES.with(|e| *e.borrow_mut() = extra_n.clone());
@@ -11840,12 +12283,15 @@ pub fn lower_program(files: &[SourceFile<'_>], _program: &Program) -> Module {
         let missing_s = MISSING_SPANS.with(|e| std::mem::take(&mut *e.borrow_mut()));
         let mut fresh_b = MISSING_BOXES.with(|e| std::mem::take(&mut *e.borrow_mut()));
         fresh_b.retain(|b| !extra_b.contains(b));
+        let mut fresh_l = MISSING_LOCALS.with(|e| std::mem::take(&mut *e.borrow_mut()));
+        fresh_l.retain(|l| !extra_l.contains(l));
         let fresh: Vec<Vec<TupElem>> = missing.into_iter().filter(|s| !extra.contains(s)).collect();
         let fresh_n: Vec<TupElem> = missing_n.into_iter().filter(|s| !extra_n.contains(s)).collect();
         let fresh_s: Vec<TupElem> = missing_s.into_iter().filter(|s| !extra_s.contains(s)).collect();
         let names_changed = names::targ_names_round();
-        if (fresh.is_empty() && fresh_n.is_empty() && fresh_s.is_empty() && fresh_b.is_empty() && !names_changed) || round == 6 {
+        if (fresh.is_empty() && fresh_n.is_empty() && fresh_s.is_empty() && fresh_b.is_empty() && fresh_l.is_empty() && !names_changed) || round == 6 {
             EXTRA_BOXES.with(|e| e.borrow_mut().clear());
+            EXTRA_LOCALS.with(|e| e.borrow_mut().clear());
             EXTRA_TUPLES.with(|e| e.borrow_mut().clear());
             EXTRA_NULLABLES.with(|e| e.borrow_mut().clear());
             EXTRA_SPANS.with(|e| e.borrow_mut().clear());
@@ -11853,6 +12299,7 @@ pub fn lower_program(files: &[SourceFile<'_>], _program: &Program) -> Module {
         }
         extra_s.extend(fresh_s);
         extra_b.extend(fresh_b);
+        extra_l.extend(fresh_l);
         for f in fresh {
             if !extra.contains(&f) {
                 extra.push(f);
@@ -11902,6 +12349,26 @@ enum TupElem {
     Names(Vec<String>),
 }
 
+impl TupElem {
+    fn of(ty: IrType, t: &StructTable) -> TupElem {
+        match ty {
+            IrType::Struct(id) => TupElem::Struct(t.defs[id.0 as usize].name.clone()),
+            IrType::Ref(id) => TupElem::Ref(t.defs[id.0 as usize].name.clone()),
+            other => TupElem::Plain(other),
+        }
+    }
+
+    fn found(&self, t: &StructTable) -> Option<IrType> {
+        let id = |n: &String| t.defs.iter().position(|d| &d.name == n).map(|i| StructId(i as u32));
+        match self {
+            TupElem::Plain(ty) => Some(*ty),
+            TupElem::Struct(n) => id(n).map(IrType::Struct),
+            TupElem::Ref(n) => id(n).map(IrType::Ref),
+            TupElem::Names(_) => None,
+        }
+    }
+}
+
 thread_local! {
     /// N29: tuple shapes lowering met without a registered struct.
     static MISSING_TUPLES: RefCell<Vec<Vec<TupElem>>> = const { RefCell::new(Vec::new()) };
@@ -11919,6 +12386,10 @@ thread_local! {
     /// class; and those to make one for.
     static MISSING_BOXES: RefCell<Vec<(String, TupElem)>> = const { RefCell::new(Vec::new()) };
     static EXTRA_BOXES: RefCell<Vec<(String, TupElem)>> = const { RefCell::new(Vec::new()) };
+    /// N42: what the type parameters of a generic local function (by where its
+    /// name stands) were in the calls of it, for the generics it uses itself.
+    static MISSING_LOCALS: RefCell<Vec<(Span, Vec<TupElem>)>> = const { RefCell::new(Vec::new()) };
+    static EXTRA_LOCALS: RefCell<Vec<(Span, Vec<TupElem>)>> = const { RefCell::new(Vec::new()) };
     /// N32: the value types' `Type` globals this lowering round named (ids
     /// from `VALUE_TYPE_ID_BASE`, never a class registry index).
     static VALUE_TYPES: RefCell<Vec<ValueTypeMeta>> = const { RefCell::new(Vec::new()) };
@@ -11989,6 +12460,9 @@ fn lower_all(all: &[SourceFile<'_>]) -> Module {
         let id = StructId(i as u32);
         if needs_explicit_layout(&structs, id) {
             m.explicit_layouts.insert(i as u32, struct_layout(&structs, id));
+        }
+        if !matches!(structs.kinds[i], StructKind::Interface) {
+            m.inst_sizes.insert(i as u32, struct_layout(&structs, id).size);
         }
     }
     // RF-T3: assign each reflectable type a dense, **name-sorted** runtime
@@ -12560,7 +13034,7 @@ fn lower_all(all: &[SourceFile<'_>]) -> Module {
         if d.contains(crate::check::NOTE) {
             *d = crate::check::without_notes(d);
         }
-        if d.contains(newbf_ir::USER_MARK) || d.contains(newbf_ir::TWIN_MARK) {
+        if d.contains("__nb") {
             *d = newbf_ir::user_name(d).into_owned();
         }
     }
@@ -12964,6 +13438,15 @@ fn lambda_captures_by_ref(span: Span, src: &str) -> bool {
     capture_clause(span, src).is_some_and(|c| c.split(',').any(|p| p.trim() == "&"))
 }
 
+/// N42: free the captures of a delegate, and call its destructor first.
+fn free_env(fb: &mut FunctionBuilder, structs: &StructTable, env: Value) {
+    let end = structs.lambda_ends.then(|| structs.by_name.raw("__NewBFLambdaEnd")).flatten();
+    match end.and_then(|id| structs.methods[id.0 as usize].get("Free")?.first()) {
+        Some(m) => fb.call(m.full_name.clone(), vec![env], IrType::Void),
+        None => fb.call("newbf_free", vec![env], IrType::Void),
+    };
+}
+
 /// What is between the `[` and `]` before a lambda.
 fn capture_clause(span: Span, src: &str) -> Option<&str> {
     let before = src.get(..span.lo as usize)?.trim_end().strip_suffix(']')?;
@@ -13070,6 +13553,7 @@ fn capture_words(t: &StructTable, ty: IrType) -> i128 {
 /// before it.
 fn is_bare_lambda(span: Span, src: &str) -> bool {
     let before = src.get(..span.lo as usize).unwrap_or("").trim_end();
+    let before = before.strip_suffix("/*~*/").unwrap_or(before);
     let word = before.rsplit(|c: char| !(c.is_alphanumeric() || c == '_')).next().unwrap_or("");
     !before.ends_with([']', ':']) && !matches!(word, "new" | "scope" | "append")
 }
@@ -13498,7 +13982,7 @@ fn emit_multicast_fns(structs: &StructTable, m: &mut Module) {
     fb.br(fenv);
     fb.switch_to(fenv);
     let env = fb.elem_addr(target, IrType::U8, int(-1));
-    fb.call("newbf_free", vec![env], IrType::Void);
+    free_env(&mut fb, structs, env);
     fb.br(next);
     fb.switch_to(next);
     let inext = fb.bin(IrBin::Add, iv, int(1), i64t);
@@ -13756,6 +14240,27 @@ thread_local! {
 /// How many of the arguments noted (if these are `tys`) point at something
 /// else than `c`'s parameters; `i32::MAX` when one is the address of another
 /// type of number, which cannot be meant.
+/// N42: how many arguments are a pointer (a text literal is one to `char8`)
+/// where `formal` has a class or an interface that no pointer becomes:
+/// `F("x")` went to `F(IFormatProvider)` before `F(StringView)`.
+fn pointers_to_classes(formal: &[IrType], given: &[ArgShape]) -> i32 {
+    if !formal.iter().zip(given).any(|(f, g)| matches!((f, g), (IrType::Ref(_), ArgShape::Concrete(IrType::Ptr)))) {
+        return 0;
+    }
+    ARG_ELEMS.with(|a| {
+        let a = a.borrow();
+        if a.0.len() != given.len() || !a.0.iter().zip(given).all(|(x, g)| !matches!(g, ArgShape::Concrete(y) if x != y)) {
+            return 0;
+        }
+        RELATED.with(|r| {
+            let r = r.borrow();
+            let no = |f: &IrType| matches!(f, IrType::Ref(id) if Some(*id) != r.string && Some(*id) != r.object
+                && r.kinds.get(id.0 as usize).is_some_and(|k| !matches!(k, StructKind::Value)));
+            formal.iter().zip(&a.1).filter(|(f, e)| matches!(e, Some((1, IrType::Int { bits: 8, .. }))) && no(f)).count() as i32
+        })
+    })
+}
+
 fn elems_differ(c: &MethodSig, tys: &mut dyn ExactSizeIterator<Item = Option<IrType>>) -> i32 {
     if c.elems.is_empty() {
         return 0;
@@ -14023,6 +14528,15 @@ fn dlg_box_key(ret: IrType, ps: &[IrType]) -> String {
 }
 
 /// N36: `scope:: T()`, an allocation for the whole method.
+fn body_text_has(b: &MethodBody, src: &str, what: &str) -> bool {
+    let sp = match b {
+        MethodBody::Block(s) => s.span(),
+        MethodBody::Expr(e) => e.span(),
+        MethodBody::None => return false,
+    };
+    sp.text(src).contains(what)
+}
+
 fn is_method_scope(e: &Expr, src: &str) -> bool {
     matches!(e, Expr::Prefix { kw: PrefixKw::Scope, qualifier: None, span, .. }
         if span.text(src).strip_prefix("scope").is_some_and(|r| r.trim_start().starts_with("::")))
@@ -14233,6 +14747,7 @@ fn pick_overload_shapes<'s>(
         if differ == i32::MAX {
             continue;
         }
+        cannot += pointers_to_classes(&formal[..fixed], arg_shapes);
         let score = raw.saturating_sub(penalty) as i32 - cannot * 1024 - differ * 512;
         if best.is_none_or(|(_, bs)| score > bs) {
             best = Some((c, score));
@@ -14698,6 +15213,12 @@ fn lower_type_at(
                 if owner_id.is_some_and(|id| structs.absent_methods.contains(&(id, name.file.0, name.lo))) {
                     continue;
                 }
+                if matches!(body, MethodBody::None)
+                    && modifiers.iter().any(|(mo, _)| matches!(mo, Modifier::Extern))
+                    && crate::projects::project_of(name.file) != 0
+                {
+                    warn_moved_fields(params, *name, src, file_name, structs, env);
+                }
                 let elems = param_elems(params, src, structs, env);
                 // Reuse the table's mangled symbol (it disambiguates overloads)
                 // by matching this overload's explicit parameter types; fall back
@@ -15018,11 +15539,9 @@ fn lower_type_at(
                 // indexer's bracket params (`this[i]`) are the accessor's explicit
                 // params — bound in the body just like a method's.
                 let nm = prop_nm(td, member, src);
-                // N40: a nested payload enum is known by its own name.
-                let new_prefix = match owner_id {
-                    Some(id) if env.is_empty() && td.kind == TypeKind::Enum => structs.prefixes[id.0 as usize].as_str(),
-                    _ => new_prefix,
-                };
+                // N42: as `fill_members_at` named them (a type nested in a generic
+                // one that has nothing of its parameters is there once).
+                let new_prefix = owner_id.map_or(new_prefix, |id| structs.prefixes[id.0 as usize].as_str());
                 let is_static = modifiers
                     .iter()
                     .any(|(mo, _)| matches!(mo, Modifier::Static));
@@ -15044,7 +15563,7 @@ fn lower_type_at(
                         structs.defs[oid.0 as usize]
                             .fields
                             .iter()
-                            .position(|f| f.name == backing)
+                            .rposition(|f| f.name == backing)
                     })
                     .map(|p| p as u32);
                 // N21: `[SkipCall]` on a computed property: the getter is never
@@ -15687,6 +16206,15 @@ fn emit_closure(
 /// the element type — see [`Lowerer::lookup_elem`].
 type Binding = (Value, IrType, Option<IrType>);
 
+/// What a [`Lowerer`] knows of the locals by their names.
+type Told = (
+    HashMap<String, (IrType, Vec<IrType>)>,
+    crate::fxmap::HashSet<String>,
+    crate::fxmap::HashSet<String>,
+    HashMap<String, String>,
+    HashMap<String, Vec<Option<String>>>,
+);
+
 struct Lowerer<'a> {
     fb: FunctionBuilder,
     ret_ty: IrType,
@@ -15753,6 +16281,10 @@ struct Lowerer<'a> {
     method_scope_at: Option<u32>,
     /// The same for the last place ([`Lowerer::lvalue`]).
     last_place: Option<(Span, BlockId, usize, (Value, IrType))>,
+    /// N42: the place that the mixin called last ends with (`ref a`).
+    mixin_place: Option<(Value, IrType)>,
+    /// N42: the mixins being written out: file, place, and the types given.
+    mixin_keys: Vec<(usize, u32, String)>,
     /// Bases held for the rest of an assignment (`f().P = g()` looks for a
     /// field first, then runs `g`, then the setter).
     held_bases: Vec<(Span, (Value, StructId))>,
@@ -15811,6 +16343,8 @@ struct Lowerer<'a> {
     /// N37: the `(.)obj` whose type's name is known, and the name an enum or
     /// a character has.
     cast_name: Option<(Span, Option<String>)>,
+    /// N42: a comparison of a `typeof` with that of a type that is no pointer.
+    typeof_side: Option<Span>,
     box_line: u32,
     left_early: bool,
     /// In-scope local (nested) functions: name → (emitted symbol, return type,
@@ -15844,6 +16378,10 @@ struct Lowerer<'a> {
     gen_owner_override: Option<StructId>,
     /// N25: the `if` being lowered already has its own `scope` frame.
     if_scope_frame: bool,
+    /// N42: the slot each `out var x` got.
+    out_sites: HashMap<(usize, u32), Value>,
+    /// N42: the names a condition declares have their scope already.
+    cond_names_held: bool,
     /// N28: an `if` whose condition is one `x case .C(out a)` test: its
     /// `out` stores wait in `pending_case_outs` for the then-branch.
     case_out_defer: bool,
@@ -15931,6 +16469,14 @@ struct Lowerer<'a> {
     /// class). `heap_alloc` of the object takes it and asks the allocator for
     /// the memory instead of `newbf_alloc`.
     custom_alloc: Option<(Value, StructId)>,
+    /// N42: the mixin call that the pending `new` has its room from.
+    mixin_alloc: Option<(Span, String)>,
+    /// N42: the frame of the statement of an `if` or a loop without braces.
+    no_braces: Option<usize>,
+    /// N42: the labels around, each with its `scope_allocs` frame.
+    frame_labels: Vec<(String, usize)>,
+    /// N42: the type parameters of the mixins around, with their names.
+    mixin_targs: Vec<(String, Option<String>)>,
     /// N23: the pending allocator could not serve the allocation.
     custom_alloc_failed: bool,
     /// MS-T7: the module's heap-allocation site table. `heap_alloc` records one
@@ -15978,6 +16524,8 @@ impl<'a> Lowerer<'a> {
             caller: None,
             method_scope_at: None,
             last_place: None,
+            mixin_place: None,
+            mixin_keys: Vec::new(),
             held_bases: Vec::new(),
             explicit_conv: false,
             const_texts: HashMap::default(),
@@ -15999,6 +16547,7 @@ impl<'a> Lowerer<'a> {
             want: None,
             written_targs: None,
             cast_name: None,
+            typeof_side: None,
             box_line: 0,
             left_early: false,
             local_fns: HashMap::default(),
@@ -16012,6 +16561,8 @@ impl<'a> Lowerer<'a> {
             want_fn_any: false,
             gen_owner_override: None,
             if_scope_frame: false,
+            out_sites: HashMap::default(),
+            cond_names_held: false,
             case_out_defer: false,
             pending_case_outs: Vec::new(),
             lf_early: HashSet::default(),
@@ -16037,6 +16588,10 @@ impl<'a> Lowerer<'a> {
             mixin_stack: Vec::new(),
             file_name: file_name.to_string(),
             custom_alloc: None,
+            mixin_alloc: None,
+            no_braces: None,
+            frame_labels: Vec::new(),
+            mixin_targs: Vec::new(),
             custom_alloc_failed: false,
             fallthrough: Vec::new(),
             labels: Vec::new(),
@@ -16125,7 +16680,7 @@ impl<'a> Lowerer<'a> {
                 self.fb.cond_br(is_set, free_b, join_b);
                 self.fb.switch_to(free_b);
                 self.fb.store(slot.clone(), Value::Const(Const::Null));
-                self.fb.call("newbf_free", vec![ptr], IrType::Void);
+                free_env(&mut self.fb, self.structs, ptr);
                 self.fb.br(join_b);
                 self.fb.switch_to(join_b);
             }
@@ -16507,6 +17062,18 @@ impl<'a> Lowerer<'a> {
             return self.fn_sigs.get(base).and_then(|(_, p)| p.get(k).copied());
         }
         self.lookup(n).map(|(_, ty)| ty).or_else(|| member_ty_of(self.structs, self.cur_type?, n, self.this_slot.is_some()))
+    }
+
+    /// N42: whether `t`, which was written as an expression, is a type here.
+    fn written_type(&self, t: &AstType, src: &str) -> bool {
+        match t {
+            AstType::Tuple { elems, .. } => elems.iter().all(|e| self.written_type(e, src)),
+            AstType::Path { segments, .. } => {
+                let first = segments[0].name.text(src);
+                self.lookup(first).is_none() && (segments.iter().any(|s| !s.args.is_empty()) || self.names_a_type(first))
+            }
+            _ => false,
+        }
     }
 
     /// N8: `M(args)` / `T.M(args)` / `x.M(args)` naming a generic method with
@@ -17079,7 +17646,10 @@ impl<'a> Lowerer<'a> {
     /// N37: the end of a `=> e` body: what `e` made with `scope` goes, after
     /// its value is there.
     fn end_expr_body(&mut self, v: Option<Value>, src: &str) {
-        if self.scope_allocs.iter().all(|f| f.1.is_empty()) {
+        if self.terminated {
+            return self.end_defers(0);
+        }
+        if self.scope_allocs.iter().all(|f| f.1.is_empty()) && self.defer_lists.is_empty() {
             return self.ret(v);
         }
         let slot = v.map(|v| {
@@ -17090,6 +17660,7 @@ impl<'a> Lowerer<'a> {
         self.run_cleanups(Vec::new(), 0, src);
         let v = slot.map(|s| self.fb.load(s, self.ret_ty));
         self.ret(v);
+        self.end_defers(0);
     }
 
     /// Ensure the current (fall-through) block has a terminator.
@@ -17138,12 +17709,70 @@ impl<'a> Lowerer<'a> {
         if matches!(s, Stmt::For { .. } | Stmt::While { .. } | Stmt::DoWhile { .. } | Stmt::Switch { .. } | Stmt::ForEach { .. })
             && let Some(label) = stmt_label(src, s.span().lo as usize)
         {
-            self.labels.push((label, self.loops.len()));
-            self.stmt_inner(s, src);
+            self.labels.push((label.clone(), self.loops.len()));
+            self.labeled_stmt(s, &label, src);
             self.labels.pop();
             return;
         }
+        if matches!(s, Stmt::Block { .. })
+            && let Some(label) = stmt_label(src, s.span().lo as usize)
+        {
+            return self.labeled_stmt(s, &label, src);
+        }
         self.stmt_inner(s, src);
+    }
+
+    /// What is known of the locals by their names.
+    fn locals_told(&self) -> Told {
+        (
+            self.fn_sigs.clone(),
+            self.array_locals.clone(),
+            self.let_locals.clone(),
+            self.local_names.clone(),
+            self.local_targs.clone(),
+        )
+    }
+
+    fn tell(&mut self, t: Told) -> Told {
+        use std::mem::replace;
+        (
+            replace(&mut self.fn_sigs, t.0),
+            replace(&mut self.array_locals, t.1),
+            replace(&mut self.let_locals, t.2),
+            replace(&mut self.local_names, t.3),
+            replace(&mut self.local_targs, t.4),
+        )
+    }
+
+    /// N42: `scope:LABEL T()`, `defer:LABEL …` and `M!:LABEL()` wait for the
+    /// end of the statement of that label.
+    fn labeled_stmt(&mut self, s: &Stmt, label: &str, src: &str) {
+        if self.terminated || !s.span().text(src).contains(&format!(":{label}")) {
+            return self.stmt_inner(s, src);
+        }
+        let frame = self.scope_allocs.len();
+        self.defers.push(Vec::new());
+        self.scope_allocs.push((self.fb.current_block(), Vec::new()));
+        self.frame_labels.push((label.to_string(), frame));
+        self.defer_list(frame, 0);
+        self.stmt_inner(s, src);
+        if !self.terminated {
+            self.run_cleanups(Vec::new(), frame, src);
+        }
+        self.frame_labels.pop();
+        self.scope_allocs.pop();
+        self.defers.pop();
+        self.end_defers(frame);
+    }
+
+    /// The `scope_allocs` frame that `:word` names: the method's (nothing),
+    /// that of the mixin's call, or a label's.
+    fn frame_named(&self, word: &str) -> Option<usize> {
+        match word {
+            "" => Some(1.min(self.scope_allocs.len().saturating_sub(1))),
+            "mixin" => self.mixin_stack.last().map(|m| m.target),
+            l => self.frame_labels.iter().rev().find(|f| f.0 == l).map(|f| f.1),
+        }
     }
 
     /// N35: the call that stands for a mixin with computed text: the text's
@@ -17187,6 +17816,19 @@ impl<'a> Lowerer<'a> {
         found
     }
 
+    /// N42: the statement of an `if` or a loop: a scope of its own, braces or
+    /// not (in `for (…) scope T();` each `T` goes before the next is made).
+    fn embedded(&mut self, s: &Stmt, src: &str) {
+        match s {
+            Stmt::Expr { .. } | Stmt::Defer { .. } => {
+                self.no_braces = Some(self.scope_allocs.len());
+                self.block(std::slice::from_ref(s), src);
+                self.no_braces = None;
+            }
+            s => self.stmt(s, src),
+        }
+    }
+
     /// The statements of a block, or of a `switch` arm, in their own scope.
     fn block(&mut self, stmts: &[Stmt], src: &str) {
         self.scopes.push(HashMap::default());
@@ -17215,6 +17857,7 @@ impl<'a> Lowerer<'a> {
         // be built at once, so a call before its declaration works.
         let mut hoisted: HashSet<Span> = HashSet::default();
         let mut block_locals: HashSet<&str> = HashSet::default();
+        let not_word = |c: char| !(c.is_alphanumeric() || c == '_');
         {
             for st in stmts {
                 if let Stmt::Locals { decls, .. } = st {
@@ -17231,8 +17874,17 @@ impl<'a> Lowerer<'a> {
                         self.stmt(d, src);
                         hoisted.insert(*span);
                     } else {
-                        block_locals.insert(name.text(src));
+                        // (`let (a, b) = …` is two.)
+                        block_locals.extend(name.text(src).split(not_word).filter(|w| !w.is_empty()));
                     }
+                }
+                // N42: `F(let a, out int b);`
+                if let Stmt::Expr { expr: at, .. } | Stmt::If { cond: at, .. } = d
+                    && stmts.iter().any(|s| matches!(s, Stmt::LocalFunction { .. }))
+                {
+                    let words: Vec<&str> = at.span().text(src).split(not_word).filter(|w| !w.is_empty()).collect();
+                    block_locals.extend(words.windows(2).filter(|w| matches!(w[0], "let" | "var")).map(|w| w[1]));
+                    block_locals.extend(words.windows(3).filter(|w| w[0] == "out").map(|w| w[2]));
                 }
             }
         }
@@ -17241,7 +17893,7 @@ impl<'a> Lowerer<'a> {
                 && !body
                     .span()
                     .text(src)
-                    .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                    .split(not_word)
                     .any(|w| block_locals.contains(w))
             {
                 self.stmt(st, src);
@@ -17297,6 +17949,41 @@ impl<'a> Lowerer<'a> {
         if self.terminated {
             return;
         }
+        // N42: what the condition of a `while`, or of an `if` behind its first
+        // `&&`, declares is for that statement alone: after it, the name is
+        // what it was.
+        let held = std::mem::take(&mut self.cond_names_held);
+        if let Stmt::If { cond, .. } | Stmt::While { cond, .. } = s
+            && !held
+        {
+            let mut gone = HashSet::default();
+            declared_names(cond, src, &mut gone);
+            if matches!(s, Stmt::If { .. }) {
+                for n in staying_names(cond, src) {
+                    gone.remove(&n);
+                }
+            }
+            if !gone.is_empty() {
+                let mut told = self.locals_told();
+                self.scopes.push(HashMap::default());
+                self.cond_names_held = true;
+                self.stmt_inner(s, src);
+                let mut made = self.scopes.pop().unwrap_or_default();
+                for n in &gone {
+                    made.remove(n);
+                    told_back(&mut self.fn_sigs, &mut told.0, n);
+                    told_back(&mut self.local_names, &mut told.3, n);
+                    told_back(&mut self.local_targs, &mut told.4, n);
+                    for (is, was) in [(&mut self.array_locals, &told.1), (&mut self.let_locals, &told.2)] {
+                        if was.contains(n) { is.insert(n.clone()) } else { is.remove(n) };
+                    }
+                }
+                if let Some(top) = self.scopes.last_mut() {
+                    top.extend(made);
+                }
+                return;
+            }
+        }
         // N10: every instruction this statement emits carries its span, so the
         // undef lint (and any later diagnostic) can name the source line.
         if !matches!(s, Stmt::Block { .. }) {
@@ -17348,16 +18035,919 @@ impl<'a> Lowerer<'a> {
                 }
             }
             Stmt::Empty(_) => {}
-            // A multi-declarator group `int a = 1, b = 2;` — lower each in the
-            // *current* scope (it's scope-transparent, unlike a block).
-            Stmt::Locals { decls, .. } => {
-                for d in decls {
-                    self.stmt(d, src);
-                    if self.terminated {
-                        break;
+            // N25: a `scope` allocation in an `if` condition lives until the
+            // end of the `if` statement, as upstream (it lived to the end of
+            // the enclosing block, so its destructor ran late).
+            Stmt::If { cond, .. }
+                if !self.if_scope_frame
+                    && cond.span().text(src).split(|c: char| !c.is_alphanumeric() && c != '_').any(|w| w == "scope") =>
+            {
+                self.defers.push(Vec::new());
+                self.scope_allocs.push((self.fb.current_block(), Vec::new()));
+                self.if_scope_frame = true;
+                self.stmt(s, src);
+                self.if_scope_frame = false;
+                if !self.terminated {
+                    let from = self.scope_allocs.len().saturating_sub(1);
+                    self.run_cleanups(Vec::new(), from, src);
+                }
+                self.scope_allocs.pop();
+                self.defers.pop();
+                self.end_defers(self.scope_allocs.len());
+            }
+            Stmt::If {
+                cond, then, els, ..
+            } => {
+                self.if_scope_frame = false;
+                // N28: `if (x case .B(out v))` assigns `v` only when it
+                // matches (upstream); elsewhere an `out` is always assigned.
+                let whole_case = matches!(strip_parens(cond), Expr::Binary { op: AstBin::Case, .. });
+                // N42: `if (typeof(T) == typeof(String))`: in an instance for
+                // another type what is in it is not compiled, as upstream.
+                if let Some(holds) = self.known_types(cond, src) {
+                    match (holds, els) {
+                        (true, _) => self.embedded(then, src),
+                        (false, Some(e)) => self.embedded(e, src),
+                        _ => {}
+                    }
+                    return;
+                }
+                let saved_outs = std::mem::take(&mut self.pending_case_outs);
+                self.case_out_defer = whole_case;
+                self.expect(cond, IrType::Bool);
+                let (cv, ct) = self.expr(cond, src);
+                self.case_out_defer = false;
+                let outs = std::mem::replace(&mut self.pending_case_outs, saved_outs);
+                let cond_v = self.coerce_bool(cv, ct);
+                let then_b = self.fb.create_block("if.then");
+                let join_b = self.fb.create_block("if.join");
+                let else_b = if els.is_some() {
+                    self.fb.create_block("if.else")
+                } else {
+                    join_b
+                };
+                self.fb.cond_br(cond_v, then_b, else_b);
+                self.terminated = true;
+
+                self.switch(then_b);
+                for (dst, dt, fa, fty) in outs {
+                    let v = self.fb.load(fa, fty);
+                    let v = self.coerce(v, fty, dt);
+                    self.fb.store(dst, v);
+                }
+                self.embedded(then, src);
+                if !self.terminated {
+                    self.fb.br(join_b);
+                }
+                if let Some(e) = els {
+                    self.switch(else_b);
+                    self.embedded(e, src);
+                    if !self.terminated {
+                        self.fb.br(join_b);
                     }
                 }
+                self.switch(join_b);
             }
+            Stmt::While { cond, body, .. } => {
+                let head = self.fb.create_block("while.head");
+                let body_b = self.fb.create_block("while.body");
+                let exit = self.fb.create_block("while.exit");
+                self.fb.br(head);
+                self.switch(head);
+                self.expect(cond, IrType::Bool);
+                let (cv, ct) = self.expr(cond, src);
+                let cond_v = self.coerce_bool(cv, ct);
+                self.fb.cond_br(cond_v, body_b, exit);
+                self.terminated = true;
+                self.switch(body_b);
+                self.loops.push((head, exit, self.scope_allocs.len())); // continue → re-test the head
+                self.embedded(body, src);
+                self.loops.pop();
+                if !self.terminated {
+                    self.fb.br(head);
+                }
+                self.switch(exit);
+            }
+            Stmt::DoWhile { body, cond, .. } => {
+                // Body runs once before the test. `continue` re-tests the cond.
+                let body_b = self.fb.create_block("do.body");
+                let cond_b = self.fb.create_block("do.cond");
+                let exit = self.fb.create_block("do.exit");
+                self.fb.br(body_b);
+                self.switch(body_b);
+                self.loops.push((cond_b, exit, self.scope_allocs.len()));
+                self.embedded(body, src);
+                self.loops.pop();
+                // N40: `do { … }` alone runs once.
+                let once = matches!(cond, Expr::Ident(s) if s.lo == s.hi);
+                if !self.terminated {
+                    self.fb.br(if once { exit } else { cond_b });
+                }
+                self.switch(cond_b);
+                if once {
+                    self.fb.br(exit);
+                    self.terminated = true;
+                    self.switch(exit);
+                    return;
+                }
+                self.expect(cond, IrType::Bool);
+                let (cv, ct) = self.expr(cond, src);
+                let cond_v = self.coerce_bool(cv, ct);
+                self.fb.cond_br(cond_v, body_b, exit);
+                self.terminated = true;
+                self.switch(exit);
+            }
+            Stmt::ForEach { .. } => self.for_each_stmt(s, src),
+            Stmt::Local { .. } => self.local_stmt(s, src),
+            _ => self.stmt_rest(s, src),
+        }
+    }
+
+    #[inline(never)]
+    fn for_each_stmt(&mut self, s: &Stmt, src: &str) {
+        match s {
+            Stmt::ForEach {
+                ty: var_ty, name, iter, body, ..
+            } => {
+                // N39: `for (let x in int[](4, 5))`: the array is a local, by the
+                // name of its own text.
+                let iter = match strip_parens(iter) {
+                    e @ Expr::Prefix { kw: PrefixKw::Scope | PrefixKw::New, .. } => e,
+                    _ => iter,
+                };
+                let made = match iter {
+                    Expr::Prefix { kw: PrefixKw::Scope | PrefixKw::New, operand, .. } => operand,
+                    e => e,
+                };
+                if let Expr::Call { callee, .. } = made
+                    && let Expr::Index { base, args: size, .. } = &**callee
+                    && (size.is_empty() || matches!(size[0], Expr::Int(_)))
+                    && match &**base {
+                        Expr::Ident(el) => self.lookup(el.text(src)).is_none() && self.bare_member(el.text(src)).is_none(),
+                        Expr::Tuple { .. } | Expr::TypeOf { .. } => true,
+                        _ => false,
+                    }
+                {
+                    let at = iter.span();
+                    let mut each = s.clone();
+                    if let Stmt::ForEach { iter, .. } = &mut each {
+                        *iter = Expr::Ident(at);
+                    }
+                    let list = if size.is_empty() && std::ptr::eq(made, iter) {
+                        Expr::Prefix { span: at, kw: PrefixKw::Scope, qualifier: None, operand: Box::new(iter.clone()) }
+                    } else {
+                        iter.clone()
+                    };
+                    let local = Stmt::Local { span: at, is_let: true, ty: None, name: at, init: Some(list) };
+                    return self.stmt_inner(&Stmt::Block { span: s.span(), stmts: vec![local, each] }, src);
+                }
+                self.note_loop_names(*name, iter, src);
+                if let Some(t) = var_ty.as_ref().filter(|t| !matches!(t, AstType::Var(_))) {
+                    self.note_loop_type(*name, t, src);
+                }
+                // N37: the variable has the type it is declared with (it had
+                // the element's, or the bound's).
+                let var_ty = match var_ty {
+                    None | Some(AstType::Var(_)) => None,
+                    Some(t) => Some(lower_ty_env(t, src, self.structs, self.env)),
+                };
+                let var_int = var_ty.filter(|t| t.is_int());
+                // N31: `for (x in a.GetEnumerator())` over a fixed-size array
+                // iterates the array.
+                let iter: &Expr = match iter {
+                    Expr::Call { callee, args, .. }
+                        if args.is_empty()
+                            && let Expr::Member { base, name: m, conditional: false, .. } = &**callee
+                            && m.text(src) == "GetEnumerator"
+                            && self.expr_struct_id(base, src).is_some_and(|id| self.structs.sized_info.contains_key(&id)) =>
+                    {
+                        base
+                    }
+                    other => other,
+                };
+                // Two iterable shapes lower to counting loops (both with
+                // `break`/`continue` wired to the loop stack): a numeric range
+                // `lo..<hi` / `lo...hi`, or a List-like receiver with
+                // `Count() -> int` + `Get(int) -> T`. Anything else degrades to a
+                // skipped body.
+                // N11: the count loop `for (int i < n)` (the parser keeps `n`
+                // as the iterable; the `<` follows the name) is `0..<n`. It
+                // used to fall to the skipped-body case below.
+                let count_loop = src
+                    .get(name.hi as usize..)
+                    .is_some_and(|t| t.trim_start().starts_with('<'));
+                // N14: `(lo..<hi).Reversed` / `(lo...hi).Reversed` counts down.
+                let (iter, rev) = match iter {
+                    Expr::Member { base, name: m, .. } if m.text(src) == "Reversed"
+                        && matches!(strip_parens(base), Expr::Binary { op: AstBin::Range | AstBin::ClosedRange, .. }) =>
+                    {
+                        (strip_parens(base), true)
+                    }
+                    other => (other, false),
+                };
+                let range = match iter {
+                    Expr::Binary {
+                        op: rop @ (AstBin::Range | AstBin::ClosedRange),
+                        lhs,
+                        rhs,
+                        ..
+                    } if !count_loop => Some((*rop, Some(&**lhs), &**rhs)),
+                    _ if count_loop => Some((AstBin::Range, None, iter)),
+                    _ => None,
+                };
+                // N32: `for (int i < n)` is `for (int i = 0; i < n; i++)`:
+                // the bound is read again before each pass (upstream's
+                // Loops.bf counts the calls).
+                if count_loop && !rev && let Some((_, None, rhs)) = range {
+                    self.scopes.push(HashMap::default());
+                    let init_b = self.fb.create_block("foreach.init");
+                    let head = self.fb.create_block("foreach.head");
+                    let body_b = self.fb.create_block("foreach.body");
+                    let cont = self.fb.create_block("foreach.cont");
+                    let exit = self.fb.create_block("foreach.exit");
+                    self.fb.br(init_b);
+                    self.switch(head);
+                    let (hv, hit) = self.expr(rhs, src);
+                    let ity = if hit.is_int() && hit != IrType::Bool { hit } else { IrType::I64 };
+                    let hv = self.coerce(hv, hit, ity);
+                    let bound = ity;
+                    let ity = var_int.unwrap_or(ity);
+                    let var_slot = self.fb.alloca(ity);
+                    self.bind_foreach(*name, var_slot.clone(), ity, src);
+                    let iv = self.fb.load(var_slot.clone(), ity);
+                    let common = common_type(ity, bound);
+                    let (iv, hv) = (self.coerce(iv, ity, common), self.coerce(hv, bound, common));
+                    let uns = matches!(common, IrType::Int { signed: false, .. });
+                    let closed = src.get(name.hi as usize..).is_some_and(|t| t.trim_start().starts_with("<="));
+                    let pred = match (uns, closed) {
+                        (true, true) => CmpPred::Ule,
+                        (true, false) => CmpPred::Ult,
+                        (false, true) => CmpPred::Sle,
+                        (false, false) => CmpPred::Slt,
+                    };
+                    let test = self.fb.cmp(pred, iv, hv);
+                    self.fb.cond_br(test, body_b, exit);
+                    self.terminated = true;
+                    self.switch(init_b);
+                    self.fb.store(var_slot.clone(), Value::int(0, ity));
+                    self.fb.br(head);
+                    self.terminated = true;
+                    self.switch(body_b);
+                    self.loops.push((cont, exit, self.scope_allocs.len()));
+                    self.embedded(body, src);
+                    self.loops.pop();
+                    if !self.terminated {
+                        self.fb.br(cont);
+                    }
+                    self.switch(cont);
+                    let iv = self.fb.load(var_slot.clone(), ity);
+                    let inc = self.fb.bin(IrBin::Add, iv, Value::int(1, ity), ity);
+                    self.fb.store(var_slot, inc);
+                    self.fb.br(head);
+                    self.switch(exit);
+                    self.scopes.pop();
+                    return;
+                }
+                let open = |e: &Expr| matches!(e, Expr::Ident(sp) if sp.lo == sp.hi);
+                let range = match range {
+                    // N32: `for (i in ..<n)`: an open start is 0.
+                    Some((rop, Some(l), rhs)) if open(l) => Some((rop, None, rhs)),
+                    other => other,
+                };
+                if let Some((rop, lhs, rhs)) = range {
+                    // `for (var i in lo..<hi)` → `for (i = lo; i </<= hi; i += 1)`.
+                    let ((lo, lot), (hi, hit)) = match lhs {
+                        Some(l) => {
+                            let lo = self.expr(l, src);
+                            (lo, self.expr(rhs, src))
+                        }
+                        None => {
+                            let (hi, hit) = self.expr(rhs, src);
+                            ((Value::int(0, hit), hit), (hi, hit))
+                        }
+                    };
+                    let ity = var_int.unwrap_or_else(|| common_type(lot, hit));
+                    let lo = self.coerce(lo, lot, ity);
+                    let hi = self.coerce(hi, hit, ity);
+                    // Reversed: start at the last value, stop below `lo`.
+                    let (lo, hi) = if rev {
+                        let last = if matches!(rop, AstBin::ClosedRange) {
+                            hi
+                        } else {
+                            self.fb.bin(IrBin::Sub, hi, Value::int(1, ity), ity)
+                        };
+                        (last, lo)
+                    } else {
+                        (lo, hi)
+                    };
+                    self.scopes.push(HashMap::default());
+                    let hi_slot = self.fb.alloca(ity);
+                    self.fb.store(hi_slot.clone(), hi);
+                    let var_slot = self.fb.alloca(ity);
+                    self.fb.store(var_slot.clone(), lo);
+                    self.bind_foreach(*name, var_slot.clone(), ity, src);
+                    let head = self.fb.create_block("foreach.head");
+                    let body_b = self.fb.create_block("foreach.body");
+                    let cont = self.fb.create_block("foreach.cont");
+                    let exit = self.fb.create_block("foreach.exit");
+                    self.fb.br(head);
+                    self.switch(head);
+                    let iv = self.fb.load(var_slot.clone(), ity);
+                    let hv = self.fb.load(hi_slot.clone(), ity);
+                    // N37: an unsigned range compares as one (`0..<200` of a
+                    // `uint8` ran no times).
+                    let uns = matches!(ity, IrType::Int { signed: false, .. });
+                    let pred = match (rev, matches!(rop, AstBin::ClosedRange)) {
+                        (true, _) => CmpPred::Sge,
+                        (_, true) if uns => CmpPred::Ule,
+                        (_, true) => CmpPred::Sle,
+                        _ if uns => CmpPred::Ult,
+                        _ => CmpPred::Slt,
+                    };
+                    let test = self.fb.cmp(pred, iv, hv);
+                    self.fb.cond_br(test, body_b, exit);
+                    self.terminated = true;
+                    self.switch(body_b);
+                    self.loops.push((cont, exit, self.scope_allocs.len()));
+                    self.embedded(body, src);
+                    self.loops.pop();
+                    if !self.terminated {
+                        self.fb.br(cont);
+                    }
+                    self.switch(cont);
+                    let iv = self.fb.load(var_slot.clone(), ity);
+                    let step = if rev { IrBin::Sub } else { IrBin::Add };
+                    let inc = self.fb.bin(step, iv, Value::int(1, ity), ity);
+                    self.fb.store(var_slot, inc);
+                    self.fb.br(head);
+                    self.switch(exit);
+                    self.scopes.pop();
+                    return;
+                }
+                // `for (x in arr)` over a heap-array local → an indexed loop
+                // `for (i = 0; i < arr.Count; i += 1) { x = arr[i]; body }`. The
+                // element address is the same typed-pointer index `a[i]` uses.
+                // N37: or over any `T[]` field.
+                if self.is_array_expr(iter, src)
+                    && let Some(elem_ty) = self.ptr_elem_of(iter, src)
+                {
+                    let (arr, _) = self.expr(iter, src);
+                    self.scopes.push(HashMap::default());
+                    let hdr =
+                        self.fb
+                            .elem_addr(arr.clone(), IrType::U8, Value::int(-8, IrType::I64));
+                    let count = self.fb.load(hdr, IrType::I64);
+                    let arr_slot = self.fb.alloca(IrType::Ptr);
+                    self.fb.store(arr_slot.clone(), arr);
+                    let cnt_slot = self.fb.alloca(IrType::I64);
+                    self.fb.store(cnt_slot.clone(), count);
+                    let idx_slot = self.fb.alloca(IrType::I64);
+                    self.fb.store(idx_slot.clone(), Value::int(0, IrType::I64));
+                    let var_slot = self.fb.alloca(elem_ty);
+                    self.bind_foreach(*name, var_slot.clone(), elem_ty, src);
+                    self.bind_enumerator(*name, idx_slot.clone(), IrType::I64, src);
+                    let head = self.fb.create_block("foreach.head");
+                    let body_b = self.fb.create_block("foreach.body");
+                    let cont = self.fb.create_block("foreach.cont");
+                    let exit = self.fb.create_block("foreach.exit");
+                    self.fb.br(head);
+                    self.switch(head);
+                    let iv = self.fb.load(idx_slot.clone(), IrType::I64);
+                    let cv = self.fb.load(cnt_slot.clone(), IrType::I64);
+                    let test = self.fb.cmp(CmpPred::Slt, iv, cv);
+                    self.fb.cond_br(test, body_b, exit);
+                    self.terminated = true;
+                    self.switch(body_b);
+                    let base = self.fb.load(arr_slot.clone(), IrType::Ptr);
+                    let iv = self.fb.load(idx_slot.clone(), IrType::I64);
+                    let ep = self.fb.elem_addr(base, elem_ty, iv);
+                    let ev = self.fb.load(ep, elem_ty);
+                    self.fb.store(var_slot.clone(), ev);
+                    self.loops.push((cont, exit, self.scope_allocs.len()));
+                    self.foreach_body(*name, var_ty, body, src);
+                    self.loops.pop();
+                    if !self.terminated {
+                        self.fb.br(cont);
+                    }
+                    self.switch(cont);
+                    let iv = self.fb.load(idx_slot.clone(), IrType::I64);
+                    let inc = self.fb.bin(IrBin::Add, iv, Value::int(1, IrType::I64), IrType::I64);
+                    self.fb.store(idx_slot, inc);
+                    self.fb.br(head);
+                    self.switch(exit);
+                    self.scopes.pop();
+                    return;
+                }
+                // N24: a fixed-size array (`int32[4] a`) or a `Span<T>`: a
+                // counting loop over the elements in place. `in ref coll`
+                // binds each element by reference; `@name` is the index.
+                if self.foreach_in_place(*name, var_ty, iter, body, src) {
+                    return;
+                }
+                // `for (name in coll)` over a List-like receiver — one with
+                // `Count() -> int` and `Get(int) -> T` (e.g. corlib `List<T>`).
+                // Lowered as an indexed loop: `for (i = 0; i < coll.Count();
+                // i += 1) { name = coll.Get(i); body }`. A non-iterable
+                // collection (no Count/Get) degrades to a skipped body.
+                // N38: `in ref` of another collection goes by its
+                // `GetRefEnumerator()`.
+                let mut get_enum = "GetEnumerator";
+                let (coll, coll_ty) = match strip_parens(iter) {
+                    Expr::Prefix { kw: PrefixKw::Ref, operand, .. }
+                        if self
+                            .expr_struct_id(operand, src)
+                            .is_some_and(|id| self.structs.methods[id.0 as usize].contains_key("GetRefEnumerator")) =>
+                    {
+                        get_enum = "GetRefEnumerator";
+                        self.expr(operand, src)
+                    }
+                    // N42: by its enumerator's `GetNextRef()`.
+                    Expr::Prefix { kw: PrefixKw::Ref, operand, .. }
+                        if self.expr_struct_id(operand, src).is_some_and(|id| {
+                            let of = &self.structs.methods;
+                            of[id.0 as usize].get("GetEnumerator").and_then(|c| pick_overload(c, &[], true)).is_some_and(
+                                |g| matches!(g.ret, IrType::Struct(e) | IrType::Ref(e) if of[e.0 as usize].contains_key("GetNextRef") && !of[e.0 as usize].contains_key("MoveNext")),
+                            )
+                        }) =>
+                    {
+                        get_enum = "GetNextRef";
+                        self.expr(operand, src)
+                    }
+                    _ => self.expr(iter, src),
+                };
+                // N38: a body that says `@x` has the enumerator itself.
+                let named = body.span().text(src).contains(&format!("@{}", enumerator_name(*name, src)));
+                let gives = |id: StructId| self.structs.methods[id.0 as usize].contains_key("GetEnumerator");
+                let sigs = if let IrType::Ref(id) = coll_ty
+                    && !(named && gives(id))
+                {
+                    let count = self.structs.methods[id.0 as usize]
+                        .get("Count")
+                        .and_then(|c| pick_overload(c, &[], true))
+                        .cloned();
+                    let get = self.structs.methods[id.0 as usize]
+                        .get("Get")
+                        .and_then(|c| pick_overload(c, &[IrType::I64], true))
+                        .cloned();
+                    count.zip(get)
+                } else {
+                    None
+                };
+                if let Some((count_sig, get_sig)) = sigs {
+                    let idx_ty = get_sig.params[1];
+                    let elem_ty = get_sig.ret;
+                    self.scopes.push(HashMap::default());
+                    // Evaluate the collection once; index + loop-var slots.
+                    let coll_slot = self.fb.alloca(coll_ty);
+                    self.fb.store(coll_slot.clone(), coll);
+                    let idx_slot = self.fb.alloca(idx_ty);
+                    self.fb.store(idx_slot.clone(), Value::int(0, idx_ty));
+                    let var_slot = self.fb.alloca(elem_ty);
+                    self.bind_foreach(*name, var_slot.clone(), elem_ty, src);
+                    let head = self.fb.create_block("foreach.head");
+                    let body_b = self.fb.create_block("foreach.body");
+                    let cont = self.fb.create_block("foreach.cont");
+                    let exit = self.fb.create_block("foreach.exit");
+                    self.fb.br(head);
+                    // head: i < coll.Count()
+                    self.switch(head);
+                    let cv = self.fb.load(coll_slot.clone(), coll_ty);
+                    let cnt = self
+                        .fb
+                        .call(count_sig.full_name.clone(), vec![cv], count_sig.ret);
+                    let cnt = self.coerce(cnt, count_sig.ret, idx_ty);
+                    let iv = self.fb.load(idx_slot.clone(), idx_ty);
+                    let test = self.fb.cmp(CmpPred::Slt, iv, cnt);
+                    self.fb.cond_br(test, body_b, exit);
+                    self.terminated = true;
+                    // body: name = coll.Get(i); <body>
+                    self.switch(body_b);
+                    let cv = self.fb.load(coll_slot.clone(), coll_ty);
+                    let iv = self.fb.load(idx_slot.clone(), idx_ty);
+                    let elem = self
+                        .fb
+                        .call(get_sig.full_name.clone(), vec![cv, iv], elem_ty);
+                    self.fb.store(var_slot.clone(), elem);
+                    self.loops.push((cont, exit, self.scope_allocs.len()));
+                    self.foreach_body(*name, var_ty, body, src);
+                    self.loops.pop();
+                    if !self.terminated {
+                        self.fb.br(cont);
+                    }
+                    // cont: i += 1; back to head
+                    self.switch(cont);
+                    let iv = self.fb.load(idx_slot.clone(), idx_ty);
+                    let inc = self.fb.bin(IrBin::Add, iv, Value::int(1, idx_ty), idx_ty);
+                    self.fb.store(idx_slot, inc);
+                    self.fb.br(head);
+                    self.switch(exit);
+                    self.scopes.pop();
+                    return;
+                }
+                // IT-T1: the FIFTH `foreach` branch — the enumerator protocol over
+                // a USER type exposing `GetEnumerator()`. Reached only when the
+                // Count/Get probe above yields `None` (`coll`/`coll_ty` stay in
+                // scope), so the five pinned Count/Get foreach programs are
+                // byte-identical. Resolve `recv.GetEnumerator()` → an enumerator
+                // `e : Struct(eid)` (value) or `Ref(eid)` (heap); head on
+                // `e.MoveNext() -> bool`, bind the loop var from `e.Current`
+                // (`get_Current`), and `e.Dispose()` on every exit edge via a
+                // scope-cleanup hook (R6). All members resolve by name through the
+                // same `pick_overload` probe; `.cloned()` is mandatory to end the
+                // `self.structs.methods` borrow before emitting (else `&mut self`
+                // calls can't run — exactly as the Count/Get path does).
+                if let IrType::Ref(cid) | IrType::Struct(cid) = coll_ty {
+                    let ge = self.structs.methods[cid.0 as usize]
+                        .get(get_enum)
+                        .and_then(|c| pick_overload(c, &[], true))
+                        .cloned();
+                    // N24: a value that IS an enumerator (`MoveNext` and
+                    // `Current`, no `GetEnumerator`; e.g. a `TEnumerator`
+                    // constrained to `IEnumerator<E>`) is driven in place,
+                    // as upstream does. It is not the loop's: no Dispose.
+                    let is_enum = |m: &HashMap<String, Vec<MethodSig>>| {
+                        m.get("MoveNext").and_then(|c| pick_overload(c, &[], true)).is_some()
+                            && m.get("get_Current").and_then(|c| pick_overload(c, &[], true)).is_some()
+                    };
+                    let self_enum = ge.is_none()
+                        && !is_interface(self.structs, cid)
+                        && is_enum(&self.structs.methods[cid.0 as usize]);
+                    let plan = match &ge {
+                        Some(g) => match g.ret {
+                            IrType::Struct(eid) | IrType::Ref(eid) => Some((g.ret, eid)),
+                            _ => None,
+                        },
+                        None if self_enum => Some((coll_ty, cid)),
+                        None => None,
+                    };
+                    if let Some((enum_ty, eid)) = plan {
+                        let mn = self.structs.methods[eid.0 as usize]
+                            .get("MoveNext")
+                            .and_then(|c| pick_overload(c, &[], true))
+                            .cloned();
+                        let cur = self.structs.methods[eid.0 as usize]
+                            .get("get_Current")
+                            .and_then(|c| pick_overload(c, &[], true))
+                            .cloned();
+                        // `Dispose` is OPTIONAL — `None` ⇒ no hook, no call emitted.
+                        let disp = self.structs.methods[eid.0 as usize]
+                            .get("Dispose")
+                            .and_then(|c| pick_overload(c, &[], true))
+                            .cloned();
+                        let disp = if ge.is_some() { disp } else { None };
+                        if let (Some(mn), Some(cur)) = (mn, cur) {
+                            // `via_load`: a `Ref` enumerator stores a pointer in
+                            // `e_slot`, loaded per use; a value-struct enumerator's
+                            // body IS the `e_slot` alloca address (R6 — the same
+                            // address across MoveNext/Current/Dispose so state
+                            // persists; a reloaded copy would loop forever).
+                            let enum_is_ref = matches!(enum_ty, IrType::Ref(_));
+                            let elem_ty = cur.ret;
+
+                            self.scopes.push(HashMap::default());
+
+                            // (a) Form `GetEnumerator`'s receiver `this`:
+                            //   - `Ref(id)` collection → `coll` IS the heap body.
+                            //   - `Struct(id)` collection (incl. an rvalue value
+                            //     struct) → materialize into an alloca; pass its
+                            //     address (instance methods always want a pointer
+                            //     `this`).
+                            let e_slot = self.fb.alloca(enum_ty);
+                            if let Some(ge) = &ge {
+                                let recv_this = if let IrType::Ref(_) = coll_ty {
+                                    coll
+                                } else {
+                                    let c_slot = self.fb.alloca(coll_ty);
+                                    self.fb.store(c_slot.clone(), coll);
+                                    c_slot
+                                };
+                                // (b) Evaluate the enumerator ONCE into its own slot.
+                                let (e_val, _) =
+                                    self.call_instance_on_ptr(ge, recv_this, Vec::new());
+                                self.fb.store(e_slot.clone(), e_val);
+                            } else {
+                                // N24: the enumerator itself (a struct is a copy).
+                                self.fb.store(e_slot.clone(), coll);
+                            }
+
+                            // (c) The enumerator `this` for all three calls: the
+                            // SAME pointer every iteration (R6). For a value struct
+                            // it is the `e_slot` address; for a `Ref` it is loaded
+                            // from `e_slot` at each use.
+                            let var_slot = self.fb.alloca(elem_ty);
+                            self.bind_foreach(*name, var_slot.clone(), elem_ty, src);
+                            self.bind_enumerator(*name, e_slot.clone(), enum_ty, src);
+
+                            // (d) Register `Dispose` as a scope-cleanup hook in a
+                            // dedicated frame BELOW the loop's captured depth (R6).
+                            // `loops.push` captures depth AFTER this frame is pushed
+                            // so `break`/`continue`'s `free_scopes_down_to(depth)`
+                            // frees only the body's inner frames — NOT this one — so
+                            // they never double-Dispose. The hook fires once on:
+                            //   - normal fall-off / `break`: via `free_scope_top` at
+                            //     `exit` (both branch to `exit`),
+                            //   - `return`: via `free_all_scopes` (`lower.rs` return
+                            //     arm) — disposes then `ret`, never reaching `exit`.
+                            self.scope_allocs
+                                .push((self.fb.current_block(), Vec::new()));
+                            if let Some(disp) = &disp {
+                                let frame = &mut self.scope_allocs.last_mut().unwrap().1;
+                                frame.push(ScopeAlloc::DisposeHook {
+                                    this_ptr: e_slot.clone(),
+                                    full_name: disp.full_name.clone(),
+                                    via_load: enum_is_ref,
+                                });
+                            }
+
+                            let head = self.fb.create_block("foreach.head");
+                            let body_b = self.fb.create_block("foreach.body");
+                            let cont = self.fb.create_block("foreach.cont");
+                            let exit = self.fb.create_block("foreach.exit");
+                            self.fb.br(head);
+                            // head: e.MoveNext() ? body : exit
+                            self.switch(head);
+                            let this_mn = if enum_is_ref {
+                                self.fb.load(e_slot.clone(), IrType::Ptr)
+                            } else {
+                                e_slot.clone()
+                            };
+                            let (cond, _) =
+                                self.call_instance_on_ptr(&mn, this_mn, Vec::new());
+                            self.fb.cond_br(cond, body_b, exit);
+                            self.terminated = true;
+                            // body: name = e.Current; <body>
+                            self.switch(body_b);
+                            let this_cur = if enum_is_ref {
+                                self.fb.load(e_slot.clone(), IrType::Ptr)
+                            } else {
+                                e_slot.clone()
+                            };
+                            let (elem, _) =
+                                self.call_instance_on_ptr(&cur, this_cur, Vec::new());
+                            // N40: `in ref d.Values`: the variable is the element.
+                            match self.structs.ret_elems.get(&cur.full_name) {
+                                Some(&el) if get_enum == "GetRefEnumerator" && elem_ty == IrType::Ptr => {
+                                    self.bind_foreach(*name, elem, el, src);
+                                }
+                                _ => self.fb.store(var_slot.clone(), elem),
+                            }
+                            // `break`/`continue` target (cont, exit, depth). `depth`
+                            // is the post-enumerator-frame length, so the hook frame
+                            // sits below it (see (d)).
+                            self.loops
+                                .push((cont, exit, self.scope_allocs.len()));
+                            self.foreach_body(*name, var_ty, body, src);
+                            self.loops.pop();
+                            if !self.terminated {
+                                self.fb.br(cont);
+                            }
+                            // cont → head (MoveNext advances; no index increment).
+                            self.switch(cont);
+                            self.fb.br(head);
+                            // exit: run the Dispose hook ONCE (normal/break edge),
+                            // then pop the enumerator frame + the loop-var scope.
+                            self.switch(exit);
+                            self.free_scope_top();
+                            self.scope_allocs.pop();
+                            self.scopes.pop();
+                            return;
+                        }
+                    }
+                }
+                // N3: `foreach` over an INTERFACE-typed value — `IEnumerator<T>`
+                // (drive it in place, not owned) or `IEnumerable<T>` (dispatch
+                // `GetEnumerator()` through its itable; the heap enumerator it
+                // returns is OWNED by the loop and freed on every exit edge).
+                // Each step dispatches `GetNext() -> Result<T>` through the
+                // enumerator's itable: `.Ok(v)` binds `v`, `.Err` exits.
+                // A CONCRETE class that implements such an interface (and was not
+                // claimed by the Count/Get or by-value GetEnumerator branches
+                // above) iterates through its own itable block for that interface
+                // — the object pointer IS a valid interface receiver.
+                // N36: a `GetEnumerator()` whose enumerator has only `GetNext`.
+                let (coll, coll_ty) = match coll_ty {
+                    IrType::Struct(cid) | IrType::Ref(cid)
+                        if !is_interface(self.structs, cid)
+                            && !self.structs.methods[cid.0 as usize].contains_key("GetNext") =>
+                    {
+                        let ge = self.structs.methods[cid.0 as usize]
+                            .get("GetEnumerator")
+                            .and_then(|c| pick_overload(c, &[], true))
+                            .filter(|g| match g.ret {
+                                IrType::Struct(e) | IrType::Ref(e) => {
+                                    !is_interface(self.structs, e)
+                                        && self.structs.methods[e.0 as usize].contains_key("GetNext")
+                                }
+                                _ => false,
+                            })
+                            .cloned();
+                        match ge {
+                            Some(ge) => {
+                                let this = if let IrType::Ref(_) = coll_ty {
+                                    coll
+                                } else {
+                                    let slot = self.fb.alloca(coll_ty);
+                                    self.fb.store(slot.clone(), coll);
+                                    slot
+                                };
+                                self.call_instance_on_ptr(&ge, this, Vec::new())
+                            }
+                            None => (coll, coll_ty),
+                        }
+                    }
+                    _ => (coll, coll_ty),
+                };
+                // N24: a concrete enumerator with only `GetNext() -> Result<T>`
+                // (what `IEnumerator<T>` asks; a constrained `TEnumerator`), driven
+                // in place: `.Ok(v)` binds `v`, `.Err` exits.
+                if let IrType::Struct(cid) | IrType::Ref(cid) = coll_ty
+                    && !is_interface(self.structs, cid)
+                    && let Some(gn) = self.structs.methods[cid.0 as usize]
+                        .get("GetNext")
+                        .and_then(|c| pick_overload(c, &[], true))
+                        .cloned()
+                    && let IrType::Struct(rid) = gn.ret
+                    && let Some(&(_, ok_disc, ref ptys)) =
+                        self.structs.enum_cases.get(&rid).and_then(|cs| cs.iter().find(|(n, _, _)| n == "Ok"))
+                    && let [elem_ty] = ptys.as_slice()
+                {
+                    let elem_ty = *elem_ty;
+                    // N42: `in ref`: the places it gives.
+                    let by_ref = (get_enum == "GetNextRef")
+                        .then(|| pick_overload(self.structs.methods[cid.0 as usize].get("GetNextRef")?, &[], true).cloned())
+                        .flatten();
+                    let (gn, rid) = match by_ref {
+                        Some(MethodSig { ret: IrType::Struct(r), .. }) => (by_ref.clone().unwrap(), r),
+                        _ => (gn, rid),
+                    };
+                    let by_ref = by_ref.is_some();
+                    self.scopes.push(HashMap::default());
+                    let this_v = if let IrType::Struct(_) = coll_ty {
+                        let e_slot = self.fb.alloca(coll_ty);
+                        self.fb.store(e_slot.clone(), coll);
+                        e_slot
+                    } else {
+                        let e_slot = self.fb.alloca(IrType::Ptr);
+                        self.fb.store(e_slot.clone(), coll);
+                        e_slot
+                    };
+                    let is_ref = matches!(coll_ty, IrType::Ref(_));
+                    let var_slot = self.fb.alloca(elem_ty);
+                    self.bind_foreach(*name, var_slot.clone(), elem_ty, src);
+                    self.bind_enumerator(*name, this_v.clone(), coll_ty, src);
+                    // N32: an enumerator with a `Dispose()` has it called on
+                    // every exit from the loop (fall-off, `break`, `return`),
+                    // as upstream does (Loops.bf counts the calls).
+                    let disp = self.structs.methods[cid.0 as usize]
+                        .get("Dispose")
+                        .and_then(|c| pick_overload(c, &[], true))
+                        .filter(|m| m.is_instance && m.ret == IrType::Void)
+                        .cloned();
+                    self.scope_allocs.push((self.fb.current_block(), Vec::new()));
+                    if let Some(disp) = &disp {
+                        let frame = &mut self.scope_allocs.last_mut().unwrap().1;
+                        frame.push(ScopeAlloc::DisposeHook {
+                            this_ptr: this_v.clone(),
+                            full_name: disp.full_name.clone(),
+                            via_load: is_ref,
+                        });
+                    }
+                    let rty = IrType::Struct(rid);
+                    let r_slot = self.fb.alloca(rty);
+                    let head = self.fb.create_block("foreach.head");
+                    let body_b = self.fb.create_block("foreach.body");
+                    let cont = self.fb.create_block("foreach.cont");
+                    let exit = self.fb.create_block("foreach.exit");
+                    self.fb.br(head);
+                    self.switch(head);
+                    let this_now = if is_ref { self.fb.load(this_v.clone(), IrType::Ptr) } else { this_v.clone() };
+                    let (r, _) = self.call_instance_on_ptr(&gn, this_now, Vec::new());
+                    self.fb.store(r_slot.clone(), r);
+                    let dt = self.structs.disc_ty(rid);
+                    let da = self.fb.field_addr(r_slot.clone(), rid, 0);
+                    let disc = self.fb.load(da, dt);
+                    let is_ok = self.fb.cmp(CmpPred::Eq, disc, Value::int(ok_disc as i128, dt));
+                    self.fb.cond_br(is_ok, body_b, exit);
+                    self.terminated = true;
+                    self.switch(body_b);
+                    let pa = self.fb.field_addr(r_slot.clone(), rid, 1);
+                    if by_ref {
+                        let place = self.fb.load(pa, IrType::Ptr);
+                        self.bind_foreach(*name, place, elem_ty, src);
+                    } else {
+                        let elem = self.fb.load(pa, elem_ty);
+                        self.fb.store(var_slot.clone(), elem);
+                    }
+                    self.loops.push((cont, exit, self.scope_allocs.len()));
+                    self.foreach_body(*name, var_ty, body, src);
+                    self.loops.pop();
+                    if !self.terminated {
+                        self.fb.br(cont);
+                    }
+                    self.switch(cont);
+                    self.fb.br(head);
+                    self.switch(exit);
+                    self.free_scope_top();
+                    self.scope_allocs.pop();
+                    self.scopes.pop();
+                    return;
+                }
+                let iface_plan = match coll_ty {
+                    IrType::Ref(cid) if is_interface(self.structs, cid) => {
+                        self.iface_enum_plan(cid).map(|p| (cid, p))
+                    }
+                    IrType::Ref(cid) if matches!(self.structs.kinds[cid.0 as usize], StructKind::Ref) => self
+                        .structs
+                        .iface_bases[cid.0 as usize]
+                        .iter()
+                        .rev()
+                        .find_map(|&i| self.iface_enum_plan(i).map(|p| (i, p))),
+                    _ => None,
+                };
+                if let Some((iid, (owned, eiid, rid, ok_disc, elem_ty))) = iface_plan {
+                    self.scopes.push(HashMap::default());
+                    // The enumerator pointer lives in a slot (loaded per use).
+                    // An owned one is registered as a null-guarded `Slot` cleanup
+                    // in its own frame BELOW the loop depth, exactly like the
+                    // IT-T1 Dispose hook: freed once at `exit` (fall-off/break) or
+                    // by `free_all_scopes` on `return`, never by `continue`.
+                    let e_slot = self.fb.alloca(IrType::Ptr);
+                    let e_val = if owned {
+                        self.emit_iface_dispatch(coll, iid, "GetEnumerator", Vec::new(), &[])
+                            .map(|(v, _)| v)
+                            .unwrap_or(Value::Const(Const::Null))
+                    } else {
+                        coll
+                    };
+                    self.fb.store(e_slot.clone(), e_val);
+                    let var_slot = self.fb.alloca(elem_ty);
+                    self.bind_foreach(*name, var_slot.clone(), elem_ty, src);
+                    self.bind_enumerator(*name, e_slot.clone(), IrType::Ref(eiid), src);
+                    self.scope_allocs.push((self.fb.current_block(), Vec::new()));
+                    if owned {
+                        let frame = &mut self.scope_allocs.last_mut().unwrap().1;
+                        frame.push(ScopeAlloc::Slot {
+                            slot: e_slot.clone(),
+                            id: eiid,
+                            bind_slot: None,
+                        });
+                    }
+                    let rty = IrType::Struct(rid);
+                    let r_slot = self.fb.alloca(rty);
+                    let head = self.fb.create_block("foreach.head");
+                    let body_b = self.fb.create_block("foreach.body");
+                    let cont = self.fb.create_block("foreach.cont");
+                    let exit = self.fb.create_block("foreach.exit");
+                    self.fb.br(head);
+                    // head: r = e.GetNext(); r.$disc == Ok ? body : exit
+                    self.switch(head);
+                    let e = self.fb.load(e_slot.clone(), IrType::Ptr);
+                    let r = self
+                        .emit_iface_dispatch(e, eiid, "GetNext", Vec::new(), &[])
+                        .map(|(v, _)| v)
+                        .unwrap_or_else(|| undef(rty));
+                    self.fb.store(r_slot.clone(), r);
+                    let i32t = self.structs.disc_ty(rid);
+                    let da = self.fb.field_addr(r_slot.clone(), rid, 0);
+                    let disc = self.fb.load(da, i32t);
+                    let is_ok = self.fb.cmp(CmpPred::Eq, disc, Value::int(ok_disc as i128, i32t));
+                    self.fb.cond_br(is_ok, body_b, exit);
+                    self.terminated = true;
+                    // body: name = r.$p0; <body>
+                    self.switch(body_b);
+                    let pa = self.fb.field_addr(r_slot.clone(), rid, 1);
+                    let elem = self.fb.load(pa, elem_ty);
+                    self.fb.store(var_slot.clone(), elem);
+                    self.loops.push((cont, exit, self.scope_allocs.len()));
+                    self.foreach_body(*name, var_ty, body, src);
+                    self.loops.pop();
+                    if !self.terminated {
+                        self.fb.br(cont);
+                    }
+                    self.switch(cont);
+                    self.fb.br(head);
+                    self.switch(exit);
+                    self.free_scope_top();
+                    self.scope_allocs.pop();
+                    self.scopes.pop();
+                    return;
+                }
+                // N23: a collection NewBF cannot iterate (no Count/Get, no
+                // GetEnumerator/MoveNext/Current; a fixed-size array) is an
+                // error. It used to skip the body without a word.
+                self.diag_at(
+                    iter.span(),
+                    src,
+                    &format!("cannot iterate over `{}`: NewBF knows no enumerator for its type", iter.span().text(src)),
+                );
+            }
+            _ => {}
+        }
+    }
+
+    #[inline(never)]
+    fn local_stmt(&mut self, s: &Stmt, src: &str) {
+        match s {
             // N26: `var (a, b) = tuple;` binds each element (the parser
             // keeps only the `(` as the name).
             Stmt::Local { ty: None, name, init: Some(init), .. } if name.text(src) == "(" => {
@@ -17496,7 +19086,13 @@ impl<'a> Lowerer<'a> {
                 }
                 // N14: `ref T x = ref place;` binds `x` to the place's address
                 // (no copy): reads and writes go through to `place`.
-                if let Some(Expr::Prefix { kw: PrefixKw::Ref, operand, .. }) = init
+                // N42: so does `var x = { ref b };`.
+                let of = match init {
+                    Some(Expr::Prefix { kw: PrefixKw::Ref, operand, .. }) => Some(&**operand),
+                    Some(e) if ty.is_none() && self.ends_with_place(e, src) => Some(e),
+                    _ => None,
+                };
+                if let Some(operand) = of
                     && let Some((addr, pty)) = self.lvalue(operand, src)
                 {
                     let ety = ty.as_ref().map(|t| lower_value_ty(t, src, self.structs, self.env)).unwrap_or(pty);
@@ -17812,6 +19408,23 @@ impl<'a> Lowerer<'a> {
                     self.record_inline_lambda_sigs("", &[Some(sig)], std::slice::from_ref(e));
                 }
             }
+            _ => {}
+        }
+    }
+
+    #[inline(never)]
+    fn stmt_rest(&mut self, s: &Stmt, src: &str) {
+        match s {
+            // A multi-declarator group `int a = 1, b = 2;` — lower each in the
+            // *current* scope (it's scope-transparent, unlike a block).
+            Stmt::Locals { decls, .. } => {
+                for d in decls {
+                    self.stmt(d, src);
+                    if self.terminated {
+                        break;
+                    }
+                }
+            }
             Stmt::Return { value, .. } => {
                 // Coerce the returned value to the function's return type so
                 // the IR's `ret` always matches the signature (a void function
@@ -17863,117 +19476,6 @@ impl<'a> Lowerer<'a> {
                 let v = kept.map(|slot| self.fb.load(slot, self.ret_ty)).or(v);
                 self.ret(v);
             }
-            // N25: a `scope` allocation in an `if` condition lives until the
-            // end of the `if` statement, as upstream (it lived to the end of
-            // the enclosing block, so its destructor ran late).
-            Stmt::If { cond, .. }
-                if !self.if_scope_frame
-                    && cond.span().text(src).split(|c: char| !c.is_alphanumeric() && c != '_').any(|w| w == "scope") =>
-            {
-                self.defers.push(Vec::new());
-                self.scope_allocs.push((self.fb.current_block(), Vec::new()));
-                self.if_scope_frame = true;
-                self.stmt(s, src);
-                self.if_scope_frame = false;
-                if !self.terminated {
-                    let from = self.scope_allocs.len().saturating_sub(1);
-                    self.run_cleanups(Vec::new(), from, src);
-                }
-                self.scope_allocs.pop();
-                self.defers.pop();
-            }
-            Stmt::If {
-                cond, then, els, ..
-            } => {
-                self.if_scope_frame = false;
-                // N28: `if (x case .B(out v))` assigns `v` only when it
-                // matches (upstream); elsewhere an `out` is always assigned.
-                let whole_case = matches!(strip_parens(cond), Expr::Binary { op: AstBin::Case, .. });
-                let saved_outs = std::mem::take(&mut self.pending_case_outs);
-                self.case_out_defer = whole_case;
-                self.expect(cond, IrType::Bool);
-                let (cv, ct) = self.expr(cond, src);
-                self.case_out_defer = false;
-                let outs = std::mem::replace(&mut self.pending_case_outs, saved_outs);
-                let cond_v = self.coerce_bool(cv, ct);
-                let then_b = self.fb.create_block("if.then");
-                let join_b = self.fb.create_block("if.join");
-                let else_b = if els.is_some() {
-                    self.fb.create_block("if.else")
-                } else {
-                    join_b
-                };
-                self.fb.cond_br(cond_v, then_b, else_b);
-                self.terminated = true;
-
-                self.switch(then_b);
-                for (dst, dt, fa, fty) in outs {
-                    let v = self.fb.load(fa, fty);
-                    let v = self.coerce(v, fty, dt);
-                    self.fb.store(dst, v);
-                }
-                self.stmt(then, src);
-                if !self.terminated {
-                    self.fb.br(join_b);
-                }
-                if let Some(e) = els {
-                    self.switch(else_b);
-                    self.stmt(e, src);
-                    if !self.terminated {
-                        self.fb.br(join_b);
-                    }
-                }
-                self.switch(join_b);
-            }
-            Stmt::While { cond, body, .. } => {
-                let head = self.fb.create_block("while.head");
-                let body_b = self.fb.create_block("while.body");
-                let exit = self.fb.create_block("while.exit");
-                self.fb.br(head);
-                self.switch(head);
-                self.expect(cond, IrType::Bool);
-                let (cv, ct) = self.expr(cond, src);
-                let cond_v = self.coerce_bool(cv, ct);
-                self.fb.cond_br(cond_v, body_b, exit);
-                self.terminated = true;
-                self.switch(body_b);
-                self.loops.push((head, exit, self.scope_allocs.len())); // continue → re-test the head
-                self.stmt(body, src);
-                self.loops.pop();
-                if !self.terminated {
-                    self.fb.br(head);
-                }
-                self.switch(exit);
-            }
-            Stmt::DoWhile { body, cond, .. } => {
-                // Body runs once before the test. `continue` re-tests the cond.
-                let body_b = self.fb.create_block("do.body");
-                let cond_b = self.fb.create_block("do.cond");
-                let exit = self.fb.create_block("do.exit");
-                self.fb.br(body_b);
-                self.switch(body_b);
-                self.loops.push((cond_b, exit, self.scope_allocs.len()));
-                self.stmt(body, src);
-                self.loops.pop();
-                // N40: `do { … }` alone runs once.
-                let once = matches!(cond, Expr::Ident(s) if s.lo == s.hi);
-                if !self.terminated {
-                    self.fb.br(if once { exit } else { cond_b });
-                }
-                self.switch(cond_b);
-                if once {
-                    self.fb.br(exit);
-                    self.terminated = true;
-                    self.switch(exit);
-                    return;
-                }
-                self.expect(cond, IrType::Bool);
-                let (cv, ct) = self.expr(cond, src);
-                let cond_v = self.coerce_bool(cv, ct);
-                self.fb.cond_br(cond_v, body_b, exit);
-                self.terminated = true;
-                self.switch(exit);
-            }
             Stmt::For {
                 init,
                 init_extra,
@@ -18012,7 +19514,7 @@ impl<'a> Lowerer<'a> {
                 // body → cont
                 self.switch(body_b);
                 self.loops.push((cont, exit, self.scope_allocs.len()));
-                self.stmt(body, src);
+                self.embedded(body, src);
                 self.loops.pop();
                 if !self.terminated {
                     self.fb.br(cont);
@@ -18028,755 +19530,6 @@ impl<'a> Lowerer<'a> {
                 self.fb.br(head);
                 self.switch(exit);
                 self.scopes.pop();
-            }
-            Stmt::ForEach {
-                ty: var_ty, name, iter, body, ..
-            } => {
-                // N39: `for (let x in int[](4, 5))`: the array is a local, by the
-                // name of its own text.
-                let iter = match strip_parens(iter) {
-                    e @ Expr::Prefix { kw: PrefixKw::Scope | PrefixKw::New, .. } => e,
-                    _ => iter,
-                };
-                let made = match iter {
-                    Expr::Prefix { kw: PrefixKw::Scope | PrefixKw::New, operand, .. } => operand,
-                    e => e,
-                };
-                if let Expr::Call { callee, .. } = made
-                    && let Expr::Index { base, args: size, .. } = &**callee
-                    && (size.is_empty() || matches!(size[0], Expr::Int(_)))
-                    && match &**base {
-                        Expr::Ident(el) => self.lookup(el.text(src)).is_none() && self.bare_member(el.text(src)).is_none(),
-                        Expr::Tuple { .. } | Expr::TypeOf { .. } => true,
-                        _ => false,
-                    }
-                {
-                    let at = iter.span();
-                    let mut each = s.clone();
-                    if let Stmt::ForEach { iter, .. } = &mut each {
-                        *iter = Expr::Ident(at);
-                    }
-                    let list = if size.is_empty() && std::ptr::eq(made, iter) {
-                        Expr::Prefix { span: at, kw: PrefixKw::Scope, qualifier: None, operand: Box::new(iter.clone()) }
-                    } else {
-                        iter.clone()
-                    };
-                    let local = Stmt::Local { span: at, is_let: true, ty: None, name: at, init: Some(list) };
-                    return self.stmt_inner(&Stmt::Block { span: s.span(), stmts: vec![local, each] }, src);
-                }
-                self.note_loop_names(*name, iter, src);
-                if let Some(t) = var_ty.as_ref().filter(|t| !matches!(t, AstType::Var(_))) {
-                    self.note_loop_type(*name, t, src);
-                }
-                // N37: the variable has the type it is declared with (it had
-                // the element's, or the bound's).
-                let var_ty = match var_ty {
-                    None | Some(AstType::Var(_)) => None,
-                    Some(t) => Some(lower_ty_env(t, src, self.structs, self.env)),
-                };
-                let var_int = var_ty.filter(|t| t.is_int());
-                // N31: `for (x in a.GetEnumerator())` over a fixed-size array
-                // iterates the array.
-                let iter: &Expr = match iter {
-                    Expr::Call { callee, args, .. }
-                        if args.is_empty()
-                            && let Expr::Member { base, name: m, conditional: false, .. } = &**callee
-                            && m.text(src) == "GetEnumerator"
-                            && self.expr_struct_id(base, src).is_some_and(|id| self.structs.sized_info.contains_key(&id)) =>
-                    {
-                        base
-                    }
-                    other => other,
-                };
-                // Two iterable shapes lower to counting loops (both with
-                // `break`/`continue` wired to the loop stack): a numeric range
-                // `lo..<hi` / `lo...hi`, or a List-like receiver with
-                // `Count() -> int` + `Get(int) -> T`. Anything else degrades to a
-                // skipped body.
-                // N11: the count loop `for (int i < n)` (the parser keeps `n`
-                // as the iterable; the `<` follows the name) is `0..<n`. It
-                // used to fall to the skipped-body case below.
-                let count_loop = src
-                    .get(name.hi as usize..)
-                    .is_some_and(|t| t.trim_start().starts_with('<'));
-                // N14: `(lo..<hi).Reversed` / `(lo...hi).Reversed` counts down.
-                let (iter, rev) = match iter {
-                    Expr::Member { base, name: m, .. } if m.text(src) == "Reversed"
-                        && matches!(strip_parens(base), Expr::Binary { op: AstBin::Range | AstBin::ClosedRange, .. }) =>
-                    {
-                        (strip_parens(base), true)
-                    }
-                    other => (other, false),
-                };
-                let range = match iter {
-                    Expr::Binary {
-                        op: rop @ (AstBin::Range | AstBin::ClosedRange),
-                        lhs,
-                        rhs,
-                        ..
-                    } if !count_loop => Some((*rop, Some(&**lhs), &**rhs)),
-                    _ if count_loop => Some((AstBin::Range, None, iter)),
-                    _ => None,
-                };
-                // N32: `for (int i < n)` is `for (int i = 0; i < n; i++)`:
-                // the bound is read again before each pass (upstream's
-                // Loops.bf counts the calls).
-                if count_loop && !rev && let Some((_, None, rhs)) = range {
-                    self.scopes.push(HashMap::default());
-                    let init_b = self.fb.create_block("foreach.init");
-                    let head = self.fb.create_block("foreach.head");
-                    let body_b = self.fb.create_block("foreach.body");
-                    let cont = self.fb.create_block("foreach.cont");
-                    let exit = self.fb.create_block("foreach.exit");
-                    self.fb.br(init_b);
-                    self.switch(head);
-                    let (hv, hit) = self.expr(rhs, src);
-                    let ity = if hit.is_int() && hit != IrType::Bool { hit } else { IrType::I64 };
-                    let hv = self.coerce(hv, hit, ity);
-                    let bound = ity;
-                    let ity = var_int.unwrap_or(ity);
-                    let var_slot = self.fb.alloca(ity);
-                    self.bind_foreach(*name, var_slot.clone(), ity, src);
-                    let iv = self.fb.load(var_slot.clone(), ity);
-                    let common = common_type(ity, bound);
-                    let (iv, hv) = (self.coerce(iv, ity, common), self.coerce(hv, bound, common));
-                    let uns = matches!(common, IrType::Int { signed: false, .. });
-                    let closed = src.get(name.hi as usize..).is_some_and(|t| t.trim_start().starts_with("<="));
-                    let pred = match (uns, closed) {
-                        (true, true) => CmpPred::Ule,
-                        (true, false) => CmpPred::Ult,
-                        (false, true) => CmpPred::Sle,
-                        (false, false) => CmpPred::Slt,
-                    };
-                    let test = self.fb.cmp(pred, iv, hv);
-                    self.fb.cond_br(test, body_b, exit);
-                    self.terminated = true;
-                    self.switch(init_b);
-                    self.fb.store(var_slot.clone(), Value::int(0, ity));
-                    self.fb.br(head);
-                    self.terminated = true;
-                    self.switch(body_b);
-                    self.loops.push((cont, exit, self.scope_allocs.len()));
-                    self.stmt(body, src);
-                    self.loops.pop();
-                    if !self.terminated {
-                        self.fb.br(cont);
-                    }
-                    self.switch(cont);
-                    let iv = self.fb.load(var_slot.clone(), ity);
-                    let inc = self.fb.bin(IrBin::Add, iv, Value::int(1, ity), ity);
-                    self.fb.store(var_slot, inc);
-                    self.fb.br(head);
-                    self.switch(exit);
-                    self.scopes.pop();
-                    return;
-                }
-                let open = |e: &Expr| matches!(e, Expr::Ident(sp) if sp.lo == sp.hi);
-                let range = match range {
-                    // N32: `for (i in ..<n)`: an open start is 0.
-                    Some((rop, Some(l), rhs)) if open(l) => Some((rop, None, rhs)),
-                    other => other,
-                };
-                if let Some((rop, lhs, rhs)) = range {
-                    // `for (var i in lo..<hi)` → `for (i = lo; i </<= hi; i += 1)`.
-                    let ((lo, lot), (hi, hit)) = match lhs {
-                        Some(l) => {
-                            let lo = self.expr(l, src);
-                            (lo, self.expr(rhs, src))
-                        }
-                        None => {
-                            let (hi, hit) = self.expr(rhs, src);
-                            ((Value::int(0, hit), hit), (hi, hit))
-                        }
-                    };
-                    let ity = var_int.unwrap_or_else(|| common_type(lot, hit));
-                    let lo = self.coerce(lo, lot, ity);
-                    let hi = self.coerce(hi, hit, ity);
-                    // Reversed: start at the last value, stop below `lo`.
-                    let (lo, hi) = if rev {
-                        let last = if matches!(rop, AstBin::ClosedRange) {
-                            hi
-                        } else {
-                            self.fb.bin(IrBin::Sub, hi, Value::int(1, ity), ity)
-                        };
-                        (last, lo)
-                    } else {
-                        (lo, hi)
-                    };
-                    self.scopes.push(HashMap::default());
-                    let hi_slot = self.fb.alloca(ity);
-                    self.fb.store(hi_slot.clone(), hi);
-                    let var_slot = self.fb.alloca(ity);
-                    self.fb.store(var_slot.clone(), lo);
-                    self.bind_foreach(*name, var_slot.clone(), ity, src);
-                    let head = self.fb.create_block("foreach.head");
-                    let body_b = self.fb.create_block("foreach.body");
-                    let cont = self.fb.create_block("foreach.cont");
-                    let exit = self.fb.create_block("foreach.exit");
-                    self.fb.br(head);
-                    self.switch(head);
-                    let iv = self.fb.load(var_slot.clone(), ity);
-                    let hv = self.fb.load(hi_slot.clone(), ity);
-                    // N37: an unsigned range compares as one (`0..<200` of a
-                    // `uint8` ran no times).
-                    let uns = matches!(ity, IrType::Int { signed: false, .. });
-                    let pred = match (rev, matches!(rop, AstBin::ClosedRange)) {
-                        (true, _) => CmpPred::Sge,
-                        (_, true) if uns => CmpPred::Ule,
-                        (_, true) => CmpPred::Sle,
-                        _ if uns => CmpPred::Ult,
-                        _ => CmpPred::Slt,
-                    };
-                    let test = self.fb.cmp(pred, iv, hv);
-                    self.fb.cond_br(test, body_b, exit);
-                    self.terminated = true;
-                    self.switch(body_b);
-                    self.loops.push((cont, exit, self.scope_allocs.len()));
-                    self.stmt(body, src);
-                    self.loops.pop();
-                    if !self.terminated {
-                        self.fb.br(cont);
-                    }
-                    self.switch(cont);
-                    let iv = self.fb.load(var_slot.clone(), ity);
-                    let step = if rev { IrBin::Sub } else { IrBin::Add };
-                    let inc = self.fb.bin(step, iv, Value::int(1, ity), ity);
-                    self.fb.store(var_slot, inc);
-                    self.fb.br(head);
-                    self.switch(exit);
-                    self.scopes.pop();
-                    return;
-                }
-                // `for (x in arr)` over a heap-array local → an indexed loop
-                // `for (i = 0; i < arr.Count; i += 1) { x = arr[i]; body }`. The
-                // element address is the same typed-pointer index `a[i]` uses.
-                // N37: or over any `T[]` field.
-                if self.is_array_expr(iter, src)
-                    && let Some(elem_ty) = self.ptr_elem_of(iter, src)
-                {
-                    let (arr, _) = self.expr(iter, src);
-                    self.scopes.push(HashMap::default());
-                    let hdr =
-                        self.fb
-                            .elem_addr(arr.clone(), IrType::U8, Value::int(-8, IrType::I64));
-                    let count = self.fb.load(hdr, IrType::I64);
-                    let arr_slot = self.fb.alloca(IrType::Ptr);
-                    self.fb.store(arr_slot.clone(), arr);
-                    let cnt_slot = self.fb.alloca(IrType::I64);
-                    self.fb.store(cnt_slot.clone(), count);
-                    let idx_slot = self.fb.alloca(IrType::I64);
-                    self.fb.store(idx_slot.clone(), Value::int(0, IrType::I64));
-                    let var_slot = self.fb.alloca(elem_ty);
-                    self.bind_foreach(*name, var_slot.clone(), elem_ty, src);
-                    self.bind_enumerator(*name, idx_slot.clone(), IrType::I64, src);
-                    let head = self.fb.create_block("foreach.head");
-                    let body_b = self.fb.create_block("foreach.body");
-                    let cont = self.fb.create_block("foreach.cont");
-                    let exit = self.fb.create_block("foreach.exit");
-                    self.fb.br(head);
-                    self.switch(head);
-                    let iv = self.fb.load(idx_slot.clone(), IrType::I64);
-                    let cv = self.fb.load(cnt_slot.clone(), IrType::I64);
-                    let test = self.fb.cmp(CmpPred::Slt, iv, cv);
-                    self.fb.cond_br(test, body_b, exit);
-                    self.terminated = true;
-                    self.switch(body_b);
-                    let base = self.fb.load(arr_slot.clone(), IrType::Ptr);
-                    let iv = self.fb.load(idx_slot.clone(), IrType::I64);
-                    let ep = self.fb.elem_addr(base, elem_ty, iv);
-                    let ev = self.fb.load(ep, elem_ty);
-                    self.fb.store(var_slot.clone(), ev);
-                    self.loops.push((cont, exit, self.scope_allocs.len()));
-                    self.foreach_body(*name, var_ty, body, src);
-                    self.loops.pop();
-                    if !self.terminated {
-                        self.fb.br(cont);
-                    }
-                    self.switch(cont);
-                    let iv = self.fb.load(idx_slot.clone(), IrType::I64);
-                    let inc = self.fb.bin(IrBin::Add, iv, Value::int(1, IrType::I64), IrType::I64);
-                    self.fb.store(idx_slot, inc);
-                    self.fb.br(head);
-                    self.switch(exit);
-                    self.scopes.pop();
-                    return;
-                }
-                // N24: a fixed-size array (`int32[4] a`) or a `Span<T>`: a
-                // counting loop over the elements in place. `in ref coll`
-                // binds each element by reference; `@name` is the index.
-                if self.foreach_in_place(*name, var_ty, iter, body, src) {
-                    return;
-                }
-                // `for (name in coll)` over a List-like receiver — one with
-                // `Count() -> int` and `Get(int) -> T` (e.g. corlib `List<T>`).
-                // Lowered as an indexed loop: `for (i = 0; i < coll.Count();
-                // i += 1) { name = coll.Get(i); body }`. A non-iterable
-                // collection (no Count/Get) degrades to a skipped body.
-                // N38: `in ref` of another collection goes by its
-                // `GetRefEnumerator()`.
-                let mut get_enum = "GetEnumerator";
-                let (coll, coll_ty) = match strip_parens(iter) {
-                    Expr::Prefix { kw: PrefixKw::Ref, operand, .. }
-                        if self
-                            .expr_struct_id(operand, src)
-                            .is_some_and(|id| self.structs.methods[id.0 as usize].contains_key("GetRefEnumerator")) =>
-                    {
-                        get_enum = "GetRefEnumerator";
-                        self.expr(operand, src)
-                    }
-                    _ => self.expr(iter, src),
-                };
-                // N38: a body that says `@x` has the enumerator itself.
-                let named = body.span().text(src).contains(&format!("@{}", enumerator_name(*name, src)));
-                let gives = |id: StructId| self.structs.methods[id.0 as usize].contains_key("GetEnumerator");
-                let sigs = if let IrType::Ref(id) = coll_ty
-                    && !(named && gives(id))
-                {
-                    let count = self.structs.methods[id.0 as usize]
-                        .get("Count")
-                        .and_then(|c| pick_overload(c, &[], true))
-                        .cloned();
-                    let get = self.structs.methods[id.0 as usize]
-                        .get("Get")
-                        .and_then(|c| pick_overload(c, &[IrType::I64], true))
-                        .cloned();
-                    count.zip(get)
-                } else {
-                    None
-                };
-                if let Some((count_sig, get_sig)) = sigs {
-                    let idx_ty = get_sig.params[1];
-                    let elem_ty = get_sig.ret;
-                    self.scopes.push(HashMap::default());
-                    // Evaluate the collection once; index + loop-var slots.
-                    let coll_slot = self.fb.alloca(coll_ty);
-                    self.fb.store(coll_slot.clone(), coll);
-                    let idx_slot = self.fb.alloca(idx_ty);
-                    self.fb.store(idx_slot.clone(), Value::int(0, idx_ty));
-                    let var_slot = self.fb.alloca(elem_ty);
-                    self.bind_foreach(*name, var_slot.clone(), elem_ty, src);
-                    let head = self.fb.create_block("foreach.head");
-                    let body_b = self.fb.create_block("foreach.body");
-                    let cont = self.fb.create_block("foreach.cont");
-                    let exit = self.fb.create_block("foreach.exit");
-                    self.fb.br(head);
-                    // head: i < coll.Count()
-                    self.switch(head);
-                    let cv = self.fb.load(coll_slot.clone(), coll_ty);
-                    let cnt = self
-                        .fb
-                        .call(count_sig.full_name.clone(), vec![cv], count_sig.ret);
-                    let cnt = self.coerce(cnt, count_sig.ret, idx_ty);
-                    let iv = self.fb.load(idx_slot.clone(), idx_ty);
-                    let test = self.fb.cmp(CmpPred::Slt, iv, cnt);
-                    self.fb.cond_br(test, body_b, exit);
-                    self.terminated = true;
-                    // body: name = coll.Get(i); <body>
-                    self.switch(body_b);
-                    let cv = self.fb.load(coll_slot.clone(), coll_ty);
-                    let iv = self.fb.load(idx_slot.clone(), idx_ty);
-                    let elem = self
-                        .fb
-                        .call(get_sig.full_name.clone(), vec![cv, iv], elem_ty);
-                    self.fb.store(var_slot.clone(), elem);
-                    self.loops.push((cont, exit, self.scope_allocs.len()));
-                    self.foreach_body(*name, var_ty, body, src);
-                    self.loops.pop();
-                    if !self.terminated {
-                        self.fb.br(cont);
-                    }
-                    // cont: i += 1; back to head
-                    self.switch(cont);
-                    let iv = self.fb.load(idx_slot.clone(), idx_ty);
-                    let inc = self.fb.bin(IrBin::Add, iv, Value::int(1, idx_ty), idx_ty);
-                    self.fb.store(idx_slot, inc);
-                    self.fb.br(head);
-                    self.switch(exit);
-                    self.scopes.pop();
-                    return;
-                }
-                // IT-T1: the FIFTH `foreach` branch — the enumerator protocol over
-                // a USER type exposing `GetEnumerator()`. Reached only when the
-                // Count/Get probe above yields `None` (`coll`/`coll_ty` stay in
-                // scope), so the five pinned Count/Get foreach programs are
-                // byte-identical. Resolve `recv.GetEnumerator()` → an enumerator
-                // `e : Struct(eid)` (value) or `Ref(eid)` (heap); head on
-                // `e.MoveNext() -> bool`, bind the loop var from `e.Current`
-                // (`get_Current`), and `e.Dispose()` on every exit edge via a
-                // scope-cleanup hook (R6). All members resolve by name through the
-                // same `pick_overload` probe; `.cloned()` is mandatory to end the
-                // `self.structs.methods` borrow before emitting (else `&mut self`
-                // calls can't run — exactly as the Count/Get path does).
-                if let IrType::Ref(cid) | IrType::Struct(cid) = coll_ty {
-                    let ge = self.structs.methods[cid.0 as usize]
-                        .get(get_enum)
-                        .and_then(|c| pick_overload(c, &[], true))
-                        .cloned();
-                    // N24: a value that IS an enumerator (`MoveNext` and
-                    // `Current`, no `GetEnumerator`; e.g. a `TEnumerator`
-                    // constrained to `IEnumerator<E>`) is driven in place,
-                    // as upstream does. It is not the loop's: no Dispose.
-                    let is_enum = |m: &HashMap<String, Vec<MethodSig>>| {
-                        m.get("MoveNext").and_then(|c| pick_overload(c, &[], true)).is_some()
-                            && m.get("get_Current").and_then(|c| pick_overload(c, &[], true)).is_some()
-                    };
-                    let self_enum = ge.is_none()
-                        && !is_interface(self.structs, cid)
-                        && is_enum(&self.structs.methods[cid.0 as usize]);
-                    let plan = match &ge {
-                        Some(g) => match g.ret {
-                            IrType::Struct(eid) | IrType::Ref(eid) => Some((g.ret, eid)),
-                            _ => None,
-                        },
-                        None if self_enum => Some((coll_ty, cid)),
-                        None => None,
-                    };
-                    if let Some((enum_ty, eid)) = plan {
-                        let mn = self.structs.methods[eid.0 as usize]
-                            .get("MoveNext")
-                            .and_then(|c| pick_overload(c, &[], true))
-                            .cloned();
-                        let cur = self.structs.methods[eid.0 as usize]
-                            .get("get_Current")
-                            .and_then(|c| pick_overload(c, &[], true))
-                            .cloned();
-                        // `Dispose` is OPTIONAL — `None` ⇒ no hook, no call emitted.
-                        let disp = self.structs.methods[eid.0 as usize]
-                            .get("Dispose")
-                            .and_then(|c| pick_overload(c, &[], true))
-                            .cloned();
-                        let disp = if ge.is_some() { disp } else { None };
-                        if let (Some(mn), Some(cur)) = (mn, cur) {
-                            // `via_load`: a `Ref` enumerator stores a pointer in
-                            // `e_slot`, loaded per use; a value-struct enumerator's
-                            // body IS the `e_slot` alloca address (R6 — the same
-                            // address across MoveNext/Current/Dispose so state
-                            // persists; a reloaded copy would loop forever).
-                            let enum_is_ref = matches!(enum_ty, IrType::Ref(_));
-                            let elem_ty = cur.ret;
-
-                            self.scopes.push(HashMap::default());
-
-                            // (a) Form `GetEnumerator`'s receiver `this`:
-                            //   - `Ref(id)` collection → `coll` IS the heap body.
-                            //   - `Struct(id)` collection (incl. an rvalue value
-                            //     struct) → materialize into an alloca; pass its
-                            //     address (instance methods always want a pointer
-                            //     `this`).
-                            let e_slot = self.fb.alloca(enum_ty);
-                            if let Some(ge) = &ge {
-                                let recv_this = if let IrType::Ref(_) = coll_ty {
-                                    coll
-                                } else {
-                                    let c_slot = self.fb.alloca(coll_ty);
-                                    self.fb.store(c_slot.clone(), coll);
-                                    c_slot
-                                };
-                                // (b) Evaluate the enumerator ONCE into its own slot.
-                                let (e_val, _) =
-                                    self.call_instance_on_ptr(ge, recv_this, Vec::new());
-                                self.fb.store(e_slot.clone(), e_val);
-                            } else {
-                                // N24: the enumerator itself (a struct is a copy).
-                                self.fb.store(e_slot.clone(), coll);
-                            }
-
-                            // (c) The enumerator `this` for all three calls: the
-                            // SAME pointer every iteration (R6). For a value struct
-                            // it is the `e_slot` address; for a `Ref` it is loaded
-                            // from `e_slot` at each use.
-                            let var_slot = self.fb.alloca(elem_ty);
-                            self.bind_foreach(*name, var_slot.clone(), elem_ty, src);
-                            self.bind_enumerator(*name, e_slot.clone(), enum_ty, src);
-
-                            // (d) Register `Dispose` as a scope-cleanup hook in a
-                            // dedicated frame BELOW the loop's captured depth (R6).
-                            // `loops.push` captures depth AFTER this frame is pushed
-                            // so `break`/`continue`'s `free_scopes_down_to(depth)`
-                            // frees only the body's inner frames — NOT this one — so
-                            // they never double-Dispose. The hook fires once on:
-                            //   - normal fall-off / `break`: via `free_scope_top` at
-                            //     `exit` (both branch to `exit`),
-                            //   - `return`: via `free_all_scopes` (`lower.rs` return
-                            //     arm) — disposes then `ret`, never reaching `exit`.
-                            self.scope_allocs
-                                .push((self.fb.current_block(), Vec::new()));
-                            if let Some(disp) = &disp {
-                                let frame = &mut self.scope_allocs.last_mut().unwrap().1;
-                                frame.push(ScopeAlloc::DisposeHook {
-                                    this_ptr: e_slot.clone(),
-                                    full_name: disp.full_name.clone(),
-                                    via_load: enum_is_ref,
-                                });
-                            }
-
-                            let head = self.fb.create_block("foreach.head");
-                            let body_b = self.fb.create_block("foreach.body");
-                            let cont = self.fb.create_block("foreach.cont");
-                            let exit = self.fb.create_block("foreach.exit");
-                            self.fb.br(head);
-                            // head: e.MoveNext() ? body : exit
-                            self.switch(head);
-                            let this_mn = if enum_is_ref {
-                                self.fb.load(e_slot.clone(), IrType::Ptr)
-                            } else {
-                                e_slot.clone()
-                            };
-                            let (cond, _) =
-                                self.call_instance_on_ptr(&mn, this_mn, Vec::new());
-                            self.fb.cond_br(cond, body_b, exit);
-                            self.terminated = true;
-                            // body: name = e.Current; <body>
-                            self.switch(body_b);
-                            let this_cur = if enum_is_ref {
-                                self.fb.load(e_slot.clone(), IrType::Ptr)
-                            } else {
-                                e_slot.clone()
-                            };
-                            let (elem, _) =
-                                self.call_instance_on_ptr(&cur, this_cur, Vec::new());
-                            // N40: `in ref d.Values`: the variable is the element.
-                            match self.structs.ret_elems.get(&cur.full_name) {
-                                Some(&el) if get_enum == "GetRefEnumerator" && elem_ty == IrType::Ptr => {
-                                    self.bind_foreach(*name, elem, el, src);
-                                }
-                                _ => self.fb.store(var_slot.clone(), elem),
-                            }
-                            // `break`/`continue` target (cont, exit, depth). `depth`
-                            // is the post-enumerator-frame length, so the hook frame
-                            // sits below it (see (d)).
-                            self.loops
-                                .push((cont, exit, self.scope_allocs.len()));
-                            self.foreach_body(*name, var_ty, body, src);
-                            self.loops.pop();
-                            if !self.terminated {
-                                self.fb.br(cont);
-                            }
-                            // cont → head (MoveNext advances; no index increment).
-                            self.switch(cont);
-                            self.fb.br(head);
-                            // exit: run the Dispose hook ONCE (normal/break edge),
-                            // then pop the enumerator frame + the loop-var scope.
-                            self.switch(exit);
-                            self.free_scope_top();
-                            self.scope_allocs.pop();
-                            self.scopes.pop();
-                            return;
-                        }
-                    }
-                }
-                // N3: `foreach` over an INTERFACE-typed value — `IEnumerator<T>`
-                // (drive it in place, not owned) or `IEnumerable<T>` (dispatch
-                // `GetEnumerator()` through its itable; the heap enumerator it
-                // returns is OWNED by the loop and freed on every exit edge).
-                // Each step dispatches `GetNext() -> Result<T>` through the
-                // enumerator's itable: `.Ok(v)` binds `v`, `.Err` exits.
-                // A CONCRETE class that implements such an interface (and was not
-                // claimed by the Count/Get or by-value GetEnumerator branches
-                // above) iterates through its own itable block for that interface
-                // — the object pointer IS a valid interface receiver.
-                // N36: a `GetEnumerator()` whose enumerator has only `GetNext`.
-                let (coll, coll_ty) = match coll_ty {
-                    IrType::Struct(cid) | IrType::Ref(cid)
-                        if !is_interface(self.structs, cid)
-                            && !self.structs.methods[cid.0 as usize].contains_key("GetNext") =>
-                    {
-                        let ge = self.structs.methods[cid.0 as usize]
-                            .get("GetEnumerator")
-                            .and_then(|c| pick_overload(c, &[], true))
-                            .filter(|g| match g.ret {
-                                IrType::Struct(e) | IrType::Ref(e) => {
-                                    !is_interface(self.structs, e)
-                                        && self.structs.methods[e.0 as usize].contains_key("GetNext")
-                                }
-                                _ => false,
-                            })
-                            .cloned();
-                        match ge {
-                            Some(ge) => {
-                                let this = if let IrType::Ref(_) = coll_ty {
-                                    coll
-                                } else {
-                                    let slot = self.fb.alloca(coll_ty);
-                                    self.fb.store(slot.clone(), coll);
-                                    slot
-                                };
-                                self.call_instance_on_ptr(&ge, this, Vec::new())
-                            }
-                            None => (coll, coll_ty),
-                        }
-                    }
-                    _ => (coll, coll_ty),
-                };
-                // N24: a concrete enumerator with only `GetNext() -> Result<T>`
-                // (what `IEnumerator<T>` asks; a constrained `TEnumerator`), driven
-                // in place: `.Ok(v)` binds `v`, `.Err` exits.
-                if let IrType::Struct(cid) | IrType::Ref(cid) = coll_ty
-                    && !is_interface(self.structs, cid)
-                    && let Some(gn) = self.structs.methods[cid.0 as usize]
-                        .get("GetNext")
-                        .and_then(|c| pick_overload(c, &[], true))
-                        .cloned()
-                    && let IrType::Struct(rid) = gn.ret
-                    && let Some(&(_, ok_disc, ref ptys)) =
-                        self.structs.enum_cases.get(&rid).and_then(|cs| cs.iter().find(|(n, _, _)| n == "Ok"))
-                    && let [elem_ty] = ptys.as_slice()
-                {
-                    let elem_ty = *elem_ty;
-                    self.scopes.push(HashMap::default());
-                    let this_v = if let IrType::Struct(_) = coll_ty {
-                        let e_slot = self.fb.alloca(coll_ty);
-                        self.fb.store(e_slot.clone(), coll);
-                        e_slot
-                    } else {
-                        let e_slot = self.fb.alloca(IrType::Ptr);
-                        self.fb.store(e_slot.clone(), coll);
-                        e_slot
-                    };
-                    let is_ref = matches!(coll_ty, IrType::Ref(_));
-                    let var_slot = self.fb.alloca(elem_ty);
-                    self.bind_foreach(*name, var_slot.clone(), elem_ty, src);
-                    self.bind_enumerator(*name, this_v.clone(), coll_ty, src);
-                    // N32: an enumerator with a `Dispose()` has it called on
-                    // every exit from the loop (fall-off, `break`, `return`),
-                    // as upstream does (Loops.bf counts the calls).
-                    let disp = self.structs.methods[cid.0 as usize]
-                        .get("Dispose")
-                        .and_then(|c| pick_overload(c, &[], true))
-                        .filter(|m| m.is_instance && m.ret == IrType::Void)
-                        .cloned();
-                    self.scope_allocs.push((self.fb.current_block(), Vec::new()));
-                    if let Some(disp) = &disp {
-                        let frame = &mut self.scope_allocs.last_mut().unwrap().1;
-                        frame.push(ScopeAlloc::DisposeHook {
-                            this_ptr: this_v.clone(),
-                            full_name: disp.full_name.clone(),
-                            via_load: is_ref,
-                        });
-                    }
-                    let rty = IrType::Struct(rid);
-                    let r_slot = self.fb.alloca(rty);
-                    let head = self.fb.create_block("foreach.head");
-                    let body_b = self.fb.create_block("foreach.body");
-                    let cont = self.fb.create_block("foreach.cont");
-                    let exit = self.fb.create_block("foreach.exit");
-                    self.fb.br(head);
-                    self.switch(head);
-                    let this_now = if is_ref { self.fb.load(this_v.clone(), IrType::Ptr) } else { this_v.clone() };
-                    let (r, _) = self.call_instance_on_ptr(&gn, this_now, Vec::new());
-                    self.fb.store(r_slot.clone(), r);
-                    let dt = self.structs.disc_ty(rid);
-                    let da = self.fb.field_addr(r_slot.clone(), rid, 0);
-                    let disc = self.fb.load(da, dt);
-                    let is_ok = self.fb.cmp(CmpPred::Eq, disc, Value::int(ok_disc as i128, dt));
-                    self.fb.cond_br(is_ok, body_b, exit);
-                    self.terminated = true;
-                    self.switch(body_b);
-                    let pa = self.fb.field_addr(r_slot.clone(), rid, 1);
-                    let elem = self.fb.load(pa, elem_ty);
-                    self.fb.store(var_slot.clone(), elem);
-                    self.loops.push((cont, exit, self.scope_allocs.len()));
-                    self.foreach_body(*name, var_ty, body, src);
-                    self.loops.pop();
-                    if !self.terminated {
-                        self.fb.br(cont);
-                    }
-                    self.switch(cont);
-                    self.fb.br(head);
-                    self.switch(exit);
-                    self.free_scope_top();
-                    self.scope_allocs.pop();
-                    self.scopes.pop();
-                    return;
-                }
-                let iface_plan = match coll_ty {
-                    IrType::Ref(cid) if is_interface(self.structs, cid) => {
-                        self.iface_enum_plan(cid).map(|p| (cid, p))
-                    }
-                    IrType::Ref(cid) if matches!(self.structs.kinds[cid.0 as usize], StructKind::Ref) => self
-                        .structs
-                        .iface_bases[cid.0 as usize]
-                        .iter()
-                        .rev()
-                        .find_map(|&i| self.iface_enum_plan(i).map(|p| (i, p))),
-                    _ => None,
-                };
-                if let Some((iid, (owned, eiid, rid, ok_disc, elem_ty))) = iface_plan {
-                    self.scopes.push(HashMap::default());
-                    // The enumerator pointer lives in a slot (loaded per use).
-                    // An owned one is registered as a null-guarded `Slot` cleanup
-                    // in its own frame BELOW the loop depth, exactly like the
-                    // IT-T1 Dispose hook: freed once at `exit` (fall-off/break) or
-                    // by `free_all_scopes` on `return`, never by `continue`.
-                    let e_slot = self.fb.alloca(IrType::Ptr);
-                    let e_val = if owned {
-                        self.emit_iface_dispatch(coll, iid, "GetEnumerator", Vec::new())
-                            .map(|(v, _)| v)
-                            .unwrap_or(Value::Const(Const::Null))
-                    } else {
-                        coll
-                    };
-                    self.fb.store(e_slot.clone(), e_val);
-                    let var_slot = self.fb.alloca(elem_ty);
-                    self.bind_foreach(*name, var_slot.clone(), elem_ty, src);
-                    self.bind_enumerator(*name, e_slot.clone(), IrType::Ref(eiid), src);
-                    self.scope_allocs.push((self.fb.current_block(), Vec::new()));
-                    if owned {
-                        let frame = &mut self.scope_allocs.last_mut().unwrap().1;
-                        frame.push(ScopeAlloc::Slot {
-                            slot: e_slot.clone(),
-                            id: eiid,
-                            bind_slot: None,
-                        });
-                    }
-                    let rty = IrType::Struct(rid);
-                    let r_slot = self.fb.alloca(rty);
-                    let head = self.fb.create_block("foreach.head");
-                    let body_b = self.fb.create_block("foreach.body");
-                    let cont = self.fb.create_block("foreach.cont");
-                    let exit = self.fb.create_block("foreach.exit");
-                    self.fb.br(head);
-                    // head: r = e.GetNext(); r.$disc == Ok ? body : exit
-                    self.switch(head);
-                    let e = self.fb.load(e_slot.clone(), IrType::Ptr);
-                    let r = self
-                        .emit_iface_dispatch(e, eiid, "GetNext", Vec::new())
-                        .map(|(v, _)| v)
-                        .unwrap_or_else(|| undef(rty));
-                    self.fb.store(r_slot.clone(), r);
-                    let i32t = self.structs.disc_ty(rid);
-                    let da = self.fb.field_addr(r_slot.clone(), rid, 0);
-                    let disc = self.fb.load(da, i32t);
-                    let is_ok = self.fb.cmp(CmpPred::Eq, disc, Value::int(ok_disc as i128, i32t));
-                    self.fb.cond_br(is_ok, body_b, exit);
-                    self.terminated = true;
-                    // body: name = r.$p0; <body>
-                    self.switch(body_b);
-                    let pa = self.fb.field_addr(r_slot.clone(), rid, 1);
-                    let elem = self.fb.load(pa, elem_ty);
-                    self.fb.store(var_slot.clone(), elem);
-                    self.loops.push((cont, exit, self.scope_allocs.len()));
-                    self.foreach_body(*name, var_ty, body, src);
-                    self.loops.pop();
-                    if !self.terminated {
-                        self.fb.br(cont);
-                    }
-                    self.switch(cont);
-                    self.fb.br(head);
-                    self.switch(exit);
-                    self.free_scope_top();
-                    self.scope_allocs.pop();
-                    self.scopes.pop();
-                    return;
-                }
-                // N23: a collection NewBF cannot iterate (no Count/Get, no
-                // GetEnumerator/MoveNext/Current; a fixed-size array) is an
-                // error. It used to skip the body without a word.
-                self.diag_at(
-                    iter.span(),
-                    src,
-                    &format!("cannot iterate over `{}`: NewBF knows no enumerator for its type", iter.span().text(src)),
-                );
             }
             Stmt::Break { label, .. } => {
                 let target = match label {
@@ -19311,7 +20064,7 @@ impl<'a> Lowerer<'a> {
                 if ts.len() != gnames.len() {
                     return None;
                 }
-                ts.iter().map(|t| lower_ty_env(t, src, self.structs, self.env)).collect()
+                ts.iter().map(|t| names::named_targ(t, src, self.structs, self.env, lower_ty_env(t, src, self.structs, self.env))).collect()
             }
             None => {
                 if params.len() != args.len() {
@@ -19331,7 +20084,7 @@ impl<'a> Lowerer<'a> {
                         matches!(&p.ty, AstType::Path { segments, .. }
                             if segments.len() == 1 && segments[0].name.text(src) == g && segments[0].args.is_empty())
                     })?;
-                    out.push(infer_arg_ty(&args[ix], src, self.structs, self.env, &lookup)?);
+                    out.push(self.targ_by(infer_arg_ty(&args[ix], src, self.structs, self.env, &lookup)?, &args[ix], src));
                 }
                 out
             }
@@ -19341,10 +20094,18 @@ impl<'a> Lowerer<'a> {
         let ret = lower_value_ty(&ret_ast, src, self.structs, &env);
         let ptys: Vec<IrType> = params.iter().map(|p| param_ir_ty(p, src, self.structs, &env)).collect();
         let isym = format!("{sym}<{}>", targs.iter().map(|t| format!("{t:?}")).collect::<Vec<_>>().join(","));
+        self.note_local_targs(&isym, &targs, targs_ast.map(|t| t.as_slice()), src);
         {
             let mut insts = self.structs.local_fn_insts.borrow_mut();
             if !insts.iter().any(|(_, i, _)| *i == isym) {
                 insts.push((sym.clone(), isym.clone(), targs.clone()));
+                // (Only a generic in its body needs to know.)
+                if let Some((at, _)) = self.structs.local_fn_syms.iter().find(|(_, s)| **s == gbase)
+                    && self.structs.local_fn_generic.contains(at)
+                {
+                    let tys = targs.iter().map(|t| TupElem::of(*t, self.structs)).collect();
+                    MISSING_LOCALS.with(|m| m.borrow_mut().push((*at, tys)));
+                }
             }
         }
         self.note_local_fn_call(&sym);
@@ -20189,6 +20950,40 @@ impl<'a> Lowerer<'a> {
         r
     }
 
+    /// N42: `scope:mixin T()`: the object lives as long as the scope the mixin
+    /// was called in.
+    fn mixin_scope_alloc(&mut self, e: &Expr, frame: usize, src: &str) -> (Value, IrType) {
+        let was = self.method_scope_at.replace(e.span().lo);
+        let top = self.scope_allocs.len() - 1;
+        let before = self.scope_allocs[top].1.len();
+        let env = self.last_closure_env.take();
+        let mut r = self.expr(e, src);
+        self.method_scope_at = was;
+        let env = std::mem::replace(&mut self.last_closure_env, env);
+        let mine = if self.scope_allocs[top].1.len() > before { self.scope_allocs[top].1.pop() } else { None };
+        let (obj, site) = match mine {
+            Some(ScopeAlloc::Direct { val, id, .. }) => (val, defer::DeferSite::Free(Some(id))),
+            Some(ScopeAlloc::Slot { slot, id, .. }) => (self.fb.load(slot, IrType::Ptr), defer::DeferSite::Free(Some(id))),
+            Some(ScopeAlloc::RawSlot { slot, .. }) => (self.fb.load(slot, IrType::Ptr), defer::DeferSite::Free(None)),
+            Some(other) => {
+                self.scope_allocs[top].1.push(other);
+                self.diag_at(e.span(), src, "`scope:mixin` of a struct with a destructor is not supported yet");
+                return r;
+            }
+            None => match env {
+                Some(env) => (env, defer::DeferSite::Free(None)),
+                None => return r,
+            },
+        };
+        let keep = self.fb.alloca(r.1);
+        self.fb.store(keep.clone(), r.0);
+        let li = self.defer_list(frame, 0);
+        self.adopt_frame(frame);
+        self.add_node(li, vec![(obj, IrType::Ptr)], site);
+        r.0 = self.fb.load(keep, r.1);
+        r
+    }
+
     fn chain_alloc(&mut self, obj: Value, id: Option<StructId>) -> ScopeAlloc {
         let slot = self.fb.entry_null_slot();
         let node = self.heap_alloc(Value::int(16, IrType::I64), AllocKind::Raw, IrType::Ptr, None);
@@ -20293,9 +21088,20 @@ impl<'a> Lowerer<'a> {
     /// N26: declare the `x` of an `out var x` argument (index `i` of a call
     /// to `callee` with `nargs` arguments), typed by the parameter.
     fn declare_out_var(&mut self, callee: &Expr, nargs: usize, i: usize, n: Span, src: &str) {
-        if self.lookup(n.text(src)).is_some() {
+        // N42: (where this very place has declared it; another variable of the
+        // name is hidden, not written to)
+        let site = (src.as_ptr() as usize, n.lo);
+        let there = self.lookup(n.text(src)).map(|(at, _)| at);
+        if there.is_some() && there.as_ref() == self.out_sites.get(&site) {
             return;
         }
+        self.declare_out_var_new(callee, nargs, i, n, src);
+        if let Some((at, _)) = self.lookup(n.text(src)) {
+            self.out_sites.insert(site, at);
+        }
+    }
+
+    fn declare_out_var_new(&mut self, callee: &Expr, nargs: usize, i: usize, n: Span, src: &str) {
         // N40: its type as the checks found it, of overloads that differ in it.
         let noted = src[..n.lo as usize].strip_suffix("*/").and_then(|b| Some(&b[b.rfind("/*:")? + 3..]));
         let noted = noted.map(|text| (newbf_parser::parse_type(text, FileId(0)).0, text));
@@ -20484,6 +21290,11 @@ impl<'a> Lowerer<'a> {
     }
 
     fn expr(&mut self, e: &Expr, src: &str) -> (Value, IrType) {
+        if self.structs.has_vias
+            && let Some(e) = self.without_via(e, src)
+        {
+            return self.expr(&e, src);
+        }
         // N38: `new () => … ~ …`: the parser drops what follows the `~`.
         if let Expr::Prefix { kw: PrefixKw::New | PrefixKw::Scope, operand, span, .. } = e
             && src.get(operand.span().hi as usize..span.hi as usize).is_some_and(|t| t.trim_start().starts_with('~'))
@@ -20531,12 +21342,6 @@ impl<'a> Lowerer<'a> {
             }
             return r;
         }
-        if self.scope_allocs.len() > 2
-            && self.method_scope_at != Some(e.span().lo)
-            && is_method_scope(e, src)
-        {
-            return self.method_scope_alloc(e, src);
-        }
         if !self.structs.type_members.is_empty()
             && let Some(e2) = self.member_not_type(e, src)
         {
@@ -20563,32 +21368,14 @@ impl<'a> Lowerer<'a> {
             }
         }
         // N35: `default(T)` where no type is expected.
-        if let Expr::Call { callee, args, .. } = e
-            && let Expr::Ident(d) = &**callee
-            && d.text(src) == "default"
-            && let [arg] = args.as_slice()
-        {
-            let ty = match strip_parens(arg) {
-                Expr::Ident(n) => {
-                    let ty = AstType::Path { span: *n, segments: vec![TypeSeg { name: *n, args: vec![] }] };
-                    Some(lower_ty_env(&ty, src, self.structs, self.env))
-                }
-                a => self.type_id_of(a, src).map(|id| match self.structs.kinds[id.0 as usize] {
-                    StructKind::Value => IrType::Struct(id),
-                    _ => IrType::Ref(id),
-                }),
-            };
-            if let Some(t) = ty {
-                return (zero_of(t), t);
-            }
+        if let Some(t) = self.default_of(e, src) {
+            return (zero_of(t), t);
         }
         // N27: `float[2](a, b)` builds the fixed-size array `float[2]`.
         if let Expr::Call { callee, args, .. } = e
             && let Some(ty) = sized_ctor_type(callee)
             && let AstType::Sized { inner, .. } = &ty
-            && let AstType::Path { span: n, .. } = &**inner
-            && self.lookup(n.text(src)).is_none()
-            && self.names_a_type(n.text(src))
+            && self.written_type(inner, src)
         {
             match lower_ty_env(&ty, src, self.structs, self.env) {
                 t @ IrType::Struct(id) if self.structs.sized_info.contains_key(&id) => {
@@ -20604,6 +21391,9 @@ impl<'a> Lowerer<'a> {
         // it); `scope $"…"` frees it with the enclosing scope.
         if let Expr::Prefix { kw: kw @ (PrefixKw::New | PrefixKw::Scope), operand, .. } = e
             && let Expr::Interp { parts, .. } = strip_parens(operand)
+            && (self.method_scope_at == Some(e.span().lo)
+                || self.mixin_stack.is_empty() && self.scope_allocs.len() <= 2
+                || !e.span().text(src).trim_start_matches("scope").trim_start().starts_with(':'))
         {
             let (v, t) = self.lower_interp(parts, src);
             if *kw == PrefixKw::Scope
@@ -20658,6 +21448,24 @@ impl<'a> Lowerer<'a> {
             })
         {
             return self.expr(&e2, src);
+        }
+        // (The object itself, after what is done with it.)
+        if self.scope_allocs.len() > 2
+            && self.method_scope_at != Some(e.span().lo)
+            && is_method_scope(e, src)
+        {
+            return self.method_scope_alloc(e, src);
+        }
+        if let Expr::Prefix { kw: PrefixKw::Scope, qualifier: Some(q), .. } = e
+            && q.text(src) != "append"
+            && self.method_scope_at != Some(e.span().lo)
+        {
+            let q = q.text(src);
+            if let Some(frame) = self.frame_named(q) {
+                return self.mixin_scope_alloc(e, frame, src);
+            }
+            let what = if q == "mixin" { "the scope that a mixin is called in, and this is no mixin".into() } else { format!("what is labeled `{q}`, and nothing around it is") };
+            self.diag_at(e.span(), src, &format!("`scope:{q}` lives as long as {what}"));
         }
         // N35: `d.TryGetValue(k, let v)` is `out let v`, as upstream.
         if let Expr::Call { span, callee, args } = e
@@ -20815,6 +21623,666 @@ impl<'a> Lowerer<'a> {
             return (self.coerce(n, IrType::I64, IrType::I32), IrType::I32);
         }
         match e {
+            // N42: what nests deepest comes first, in a small frame: a sum of
+            // sixty terms filled the stack of a thread.
+            Expr::Paren { inner, .. } => {
+                // N40: a lambda's type, where it is one of several in a list.
+                if matches!(lambda_core(inner), Expr::Lambda { .. })
+                    && let Some(sig) = noted_ty(e, src).and_then(|t| local_fn_sig_ty(&t, src, self.structs, self.env))
+                {
+                    self.record_inline_lambda_sigs("", &[Some(sig)], std::slice::from_ref(&**inner));
+                }
+                self.expr(inner, src)
+            }
+            Expr::Binary {
+                op: AstBin::Case,
+                lhs,
+                rhs,
+                ..
+            } => self.case_test(lhs, rhs, src),
+            Expr::CondDecl { ty, name, init, .. } => self.cond_decl(ty.as_ref(), *name, init, src),
+            Expr::Binary {
+                op: AstBin::NullCoalesce,
+                lhs,
+                rhs,
+                ..
+            } => self.null_coalesce(lhs, rhs, src),
+            // `obj is T` / `obj as T`: the RHS names a *type*, not a value, so they
+            // must be handled before the generic `binary` (which would evaluate it).
+            Expr::Binary {
+                op: AstBin::Is,
+                lhs,
+                rhs,
+                ..
+            } => self.lower_is(lhs, rhs, src),
+            Expr::Binary {
+                op: AstBin::As,
+                lhs,
+                rhs,
+                ..
+            } => self.lower_as(lhs, rhs, src),
+            Expr::Binary { op, lhs, rhs, .. } => self.binary(*op, lhs, rhs, src),
+            Expr::Ternary {
+                cond, then, els, ..
+            } => {
+                // (What `v as int[]` of a `T v` is written as.)
+                if matches!(strip_parens(els), Expr::Cast { operand, .. } if matches!(**operand, Expr::Null(_)))
+                    && let Some(holds) = self.known_types(cond, src)
+                {
+                    return self.expr(if holds { then } else { els }, src);
+                }
+                self.ternary(cond, then, els, src)
+            }
+            Expr::Call { args, .. } if args.iter().any(|a| matches!(a, Expr::Named { .. })) => {
+                let cands = self.named_call_cands(e, src);
+                self.lower_named_call(e, &cands, src, |lw, c| lw.expr(c, src))
+            }
+            Expr::Call { span, callee, args } => self.call_expr(e, span, callee, args, src),
+            _ => self.expr_rest(e, src),
+        }
+    }
+
+    #[inline(never)]
+    #[allow(clippy::borrowed_box, clippy::ptr_arg)]
+    fn call_expr(&mut self, e: &Expr, span: &Span, callee: &Box<Expr>, args: &Vec<Expr>, src: &str) -> (Value, IrType) {
+            self.opaque_targs(callee, src);
+            // N31: `f.Invoke(args)` on a `function`/`delegate` local or
+            // parameter is `f(args)`.
+            if let Expr::Member { base, name, conditional: false, .. } = &**callee
+                && name.text(src) == "Invoke"
+                // (N40: and on a field or an element.)
+                && match strip_parens(base) {
+                    Expr::Ident(n) if self.lookup(n.text(src)).is_some() => self.fn_sigs.contains_key(n.text(src)),
+                    Expr::Ident(_) | Expr::Member { .. } | Expr::Index { .. } => {
+                        !self.is_type_name_expr(base, src)
+                            && self.expr_struct_id(base, src).is_none_or(|id| self.method_in_chain(id, "Invoke").is_none())
+                    }
+                    e @ Expr::Cast { .. } => src[e.span().lo as usize..].starts_with(crate::check::NOTE) && self.expr_struct_id(base, src).is_none(),
+                    _ => false,
+                }
+            {
+                let call = Expr::Call { span: *span, callee: base.clone(), args: args.clone() };
+                return self.expr(&call, src);
+            }
+            // N30: `nameof(x)` is the last name of its argument, which is
+            // not evaluated: `nameof(point.x)` is "x", `nameof(List<int>)`
+            // "List", `nameof(T)` "T".
+            if let Expr::Ident(k) = strip_parens(callee)
+                && k.text(src) == "nameof"
+                && let [arg] = args.as_slice()
+            {
+                let mut a = strip_parens(arg);
+                let name = loop {
+                    match a {
+                        Expr::Ident(n) => break Some(n.text(src)),
+                        Expr::Member { name, .. } => break Some(name.text(src)),
+                        Expr::Generic { base, .. } => a = base,
+                        _ => break None,
+                    }
+                };
+                let Some(name) = name else {
+                    self.diag_at(arg.span(), src, "`nameof` needs a name (an identifier, a member, or a type)");
+                    return (undef(IrType::I64), IrType::I64);
+                };
+                // A string literal's value, as `"x"` is.
+                return (Value::str(name.to_string()), IrType::Ptr);
+            }
+            // N30: `typeof(T).GetFullName(str)` appends T's full name, which
+            // is known here.
+            if let Expr::Member { base, name, conditional: false, .. } = &**callee
+                && name.text(src) == "GetFullName"
+                && let Expr::TypeOf { ty, .. } = strip_parens(base)
+                && let [arg] = args.as_slice()
+                && let Some(sid) = self.structs.by_name.get("String").copied()
+            {
+                let Some(full) = self.type_full_name(ty, src) else {
+                    self.diag_at(ty.span(), src, "`GetFullName` of this type is not supported yet");
+                    return (undef(IrType::I64), IrType::I64);
+                };
+                let cascade = cascade_arg(arg, src);
+                let (b, bt) = match self.lower_arg_targeted(IrType::Ref(sid), arg, src) {
+                    Some(r) => r,
+                    None => self.expr(arg, src),
+                };
+                if bt != IrType::Ref(sid) {
+                    self.diag_at(arg.span(), src, "`GetFullName` needs a `String` to append to");
+                    return (undef(IrType::I64), IrType::I64);
+                }
+                self.append_to_string(b.clone(), sid, Value::str(full), IrType::Ptr);
+                if cascade {
+                    return (b, bt);
+                }
+                return (Value::Const(Const::Undef(IrType::Void)), IrType::Void);
+            }
+            // N37: `Console.WriteLine(x)` of an enum, a char or a payload
+            // enum prints what `{}` would.
+            if let Expr::Member { base, name, conditional: false, .. } = &**callee
+                && matches!(name.text(src), "Write" | "WriteLine")
+                && matches!(&**base, Expr::Ident(b) if b.text(src) == "Console" && self.lookup("Console").is_none())
+                && let [arg] = args.as_slice()
+                && let Some(fa) = self.structs.by_name.get("FormatArg").copied()
+                && let Some(con) = self.structs.by_name.get("Console").copied()
+                && let Some(sig) = self.structs.methods[con.0 as usize].get("WriteArg").map(|c| c[0].clone())
+                && (self.named_of_expr(arg, src).is_some()
+                    || self
+                        .expr_struct_id(arg, src)
+                        .is_some_and(|i| self.structs.by_name.get("String") != Some(&i)))
+            {
+                let (v, t) = self.arg_value(arg, src);
+                let a = self.make_format_arg(v, t, IrType::Struct(fa));
+                let line = Value::bool(name.text(src) == "WriteLine");
+                self.fb.call(sig.full_name, vec![a, line], IrType::Void);
+                return (Value::Const(Const::Undef(IrType::Void)), IrType::Void);
+            }
+            // N37: `s.Append(x)` of an enum, a `uint8` or a `char32`: the
+            // text of its type (it took the number's overload).
+            if let Expr::Member { base, name, conditional: false, .. } = &**callee
+                && name.text(src) == "Append"
+                && let [arg] = args.as_slice()
+                && let Some(sid) = self.structs.by_name.get("String").copied()
+                && self.expr_struct_id(base, src) == Some(sid)
+                && let Some(n) = self.named_of_expr(arg, src).filter(|n| n != "char8")
+                && let Some(fa) = self.structs.by_name.get("FormatArg").copied()
+            {
+                let (b, _) = self.expr(base, src);
+                let (v, t) = self.expr(arg, src);
+                if t.is_int() && self.box_key(t, Some(&n)).as_ref() == Some(&n) {
+                    self.append_value_text(v, t, Some(n), &b, IrType::Struct(fa));
+                } else {
+                    let w = self.coerce(v, t, IrType::I64);
+                    self.append_to_string(b, sid, w, IrType::I64);
+                }
+                return (Value::Const(Const::Undef(IrType::Void)), IrType::Void);
+            }
+            // N30: `s.AppendF($"…")`: an interpolated string as the
+            // format is its text (upstream turns it into a format and
+            // arguments, which comes to the same), appended in place.
+            if let Expr::Member { base, name, conditional: false, .. } = &**callee
+                && name.text(src) == "AppendF"
+                && let [Expr::Interp { parts, .. }] = args.as_slice()
+                && let Some(sid) = self.structs.by_name.get("String").copied()
+                && self.expr_struct_id(base, src) == Some(sid)
+            {
+                let (b, _) = self.expr(base, src);
+                self.interp_into(b, sid, parts, src);
+                return (Value::Const(Const::Undef(IrType::Void)), IrType::Void);
+            }
+            if let Some(r) = self.gen_local_fn_call(callee, args, src) {
+                return r;
+            }
+            // N16: `dlg.GetHashCode()` of a delegate / `function` value is
+            // its code address, as upstream's `Delegate.GetHashCode`
+            // (`(int)mFuncPtr`): two closures of one lambda hash alike.
+            if let Expr::Member { base, name, conditional: false, .. } = &**callee
+                && name.text(src) == "GetHashCode"
+                && args.is_empty()
+                && let Expr::Ident(b) = strip_parens(base)
+                && let Some((slot, IrType::Struct(fid))) = self.lookup(b.text(src))
+                && self.structs.is_func(fid)
+            {
+                let a = self.fb.field_addr(slot, fid, 0);
+                let code = self.fb.load(a, IrType::Ptr);
+                return (self.fb.cast(CastKind::PtrToInt, code, IrType::I64), IrType::I64);
+            }
+            // N14: `Enum.GetMaxValue<E>()`, `GetMinValue<E>()` and
+            // `GetCount<E>()` of an int-backed enum are constants.
+            if args.is_empty()
+                && let Some((en, which)) = enum_intrinsic_call(callee, src, self.structs)
+            {
+                let cases = &self.structs.enums[&en];
+                let ty = self.structs.enum_ty(&en);
+                let v = match which {
+                    "GetMaxValue" => cases.values().copied().max().unwrap_or(-1),
+                    "GetMinValue" => cases.values().copied().min().unwrap_or(0),
+                    _ => return (Value::int(cases.len() as i128, IrType::I64), IrType::I64),
+                };
+                return (Value::int(v as i128, ty), ty);
+            }
+            // N14: `e.HasFlag(f)` of an int-backed enum: `(e & f) == f`,
+            // `f` resolved against `e`'s enum.
+            if let Expr::Member { base, name, .. } = &**callee
+                && name.text(src) == "HasFlag"
+                && args.len() == 1
+                && let Some(en) = self.enum_of_expr(base, src)
+                && self.structs.enums.contains_key(&en)
+            {
+                let (x, xt) = self.expr(base, src);
+                let (f, ft) = self.expr_enum_hinted(&args[0], Some(&en), src);
+                let x = self.coerce(x, xt, IrType::I64);
+                let f = self.coerce(f, ft, IrType::I64);
+                let m = self.fb.bin(IrBin::And, x, f.clone(), IrType::I64);
+                return (self.fb.cmp(CmpPred::Eq, m, f), IrType::Bool);
+            }
+            // N27: `e.ToString(str)` of an int-backed enum (with no
+            // ToString of its own) appends the case's name, or the number
+            // when no case has the value.
+            if let Expr::Member { base, name, .. } = &**callee
+                && name.text(src) == "ToString"
+                && args.len() == 1
+                && let Some(en) = self.named_of_expr(base, src).or_else(|| self.enum_of_expr(base, src))
+                && self.structs.enums.contains_key(&en)
+                && !self.structs.payload_enums.contains_key(&en)
+                && !self.structs.by_name.get(&en).is_some_and(|&id| {
+                    self.structs.methods[id.0 as usize].contains_key("ToString")
+                })
+                && let Some(r) = self.enum_to_string(base, &args[0], &en, src)
+            {
+                return r;
+            }
+            // N37: the same of a payload enum or a tuple.
+            if let Expr::Member { base, name, conditional: false, .. } = &**callee
+                && name.text(src) == "ToString"
+                && let [out] = args.as_slice()
+                && let Some(id) = self.expr_struct_id(base, src)
+                && self.has_value_text(id)
+                && !self.structs.methods[id.0 as usize].contains_key("ToString")
+                && let Some(fa) = self.structs.by_name.get("FormatArg").copied()
+                && let Some(sid) = self.structs.by_name.get("String").copied()
+            {
+                let (v, t) = self.expr(base, src);
+                let (v, t) = match t {
+                    IrType::Ref(id) => (self.fb.load(v, IrType::Struct(id)), IrType::Struct(id)),
+                    _ => (v, t),
+                };
+                let (o, ot) = self.expr(out, src);
+                let o = self.coerce(o, ot, IrType::Ref(sid));
+                self.note_arg_targs(&v, t, base, src);
+                self.append_value_text(v, t, None, &o, IrType::Struct(fa));
+                return (Value::Const(Const::Undef(IrType::Void)), IrType::Void);
+            }
+            // N24: `mAct(args)` / `obj.mAct(args)` of a delegate-typed field.
+            if let Some(r) = self.try_delegate_field_call(callee, args, src) {
+                return r;
+            }
+            // N35: `l[i](x)`, `MakeAction()()`, `(b ? f : g)(x)`.
+            if let Some(r) = self.try_delegate_value_call(callee, args, src) {
+                return r;
+            }
+            // N4/DE-T3a: invoke-all — `e.N(args)`, bare `N(args)` inside
+            // the type, or `….N.Invoke(args)` on an `event` field.
+            if let Some(r) = self.try_lower_event_invoke(callee, args, src) {
+                return r;
+            }
+            // N4: a bare call of an instance method of the enclosing class
+            // (or a base) means `this.Name(args)`.
+            if let Expr::Ident(s) = &**callee
+                && self.bare_instance_method(s.text(src))
+            {
+                let call = Expr::Call {
+                    span: *span,
+                    callee: Box::new(implicit_this_member(*s)),
+                    args: args.clone(),
+                };
+                return self.expr(&call, src);
+            }
+            // N8: `mOp(a, b)` inside the type — a bare call of a
+            // `function R(P)` field (instance or static): load the code
+            // pointer and call through it (it used to emit a direct call
+            // to a symbol named after the field, failing at link time).
+            if let Expr::Ident(s) = &**callee
+                && let n = s.text(src)
+                && self.lookup(n).is_none()
+                && !self.methods.contains_key(n)
+                && !self.local_fns.contains_key(n)
+                && !self.fn_sigs.contains_key(n)
+                && matches!(self.bare_member(n), Some(BareName::Field | BareName::Static(..)))
+                && let Some((ret, ptys)) = self.field_fn_sig(self.cur_type, n)
+                && ptys.len() == args.len()
+            {
+                let (fp, _) = self.expr(callee, src);
+                // The uniform function-value convention: `code(target,
+                // args…)` — a field holds a bare code pointer (a `$mref$`
+                // thunk or a non-capturing lambda), so the target is null.
+                let mut call_args = vec![Value::Const(Const::Null)];
+                for (a, &p) in args.iter().zip(&ptys) {
+                    let (v, t) = self.lower_arg_targeted(p, a, src).unwrap_or_else(|| self.arg_value(a, src));
+                    call_args.push(self.coerce(v, t, p));
+                }
+                let r = self.call_fn_value(fp, call_args, ret, &ptys, callee.span(), src);
+                return (r, ret);
+            }
+            // N13: `uint8(x)` — a primitive type called like a function is
+            // a cast, as upstream (`uint8((v & 0xFF000000) >> 24)`).
+            if let Expr::Ident(s) = &**callee
+                && let n = s.text(src)
+                && args.len() == 1
+                && (prim_struct_name(n).is_some() || matches!(n, "char8" | "char16" | "char32"))
+                && self.lookup(n).is_none()
+                && !self.has_method(n)
+            {
+                let (v, t) = self.expr(&args[0], src);
+                let to = primitive(n);
+                return (self.coerce_cast(v, t, to), to);
+            }
+            // N17: `Outer.S(1)` — a dotted value-struct type, likewise.
+            if matches!(&**callee, Expr::Member { .. })
+                && let Some(IrType::Struct(id)) = ctor_class_path_ty(callee, src, self.structs)
+                && !matches!(self.structs.kinds[id.0 as usize], StructKind::Ref)
+            {
+                return self.construct_value_struct(id, args, src);
+            }
+            // N8: `Pt(1, 2)` — calling a value-struct type by name constructs
+            // it (as upstream; the same as `Pt p = .(1, 2)`). A class called
+            // that way is a diagnostic (it needs `new`/`scope`), never a call
+            // to an undefined symbol `C` that fails only at link time.
+            if let Expr::Ident(s) = &**callee
+                && let n = s.text(src)
+                && self.lookup(n).is_none()
+                && !self.has_method(n)
+                && !self.local_fns.contains_key(n)
+                && !self.fn_sigs.contains_key(n)
+                && let Some(t) = self.structs.ty_of(n)
+                // N25: a generic method of the same name as a class
+                // (`Test("s", 1)` beside the `Test` class) is a call.
+                // (N40: or of the same name as a `function` type.)
+                && !((matches!(t, IrType::Ref(_) | IrType::Ptr) || t == IrType::Struct(self.structs.func_struct))
+                    && self.structs.gen_shapes.contains_key(n))
+            {
+                match t {
+                    IrType::Struct(id) => return self.construct_value_struct(id, args, src),
+                    _ => {
+                        self.diag_at(
+                            *s,
+                            src,
+                            &format!(
+                                "`{n}(…)` calls a class like a function; write `new {n}(…)` or `scope {n}(…)`"
+                            ),
+                        );
+                        return (undef(IrType::I64), IrType::I64);
+                    }
+                }
+            }
+            // N8: a generic method called without type arguments
+            // (`Max(a, b)`): infer them from the arguments, exactly as the
+            // collector did, unless an ordinary method of that name is in
+            // reach (it wins, as a non-generic overload does upstream).
+            if let Some(r) = self.try_inferred_generic_call(callee, args, src) {
+                return r;
+            }
+            // N25: `Span<int32>(arr)` — a generic value struct called by
+            // name constructs it, as `Pt(1, 2)` does (it lowered to undef).
+            if let Expr::Generic { base, .. } = &**callee
+                && match strip_parens(base) {
+                    Expr::Ident(n) => self.lookup(n.text(src)).is_none() && !self.has_method(n.text(src)),
+                    Expr::Member { .. } => true,
+                    _ => false,
+                }
+                && let Some(id) = self.generic_type_base(callee, src)
+                && matches!(self.structs.kinds[id.0 as usize], StructKind::Value)
+            {
+                return self.construct_value_struct(id, args, src);
+            }
+            // Generic-method call `Name<Args>(args)`: resolve to the mangled
+            // monomorph emitted during lowering and call it directly.
+            if let Expr::Generic {
+                base, args: targs, ..
+            } = &**callee
+                && let Some(mname) = generic_callee_name(base, src)
+            {
+                if let Some(r) = self.lower_generic_call(base, mname, targs, args, src) {
+                    return r;
+                }
+                // No generic-method monomorph resolved (an unsupported instance
+                // receiver or an absent key): fall through so a same-named
+                // *non-generic* member call still has a chance, and otherwise
+                // the ordinary unresolved-call path yields a clean default —
+                // never a dangling call to a symbol that was never emitted.
+            }
+            // Null-conditional call `a?.M(args)`: null-guard the whole call
+            // (the result is the method's default when `a` is null).
+            if let Expr::Member {
+                base,
+                name,
+                conditional: true,
+                ..
+            } = &**callee
+            {
+                return self.lower_conditional_call(base, name.text(src), args, src);
+            }
+            // Method call on a receiver: `obj.Method(args)` / `this.M(args)`.
+            if let Expr::Member { base, name, .. } = &**callee {
+                // CB-T3: inside a `[Comptime, EmitGenerator]` body, rewrite
+                // `Compiler.EmitTypeBody(text)` to the host emit shim
+                // `__newbf_ct_emit(<owner-id literal>, text.Ptr, text.Len)`.
+                if let Some(r) =
+                    self.try_lower_emit_type_body(base, name.text(src), args, src)
+                {
+                    return r;
+                }
+                // N29: emission from anywhere else (an `IOnFieldInit`
+                // hook, an ordinary method) is not run yet: say so rather
+                // than call the empty stub.
+                if self.emit_owner.is_none()
+                    && matches!(name.text(src), "EmitTypeBody" | "EmitAddInterface")
+                    && matches!(&**base, Expr::Ident(b) if b.text(src) == "Compiler")
+                    && !self.fb.name().ends_with(".ApplyToType")
+                {
+                    let site = self.fb.name().rsplit('.').next().unwrap_or("").to_string();
+                    let hook = match site.as_str() {
+                        "OnFieldInit" => " (an `IOnFieldInit` hook)",
+                        "ApplyToMethod" => " (an `IComptimeMethodApply` hook)",
+                        _ => "",
+                    };
+                    self.diag_at(
+                        e.span(),
+                        src,
+                        &format!(
+                            "`Compiler.{}` is supported only in an `[OnCompile]` generator or an `IComptimeTypeApply.ApplyToType`; `{site}`{hook} is not run at compile time yet",
+                            name.text(src)
+                        ),
+                    );
+                }
+                // `Enum.Case(payload)` for a payload enum constructs its struct.
+                if let Some(r) = self.try_enum_construct(base, name.text(src), args, src) {
+                    return r;
+                }
+                // N13: `s.this(args)` runs a value struct's constructor on
+                // `s` in place (`s = S(args)`).
+                if name.text(src) == "this"
+                    && let Some((addr, IrType::Struct(id))) = self.lvalue(base, src)
+                    && matches!(self.structs.kinds[id.0 as usize], StructKind::Value)
+                {
+                    let (v, t) = self.construct_value_struct(id, args, src);
+                    let v = self.coerce(v, t, IrType::Struct(id));
+                    self.fb.store(addr, v);
+                    return (Value::Const(Const::Undef(IrType::Void)), IrType::Void);
+                }
+                return self.lower_method_call(base, name.text(src), args, src);
+            }
+            // Target-typed `.Case(payload)` — a payload-enum case shorthand.
+            if let Expr::DotIdent { name, .. } = &**callee
+                && let Some(r) = self.try_enum_construct_dot(name.text(src), args, src)
+            {
+                return r;
+            }
+            // TA-4 fork (§3.7, mirrors the TA-3 `lower_method_call` fork): a
+            // bare-name / free-fn / local-fn / fn-value call whose callee is an
+            // `Ident` and that has a target-typed dot-form arg (`.(…)` / `.{ }`
+            // / `.Case[(…)]`) diverts to the pending-aware lowerer. The hot path
+            // (no pending args, or a non-`Ident` callee) runs the eager
+            // `arg_vals` loop below verbatim — byte-identical to pre-TA-4.
+            // N35: a function value's parameters type its arguments.
+            if let Expr::Ident(s) = &**callee
+                && let Some((ret, ptys)) = self.fn_sigs.get(s.text(src)).cloned()
+                && !self.local_fns.contains_key(s.text(src))
+                && let Some((slot, _)) = self.lookup(s.text(src))
+            {
+                let Some(rest) = self.fn_targeted_args(&ptys, args, *s, src) else {
+                    return (zero_of(ret), ret);
+                };
+                let fid = self.structs.func_struct;
+                let ca = self.fb.field_addr(slot.clone(), fid, 0);
+                let code = self.fb.load(ca, IrType::Ptr);
+                let ta = self.fb.field_addr(slot, fid, 1);
+                let target = self.fb.load(ta, IrType::Ptr);
+                let mut call_args: Vec<Value> = vec![target];
+                call_args.extend(rest);
+                return (self.call_fn_value(code, call_args, ret, &ptys, *s, src), ret);
+            }
+            if let Expr::Ident(s) = &**callee
+                && let Some(c) = self.methods.get(s.text(src))
+            {
+                let c = c.clone();
+                self.prime_fn_arg_target(&c, args, src);
+            }
+            if let Expr::Ident(s) = &**callee
+                && self.local_fns.contains_key(s.text(src))
+            {
+                self.prime_local_fn(s.text(src), args, src);
+            }
+            if let Expr::Ident(s) = &**callee
+                && args.iter().any(|a| arg_is_pending(a, src))
+            {
+                return self.lower_ident_call_pending(Some(&**callee), s.text(src), args, src);
+            }
+            // N4: a bare same-type call with an inline lambda argument
+            // target-types the lambda from the callee's `function`/delegate
+            // param — when the name has a single candidate (with overloads
+            // the pick needs the arg types, which need the lambda typed).
+            if let Expr::Ident(s) = &**callee
+                && self.lookup(s.text(src)).is_none()
+                && let Some(cands) = self.methods.get(s.text(src))
+                && cands.len() == 1
+            {
+                let (sym, sigs) = (cands[0].full_name.clone(), cands[0].param_fn_sigs.clone());
+                self.record_inline_lambda_sigs(&sym, &sigs, args);
+            }
+            let arg_vals: Vec<(Value, IrType)> =
+                args.iter().map(|a| self.arg_value(a, src)).collect();
+            if let Expr::Ident(s) = &**callee {
+                let name = s.text(src);
+                // A local (nested) function in scope → a direct call to its
+                // emitted `$localfn{N}` symbol, args coerced to its params.
+                let arg_tys: Vec<IrType> = arg_vals.iter().map(|(_, t)| *t).collect();
+                if let Some((sym, ret, ptys, envs)) = self.pick_local_fn(name, Some(&arg_tys), args.len(), *s, src) {
+                    self.note_local_fn_call(&sym);
+                    let envv = self.local_fn_env(envs);
+                    let mut call_args: Vec<Value> = vec![envv];
+                    // N41: `params`, and what is left out.
+                    let told = self.structs.local_fn_params.borrow().get(&sym).cloned();
+                    if let Some(elem) = told.as_ref().and_then(|t| t.0.variadic) {
+                        call_args.extend(self.pack_variadic_args(&ptys, elem, arg_vals));
+                        return (self.fb.call(sym, call_args, ret), ret);
+                    }
+                    let given = arg_vals.len();
+                    call_args.extend(arg_vals
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, (v, t))| self.coerce(v, t, ptys.get(i).copied().unwrap_or(t))));
+                    if let Some(told) = told {
+                        self.append_defaults(&told.0, given, &mut call_args);
+                    }
+                    return (self.fb.call(sym, call_args, ret), ret);
+                }
+                // A function-value local/param (`function R(P) f`): `f(args)`
+                // is the ONE uniform call shape (§5.3). `f` holds a `$Func`
+                // value-struct; load its `code` and `target`, then
+                // `call_indirect(code, [target, args…])`. No branch on
+                // closure-ness — `target` (env or `null`) is always param 0;
+                // the callee's `$self` ignores a `null` target.
+                if let Some((ret, ptys)) = self.fn_sigs.get(name).cloned()
+                    && let Some((slot, _)) = self.lookup(name)
+                {
+                    let fid = self.structs.func_struct;
+                    let code = {
+                        let a = self.fb.field_addr(slot.clone(), fid, 0);
+                        self.fb.load(a, IrType::Ptr)
+                    };
+                    let target = {
+                        let a = self.fb.field_addr(slot, fid, 1);
+                        self.fb.load(a, IrType::Ptr)
+                    };
+                    // LLVM builds the indirect-call type from the *args*, not
+                    // the callee signature (§1), so a wrong count would be
+                    // verify-clean: `fn_value_args` reports it.
+                    let Some(rest) = self.fn_value_args(&ptys, arg_vals, *s, src) else {
+                        return (zero_of(ret), ret);
+                    };
+                    let mut call_args: Vec<Value> = vec![target];
+                    call_args.extend(rest);
+                    return (self.call_fn_value(code, call_args, ret, &ptys, *s, src), ret);
+                }
+                // Sibling interface dispatch inside a DEFAULT interface-method
+                // body (IT-T6, itables.md §5 T6 / §7). When the enclosing
+                // `this` is an interface value (`Ref(iface_id)`, since IT-T6
+                // lowers a default body with `this : Ref(iface_id)`), a bare
+                // call `A(args)` to another interface method (`A` in
+                // `imethods[iface]`) must dispatch through `this`'s interface
+                // vtable — NOT a direct call, since an abstract sibling has no
+                // direct symbol. Route it to the same interface-dispatch path
+                // as `this.A(args)` would take. (`this` loads as the body
+                // pointer; `emit_iface_dispatch` returns `None` if `name`
+                // isn't an interface slot, so a non-interface bare call inside
+                // such a body falls through unchanged.)
+                if let Some((slot, ty @ IrType::Ref(id))) = self.this_slot.clone()
+                    && matches!(self.structs.kinds[id.0 as usize], StructKind::Interface)
+                {
+                    let this_v = self.fb.load(slot, ty);
+                    if let Some(r) = self.emit_iface_dispatch(this_v, id, name, arg_vals.clone(), args)
+                    {
+                        return r;
+                    }
+                }
+                // Resolve among the same-type overloads by argument type
+                // (`this`-less candidates — statics and free fns; an instance
+                // method's leading `this` won't match here, so a bare call
+                // reaches it only via `this.M(..)`). Coercion then makes each
+                // arg exactly the param type. No match → a defaulted external.
+                let arg_tys: Vec<IrType> = arg_vals.iter().map(|(_, t)| *t).collect();
+                self.note_arg_elems(args, arg_tys.clone(), src);
+                let resolved = self
+                    .methods
+                    .get(name)
+                    .and_then(|cands| pick_overload_dflt(cands, &arg_tys, false))
+                    .cloned()
+                    .or_else(|| self.outer_static_sig(name, &arg_tys));
+                if let Some(sig) = resolved {
+                    let given = arg_vals.len();
+                    // N42: in a lambda's own body, too.
+                    self.record_inline_lambda_sigs(&sig.full_name, &sig.param_fn_sigs, args);
+                    // Same-type call (incl. recursion). A `params T[]` callee
+                    // packs the overflow args into a `T[]`; otherwise each arg
+                    // coerces to its param type positionally.
+                    let coerced: Vec<Value> = if let Some(elem) = sig.variadic {
+                        self.pack_variadic_args(&sig.params, elem, arg_vals)
+                    } else {
+                        arg_vals
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, (v, t))| self.coerce(v, t, sig.params[i]))
+                            .collect()
+                    };
+                    let mut coerced = coerced;
+                    self.append_defaults(&sig, given, &mut coerced);
+                    let r = self.fb.call(sig.full_name, coerced, sig.ret);
+                    (r, sig.ret)
+                } else if name == "PrintF"
+                    && let [Expr::Str(_)] = args.as_slice()
+                    && let (v @ Value::Const(Const::Str(_)), _) = self.expr(&args[0], src)
+                    && !matches!(&v, Value::Const(Const::Str(t)) if t.contains('%'))
+                {
+                    // N38: upstream's built-in `PrintF`, of plain text.
+                    let text = self.construct_string(v);
+                    (self.fb.call("Console.Write", vec![text], IrType::Void), IrType::Void)
+                } else {
+                    // N12: an unresolved / arity-mismatched bare name is a
+                    // diagnostic. It used to become a call to an external
+                    // symbol of that name, which on a static target (ROSLIN's
+                    // JIT resolves from a fixed table) failed only at run
+                    // time. Outside symbols are named only by `extern` /
+                    // `[LinkName]` declarations.
+                    self.diag_at(*s, src, &unknown_call_msg(name, self.methods.contains_key(name)));
+                    let _ = arg_vals;
+                    (zero_of(IrType::I64), IrType::I64)
+                }
+            } else {
+                (undef(IrType::I64), IrType::I64)
+            }
+    }
+
+    #[inline(never)]
+    fn expr_rest(&mut self, e: &Expr, src: &str) -> (Value, IrType) {
+        match e {
             Expr::Int(s) => {
                 let ty = int_literal_ty(parse_int(s.text(src)));
                 (Value::int(parse_int(s.text(src)), ty), ty)
@@ -20855,7 +22323,7 @@ impl<'a> Lowerer<'a> {
                     IrType::Struct(id) => self.structs.defs[id.0 as usize]
                         .fields
                         .iter()
-                        .position(|f| f.name == name)
+                        .rposition(|f| f.name == name)
                         .and_then(|i| struct_layout(self.structs, id).offsets.get(i).copied()),
                     _ => None,
                 };
@@ -20963,7 +22431,12 @@ impl<'a> Lowerer<'a> {
                     self.structs.lambda_cap_elems.borrow_mut().insert(name.clone(), elems);
                 }
                 let code = self.fb.global_addr(name);
-                if caps.is_empty() {
+                let ends = {
+                    let before = src.get(..span.lo as usize).unwrap_or("").trim_end();
+                    let before = capture_clause(*span, src).map_or(before, |c| before[..before.len() - c.len() - 2].trim_end());
+                    before.ends_with("/*~*/")
+                };
+                if caps.is_empty() && !ends {
                     // Non-capturing: a bare code `Ptr`. It coerces to
                     // `Func${code, target=null}` only when it crosses a
                     // `Func$`-typed slot/param/return boundary (`coerce`, §5.4).
@@ -20983,12 +22456,13 @@ impl<'a> Lowerer<'a> {
                 // N14: the env is named by the lambda's site, so a leaked
                 // closure is reported as `<function> @ file:line`.
                 let env = self.heap_alloc(
-                    Value::int(words * 8, IrType::I64),
+                    Value::int((words + i128::from(ends)) * 8, IrType::I64),
                     AllocKind::Raw,
                     IrType::Ptr,
                     Some((*span, src)),
                 );
-                self.fb.store(env.clone(), Value::int((words - 1) * 8, IrType::I64));
+                // (N42: a word more for what is called when it is freed.)
+                self.fb.store(env.clone(), Value::int((words - 1) * 8 + i128::from(ends), IrType::I64));
                 self.last_closure_env = Some(env.clone());
                 let mut word = 1;
                 for (i, (_n, slot, ty)) in caps.iter().enumerate() {
@@ -21020,15 +22494,6 @@ impl<'a> Lowerer<'a> {
                 let tagged = self.fb.elem_addr(env, IrType::U8, Value::int(1, IrType::I64));
                 let fv = self.build_func_value(code, tagged);
                 (fv, IrType::Struct(self.structs.func_struct))
-            }
-            Expr::Paren { inner, .. } => {
-                // N40: a lambda's type, where it is one of several in a list.
-                if matches!(lambda_core(inner), Expr::Lambda { .. })
-                    && let Some(sig) = noted_ty(e, src).and_then(|t| local_fn_sig_ty(&t, src, self.structs, self.env))
-                {
-                    self.record_inline_lambda_sigs("", &[Some(sig)], std::slice::from_ref(&**inner));
-                }
-                self.expr(inner, src)
             }
             // N30: a block expression `{ stmts; value }`.
             Expr::Block { stmts, value, span } if ignore_errors_block(*span, src) => {
@@ -21081,37 +22546,6 @@ impl<'a> Lowerer<'a> {
             Expr::Unary { op, operand, .. } => self.unary(*op, operand, src),
             Expr::PostInc { operand, .. } => self.incdec(operand, 1, false, src),
             Expr::PostDec { operand, .. } => self.incdec(operand, -1, false, src),
-            Expr::Binary {
-                op: AstBin::Case,
-                lhs,
-                rhs,
-                ..
-            } => self.case_test(lhs, rhs, src),
-            Expr::CondDecl { ty, name, init, .. } => self.cond_decl(ty.as_ref(), *name, init, src),
-            Expr::Binary {
-                op: AstBin::NullCoalesce,
-                lhs,
-                rhs,
-                ..
-            } => self.null_coalesce(lhs, rhs, src),
-            // `obj is T` / `obj as T`: the RHS names a *type*, not a value, so they
-            // must be handled before the generic `binary` (which would evaluate it).
-            Expr::Binary {
-                op: AstBin::Is,
-                lhs,
-                rhs,
-                ..
-            } => self.lower_is(lhs, rhs, src),
-            Expr::Binary {
-                op: AstBin::As,
-                lhs,
-                rhs,
-                ..
-            } => self.lower_as(lhs, rhs, src),
-            Expr::Binary { op, lhs, rhs, .. } => self.binary(*op, lhs, rhs, src),
-            Expr::Ternary {
-                cond, then, els, ..
-            } => self.ternary(cond, then, els, src),
             Expr::Assign {
                 op, target, value, ..
             } => self.assign(*op, target, value, src),
@@ -21130,598 +22564,6 @@ impl<'a> Lowerer<'a> {
                     let e = Expr::Prefix { span: *span, kw: *kw, qualifier: *qualifier, operand: Box::new(c.clone()) };
                     lw.expr(&e, src)
                 })
-            }
-            Expr::Call { span, callee, args } => {
-                // N31: `f.Invoke(args)` on a `function`/`delegate` local or
-                // parameter is `f(args)`.
-                if let Expr::Member { base, name, conditional: false, .. } = &**callee
-                    && name.text(src) == "Invoke"
-                    // (N40: and on a field or an element.)
-                    && match strip_parens(base) {
-                        Expr::Ident(n) if self.lookup(n.text(src)).is_some() => self.fn_sigs.contains_key(n.text(src)),
-                        Expr::Ident(_) | Expr::Member { .. } | Expr::Index { .. } => {
-                            !self.is_type_name_expr(base, src)
-                                && self.expr_struct_id(base, src).is_none_or(|id| self.method_in_chain(id, "Invoke").is_none())
-                        }
-                        e @ Expr::Cast { .. } => src[e.span().lo as usize..].starts_with(crate::check::NOTE) && self.expr_struct_id(base, src).is_none(),
-                        _ => false,
-                    }
-                {
-                    let call = Expr::Call { span: *span, callee: base.clone(), args: args.clone() };
-                    return self.expr(&call, src);
-                }
-                // N30: `nameof(x)` is the last name of its argument, which is
-                // not evaluated: `nameof(point.x)` is "x", `nameof(List<int>)`
-                // "List", `nameof(T)` "T".
-                if let Expr::Ident(k) = strip_parens(callee)
-                    && k.text(src) == "nameof"
-                    && let [arg] = args.as_slice()
-                {
-                    let mut a = strip_parens(arg);
-                    let name = loop {
-                        match a {
-                            Expr::Ident(n) => break Some(n.text(src)),
-                            Expr::Member { name, .. } => break Some(name.text(src)),
-                            Expr::Generic { base, .. } => a = base,
-                            _ => break None,
-                        }
-                    };
-                    let Some(name) = name else {
-                        self.diag_at(arg.span(), src, "`nameof` needs a name (an identifier, a member, or a type)");
-                        return (undef(IrType::I64), IrType::I64);
-                    };
-                    // A string literal's value, as `"x"` is.
-                    return (Value::str(name.to_string()), IrType::Ptr);
-                }
-                // N30: `typeof(T).GetFullName(str)` appends T's full name, which
-                // is known here.
-                if let Expr::Member { base, name, conditional: false, .. } = &**callee
-                    && name.text(src) == "GetFullName"
-                    && let Expr::TypeOf { ty, .. } = strip_parens(base)
-                    && let [arg] = args.as_slice()
-                    && let Some(sid) = self.structs.by_name.get("String").copied()
-                {
-                    let Some(full) = self.type_full_name(ty, src) else {
-                        self.diag_at(ty.span(), src, "`GetFullName` of this type is not supported yet");
-                        return (undef(IrType::I64), IrType::I64);
-                    };
-                    let cascade = cascade_arg(arg, src);
-                    let (b, bt) = match self.lower_arg_targeted(IrType::Ref(sid), arg, src) {
-                        Some(r) => r,
-                        None => self.expr(arg, src),
-                    };
-                    if bt != IrType::Ref(sid) {
-                        self.diag_at(arg.span(), src, "`GetFullName` needs a `String` to append to");
-                        return (undef(IrType::I64), IrType::I64);
-                    }
-                    self.append_to_string(b.clone(), sid, Value::str(full), IrType::Ptr);
-                    if cascade {
-                        return (b, bt);
-                    }
-                    return (Value::Const(Const::Undef(IrType::Void)), IrType::Void);
-                }
-                // N37: `Console.WriteLine(x)` of an enum, a char or a payload
-                // enum prints what `{}` would.
-                if let Expr::Member { base, name, conditional: false, .. } = &**callee
-                    && matches!(name.text(src), "Write" | "WriteLine")
-                    && matches!(&**base, Expr::Ident(b) if b.text(src) == "Console" && self.lookup("Console").is_none())
-                    && let [arg] = args.as_slice()
-                    && let Some(fa) = self.structs.by_name.get("FormatArg").copied()
-                    && let Some(con) = self.structs.by_name.get("Console").copied()
-                    && let Some(sig) = self.structs.methods[con.0 as usize].get("WriteArg").map(|c| c[0].clone())
-                    && (self.named_of_expr(arg, src).is_some()
-                        || self
-                            .expr_struct_id(arg, src)
-                            .is_some_and(|i| self.structs.by_name.get("String") != Some(&i)))
-                {
-                    let (v, t) = self.arg_value(arg, src);
-                    let a = self.make_format_arg(v, t, IrType::Struct(fa));
-                    let line = Value::bool(name.text(src) == "WriteLine");
-                    self.fb.call(sig.full_name, vec![a, line], IrType::Void);
-                    return (Value::Const(Const::Undef(IrType::Void)), IrType::Void);
-                }
-                // N37: `s.Append(x)` of an enum, a `uint8` or a `char32`: the
-                // text of its type (it took the number's overload).
-                if let Expr::Member { base, name, conditional: false, .. } = &**callee
-                    && name.text(src) == "Append"
-                    && let [arg] = args.as_slice()
-                    && let Some(sid) = self.structs.by_name.get("String").copied()
-                    && self.expr_struct_id(base, src) == Some(sid)
-                    && let Some(n) = self.named_of_expr(arg, src).filter(|n| n != "char8")
-                    && let Some(fa) = self.structs.by_name.get("FormatArg").copied()
-                {
-                    let (b, _) = self.expr(base, src);
-                    let (v, t) = self.expr(arg, src);
-                    if t.is_int() && self.box_key(t, Some(&n)).as_ref() == Some(&n) {
-                        self.append_value_text(v, t, Some(n), &b, IrType::Struct(fa));
-                    } else {
-                        let w = self.coerce(v, t, IrType::I64);
-                        self.append_to_string(b, sid, w, IrType::I64);
-                    }
-                    return (Value::Const(Const::Undef(IrType::Void)), IrType::Void);
-                }
-                // N30: `s.AppendF($"…")`: an interpolated string as the
-                // format is its text (upstream turns it into a format and
-                // arguments, which comes to the same), appended in place.
-                if let Expr::Member { base, name, conditional: false, .. } = &**callee
-                    && name.text(src) == "AppendF"
-                    && let [Expr::Interp { parts, .. }] = args.as_slice()
-                    && let Some(sid) = self.structs.by_name.get("String").copied()
-                    && self.expr_struct_id(base, src) == Some(sid)
-                {
-                    let (b, _) = self.expr(base, src);
-                    self.interp_into(b, sid, parts, src);
-                    return (Value::Const(Const::Undef(IrType::Void)), IrType::Void);
-                }
-                if let Some(r) = self.gen_local_fn_call(callee, args, src) {
-                    return r;
-                }
-                // N16: `dlg.GetHashCode()` of a delegate / `function` value is
-                // its code address, as upstream's `Delegate.GetHashCode`
-                // (`(int)mFuncPtr`): two closures of one lambda hash alike.
-                if let Expr::Member { base, name, conditional: false, .. } = &**callee
-                    && name.text(src) == "GetHashCode"
-                    && args.is_empty()
-                    && let Expr::Ident(b) = strip_parens(base)
-                    && let Some((slot, IrType::Struct(fid))) = self.lookup(b.text(src))
-                    && self.structs.is_func(fid)
-                {
-                    let a = self.fb.field_addr(slot, fid, 0);
-                    let code = self.fb.load(a, IrType::Ptr);
-                    return (self.fb.cast(CastKind::PtrToInt, code, IrType::I64), IrType::I64);
-                }
-                // N14: `Enum.GetMaxValue<E>()`, `GetMinValue<E>()` and
-                // `GetCount<E>()` of an int-backed enum are constants.
-                if args.is_empty()
-                    && let Some((en, which)) = enum_intrinsic_call(callee, src, self.structs)
-                {
-                    let cases = &self.structs.enums[&en];
-                    let ty = self.structs.enum_ty(&en);
-                    let v = match which {
-                        "GetMaxValue" => cases.values().copied().max().unwrap_or(-1),
-                        "GetMinValue" => cases.values().copied().min().unwrap_or(0),
-                        _ => return (Value::int(cases.len() as i128, IrType::I64), IrType::I64),
-                    };
-                    return (Value::int(v as i128, ty), ty);
-                }
-                // N14: `e.HasFlag(f)` of an int-backed enum: `(e & f) == f`,
-                // `f` resolved against `e`'s enum.
-                if let Expr::Member { base, name, .. } = &**callee
-                    && name.text(src) == "HasFlag"
-                    && args.len() == 1
-                    && let Some(en) = self.enum_of_expr(base, src)
-                    && self.structs.enums.contains_key(&en)
-                {
-                    let (x, xt) = self.expr(base, src);
-                    let (f, ft) = self.expr_enum_hinted(&args[0], Some(&en), src);
-                    let x = self.coerce(x, xt, IrType::I64);
-                    let f = self.coerce(f, ft, IrType::I64);
-                    let m = self.fb.bin(IrBin::And, x, f.clone(), IrType::I64);
-                    return (self.fb.cmp(CmpPred::Eq, m, f), IrType::Bool);
-                }
-                // N27: `e.ToString(str)` of an int-backed enum (with no
-                // ToString of its own) appends the case's name, or the number
-                // when no case has the value.
-                if let Expr::Member { base, name, .. } = &**callee
-                    && name.text(src) == "ToString"
-                    && args.len() == 1
-                    && let Some(en) = self.named_of_expr(base, src).or_else(|| self.enum_of_expr(base, src))
-                    && self.structs.enums.contains_key(&en)
-                    && !self.structs.payload_enums.contains_key(&en)
-                    && !self.structs.by_name.get(&en).is_some_and(|&id| {
-                        self.structs.methods[id.0 as usize].contains_key("ToString")
-                    })
-                    && let Some(r) = self.enum_to_string(base, &args[0], &en, src)
-                {
-                    return r;
-                }
-                // N37: the same of a payload enum or a tuple.
-                if let Expr::Member { base, name, conditional: false, .. } = &**callee
-                    && name.text(src) == "ToString"
-                    && let [out] = args.as_slice()
-                    && let Some(id) = self.expr_struct_id(base, src)
-                    && self.has_value_text(id)
-                    && !self.structs.methods[id.0 as usize].contains_key("ToString")
-                    && let Some(fa) = self.structs.by_name.get("FormatArg").copied()
-                    && let Some(sid) = self.structs.by_name.get("String").copied()
-                {
-                    let (v, t) = self.expr(base, src);
-                    let (v, t) = match t {
-                        IrType::Ref(id) => (self.fb.load(v, IrType::Struct(id)), IrType::Struct(id)),
-                        _ => (v, t),
-                    };
-                    let (o, ot) = self.expr(out, src);
-                    let o = self.coerce(o, ot, IrType::Ref(sid));
-                    self.note_arg_targs(&v, t, base, src);
-                    self.append_value_text(v, t, None, &o, IrType::Struct(fa));
-                    return (Value::Const(Const::Undef(IrType::Void)), IrType::Void);
-                }
-                // N24: `mAct(args)` / `obj.mAct(args)` of a delegate-typed field.
-                if let Some(r) = self.try_delegate_field_call(callee, args, src) {
-                    return r;
-                }
-                // N35: `l[i](x)`, `MakeAction()()`, `(b ? f : g)(x)`.
-                if let Some(r) = self.try_delegate_value_call(callee, args, src) {
-                    return r;
-                }
-                // N4/DE-T3a: invoke-all — `e.N(args)`, bare `N(args)` inside
-                // the type, or `….N.Invoke(args)` on an `event` field.
-                if let Some(r) = self.try_lower_event_invoke(callee, args, src) {
-                    return r;
-                }
-                // N4: a bare call of an instance method of the enclosing class
-                // (or a base) means `this.Name(args)`.
-                if let Expr::Ident(s) = &**callee
-                    && self.bare_instance_method(s.text(src))
-                {
-                    let call = Expr::Call {
-                        span: *span,
-                        callee: Box::new(implicit_this_member(*s)),
-                        args: args.clone(),
-                    };
-                    return self.expr(&call, src);
-                }
-                // N8: `mOp(a, b)` inside the type — a bare call of a
-                // `function R(P)` field (instance or static): load the code
-                // pointer and call through it (it used to emit a direct call
-                // to a symbol named after the field, failing at link time).
-                if let Expr::Ident(s) = &**callee
-                    && let n = s.text(src)
-                    && self.lookup(n).is_none()
-                    && !self.methods.contains_key(n)
-                    && !self.local_fns.contains_key(n)
-                    && !self.fn_sigs.contains_key(n)
-                    && matches!(self.bare_member(n), Some(BareName::Field | BareName::Static(..)))
-                    && let Some((ret, ptys)) = self.field_fn_sig(self.cur_type, n)
-                    && ptys.len() == args.len()
-                {
-                    let (fp, _) = self.expr(callee, src);
-                    // The uniform function-value convention: `code(target,
-                    // args…)` — a field holds a bare code pointer (a `$mref$`
-                    // thunk or a non-capturing lambda), so the target is null.
-                    let mut call_args = vec![Value::Const(Const::Null)];
-                    for (a, &p) in args.iter().zip(&ptys) {
-                        let (v, t) = self.lower_arg_targeted(p, a, src).unwrap_or_else(|| self.arg_value(a, src));
-                        call_args.push(self.coerce(v, t, p));
-                    }
-                    let r = self.call_fn_value(fp, call_args, ret, &ptys, callee.span(), src);
-                    return (r, ret);
-                }
-                // N13: `uint8(x)` — a primitive type called like a function is
-                // a cast, as upstream (`uint8((v & 0xFF000000) >> 24)`).
-                if let Expr::Ident(s) = &**callee
-                    && let n = s.text(src)
-                    && args.len() == 1
-                    && (prim_struct_name(n).is_some() || matches!(n, "char8" | "char16" | "char32"))
-                    && self.lookup(n).is_none()
-                    && !self.has_method(n)
-                {
-                    let (v, t) = self.expr(&args[0], src);
-                    let to = primitive(n);
-                    return (self.coerce_cast(v, t, to), to);
-                }
-                // N17: `Outer.S(1)` — a dotted value-struct type, likewise.
-                if matches!(&**callee, Expr::Member { .. })
-                    && let Some(IrType::Struct(id)) = ctor_class_path_ty(callee, src, self.structs)
-                    && !matches!(self.structs.kinds[id.0 as usize], StructKind::Ref)
-                {
-                    return self.construct_value_struct(id, args, src);
-                }
-                // N8: `Pt(1, 2)` — calling a value-struct type by name constructs
-                // it (as upstream; the same as `Pt p = .(1, 2)`). A class called
-                // that way is a diagnostic (it needs `new`/`scope`), never a call
-                // to an undefined symbol `C` that fails only at link time.
-                if let Expr::Ident(s) = &**callee
-                    && let n = s.text(src)
-                    && self.lookup(n).is_none()
-                    && !self.has_method(n)
-                    && !self.local_fns.contains_key(n)
-                    && !self.fn_sigs.contains_key(n)
-                    && let Some(t) = self.structs.ty_of(n)
-                    // N25: a generic method of the same name as a class
-                    // (`Test("s", 1)` beside the `Test` class) is a call.
-                    // (N40: or of the same name as a `function` type.)
-                    && !((matches!(t, IrType::Ref(_) | IrType::Ptr) || t == IrType::Struct(self.structs.func_struct))
-                        && self.structs.gen_shapes.contains_key(n))
-                {
-                    match t {
-                        IrType::Struct(id) => return self.construct_value_struct(id, args, src),
-                        _ => {
-                            self.diag_at(
-                                *s,
-                                src,
-                                &format!(
-                                    "`{n}(…)` calls a class like a function; write `new {n}(…)` or `scope {n}(…)`"
-                                ),
-                            );
-                            return (undef(IrType::I64), IrType::I64);
-                        }
-                    }
-                }
-                // N8: a generic method called without type arguments
-                // (`Max(a, b)`): infer them from the arguments, exactly as the
-                // collector did, unless an ordinary method of that name is in
-                // reach (it wins, as a non-generic overload does upstream).
-                if let Some(r) = self.try_inferred_generic_call(callee, args, src) {
-                    return r;
-                }
-                // N25: `Span<int32>(arr)` — a generic value struct called by
-                // name constructs it, as `Pt(1, 2)` does (it lowered to undef).
-                if let Expr::Generic { base, .. } = &**callee
-                    && match strip_parens(base) {
-                        Expr::Ident(n) => self.lookup(n.text(src)).is_none() && !self.has_method(n.text(src)),
-                        Expr::Member { .. } => true,
-                        _ => false,
-                    }
-                    && let Some(id) = self.generic_type_base(callee, src)
-                    && matches!(self.structs.kinds[id.0 as usize], StructKind::Value)
-                {
-                    return self.construct_value_struct(id, args, src);
-                }
-                // Generic-method call `Name<Args>(args)`: resolve to the mangled
-                // monomorph emitted during lowering and call it directly.
-                if let Expr::Generic {
-                    base, args: targs, ..
-                } = &**callee
-                    && let Some(mname) = generic_callee_name(base, src)
-                {
-                    if let Some(r) = self.lower_generic_call(base, mname, targs, args, src) {
-                        return r;
-                    }
-                    // No generic-method monomorph resolved (an unsupported instance
-                    // receiver or an absent key): fall through so a same-named
-                    // *non-generic* member call still has a chance, and otherwise
-                    // the ordinary unresolved-call path yields a clean default —
-                    // never a dangling call to a symbol that was never emitted.
-                }
-                // Null-conditional call `a?.M(args)`: null-guard the whole call
-                // (the result is the method's default when `a` is null).
-                if let Expr::Member {
-                    base,
-                    name,
-                    conditional: true,
-                    ..
-                } = &**callee
-                {
-                    return self.lower_conditional_call(base, name.text(src), args, src);
-                }
-                // Method call on a receiver: `obj.Method(args)` / `this.M(args)`.
-                if let Expr::Member { base, name, .. } = &**callee {
-                    // CB-T3: inside a `[Comptime, EmitGenerator]` body, rewrite
-                    // `Compiler.EmitTypeBody(text)` to the host emit shim
-                    // `__newbf_ct_emit(<owner-id literal>, text.Ptr, text.Len)`.
-                    if let Some(r) =
-                        self.try_lower_emit_type_body(base, name.text(src), args, src)
-                    {
-                        return r;
-                    }
-                    // N29: emission from anywhere else (an `IOnFieldInit`
-                    // hook, an ordinary method) is not run yet: say so rather
-                    // than call the empty stub.
-                    if self.emit_owner.is_none()
-                        && matches!(name.text(src), "EmitTypeBody" | "EmitAddInterface")
-                        && matches!(&**base, Expr::Ident(b) if b.text(src) == "Compiler")
-                        && !self.fb.name().ends_with(".ApplyToType")
-                    {
-                        let site = self.fb.name().rsplit('.').next().unwrap_or("").to_string();
-                        let hook = match site.as_str() {
-                            "OnFieldInit" => " (an `IOnFieldInit` hook)",
-                            "ApplyToMethod" => " (an `IComptimeMethodApply` hook)",
-                            _ => "",
-                        };
-                        self.diag_at(
-                            e.span(),
-                            src,
-                            &format!(
-                                "`Compiler.{}` is supported only in an `[OnCompile]` generator or an `IComptimeTypeApply.ApplyToType`; `{site}`{hook} is not run at compile time yet",
-                                name.text(src)
-                            ),
-                        );
-                    }
-                    // `Enum.Case(payload)` for a payload enum constructs its struct.
-                    if let Some(r) = self.try_enum_construct(base, name.text(src), args, src) {
-                        return r;
-                    }
-                    // N13: `s.this(args)` runs a value struct's constructor on
-                    // `s` in place (`s = S(args)`).
-                    if name.text(src) == "this"
-                        && let Some((addr, IrType::Struct(id))) = self.lvalue(base, src)
-                        && matches!(self.structs.kinds[id.0 as usize], StructKind::Value)
-                    {
-                        let (v, t) = self.construct_value_struct(id, args, src);
-                        let v = self.coerce(v, t, IrType::Struct(id));
-                        self.fb.store(addr, v);
-                        return (Value::Const(Const::Undef(IrType::Void)), IrType::Void);
-                    }
-                    return self.lower_method_call(base, name.text(src), args, src);
-                }
-                // Target-typed `.Case(payload)` — a payload-enum case shorthand.
-                if let Expr::DotIdent { name, .. } = &**callee
-                    && let Some(r) = self.try_enum_construct_dot(name.text(src), args, src)
-                {
-                    return r;
-                }
-                // TA-4 fork (§3.7, mirrors the TA-3 `lower_method_call` fork): a
-                // bare-name / free-fn / local-fn / fn-value call whose callee is an
-                // `Ident` and that has a target-typed dot-form arg (`.(…)` / `.{ }`
-                // / `.Case[(…)]`) diverts to the pending-aware lowerer. The hot path
-                // (no pending args, or a non-`Ident` callee) runs the eager
-                // `arg_vals` loop below verbatim — byte-identical to pre-TA-4.
-                // N35: a function value's parameters type its arguments.
-                if let Expr::Ident(s) = &**callee
-                    && let Some((ret, ptys)) = self.fn_sigs.get(s.text(src)).cloned()
-                    && !self.local_fns.contains_key(s.text(src))
-                    && let Some((slot, _)) = self.lookup(s.text(src))
-                {
-                    let Some(rest) = self.fn_targeted_args(&ptys, args, *s, src) else {
-                        return (zero_of(ret), ret);
-                    };
-                    let fid = self.structs.func_struct;
-                    let ca = self.fb.field_addr(slot.clone(), fid, 0);
-                    let code = self.fb.load(ca, IrType::Ptr);
-                    let ta = self.fb.field_addr(slot, fid, 1);
-                    let target = self.fb.load(ta, IrType::Ptr);
-                    let mut call_args: Vec<Value> = vec![target];
-                    call_args.extend(rest);
-                    return (self.call_fn_value(code, call_args, ret, &ptys, *s, src), ret);
-                }
-                if let Expr::Ident(s) = &**callee
-                    && let Some(c) = self.methods.get(s.text(src))
-                {
-                    let c = c.clone();
-                    self.prime_fn_arg_target(&c, args, src);
-                }
-                if let Expr::Ident(s) = &**callee
-                    && self.local_fns.contains_key(s.text(src))
-                {
-                    self.prime_local_fn(s.text(src), args, src);
-                }
-                if let Expr::Ident(s) = &**callee
-                    && args.iter().any(|a| arg_is_pending(a, src))
-                {
-                    return self.lower_ident_call_pending(Some(&**callee), s.text(src), args, src);
-                }
-                // N4: a bare same-type call with an inline lambda argument
-                // target-types the lambda from the callee's `function`/delegate
-                // param — when the name has a single candidate (with overloads
-                // the pick needs the arg types, which need the lambda typed).
-                if let Expr::Ident(s) = &**callee
-                    && self.lookup(s.text(src)).is_none()
-                    && let Some(cands) = self.methods.get(s.text(src))
-                    && cands.len() == 1
-                {
-                    let (sym, sigs) = (cands[0].full_name.clone(), cands[0].param_fn_sigs.clone());
-                    self.record_inline_lambda_sigs(&sym, &sigs, args);
-                }
-                let arg_vals: Vec<(Value, IrType)> =
-                    args.iter().map(|a| self.arg_value(a, src)).collect();
-                if let Expr::Ident(s) = &**callee {
-                    let name = s.text(src);
-                    // A local (nested) function in scope → a direct call to its
-                    // emitted `$localfn{N}` symbol, args coerced to its params.
-                    let arg_tys: Vec<IrType> = arg_vals.iter().map(|(_, t)| *t).collect();
-                    if let Some((sym, ret, ptys, envs)) = self.pick_local_fn(name, Some(&arg_tys), args.len(), *s, src) {
-                        self.note_local_fn_call(&sym);
-                        let envv = self.local_fn_env(envs);
-                        let mut call_args: Vec<Value> = vec![envv];
-                        // N41: `params`, and what is left out.
-                        let told = self.structs.local_fn_params.borrow().get(&sym).cloned();
-                        if let Some(elem) = told.as_ref().and_then(|t| t.0.variadic) {
-                            call_args.extend(self.pack_variadic_args(&ptys, elem, arg_vals));
-                            return (self.fb.call(sym, call_args, ret), ret);
-                        }
-                        let given = arg_vals.len();
-                        call_args.extend(arg_vals
-                            .into_iter()
-                            .enumerate()
-                            .map(|(i, (v, t))| self.coerce(v, t, ptys.get(i).copied().unwrap_or(t))));
-                        if let Some(told) = told {
-                            self.append_defaults(&told.0, given, &mut call_args);
-                        }
-                        return (self.fb.call(sym, call_args, ret), ret);
-                    }
-                    // A function-value local/param (`function R(P) f`): `f(args)`
-                    // is the ONE uniform call shape (§5.3). `f` holds a `$Func`
-                    // value-struct; load its `code` and `target`, then
-                    // `call_indirect(code, [target, args…])`. No branch on
-                    // closure-ness — `target` (env or `null`) is always param 0;
-                    // the callee's `$self` ignores a `null` target.
-                    if let Some((ret, ptys)) = self.fn_sigs.get(name).cloned()
-                        && let Some((slot, _)) = self.lookup(name)
-                    {
-                        let fid = self.structs.func_struct;
-                        let code = {
-                            let a = self.fb.field_addr(slot.clone(), fid, 0);
-                            self.fb.load(a, IrType::Ptr)
-                        };
-                        let target = {
-                            let a = self.fb.field_addr(slot, fid, 1);
-                            self.fb.load(a, IrType::Ptr)
-                        };
-                        // LLVM builds the indirect-call type from the *args*, not
-                        // the callee signature (§1), so a wrong count would be
-                        // verify-clean: `fn_value_args` reports it.
-                        let Some(rest) = self.fn_value_args(&ptys, arg_vals, *s, src) else {
-                            return (zero_of(ret), ret);
-                        };
-                        let mut call_args: Vec<Value> = vec![target];
-                        call_args.extend(rest);
-                        return (self.call_fn_value(code, call_args, ret, &ptys, *s, src), ret);
-                    }
-                    // Sibling interface dispatch inside a DEFAULT interface-method
-                    // body (IT-T6, itables.md §5 T6 / §7). When the enclosing
-                    // `this` is an interface value (`Ref(iface_id)`, since IT-T6
-                    // lowers a default body with `this : Ref(iface_id)`), a bare
-                    // call `A(args)` to another interface method (`A` in
-                    // `imethods[iface]`) must dispatch through `this`'s interface
-                    // vtable — NOT a direct call, since an abstract sibling has no
-                    // direct symbol. Route it to the same interface-dispatch path
-                    // as `this.A(args)` would take. (`this` loads as the body
-                    // pointer; `emit_iface_dispatch` returns `None` if `name`
-                    // isn't an interface slot, so a non-interface bare call inside
-                    // such a body falls through unchanged.)
-                    if let Some((slot, ty @ IrType::Ref(id))) = self.this_slot.clone()
-                        && matches!(self.structs.kinds[id.0 as usize], StructKind::Interface)
-                    {
-                        let this_v = self.fb.load(slot, ty);
-                        if let Some(r) = self.emit_iface_dispatch(this_v, id, name, arg_vals.clone())
-                        {
-                            return r;
-                        }
-                    }
-                    // Resolve among the same-type overloads by argument type
-                    // (`this`-less candidates — statics and free fns; an instance
-                    // method's leading `this` won't match here, so a bare call
-                    // reaches it only via `this.M(..)`). Coercion then makes each
-                    // arg exactly the param type. No match → a defaulted external.
-                    let arg_tys: Vec<IrType> = arg_vals.iter().map(|(_, t)| *t).collect();
-                    self.note_arg_elems(args, arg_tys.clone(), src);
-                    let resolved = self
-                        .methods
-                        .get(name)
-                        .and_then(|cands| pick_overload_dflt(cands, &arg_tys, false))
-                        .cloned()
-                        .or_else(|| self.outer_static_sig(name, &arg_tys));
-                    if let Some(sig) = resolved {
-                        let given = arg_vals.len();
-                        // Same-type call (incl. recursion). A `params T[]` callee
-                        // packs the overflow args into a `T[]`; otherwise each arg
-                        // coerces to its param type positionally.
-                        let coerced: Vec<Value> = if let Some(elem) = sig.variadic {
-                            self.pack_variadic_args(&sig.params, elem, arg_vals)
-                        } else {
-                            arg_vals
-                                .into_iter()
-                                .enumerate()
-                                .map(|(i, (v, t))| self.coerce(v, t, sig.params[i]))
-                                .collect()
-                        };
-                        let mut coerced = coerced;
-                        self.append_defaults(&sig, given, &mut coerced);
-                        let r = self.fb.call(sig.full_name, coerced, sig.ret);
-                        (r, sig.ret)
-                    } else if name == "PrintF"
-                        && let [Expr::Str(_)] = args.as_slice()
-                        && let (v @ Value::Const(Const::Str(_)), _) = self.expr(&args[0], src)
-                        && !matches!(&v, Value::Const(Const::Str(t)) if t.contains('%'))
-                    {
-                        // N38: upstream's built-in `PrintF`, of plain text.
-                        let text = self.construct_string(v);
-                        (self.fb.call("Console.Write", vec![text], IrType::Void), IrType::Void)
-                    } else {
-                        // N12: an unresolved / arity-mismatched bare name is a
-                        // diagnostic. It used to become a call to an external
-                        // symbol of that name, which on a static target (ROSLIN's
-                        // JIT resolves from a fixed table) failed only at run
-                        // time. Outside symbols are named only by `extern` /
-                        // `[LinkName]` declarations.
-                        self.diag_at(*s, src, &unknown_call_msg(name, self.methods.contains_key(name)));
-                        let _ = arg_vals;
-                        (zero_of(IrType::I64), IrType::I64)
-                    }
-                } else {
-                    (undef(IrType::I64), IrType::I64)
-                }
             }
             // A mixin call `Name!(args)` / `scope::Name!(args)` /
             // `Name!<T>(args)`. MX-T3: try the real SPLICE first (`expand_mixin`).
@@ -21780,6 +22622,17 @@ impl<'a> Lowerer<'a> {
                 span,
                 qualifier: Some(q),
             } if self.custom_alloc.is_none() && !matches!(q.text(src), "mixin" | "append") => {
+                // N42: `new:(Name!(__newbf_size, __newbf_align)) T()`.
+                if q.text(src).contains("__newbf_size") {
+                    let was = self.mixin_alloc.replace((*q, src.to_string()));
+                    let without = Expr::Prefix { kw: PrefixKw::New, operand: operand.clone(), span: *span, qualifier: None };
+                    let r = self.expr(&without, src);
+                    if self.mixin_alloc.take().is_some() {
+                        self.diag_at(*q, src, "NewBF cannot make this through a mixin");
+                    }
+                    self.mixin_alloc = was;
+                    return r;
+                }
                 // N22: `new:alloc T()` — `heap_alloc` takes the allocator.
                 // N23: a qualifier that is no allocator, or an allocation the
                 // allocator cannot serve, is an error, never the default heap.
@@ -22844,6 +23697,12 @@ impl<'a> Lowerer<'a> {
         {
             return (Value::bool((a == b) == (op == AstBin::Eq)), IrType::Bool);
         }
+        // N42: `typeof(T) == typeof(int)`, where `T` is several pointers: none.
+        let plain = |e: &Expr| matches!(strip_parens(e), Expr::TypeOf { ty: AstType::Path { segments, .. }, .. }
+            if segments.last().is_some_and(|s| self.lookup_generic_param(s.name.text(src)).is_none()));
+        if matches!(op, AstBin::Eq | AstBin::Ne) && (plain(lhs) || plain(rhs)) {
+            self.typeof_side = Some(at);
+        }
         // N35: `"A" + "B"` and `cName + "C"` are constants; two constant
         // texts are one object when they are equal.
         if matches!(op, AstBin::Add | AstBin::Eq | AstBin::Ne)
@@ -23562,6 +24421,12 @@ impl<'a> Lowerer<'a> {
             self.scopes.pop();
             return r;
         }
+        // N42: `GetRef!(a) += 1`
+        if self.ends_with_place(e, src) {
+            self.mixin_place = None;
+            self.expr(e, src);
+            return self.mixin_place.take();
+        }
         // N26: `ref M(.. var e)` is the place `e`.
         if let Expr::Call { args, .. } = e {
             let marked: Vec<&Expr> = args.iter().filter(|a| cascade_arg(a, src)).collect();
@@ -23611,7 +24476,17 @@ impl<'a> Lowerer<'a> {
                     BareName::Static(sym, ty) => Some((self.fb.global_addr(sym), ty)),
                 }
             }),
-            Expr::This(_) => self.this_slot.clone(),
+            // N42: a struct's `this` is the place it points at (`ref this` and
+            // `&this` gave the variable that holds the address).
+            Expr::This(_) => {
+                let (slot, t) = self.this_slot.clone()?;
+                match t {
+                    IrType::Ref(id) if matches!(self.structs.kinds[id.0 as usize], StructKind::Value) => {
+                        Some((self.fb.load(slot, t), IrType::Struct(id)))
+                    }
+                    _ => Some((slot, t)),
+                }
+            }
             // N10: `*p = v` stores through a typed pointer.
             Expr::Unary { op: UnOp::Deref, operand, .. } => {
                 let elem = self.ptr_elem_of(operand, src);
@@ -23644,10 +24519,15 @@ impl<'a> Lowerer<'a> {
                     && let Some(reg) = crate::scope::rn_path(&p)
                     && let Some(&id) = self.structs.by_name.raw(&reg)
                 {
-                    let sym = format!("{}{}", self.structs.prefixes[id.0 as usize], name.text(src));
-                    if let Some(&ty) = self.structs.statics.get(&sym) {
+                    if let Some((sym, ty)) = self.structs.static_up(id, name.text(src)) {
                         return Some((self.fb.global_addr(sym), ty));
                     }
+                }
+                // N42: `T.sCount`.
+                if let Some(id) = self.env_type_named(base, src)
+                    && let Some((sym, ty)) = self.structs.static_up(id, name.text(src))
+                {
+                    return Some((self.fb.global_addr(sym), ty));
                 }
                 if let Expr::Ident(s) = &**base {
                     let sym = format!("{}.{}", s.text(src), name.text(src));
@@ -23723,7 +24603,7 @@ impl<'a> Lowerer<'a> {
                             return None;
                         }
                         let b = format!("{fname}$prop");
-                        def.fields.iter().position(|f| f.name == b)
+                        def.fields.iter().rposition(|f| f.name == b)
                     };
                     let i = field_pos(self.structs, id, fname).or_else(backing)?;
                     (i as u32, def.fields[i].ty)
@@ -23895,7 +24775,7 @@ impl<'a> Lowerer<'a> {
                     return false;
                 }
                 let get = format!("get_{n}");
-                let field = self.structs.defs[owner.0 as usize].fields.iter().find(|f| f.name == n);
+                let field = self.structs.defs[owner.0 as usize].fields.iter().rev().find(|f| f.name == n);
                 if by_value(owner, &get) {
                     return field.is_none();
                 }
@@ -24220,6 +25100,15 @@ impl<'a> Lowerer<'a> {
     /// whitespace ignored — `operator +` and `operator+` are the same), coerce
     /// each operand to the method's declared parameter type, and emit the call.
     /// `None` if neither type defines it (the caller then tries the kernel paths).
+    /// N42: the type an overload is chosen by: a text literal is a `String`,
+    /// and no object of another class.
+    fn choice_ty(&self, v: &Value, t: IrType) -> IrType {
+        match (v, self.structs.by_name.get("String")) {
+            (Value::Const(Const::Str(_)), Some(s)) => IrType::Ref(*s),
+            _ => t,
+        }
+    }
+
     fn try_operator_overload(
         &mut self,
         sym: &str,
@@ -24254,8 +25143,9 @@ impl<'a> Lowerer<'a> {
                 Some(_) => mirror(known),
                 None => sym,
             };
-            let direct = self.operator_candidate(want, lt, rt, false);
-            let swapped = self.operator_candidate(swapped_sym, rt, lt, true);
+            let (lc, rc) = (self.choice_ty(&l, lt), self.choice_ty(&r, rt));
+            let direct = self.operator_candidate(want, lc, rc, false);
+            let swapped = self.operator_candidate(swapped_sym, rc, lc, true);
             let (sig, args) = match (direct, swapped) {
                 (Some((a, x)), Some((_, y))) if x >= y => (a, [(l.clone(), lt), (r.clone(), rt)]),
                 (Some((a, _)), None) => (a, [(l.clone(), lt), (r.clone(), rt)]),
@@ -24508,6 +25398,13 @@ impl<'a> Lowerer<'a> {
         // `.Err → default` (zeroed `T`). Without this it falls through to
         // `Expr::Ident("default")` → `undef(I64)` (garbage when coerced).
         if is_default_expr(e, src) {
+            // N42: `int? n = default(int)` is 0 and not null.
+            if nullable_inner(self.structs, target).is_some()
+                && let Some(t) = self.default_of(e, src)
+                && t != target
+            {
+                return Some((self.coerce(zero_of(t), t, target), target));
+            }
             return Some((zero_of(target), target));
         }
         // N11: `.(a, b, …)` for a fixed-size array `T[N]`: the elements in
@@ -24567,6 +25464,7 @@ impl<'a> Lowerer<'a> {
             && !matches!(strip_parens(e), Expr::Null(_) | Expr::DotIdent { .. } | Expr::Lambda { .. })
         {
             let (v, t) = self.expr(e, src);
+            self.note_arg_targs(&v, t, e, src);
             self.box_line = line_of(src, e.span());
             return Some(match self.box_key_expr(e, t, src) {
                 Some(key) => {
@@ -24683,7 +25581,54 @@ impl<'a> Lowerer<'a> {
         let takes = |d: &&MixinDef| {
             d.params.len() == args.len() || d.params.len() > args.len() && d.params[args.len()..].iter().all(|p| p.default.is_some())
         };
-        let def = overloads.iter().filter(known).filter(takes).min_by_key(|d| (far(d) >= 0, d.params.len(), far(d))).cloned()?;
+        let rank = |d: &&MixinDef| (far(d) >= 0, d.params.len(), far(d));
+        let first = overloads.iter().filter(known).filter(takes).min_by_key(rank)?;
+        // N42: of several of one type the checks tell which (`M!/*#1*/(a)`);
+        // in generic code `where T : struct` and `class` do.
+        let mut same: Vec<&MixinDef> = overloads.iter().filter(known).filter(takes).filter(|d| rank(d) == rank(&first)).collect();
+        if same.len() > 1 {
+            same.sort_by_key(|d| (d.src_file, d.lo));
+            let told = src.get(callee.span().hi as usize..).and_then(|r| r.split_once("/*#")).filter(|(b, _)| b.trim() == "!" || b.trim().starts_with("!/*<") && b.ends_with("*/"));
+            match told.and_then(|(_, r)| r.split_once("*/")?.0.parse::<usize>().ok()) {
+                Some(k) => same = same.get(k).copied().into_iter().collect(),
+                None => {
+                    let given = |k: usize| match strip_parens(args.get(k)?) {
+                        Expr::Ident(n) => self.lookup(n.text(src)).map(|l| l.1),
+                        a @ Expr::Unary { op: UnOp::Deref, operand, .. } => self.ptr_elem_of(operand, src).or_else(|| self.expr_struct_id(a, src).map(IrType::Ref)),
+                        _ => None,
+                    };
+                    // 0: it does not take it; 1: a bare `T` does; 2: its type.
+                    let takes = |d: &MixinDef, k: usize, p: &MixinParam| {
+                        let (Some(t), Some(ty)) = (given(k), &p.ty) else { return 1 };
+                        let body_src = &*self.structs.srcs[d.src_file];
+                        let of = ty.span().text(body_src);
+                        if let Some(g) = d.generic_params.iter().find(|g| *g == of) {
+                            return match d.refs.iter().find(|r| r.0 == *g) {
+                                Some((_, class)) if *class != matches!(t, IrType::Ref(_)) => 0,
+                                _ => 1,
+                            };
+                        }
+                        if d.generic_params.iter().any(|g| type_names(ty, g, body_src)) {
+                            let (IrType::Ref(id) | IrType::Struct(id)) = t else { return 0 };
+                            let made = self.structs.defs[id.0 as usize].name.split('$').next();
+                            return if made == of.split('<').next().map(str::trim) { 2 } else { 0 };
+                        }
+                        if lower_value_ty(ty, body_src, self.structs, self.env) == t { 2 } else { 0 }
+                    };
+                    let fits: Vec<usize> = same.iter().map(|d| {
+                        let all: Vec<usize> = d.params.iter().enumerate().map(|(k, p)| takes(d, k, p)).collect();
+                        if all.contains(&0) { 0 } else { all.iter().sum() }
+                    }).collect();
+                    let best = fits.iter().copied().max().unwrap_or(0);
+                    let mut keep = fits.iter().map(|&n| n == best && n > 0);
+                    same.retain(|_| keep.next() == Some(true));
+                }
+            }
+            if same.len() != 1 {
+                self.diag_at(callee.span(), src, &format!("NewBF cannot tell which of the mixins `{name}` is meant here"));
+            }
+        }
+        let def = same.first().copied().unwrap_or(first).clone();
         // N40: the arguments, each with the text it is of: those the call
         // leaves out are the mixin's own.
         let structs: &'a StructTable = self.structs;
@@ -24735,6 +25680,7 @@ impl<'a> Lowerer<'a> {
         // N40: a generic mixin's parameters are types of its body alone, found
         // below; to the gate they are names that are bound.
         let mut gate = def.clone();
+        gate.yields_place = false;
         // N40: a `ref` or `out` parameter is the place it is given.
         for p in &mut gate.params {
             if matches!(p.kind, MixinParamKind::ByRef | MixinParamKind::Out) {
@@ -24760,7 +25706,8 @@ impl<'a> Lowerer<'a> {
                         Expr::Prefix { kw: PrefixKw::Ref | PrefixKw::Out, .. } => true,
                         Expr::Ident(n) if var_decl_before(*n, src) => true,
                         Expr::Ident(n) => self.lookup(n.text(src)).is_some() || matches!(self.bare_member(n.text(src)), Some(BareName::Field | BareName::Static(..))),
-                        Expr::Member { conditional: false, .. } | Expr::Index { .. } => true,
+                        Expr::Member { conditional: false, .. } | Expr::Index { .. } | Expr::Unary { op: UnOp::Deref, .. } => true,
+                        a @ Expr::MixinCall { .. } => self.ends_with_place(a, src),
                         _ => false,
                     };
                 if place { m | (1 << i) } else { m }
@@ -24811,6 +25758,7 @@ impl<'a> Lowerer<'a> {
         //    recursive mixin chain falls back to the existing path).
         let depth = self.mixin_stack.len() + 1;
         if depth > MIXIN_MAX_DEPTH {
+            self.diag_at(callee.span(), src, &format!("the mixin `{name}` is written out where it is used, and here that is in itself, without end"));
             return None;
         }
 
@@ -24849,6 +25797,31 @@ impl<'a> Lowerer<'a> {
         let mixin_snap = self.mixin_stack.len();
         let loops_snap = self.loops.len();
 
+        // N42: what `:mixin` means in it: the scope of the call, or the one
+        // `M!::()` and `M!:LABEL()` name.
+        let after = src.get(callee.span().hi as usize..).unwrap_or("").trim_start().strip_prefix('!').unwrap_or("").trim_start();
+        let target_frame = match after.strip_prefix(':').map(str::trim_start) {
+            None => scope_allocs_snap.saturating_sub(1),
+            Some(r) => {
+                let r = r.strip_prefix(':').unwrap_or(r);
+                let word = r.split(|c: char| !(c.is_alphanumeric() || c == '_')).next().unwrap_or("");
+                self.frame_named(word).unwrap_or_else(|| {
+                    self.diag_at(callee.span(), src, &format!("`{name}!:{word}`: nothing around it is labeled `{word}`"));
+                    scope_allocs_snap.saturating_sub(1)
+                })
+            }
+        };
+
+        // N42: what the arguments declare is the caller's.
+        for (i, &(a, src)) in args.iter().enumerate() {
+            if let Some(n) = out_var_name(a, src)
+                && src[..n.lo as usize].ends_with("*/")
+            {
+                self.scopes.last_mut().and_then(|s| s.remove(n.text(src)));
+                self.declare_out_var(callee, args.len(), i, n, src);
+            }
+        }
+
         // 6. Push the lockstep frame (mirrors `Stmt::Block`, 6200-6202) so params
         //    + body-locals live in a fresh scope and don't leak into the caller.
         self.scopes.push(HashMap::default());
@@ -24866,10 +25839,18 @@ impl<'a> Lowerer<'a> {
             // `self.loops.last()` (the caller's innermost). Snapshotted for the
             // empty-loop guard (checked above) and the post-splice restore.
             caller_loops_len: loops_snap,
-            frame: scope_allocs_snap,
-            scopes: scopes_snap + 1,
+            target: target_frame,
             depth,
         });
+
+        // N42: a `scope:mixin` or `defer:mixin` waits for the end of the
+        // caller's scope, whose list must be there before any exit.
+        if matches!(&def.body, MethodBody::Block(_) | MethodBody::Expr(_))
+            && body_text_has(&def.body, body_src, ":mixin")
+            && !self.defer_drain
+        {
+            self.defer_list(target_frame, 0);
+        }
 
         // 7. PARAM-BIND-ONCE (§3.3 step 6): evaluate each arg EXACTLY ONCE in the
         //    caller's context, store into a fresh alloca, and bind the param name
@@ -24878,8 +25859,18 @@ impl<'a> Lowerer<'a> {
         //    (proven by `mixin_arg_once`). `VarInfer` infers the slot type from
         //    the arg's lowered type (no declared-type coercion).
         let caller_env = self.env;
+        let targs_snap = self.mixin_targs.len();
+        let written: Vec<_> = type_args.iter().map(|t| (lower_value_ty(t, src, self.structs, self.env), self.mixin_targ_of(t, src))).collect();
+        // (A text is a `char8*` to all but the checks, which say `String`.)
+        let noted = mixin_note(callee, src).map(|n| (newbf_parser::parse_type(&n, FileId(0)).0, n));
+        let written = match &noted {
+            Some((AstType::Path { segments, .. }, text)) if written.is_empty() => {
+                segments.iter().flat_map(|s| &s.args).map(|t| (lower_value_ty(t, text, self.structs, self.env), self.mixin_targ_of(t, text))).collect()
+            }
+            _ => written,
+        };
         let mut env: Vec<(String, IrType)> =
-            def.generic_params.iter().zip(type_args).map(|(g, t)| (g.clone(), lower_value_ty(t, src, self.structs, self.env))).collect();
+            def.generic_params.iter().zip(written).map(|(g, (t, n))| self.mixin_targ_named(g, t, n)).collect();
         // (Those of the generic class it is a member of.)
         let mut at = own.as_ref().and_then(|o| o.0);
         while let Some(id) = at {
@@ -24890,7 +25881,8 @@ impl<'a> Lowerer<'a> {
             at = self.structs.bases[id.0 as usize];
         }
         let wider = !def.generic_params.is_empty() || !env.is_empty();
-        env.extend(caller_env.iter().cloned());
+        // (The caller's own `T` is not the mixin's.)
+        env.extend(caller_env.iter().filter(|(n, _)| !def.generic_params.contains(n)).cloned());
         // (Under a name of no other use until all are read: in `Swap!(b, a)` of
         // `mixin Swap(var a, var b)` the arguments are the caller's.)
         let mut said = Vec::new();
@@ -24903,6 +25895,8 @@ impl<'a> Lowerer<'a> {
             };
             if frees {
                 said.push((own_name.clone(), self.said_name(named, src), self.said_targs(named, src)));
+            } else if let Some(n) = self.quiet_name_of(named, src) {
+                said.push((own_name.clone(), Some(n), None));
             }
             // N40: `ref x`, `out x`, `out var x`: the place itself.
             if matches!(p.kind, MixinParamKind::ByRef | MixinParamKind::Out)
@@ -24937,7 +25931,8 @@ impl<'a> Lowerer<'a> {
                         if !env.iter().any(|(n, _)| n == g)
                             && let Some(told) = self.mixin_targ(of, g, t, elem, body_src)
                         {
-                            env.push((g.clone(), told));
+                            let n = self.mixin_targ_by(of, g, place, src, body_src);
+                            env.push(self.mixin_targ_named(g, told, n));
                         }
                     }
                 }
@@ -24968,13 +25963,16 @@ impl<'a> Lowerer<'a> {
                 let told: Vec<_> = untold.iter().map(|g| ((*g).clone(), self.mixin_targ(of, g, t, elem, body_src))).collect();
                 for (g, t) in told {
                     match t {
-                        Some(t) => env.push((g, t)),
+                        Some(t) => {
+                            let n = self.mixin_targ_by(of, &g, a, src, body_src);
+                            env.push(self.mixin_targ_named(&g, t, n));
+                        }
                         None => self.diag_at(a.span(), src, &format!("cannot tell what `{g}` of the mixin `{name}` is from this argument")),
                     }
                 }
                 let slot = self.fb.alloca(t);
                 let place = match a {
-                    Expr::Ident(_) | Expr::Member { .. } | Expr::Index { .. } if body_assigns_param(&def.body, &p.name, body_src) => {
+                    Expr::Ident(_) | Expr::Member { .. } | Expr::Index { .. } | Expr::Unary { op: UnOp::Deref, .. } if body_assigns_param(&def.body, &p.name, body_src) => {
                         self.lvalue(a, src)
                     }
                     _ => None,
@@ -25035,7 +26033,7 @@ impl<'a> Lowerer<'a> {
                 continue;
             }
             // N40: and so is a field or an element (`DeleteAndNullify!(a[0])`).
-            if matches!(a, Expr::Ident(_) | Expr::Member { .. } | Expr::Index { .. })
+            if matches!(a, Expr::Ident(_) | Expr::Member { .. } | Expr::MixinCall { .. } | Expr::Index { .. } | Expr::Unary { op: UnOp::Deref, .. })
                 && body_assigns_param(&def.body, &p.name, body_src)
             {
                 // (An indexer that gives a place: `Swap!(span[0], span[1])`.)
@@ -25068,13 +26066,7 @@ impl<'a> Lowerer<'a> {
             self.bind(&own_name, slot, slot_ty, elem);
         }
 
-        let told = (
-            self.fn_sigs.clone(),
-            self.array_locals.clone(),
-            self.let_locals.clone(),
-            self.local_names.clone(),
-            self.local_targs.clone(),
-        );
+        let told = self.locals_told();
         for (own_name, name, targs) in said {
             if let Some(n) = name {
                 self.local_names.insert(own_name.clone(), n);
@@ -25116,6 +26108,20 @@ impl<'a> Lowerer<'a> {
         //    `want_value` is whether the call is in expression position (a value
         //    is needed). In statement position the trailing value is discarded.
         let want_value = !matches!(target, Some(IrType::Void));
+        // N42: in itself with the same types, it would never end.
+        let given: Vec<IrType> = def.params.iter().filter_map(|p| Some(self.scopes.last()?.get(&p.name)?.1)).collect();
+        let key = (def.src_file, def.lo, type_codes(&given));
+        if self.mixin_keys.contains(&key) {
+            self.diag_at(callee.span(), src, &format!("the mixin `{name}` is written out where it is used, and here that is in itself, without end"));
+            self.scopes.truncate(scopes_snap);
+            self.defers.truncate(defers_snap);
+            self.scope_allocs.truncate(scope_allocs_snap);
+            self.mixin_stack.truncate(mixin_snap);
+            self.mixin_targs.truncate(targs_snap);
+            let ty = target.unwrap_or(IrType::I64);
+            return Some((zero_of(ty), ty));
+        }
+        self.mixin_keys.push(key);
         if wider {
             // (As long as the lowerer, which a program makes once.)
             self.env = Box::leak(env.into_boxed_slice());
@@ -25127,6 +26133,7 @@ impl<'a> Lowerer<'a> {
         drop(home);
         swap(self, &mut own);
         drop(params);
+        self.mixin_keys.pop();
         self.env = caller_env;
 
         // 9. UNCONDITIONAL stack truncation back to the snapshot (§3.3 step 8 /
@@ -25155,13 +26162,37 @@ impl<'a> Lowerer<'a> {
             loops_snap, frame.caller_loops_len,
             "MixinFrame.caller_loops_len must equal the pre-splice loop depth"
         );
+        // N42: what the mixin deferred and made with `scope` ends with it (it
+        // was forgotten), after its value is there.
+        let mut yielded = yielded;
+        if !self.terminated {
+            let defs: Vec<_> = self.defers[defers_snap..].iter().flatten().cloned().collect();
+            let any = !defs.is_empty()
+                || self.scope_allocs[scope_allocs_snap..].iter().any(|f| !f.1.is_empty())
+                || !self.lists_from(scope_allocs_snap).is_empty();
+            if any {
+                let slot = match &yielded {
+                    Some((v, t)) if !matches!(t, IrType::Void) && !matches!(v, Value::Const(_)) => {
+                        let slot = self.fb.alloca(*t);
+                        self.fb.store(slot.clone(), v.clone());
+                        Some((slot, *t))
+                    }
+                    _ => None,
+                };
+                self.run_cleanups(defs, scope_allocs_snap, body_src);
+                if let Some((slot, t)) = slot {
+                    yielded = Some((self.fb.load(slot, t), t));
+                }
+            }
+        }
         self.scopes.truncate(scopes_snap);
         self.defers.truncate(defers_snap);
         self.scope_allocs.truncate(scope_allocs_snap);
         self.end_defers(scope_allocs_snap);
         self.loops.truncate(frame.caller_loops_len);
         self.mixin_stack.truncate(mixin_snap);
-        (self.fn_sigs, self.array_locals, self.let_locals, self.local_names, self.local_targs) = told;
+        self.tell(told);
+        self.mixin_targs.truncate(targs_snap);
 
         // 10. Result. A value-yielding call returns the captured yield (or, after
         //     an always-escaping body where `terminated` is set, a dead-code
@@ -25246,6 +26277,19 @@ impl<'a> Lowerer<'a> {
             // default of the target type.
             let ty = target.unwrap_or(IrType::I64);
             return Some((undef(ty), ty));
+        };
+        // N42: `ref a`, a place: what it holds, or itself ([`Self::lvalue`]).
+        let yield_expr = match yield_expr {
+            Expr::Prefix { kw: PrefixKw::Ref, operand, .. } => {
+                if target.is_none()
+                    && let Some((at, t)) = self.lvalue(operand, body_src)
+                {
+                    self.mixin_place = Some((at.clone(), t));
+                    return Some((self.fb.load(at, t), t));
+                }
+                operand
+            }
+            e => e,
         };
 
         match target {
@@ -25503,6 +26547,9 @@ impl<'a> Lowerer<'a> {
     fn arg_elem(&self, a: &Expr, src: &str) -> ParamElem {
         let place = |e: &Expr| match strip_parens(e) {
             Expr::Ident(n) if var_decl_before(*n, src) => None,
+            Expr::This(_) if let Some((_, IrType::Ref(id))) = self.this_slot && matches!(self.structs.kinds[id.0 as usize], StructKind::Value) => {
+                Some(IrType::Struct(id))
+            }
             Expr::Index { base, args, .. } if args.len() == 1 && self.ptr_elem_of(base, src).is_some() => self.ptr_elem_of(base, src),
             Expr::Unary { op: UnOp::Deref, operand, .. } => self.ptr_elem_of(operand, src),
             Expr::Index { base, .. }
@@ -26096,6 +27143,10 @@ impl<'a> Lowerer<'a> {
     /// (`select`). `(.)default` is the default value: discriminant 0 and a
     /// zero payload. `None`: the case is unknown, so it never matches.
     fn enum_pat_cond(&mut self, addr: &Value, id: StructId, pat: &Expr, src: &str) -> Option<Value> {
+        if when_pattern(pat, src) {
+            let (v, t) = self.expr(pat, src);
+            return Some(self.coerce_bool(v, t));
+        }
         let i32t = self.structs.disc_ty(id);
         let da = self.fb.field_addr(addr.clone(), id, 0);
         let d = self.fb.load(da, i32t);
@@ -26276,8 +27327,8 @@ impl<'a> Lowerer<'a> {
             return None;
         }
         let fields = &self.structs.defs[sid.0 as usize].fields;
-        let pi = fields.iter().position(|f| f.name == "mPtr")?;
-        let li = fields.iter().position(|f| f.name == "mLength")?;
+        let pi = fields.iter().rposition(|f| f.name == "mPtr")?;
+        let li = fields.iter().rposition(|f| f.name == "mLength")?;
         let sp = self.fb.alloca(IrType::Struct(sid));
         let pa = self.fb.field_addr(sp.clone(), sid, pi as u32);
         self.fb.store(pa, place);
@@ -26309,8 +27360,8 @@ impl<'a> Lowerer<'a> {
     /// its elements; a null array gives an empty span).
     fn array_to_span(&mut self, arr: Value, sid: StructId) -> Value {
         let fields = &self.structs.defs[sid.0 as usize].fields;
-        let pi = fields.iter().position(|f| f.name == "mPtr").unwrap_or(0) as u32;
-        let li = fields.iter().position(|f| f.name == "mLength").unwrap_or(1) as u32;
+        let pi = fields.iter().rposition(|f| f.name == "mPtr").unwrap_or(0) as u32;
+        let li = fields.iter().rposition(|f| f.name == "mLength").unwrap_or(1) as u32;
         let sp = self.fb.alloca(IrType::Struct(sid));
         self.fb.store(sp.clone(), zero_of(IrType::Struct(sid)));
         let (some, done) = (self.fb.create_block("span.arr"), self.fb.create_block("span.done"));
@@ -26386,7 +27437,7 @@ impl<'a> Lowerer<'a> {
             (place, n, elem)
         } else if let Some((lid, elem)) = list {
             let fields = &self.structs.defs[lid.0 as usize].fields;
-            let at = |n: &str| fields.iter().position(|f| f.name == n).unwrap_or(0) as u32;
+            let at = |n: &str| fields.iter().rposition(|f| f.name == n).unwrap_or(0) as u32;
             let (items, count) = (at("mItems"), at("mCount"));
             let items = self.fb.field_addr(place.clone(), lid, items);
             let count = self.fb.field_addr(place, lid, count);
@@ -26398,8 +27449,8 @@ impl<'a> Lowerer<'a> {
             let elem = span.unwrap();
             let fields = &self.structs.defs[id.0 as usize].fields;
             let (Some(pi), Some(li)) = (
-                fields.iter().position(|f| f.name == "mPtr"),
-                fields.iter().position(|f| f.name == "mLength"),
+                fields.iter().rposition(|f| f.name == "mPtr"),
+                fields.iter().rposition(|f| f.name == "mLength"),
             ) else {
                 return false;
             };
@@ -26484,11 +27535,11 @@ impl<'a> Lowerer<'a> {
             self.fb.store(var.clone(), v);
             self.scopes.push(HashMap::default());
             self.bind(text, var, to, None);
-            self.stmt(body, src);
+            self.embedded(body, src);
             self.scopes.pop();
             return;
         }
-        self.stmt(body, src);
+        self.embedded(body, src);
     }
 
     /// N38: `@x` in the body of `for (let x in …)`: the enumerator, or the
@@ -26672,6 +27723,10 @@ impl<'a> Lowerer<'a> {
     /// `?`, a range `a...b`, a tuple of patterns, a case of an enum with
     /// values, or a value it equals.
     fn value_pat(&mut self, scrutinee: &Expr, v: Value, t: IrType, pat: &Expr, hint: Option<&str>, src: &str) -> Value {
+        if when_pattern(pat, src) {
+            let (v, t) = self.expr(pat, src);
+            return self.coerce_bool(v, t);
+        }
         match strip_parens(pat) {
             Expr::Ident(s) if matches!(s.text(src), "?" | "_") => return Value::bool(true),
             Expr::Ident(s) if var_decl_before(*s, src) => {
@@ -26962,6 +28017,10 @@ impl<'a> Lowerer<'a> {
     fn lower_sized_init(&mut self, target: IrType, args: &[Expr], at: &Expr, src: &str) -> (Value, IrType) {
         let IrType::Struct(id) = target else { return (zero_of(target), target) };
         let (elem, n) = self.structs.sized_info[&id];
+        let args = match args.split_last() {
+            Some((Expr::Ident(s), v)) if s.text(src) == "?" => v,
+            _ => args,
+        };
         if args.len() as u64 > n {
             self.diag_at(at.span(), src, "too many elements for this fixed-size array");
         }
@@ -27216,10 +28275,14 @@ impl<'a> Lowerer<'a> {
         }
         if sig.is_instance
             && !matches!(strip_parens(base), Expr::Base(_))
-            && let Some(slot) = self.structs.vimpls[owner.0 as usize]
-                .iter()
-                .take(self.structs.vslots[owner.0 as usize].len())
-                .position(|f| *f == sig.full_name)
+            && let Some(slot) = if acc.contains(newbf_ir::VIA_MARK) {
+                vias::slot_of(self.structs, acc, &sig)
+            } else {
+                self.structs.vimpls[owner.0 as usize]
+                    .iter()
+                    .take(self.structs.vslots[owner.0 as usize].len())
+                    .position(|f| *f == sig.full_name)
+            }
         {
             let vtbl = self.load_vtable_base(args[0].clone());
             let slotp = self.fb.elem_addr(vtbl, IrType::Ptr, Value::int(slot as i128, IrType::I64));
@@ -27308,7 +28371,7 @@ impl<'a> Lowerer<'a> {
         // N35: a lambda argument takes its parameter types from the
         // constructor's delegate parameter.
         self.prime_ctor_lambdas(id, args, src);
-        let vals: Vec<(Value, IrType)> = args.iter().map(|a| self.expr(a, src)).collect();
+        let vals: Vec<(Value, IrType)> = args.iter().map(|a| self.this_struct(a).unwrap_or_else(|| self.expr(a, src))).collect();
         let tys: Vec<IrType> = vals.iter().map(|(_, t)| *t).collect();
         self.note_arg_elems(args, tys.clone(), src);
         let ctor = self.structs.ctor_for_tys(id, &tys).or_else(|| {
@@ -27378,7 +28441,7 @@ impl<'a> Lowerer<'a> {
             return;
         };
         self.prime_ctor_lambdas(target, args, src);
-        let arg_vals: Vec<(Value, IrType)> = args.iter().map(|a| self.expr(a, src)).collect();
+        let arg_vals: Vec<(Value, IrType)> = args.iter().map(|a| self.this_struct(a).unwrap_or_else(|| self.expr(a, src))).collect();
         let arg_tys: Vec<IrType> = arg_vals.iter().map(|(_, t)| *t).collect();
         self.note_arg_elems(args, arg_tys.clone(), src);
         let this = self.fb.load(this_slot, this_ty);
@@ -27522,8 +28585,8 @@ impl<'a> Lowerer<'a> {
                 return Some((undef(IrType::I64), IrType::I64));
             };
             let fields = &self.structs.defs[sid.0 as usize].fields;
-            let pi = fields.iter().position(|f| f.name == "mPtr")?;
-            let li = fields.iter().position(|f| f.name == "mLength")?;
+            let pi = fields.iter().rposition(|f| f.name == "mPtr")?;
+            let li = fields.iter().rposition(|f| f.name == "mLength")?;
             let (ptr, _) = self.expr(base, src);
             let hdr = self.fb.elem_addr(ptr.clone(), IrType::U8, Value::int(-8, IrType::I64));
             let n = self.fb.load(hdr, IrType::I64);
@@ -27574,7 +28637,7 @@ impl<'a> Lowerer<'a> {
         args: &[Expr],
         src: &str,
     ) -> Option<(Value, IrType)> {
-        let arg_vals: Vec<(Value, IrType)> = args.iter().map(|a| self.expr(a, src)).collect();
+        let arg_vals: Vec<(Value, IrType)> = args.iter().map(|a| self.this_struct(a).unwrap_or_else(|| self.expr(a, src))).collect();
         self.try_indexer_get_vals(base, arg_vals, src)
     }
 
@@ -27585,7 +28648,7 @@ impl<'a> Lowerer<'a> {
         src: &str,
     ) -> Option<(Value, IrType)> {
         let (body_ptr, owner) = self.struct_base(base, src)?;
-        let arg_tys: Vec<IrType> = arg_vals.iter().map(|(_, t)| *t).collect();
+        let arg_tys: Vec<IrType> = arg_vals.iter().map(|(v, t)| self.choice_ty(v, *t)).collect();
         if let [arg] = arg_vals.as_slice() {
             self.check_seq(owner, &body_ptr, arg, base.span(), src);
         }
@@ -27637,7 +28700,7 @@ impl<'a> Lowerer<'a> {
         }
         let vpt = fixed.first().map(|s| *s.params.last().unwrap());
         let (rv, rt) = vpt.and_then(|pt| self.lower_arg_targeted(pt, value, src)).unwrap_or_else(|| self.expr(value, src));
-        let tys: Vec<IrType> = vals.iter().map(|(_, t)| *t).chain(std::iter::once(rt)).collect();
+        let tys: Vec<IrType> = vals.iter().map(|(v, t)| self.choice_ty(v, *t)).chain(std::iter::once(rt)).collect();
         let Some(setter) = pick_overload(&fixed, &tys, true).cloned() else { return false };
         let mut call_args = vec![obj];
         for (i, (v, t)) in vals.into_iter().enumerate() {
@@ -27660,13 +28723,13 @@ impl<'a> Lowerer<'a> {
         src: &str,
     ) -> Option<(Value, IrType)> {
         let (body_ptr, owner) = self.struct_base(base, src)?;
-        let arg_vals: Vec<(Value, IrType)> = args.iter().map(|a| self.expr(a, src)).collect();
+        let arg_vals: Vec<(Value, IrType)> = args.iter().map(|a| self.this_struct(a).unwrap_or_else(|| self.expr(a, src))).collect();
         if let [arg] = arg_vals.as_slice() {
             self.check_seq(owner, &body_ptr, arg, base.span(), src);
         }
         let arg_tys: Vec<IrType> = arg_vals
             .iter()
-            .map(|(_, t)| *t)
+            .map(|(v, t)| self.choice_ty(v, *t))
             .chain(std::iter::once(rhs_ty))
             .collect();
         let cands = self.structs.methods[owner.0 as usize].get("set_this")?;
@@ -27718,11 +28781,11 @@ impl<'a> Lowerer<'a> {
         src: &str,
     ) -> Option<(Value, IrType)> {
         let (body_ptr, owner) = self.struct_base(base, src)?;
-        let arg_vals: Vec<(Value, IrType)> = args.iter().map(|a| self.expr(a, src)).collect();
+        let arg_vals: Vec<(Value, IrType)> = args.iter().map(|a| self.this_struct(a).unwrap_or_else(|| self.expr(a, src))).collect();
         if let [arg] = arg_vals.as_slice() {
             self.check_seq(owner, &body_ptr, arg, base.span(), src);
         }
-        let arg_tys: Vec<IrType> = arg_vals.iter().map(|(_, t)| *t).collect();
+        let arg_tys: Vec<IrType> = arg_vals.iter().map(|(v, t)| self.choice_ty(v, *t)).collect();
         let getter = self.structs.methods[owner.0 as usize]
             .get("get_this")
             .and_then(|c| pick_overload(c, &arg_tys, true))?
@@ -27934,10 +28997,14 @@ impl<'a> Lowerer<'a> {
         if let Some(reg) = crate::scope::rn_path(&p)
             && let Some(&id) = self.structs.by_name.raw(&reg)
         {
-            let sym = format!("{}{name}", self.structs.prefixes[id.0 as usize]);
-            if let Some(&ty) = self.structs.statics.get(&sym) {
-                return Some((sym, ty));
+            if let Some(found) = self.structs.static_up(id, name) {
+                return Some(found);
             }
+        }
+        if let Some(id) = self.env_type_named(base, src)
+            && let Some(found) = self.structs.static_up(id, name)
+        {
+            return Some(found);
         }
         let dotted = format!("{}.{name}", p.join("."));
         if let Some(&ty) = self.structs.statics.get(&dotted) {
@@ -28025,6 +29092,11 @@ impl<'a> Lowerer<'a> {
                         }
                     }
                 }
+            },
+            // N42: `((String)o)[1...2]`.
+            Expr::Cast { ty, .. } if !matches!(ty, AstType::Var(_)) => match lower_value_ty(ty, src, self.structs, self.env) {
+                t @ IrType::Ref(_) => t,
+                _ => return None,
             },
             _ => return None,
         };
@@ -28161,7 +29233,7 @@ impl<'a> Lowerer<'a> {
         }
         // N29: a typealias names the class (`new Own<int>()`,
         // `scope ClassA<float>.AliasA2<int16>()`).
-        let path = ctor_type_path(operand, src)?;
+        let path = ctor_type_path(operand)?;
         let AstType::Path { segments, .. } = &path else { return None };
         if !self.structs.alias_tpls.contains_key(segments.last()?.name.text(src))
             && !(segments.len() == 1 && self.structs.aliases.contains_key(segments[0].name.text(src)))
@@ -28234,6 +29306,14 @@ impl<'a> Lowerer<'a> {
                 return (self.fb.global_addr(g), result_ty);
             }
         }
+        // N42: a tuple, and an array of a fixed size, by what is in it.
+        if let (AstType::Tuple { .. } | AstType::Sized { .. }, IrType::Struct(id)) = (ty, resolved)
+            && let Some((key, name)) = names::type_key(ty, src, self.structs, self.env, &|p| self.targ_type(p))
+        {
+            let flags = if matches!(ty, AstType::Tuple { .. }) { 128 } else { 256 };
+            let g = note_value_type((format!("{key}$vtype"), name, Some(id), 0, flags));
+            return (self.fb.global_addr(g), result_ty);
+        }
         if let Some(r) = self.value_type_of(resolved, result_ty) {
             return r;
         }
@@ -28247,9 +29327,47 @@ impl<'a> Lowerer<'a> {
         {
             self.diag_at(ty.span(), src, &format!("the type `{}` does not exist in the current context", seg.name.text(src)));
         }
-        // N38: it was the unknown type, the same for all of them.
-        if matches!(ty, AstType::Pointer { .. } | AstType::Array { .. }) {
-            self.diag_at(ty.span(), src, "`typeof` of a pointer or an array is not supported");
+        // N42: `typeof(int*)`, `typeof(int[])`, and of the `T` that is one.
+        let made = match ty {
+            AstType::Pointer { .. } | AstType::Array { .. } | AstType::Function { .. } => Some(names::type_key(ty, src, self.structs, self.env, &|p| self.targ_type(p))),
+            AstType::Path { segments, .. } if resolved == IrType::Ptr && segments.len() == 1 => {
+                let n = segments[0].name.text(src);
+                self.lookup_generic_param(n).and_then(|_| match self.ptr_targ(n) {
+                    Ok(of) => of.map(Some),
+                    Err(()) => Some(None),
+                })
+            }
+            _ => None,
+        };
+        match made {
+            Some(Some((key, name))) => {
+                let flags = match ty {
+                    AstType::Function { is_delegate, .. } => i32::from(*is_delegate) as u32,
+                    _ if name.ends_with('*') => 16,
+                    _ => 1 | 32,
+                };
+                let g = note_value_type((format!("{key}$vtype"), name, None, 8, flags));
+                return (self.fb.global_addr(g), result_ty);
+            }
+            Some(None) if self.typeof_side.is_some_and(|s| s.file == ty.span().file && s.lo <= ty.span().lo && s.hi >= ty.span().hi) => {}
+            Some(None) => self.diag_at(ty.span(), src, "NewBF does not tell which pointer or array this is the `typeof` of"),
+            None => {}
+        }
+        // N42: `void`, and an interface.
+        let plain = match resolved {
+            IrType::Void => Some(("void.$type".to_string(), "void".to_string(), None, 0, 2)),
+            IrType::Ref(id) if is_interface(self.structs, id) => {
+                let i = id.0 as usize;
+                Some((format!("{}$itype", type_global_name(&self.structs.prefixes[i])), shown_name(self.structs, i), None, 8, 1024))
+            }
+            _ => None,
+        };
+        if let Some(spec) = plain {
+            let g = note_value_type(spec);
+            return (self.fb.global_addr(g), result_ty);
+        }
+        if made.is_none() && !(PRELUDE_FILE_BASE..GENERATOR_FILE_BASE).contains(&ty.span().file.0) {
+            self.diag_at(ty.span(), src, &format!("NewBF does not tell the `typeof` of `{}` here", ty.span().text(src)));
         }
         // Non-class / unresolved → the registry sentinel (never null).
         (self.fb.global_addr(TYPE_UNKNOWN_GLOBAL.to_string()), result_ty)
@@ -28309,10 +29427,12 @@ impl<'a> Lowerer<'a> {
                 }
             }
             // N40: `new char8*[n]` (see the parser's `try_elem_type`).
+            // (N42: a delegate in an array is its code and its target.)
+            Expr::TypeOf { ty: ty @ AstType::Function { is_delegate: true, .. }, .. } => Some(lower_value_ty(ty, src, self.structs, self.env)),
             Expr::TypeOf { ty, .. } => Some(lower_ty_env(ty, src, self.structs, self.env)),
             // N38: `new List<String>[n]`, N40: `new Outer.Inner[n]`.
             Expr::Generic { .. } | Expr::Member { .. } => {
-                let path = ctor_type_path(base, src)?;
+                let path = ctor_type_path(base)?;
                 match lower_ty_env(&path, src, self.structs, self.env) {
                     IrType::Ptr => None,
                     t => Some(t),
@@ -28394,8 +29514,8 @@ impl<'a> Lowerer<'a> {
     fn alloc_qualifier_diag(&mut self, q: Span, src: &str, is_new: bool) -> Option<String> {
         let qn = q.text(src);
         let kw = if is_new { "new" } else { "delete" };
-        if src.get(q.hi as usize..).is_some_and(|t| t.trim_start().starts_with('!')) {
-            return Some(format!("`{kw}:{qn}!`: mixin allocators are not supported yet"));
+        if qn.ends_with('!') {
+            return Some(format!("`{kw}:{qn}`: NewBF does not find this mixin"));
         }
         if matches!(qn, "append") || qn == "null" && !is_new || self.custom_allocator(q, src).is_some() {
             return None;
@@ -28431,7 +29551,7 @@ impl<'a> Lowerer<'a> {
     /// interface's slot when `aid` is an interface, else directly.
     fn alloc_call(&mut self, alloc: Value, aid: StructId, name: &str, m: &MethodSig, args: Vec<(Value, IrType)>) -> Value {
         if is_interface(self.structs, aid)
-            && let Some((r, _)) = self.emit_iface_dispatch(alloc.clone(), aid, name, args.clone())
+            && let Some((r, _)) = self.emit_iface_dispatch(alloc.clone(), aid, name, args.clone(), &[])
         {
             return r;
         }
@@ -28494,6 +29614,22 @@ impl<'a> Lowerer<'a> {
             AllocKind::Raw => Some(None),
             AllocKind::Array { .. } => None,
         };
+        if obj.is_some()
+            && let Some((q, src)) = self.mixin_alloc.take()
+        {
+            // N42: the room comes from a mixin, and is cleared here.
+            self.scopes.push(Default::default());
+            let align = obj.flatten().map_or(16, |id| ty_layout(self.structs, IrType::Struct(id)).1.max(8));
+            for (n, v) in [("__newbf_size", size.clone()), ("__newbf_align", Value::int(align as i128, IrType::I64))] {
+                let at = self.fb.alloca(IrType::I64);
+                self.fb.store(at.clone(), v);
+                self.bind(n, at, IrType::I64, None);
+            }
+            let (p, _) = self.expr(&newbf_parser::parse_expr_at(&src, q), &src);
+            self.scopes.pop();
+            self.fb.call("memset", vec![p.clone(), Value::int(0, IrType::I32), size], IrType::Ptr);
+            return p;
+        }
         if let Some(obj) = obj
             && let Some((alloc, aid)) = self.custom_alloc.take()
         {
@@ -28636,8 +29772,8 @@ impl<'a> Lowerer<'a> {
             && self.span_elem(sid).is_some()
         {
             let fields = &self.structs.defs[sid.0 as usize].fields;
-            let pi = fields.iter().position(|f| f.name == "mPtr");
-            let li = fields.iter().position(|f| f.name == "mLength");
+            let pi = fields.iter().rposition(|f| f.name == "mPtr");
+            let li = fields.iter().rposition(|f| f.name == "mLength");
             if let (Some(pi), Some(li)) = (pi, li) {
                 let n = rest.len();
                 let block = if n == 0 {
@@ -28802,7 +29938,7 @@ impl<'a> Lowerer<'a> {
         }
         let slot = self.fb.alloca(elem);
         let set = |lw: &mut Self, name: &str, val: Value| {
-            if let Some(i) = lw.structs.defs[fid.0 as usize].fields.iter().position(|f| f.name == name) {
+            if let Some(i) = lw.structs.defs[fid.0 as usize].fields.iter().rposition(|f| f.name == name) {
                 let a = lw.fb.field_addr(slot.clone(), fid, i as u32);
                 lw.fb.store(a, val);
             }
@@ -28924,6 +30060,27 @@ impl<'a> Lowerer<'a> {
                 set(self, "mKind", kind(5));
                 set(self, "mStr", out);
                 set(self, "mOwned", Value::bool(true));
+            }
+            // N42: a `T` that is an array, or a pointer, in generic code.
+            IrType::Ptr
+                if let Some((_, name)) = key.as_deref().filter(|k| names::is_ptr_name(k)).and_then(|k| k.split_once('|'))
+                    && name != "char8*" =>
+            {
+                let pid = self.structs.by_name.raw("__NewBFPointer").copied().filter(|_| !name.ends_with(']'));
+                if let Some(pid) = pid {
+                    let p = self.fb.alloca(IrType::Struct(pid));
+                    let of = if name == "void*" { Value::Const(Const::Null) } else { Value::str(name.to_string()) };
+                    for (f, v) in [("mVal", v), ("mType", of)] {
+                        if let Some(i) = field_pos(self.structs, pid, f) {
+                            let a = self.fb.field_addr(p.clone(), pid, i as u32);
+                            self.fb.store(a, v);
+                        }
+                    }
+                    let p = self.fb.load(p, IrType::Struct(pid));
+                    return self.make_format_arg_of(p, IrType::Struct(pid), elem, true);
+                }
+                set(self, "mKind", kind(7));
+                set(self, "mCStr", Value::str(name.to_string()));
             }
             // A string literal (`char8*`, NUL-terminated).
             IrType::Ptr => {
@@ -29061,6 +30218,7 @@ impl<'a> Lowerer<'a> {
             .map(|e| e.span())
             .or_else(|| values.first().map(|e| e.span()))
             .map(|sp| (sp, src));
+        let values = self.given_elems(values, &count, src);
         let elems = self.alloc_array(count, elem, site);
         for (i, val) in values.iter().enumerate() {
             // N13: an element is target-typed by the element type (`.()`).
@@ -29072,6 +30230,26 @@ impl<'a> Lowerer<'a> {
             self.fb.store(ep, cv);
         }
         (elems, IrType::Ptr)
+    }
+
+    /// N42: the elements written of an array of `count`, without the `?` that
+    /// stands for the rest. As upstream, as many as there are, or `, ?)` or
+    /// `,)` at the end; more wrote past the array.
+    fn given_elems<'e>(&mut self, values: &'e [Expr], count: &Value, src: &str) -> &'e [Expr] {
+        let (values, rest) = match values.split_last() {
+            Some((Expr::Ident(s), v)) if s.text(src) == "?" => (v, true),
+            _ => (values, false),
+        };
+        if let (Value::Const(Const::Int(n, _)), Some(last)) = (count, values.last()) {
+            let given = values.len() as i128;
+            let end = src.get(last.span().hi as usize..).unwrap_or("").trim_start();
+            if given > *n {
+                self.diag_at(values[(*n).max(0) as usize].span(), src, &format!("too many elements, {} more than the array has", given - n));
+            } else if given < *n && !rest && end.starts_with(')') {
+                self.diag_at(last.span(), src, &format!("too few elements, {} more are expected: end with `, ?)` to leave the rest", n - given));
+            }
+        }
+        values
     }
 
     /// CB-T3 / CR-T0: inside a `[Comptime, EmitGenerator]` body, rewrite a
@@ -29553,6 +30731,7 @@ impl<'a> Lowerer<'a> {
         // is an object already stays itself.
         if let Expr::Prefix { kw: PrefixKw::Box, operand: inner, span, .. } = operand {
             let (v, t) = self.expr(inner, src);
+            self.note_arg_targs(&v, t, inner, src);
             if matches!(v, Value::Const(Const::Str(_)))
                 && let Some(&s) = self.structs.by_name.raw("String")
             {
@@ -29636,7 +30815,7 @@ impl<'a> Lowerer<'a> {
             return self.lower_array_new_init(elem, None, values, src);
         }
         if let Some(id) = dot_target.or_else(|| self.new_class_id(operand, src)) {
-            let size = self.fb.size_of(id);
+            let size = self.object_size(id);
             // MS-T7: a user-written `new T(…)` — name the site at the `new`
             // operand's span (the enclosing function comes from `self.fb`).
             let p = self.heap_alloc(
@@ -29749,8 +30928,14 @@ impl<'a> Lowerer<'a> {
         self.string_of(id, cstr)
     }
 
+    /// N42: what an object of the class `id` takes (upstream's `InstanceSize`,
+    /// which `Type.InstanceSize` gives too).
+    fn object_size(&self, id: StructId) -> Value {
+        Value::int(struct_layout(self.structs, id).size as i128, IrType::I64)
+    }
+
     fn string_of(&mut self, id: StructId, cstr: Value) -> Value {
-        let size = self.fb.size_of(id);
+        let size = self.object_size(id);
         // MS-T7: a target-typed String literal is compiler-synthesized sugar (not
         // a user `new`), so it carries no named site (memory-safety.md §B1).
         let p = self.heap_alloc(size, AllocKind::Object(id), IrType::Ref(id), None);
@@ -29782,7 +30967,7 @@ impl<'a> Lowerer<'a> {
         };
         // new String(): newbf_alloc the body, store the ClassVData header
         // (RF-T2: never null — String is a `StructKind::Ref`), run the 0-arg ctor.
-        let size = self.fb.size_of(id);
+        let size = self.object_size(id);
         // MS-T7: interpolated-string sugar is compiler-synthesized (not a user
         // `new`), so it carries no named site (memory-safety.md §B1).
         let s = self.heap_alloc(size, AllocKind::Object(id), IrType::Ref(id), None);
@@ -29931,7 +31116,7 @@ impl<'a> Lowerer<'a> {
             self.fb.cond_br(is_env, free_b, join_b);
             self.fb.switch_to(free_b);
             let env = self.fb.elem_addr(target, IrType::U8, Value::int(-1, IrType::I64));
-            self.fb.call("newbf_free", vec![env], IrType::Void);
+            free_env(&mut self.fb, self.structs, env);
             self.fb.br(join_b);
             self.fb.switch_to(join_b);
             if let Expr::Ident(s) = operand
@@ -30192,10 +31377,21 @@ impl<'a> Lowerer<'a> {
             }
         }
         let mut r = (Value::Const(Const::Zero(IrType::I64)), IrType::Void);
+        let mut place = None;
         if !self.terminated {
             if let Some(v) = value {
                 self.fb.set_cur_span(Some(v.span()));
-                let (x, t) = self.expr(v, src);
+                let (x, t) = match v {
+                    // N42: `{ …; ref b }`, what `b` holds, or `b` itself.
+                    Expr::Prefix { kw: PrefixKw::Ref, operand, .. } => match self.lvalue(operand, src) {
+                        Some((at, t)) => {
+                            place = Some((at.clone(), t));
+                            (self.fb.load(at, t), t)
+                        }
+                        None => self.expr(operand, src),
+                    },
+                    v => self.expr(v, src),
+                };
                 // Keep the value in a slot, so the cleanup's blocks cannot
                 // separate it from its use.
                 if !matches!(t, IrType::Void) {
@@ -30220,8 +31416,75 @@ impl<'a> Lowerer<'a> {
         let _ = span;
         self.scope_allocs.pop();
         self.defers.pop();
+        self.end_defers(self.scope_allocs.len());
         self.scopes.pop();
+        self.mixin_place = place;
         r
+    }
+
+    /// N42: `F/*!ptr List*/<T>(v)`: the checks took the `F` for any `T`, but
+    /// there is one for a pointer or a `List`, which `T` is in this instance.
+    fn opaque_targs(&self, callee: &Expr, src: &str) {
+        let Expr::Generic { base, args, .. } = callee else { return };
+        let Some(note) = src.get(..args.first().map_or(0, |a| a.span().lo as usize)).and_then(|b| b.trim_end().strip_suffix('<')?.strip_suffix("*/")) else { return };
+        let Some((_, kinds)) = note.rsplit_once("/*!") else { return };
+        for a in args {
+            let t = targ_ty(a, src, self.structs, self.env);
+            let is = |k: &str| match t {
+                IrType::Ptr => k == "ptr",
+                IrType::Ref(id) | IrType::Struct(id) => self.structs.defs[id.0 as usize].name.split('$').next() == Some(k),
+                _ => false,
+            };
+            if kinds.split(' ').any(is) {
+                let n = base.span().text(src);
+                self.diag_at(base.span(), src, &format!("which `{n}` is meant here depends on what `{}` is, and there is a closer one for this type, which NewBF cannot choose here", a.span().text(src)));
+            }
+        }
+    }
+
+    /// N42: what a condition of `typeof(A) == typeof(B)` is, where both types
+    /// are known here.
+    fn known_types(&mut self, e: &Expr, src: &str) -> Option<bool> {
+        match e {
+            Expr::Paren { inner, .. } => self.known_types(inner, src),
+            Expr::Unary { op: UnOp::Not, operand, .. } => self.known_types(operand, src).map(|b| !b),
+            Expr::Binary { op: AstBin::And, lhs, rhs, .. } => match (self.known_types(lhs, src), self.known_types(rhs, src)) {
+                (Some(false), _) | (_, Some(false)) => Some(false),
+                (Some(true), Some(true)) => Some(true),
+                _ => None,
+            },
+            Expr::Binary { op: AstBin::Or, lhs, rhs, .. } => match (self.known_types(lhs, src), self.known_types(rhs, src)) {
+                (Some(true), _) | (_, Some(true)) => Some(true),
+                (Some(false), Some(false)) => Some(false),
+                _ => None,
+            },
+            Expr::Binary { op: op @ (AstBin::Eq | AstBin::Ne), lhs, rhs, .. }
+                if [lhs, rhs].iter().all(|e| matches!(strip_parens(e), Expr::TypeOf { .. })) =>
+            {
+                let mut told = |e: &Expr| match self.expr(e, src).0 {
+                    Value::Inst(id) => match self.fb.inst_kind(id) {
+                        newbf_ir::InstKind::GlobalAddr { name } => Some(name.clone()),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let (a, b) = (told(lhs)?, told(rhs)?);
+                Some((a == b) == (*op == AstBin::Eq))
+            }
+            _ => None,
+        }
+    }
+
+    /// N42: whether `e` is a mixin or a block that ends with `ref a`.
+    fn ends_with_place(&self, e: &Expr, src: &str) -> bool {
+        match strip_parens(e) {
+            Expr::MixinCall { callee, .. } => {
+                matches!(&**callee, Expr::Ident(n) | Expr::Member { name: n, .. }
+                    if self.structs.mixins.get(n.text(src)).is_some_and(|d| d.iter().any(|d| d.yields_place)))
+            }
+            Expr::Block { value: Some(v), .. } => matches!(&**v, Expr::Prefix { kw: PrefixKw::Ref, .. }),
+            _ => false,
+        }
     }
 
     /// N29: record a tuple shape with no struct yet, for the next lowering
@@ -30379,7 +31642,8 @@ impl<'a> Lowerer<'a> {
         }
         for cid in chain {
             for (name, c) in self.structs.field_inits.get(&cid).cloned().unwrap_or_default() {
-                if let Some(idx) = self.structs.defs[id.0 as usize].fields.iter().position(|f| f.name == name) {
+                // (Its own: a derived class may have another of the name.)
+                if let Some(idx) = self.structs.defs[cid.0 as usize].fields.iter().rposition(|f| f.name == name) {
                     let fp = self.fb.field_addr(obj.clone(), id, idx as u32);
                     self.fb.store(fp, Value::Const(c));
                 }
@@ -30736,7 +32000,7 @@ impl<'a> Lowerer<'a> {
         }
         if self.fmt_call
             && let Some(inner) = nullable_inner(self.structs, t)
-            && inner.is_int()
+            && names::loses(self.structs, inner)
         {
             if let Some(key) = self.inner_name(a, src) {
                 self.arg_boxes.push((v.clone(), key));
@@ -30763,6 +32027,42 @@ impl<'a> Lowerer<'a> {
         (v, t)
     }
 
+    /// The `T` of `default(T)`.
+    fn default_of(&self, e: &Expr, src: &str) -> Option<IrType> {
+        let Expr::Call { callee, args, .. } = e else { return None };
+        let (Expr::Ident(d), [arg]) = (&**callee, args.as_slice()) else { return None };
+        if d.text(src) != "default" {
+            return None;
+        }
+        match strip_parens(arg) {
+            Expr::Ident(n) => {
+                let ty = AstType::Path { span: *n, segments: vec![TypeSeg { name: *n, args: vec![] }] };
+                Some(lower_ty_env(&ty, src, self.structs, self.env))
+            }
+            a => self.type_id_of(a, src).map(|id| match self.structs.kinds[id.0 as usize] {
+                StructKind::Value => IrType::Struct(id),
+                _ => IrType::Ref(id),
+            }),
+        }
+    }
+
+    /// N42: `this` in a struct, given to a parameter, is the struct and not its
+    /// address: the overload for a `String` or a pointer was taken.
+    fn this_struct(&mut self, a: &Expr) -> Option<(Value, IrType)> {
+        let Expr::This(_) = strip_parens(a) else { return None };
+        let (slot, t) = self.this_slot.clone()?;
+        let id = match t {
+            IrType::Ref(id) => id,
+            IrType::Ptr => self.cur_type?,
+            _ => return None,
+        };
+        if !matches!(self.structs.kinds[id.0 as usize], StructKind::Value) {
+            return None;
+        }
+        let at = self.fb.load(slot, t);
+        Some((self.fb.load(at, IrType::Struct(id)), IrType::Struct(id)))
+    }
+
     fn arg_value_of(&mut self, a: &Expr, src: &str) -> (Value, IrType) {
         if !self.lit_targets.is_empty()
             && let Some((v, bits)) = self.lit_targets.remove(&a.span())
@@ -30775,6 +32075,9 @@ impl<'a> Lowerer<'a> {
             && let Some(r) = self.fn_targeted(&ptys, None, false, a, src)
         {
             return r;
+        }
+        if let Some(v) = self.this_struct(a) {
+            return v;
         }
         // N35: `params xs`: see `pack_variadic_args`.
         if let Expr::Prefix { span: at, kw: PrefixKw::Params, operand, .. } = a {
@@ -31140,18 +32443,22 @@ impl<'a> Lowerer<'a> {
         {
             let IrType::Struct(id) = t else { unreachable!() };
             let slot = self.fb.alloca(t);
-            self.fb.store(slot.clone(), v);
+            self.fb.store(slot.clone(), v.clone());
             let a = self.fb.field_addr(slot.clone(), id, 1);
             let has = self.fb.load(a, IrType::Bool);
             let a = self.fb.field_addr(slot, id, 0);
-            let v = self.fb.load(a, inner);
-            let (b, _) = self.box_value(v, inner, &key, heap);
+            let w = self.fb.load(a, inner);
+            if let Some(n) = self.arg_box_of(&v).map(str::to_string) {
+                self.arg_boxes.push((w.clone(), n));
+            }
+            let (b, _) = self.box_value(w, inner, &key, heap);
             return (self.fb.select(has, b, Value::Const(Const::Null), IrType::Ptr), obj);
         }
         let Some(bid) = self.box_class(key, t) else { return (undef(obj), obj) };
+        self.note_tuple_box(&v, t, key);
         let b = match heap {
             Some(site) => {
-                let sz = self.fb.size_of(bid);
+                let sz = self.object_size(bid);
                 self.heap_alloc(sz, AllocKind::Object(bid), IrType::Ref(bid), Some(site))
             }
             // N37: an object that lives until its place in the program is
@@ -31161,7 +32468,7 @@ impl<'a> Lowerer<'a> {
                 let slot = self.fb.entry_null_slot();
                 let old = self.fb.load(slot.clone(), IrType::Ptr);
                 self.fb.call("newbf_free", vec![old], IrType::Void);
-                let sz = self.fb.size_of(bid);
+                let sz = self.object_size(bid);
                 let b = self.heap_alloc_boxed(sz, bid);
                 self.fb.store(slot.clone(), b.clone());
                 self.box_slots.push(slot);
@@ -31550,9 +32857,28 @@ impl<'a> Lowerer<'a> {
                 let none = self.fb.cmp(CmpPred::Eq, bv, Value::Const(Const::Null));
                 self.on_some(&plain, none, None, &mut |lw| lw.expr(&item, src))
             }
+            // N42: what a call gives, in a variable of its own.
             IrType::Ptr => {
-                self.diag_at(base.span(), src, "NewBF cannot index what this gives with `?[`: put it in a variable first");
-                (undef(IrType::I64), IrType::I64)
+                let elem = self.ptr_elem_of(base, src).or_else(|| self.value_ptr_elem(&bv));
+                let array = self.is_array_expr(base, src);
+                let name = format!("$at{}", self.next_defer);
+                self.next_defer += 1;
+                let slot = self.fb.alloca(IrType::Ptr);
+                self.fb.store(slot.clone(), bv.clone());
+                self.scopes.push(HashMap::default());
+                self.bind(&name, slot, IrType::Ptr, elem);
+                if array {
+                    self.array_locals.insert(name.clone());
+                }
+                let text = format!("{src}\n{name}");
+                let at = Span::new(base.span().file, src.len() as u32 + 1, text.len() as u32);
+                let held = Expr::Ident(at);
+                let item = Expr::Index { span: base.span(), base: Box::new(held.clone()), args: args.to_vec() };
+                let none = self.fb.cmp(CmpPred::Eq, bv, Value::Const(Const::Null));
+                let r = self.on_some(&held, none, None, &mut |lw| lw.expr(&item, &text));
+                self.scopes.pop();
+                self.array_locals.remove(&name);
+                r
             }
             _ => self.expr(&item, src),
         }
@@ -31952,6 +33278,7 @@ impl<'a> Lowerer<'a> {
         iface_id: StructId,
         mname: &str,
         arg_vals: Vec<(Value, IrType)>,
+        args: &[Expr],
     ) -> Option<(Value, IrType)> {
         debug_assert!(
             matches!(self.structs.kinds[iface_id.0 as usize], StructKind::Interface),
@@ -31964,6 +33291,7 @@ impl<'a> Lowerer<'a> {
         let slots = &self.structs.imethods[iface_id.0 as usize];
         let named: Vec<MethodSig> = slots.iter().filter(|(n, _)| n == mname).map(|(_, s)| s.clone()).collect();
         let sig = pick_overload_dflt(&named, &tys, true)?.clone();
+        self.record_inline_lambda_sigs(&sig.full_name, &sig.param_fn_sigs, args);
         let midx = slots.iter().position(|(n, s)| n == mname && s.params == sig.params && s.elems == sig.elems)?;
         let base_slot = self.structs.iface_slot_base[&iface_id];
         let slot = base_slot + midx;
@@ -32017,6 +33345,15 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// N42: the class or struct that the type parameter `e` stands for.
+    fn env_type_named(&self, e: &Expr, src: &str) -> Option<StructId> {
+        let Expr::Ident(s) = e else { return None };
+        match self.env.iter().find(|(g, _)| g == s.text(src))?.1 {
+            IrType::Struct(id) | IrType::Ref(id) if self.lookup(s.text(src)).is_none() => Some(id),
+            _ => None,
+        }
+    }
+
     /// The type `base` names in a static call `base.M(…)`.
     fn static_call_owner(&self, base: &Expr, src: &str) -> Option<StructId> {
         self.generic_type_base(base, src).or_else(|| match base {
@@ -32047,6 +33384,11 @@ impl<'a> Lowerer<'a> {
         args: &[Expr],
         src: &str,
     ) -> (Value, IrType) {
+        if let Some((plain, _)) = mname.split_once(newbf_ir::VIA_MARK)
+            && !self.has_via(base, mname, src)
+        {
+            return self.lower_method_call(base, plain, args, src);
+        }
         if let Some(r) = self.try_enum_method_call(base, mname, args, src) {
             return r;
         }
@@ -32231,7 +33573,7 @@ impl<'a> Lowerer<'a> {
         let recv = self.struct_base(base, src);
         if let Some((body_ptr, owner_id)) = recv.clone()
             && matches!(self.structs.kinds[owner_id.0 as usize], StructKind::Interface)
-            && let Some(r) = self.emit_iface_dispatch(body_ptr, owner_id, mname, arg_vals.clone())
+            && let Some(r) = self.emit_iface_dispatch(body_ptr, owner_id, mname, arg_vals.clone(), args)
         {
             return r;
         }
@@ -32326,7 +33668,7 @@ impl<'a> Lowerer<'a> {
             } else {
                 body_ptr.clone()
             };
-            if let Some(r) = self.emit_iface_dispatch(obj.clone(), iface, mname, arg_vals.clone()) {
+            if let Some(r) = self.emit_iface_dispatch(obj.clone(), iface, mname, arg_vals.clone(), args) {
                 // N41: what a `mut` one changed is the struct's.
                 if is_value
                     && self.structs.imethods[iface.0 as usize].iter().any(|(n, s)| n == mname && s.mutates)
@@ -33145,6 +34487,11 @@ impl<'a> Lowerer<'a> {
     }
 
     fn assign(&mut self, op: AssignOp, target: &Expr, value: &Expr, src: &str) -> (Value, IrType) {
+        if self.structs.has_vias
+            && let Some(t) = self.without_via(target, src)
+        {
+            return self.assign(op, &t, value, src);
+        }
         let held = self.held_bases.len();
         if let v @ Expr::Cast { ty: AstType::Var(_), .. } = strip_parens(value) {
             self.cast_name = Some((v.span(), self.named_of_expr(target, src)));
@@ -33891,6 +35238,19 @@ impl<'a> Lowerer<'a> {
     fn coerce(&mut self, v: Value, from: IrType, to: IrType) -> Value {
         if from == to {
             return v;
+        }
+        // N42: a text for a `Span<char8>`.
+        if let (Value::Const(Const::Str(text)), IrType::Struct(sid)) = (&v, to)
+            && self.span_elem(sid) == Some(IrType::U8)
+            && let (Some(p), Some(n)) = (field_pos(self.structs, sid, "mPtr"), field_pos(self.structs, sid, "mLength"))
+        {
+            let len = Value::int(text.len() as i128, IrType::I64);
+            let sp = self.fb.alloca(to);
+            for (i, x) in [(p, v.clone()), (n, len)] {
+                let at = self.fb.field_addr(sp.clone(), sid, i as u32);
+                self.fb.store(at, x);
+            }
+            return self.fb.load(sp, to);
         }
         // N38: no `Type` at all (a `Type` is a value here). N41: no function.
         if matches!(v, Value::Const(Const::Null))
@@ -34671,7 +36031,7 @@ fn is_dot_new_operand(e: &Expr, src: &str) -> bool {
 }
 
 /// N29: a `new`/`scope` operand's callee as a type path (`A<int>.B<float>`).
-fn ctor_type_path(e: &Expr, src: &str) -> Option<AstType> {
+fn ctor_type_path(e: &Expr) -> Option<AstType> {
     fn segs(e: &Expr, out: &mut Vec<TypeSeg>) -> bool {
         match e {
             Expr::Ident(s) => {
@@ -34696,9 +36056,8 @@ fn ctor_type_path(e: &Expr, src: &str) -> Option<AstType> {
             _ => false,
         }
     }
-    let _ = src;
     let callee = match e {
-        Expr::Paren { inner, .. } => return ctor_type_path(inner, src),
+        Expr::Paren { inner, .. } => return ctor_type_path(inner),
         Expr::Call { callee, .. } => &**callee,
         other => other,
     };

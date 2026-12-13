@@ -379,7 +379,7 @@ namespace P6
 			if (h2.mSum != 42) return 11;
 			mixin Keep(int n) { scope:mixin int[n] }
 			int[] kept = null;
-			if (a == 1) { kept = Keep!:mixin(5); kept[4] = 6; }
+			if (a == 1) { kept = Keep!::(5); kept[4] = 6; }
 			if (kept.Count != 5) return 13;
 			return 0;
 		}
@@ -438,7 +438,7 @@ namespace P8
 			int[?] crr = .(1, 2, 3);
 			if (Sum(arr) != 5 || brr.Count != 3 || brr[1] != 2 || crr.Count != 3) return 1;
 			sTab[11] = 4;
-			if (Sum(sTab) != 4 || sizeof(Buf) != 9 + 3 + 32) return 2;
+			if (Sum(sTab) != 4 || sizeof(Buf) != 32 + 9) return 2;
 			if (Two()[1] != 6) return 3;
 			int8 k = cSize;
 			Buf b = default; b.mG[3][1] = 9;

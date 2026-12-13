@@ -998,6 +998,7 @@ pub enum Member {
         name: Span,
         generic_params: Vec<GenericParam>,
         params: Vec<Param>,
+        constraints: Vec<WhereClause>,
         body: MethodBody,
     },
     /// A nested type declaration.

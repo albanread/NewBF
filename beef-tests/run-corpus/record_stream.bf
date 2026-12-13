@@ -64,7 +64,7 @@ class Program
 		all.Add(("start", .() { mId = 1, mAt = .(0, 1, 30) }));
 		all.Add(("end", .() { mId = 2, mAt = .(1, 2, 3, 4, 5) }));
 		if (Save(c, all) case .Err) bad++;
-		if (m.Length != 4 + 4 + 5 + 3 + 16 + 4 + 3 + 1 + 16 || c.Length != m.Length || c.mSum == 0) bad++;
+		if (m.Length != 4 + 4 + 5 + 3 + 12 + 4 + 3 + 5 + 12 || c.Length != m.Length || c.mSum == 0) bad++;
 
 		m.Position = 0;
 		if (m.Peek<int32>() != 2 || m.Position != 0) bad++;

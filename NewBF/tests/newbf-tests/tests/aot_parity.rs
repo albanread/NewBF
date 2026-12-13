@@ -118,10 +118,11 @@ fn add_main_stub(module: &mut newbf_ir::Module) {
     let code = match entry {
         Some((name, ret)) => {
             let r = f.call(name, vec![], ret);
-            if ret == IrType::I32 {
-                r
-            } else {
-                Value::int(0, IrType::I32)
+            match ret {
+                IrType::I32 => r,
+                // N42: `static int Main`, as the driver does.
+                IrType::I64 => f.cast(newbf_ir::CastKind::Trunc, r, IrType::I32),
+                _ => Value::int(0, IrType::I32),
             }
         }
         None => Value::int(0, IrType::I32),

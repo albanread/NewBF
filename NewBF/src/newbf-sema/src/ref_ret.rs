@@ -49,6 +49,10 @@ pub(crate) fn ref_return_edits(inputs: &[(&str, &CompUnit)]) -> Vec<Edits> {
             }
         });
     }
+    // N42: `q?.Place` is no place: the getter that gives the value is asked.
+    let asked = |n: &str| inputs.iter().any(|(src, _)| src.contains(&format!("?.{n}")));
+    props.retain(|n| !asked(n));
+    methods.retain(|n| !asked(n));
     for (fi, (src, unit)) in inputs.iter().enumerate() {
         if src.contains("ref ") {
             each_type(&unit.items, &mut |td| places(td, src, (&all_props, &all_methods), (&props, &methods), &mut out[fi]));
@@ -267,8 +271,17 @@ fn stmt_uses(s: &Stmt, src: &str, props: &HashSet<&str>, methods: &HashSet<&str>
 }
 
 fn uses(e: &Expr, src: &str, props: &HashSet<&str>, methods: &HashSet<&str>, out: &mut Edits) {
+    // (`R!(a)` calls a mixin, whatever else is called `R`.)
+    let mut mixins = Vec::new();
+    walk_exprs(e, &mut |x| {
+        if let Expr::MixinCall { callee, .. } = x {
+            mixins.push(callee.span().lo);
+        }
+        true
+    });
     let mut f = |x: &Expr| {
         let hit = match x {
+            Expr::Ident(n) if mixins.contains(&n.lo) => false,
             Expr::Ident(n) | Expr::Member { name: n, conditional: false, .. } => props.contains(n.text(src)),
             Expr::Call { callee, .. } => {
                 let mut c = &**callee;

@@ -18,6 +18,7 @@ use crate::fxmap::{HashMap, HashSet};
 use newbf_lexer::{FileId, Span, Token, TokenKind, lex};
 use newbf_parser::{CompUnit, Item, Member, Type, TypeDecl, TypeKind};
 
+use crate::check::NOTE;
 use crate::const_type::{each_type, generic_args};
 
 type Edits = Vec<(usize, usize, String)>;
@@ -116,7 +117,13 @@ fn find(td: &TypeDecl, src: &str, delegates: &[(Span, Span)], lifts: &mut Vec<Li
         let before = on.len();
         for (i, (n, ws)) in nested.iter().enumerate() {
             // A plain enum has no field of a parameter's type to keep.
-            if !hit[i] && ws.iter().any(|w| on.contains(w) || *w == "SelfOuter") && (n.kind != TypeKind::Enum || n.span.text(src).contains('(')) {
+            let lift = if n.kind == TypeKind::Enum {
+                ws.iter().any(|w| on.contains(w) || *w == "SelfOuter") && n.span.text(src).contains('(')
+            } else {
+                // N42: (every other: its statics are the instance's own)
+                true
+            };
+            if !hit[i] && lift {
                 hit[i] = true;
                 on.insert(n.name.text(src));
             }
@@ -161,8 +168,58 @@ fn words(text: &str) -> HashSet<&str> {
     lex(text, FileId(0)).iter().filter(|t| t.kind == TokenKind::Ident).map(|t| t.span.text(text)).collect()
 }
 
+/// The tokens of `src[lo..hi]`, and behind an interpolated string those of its
+/// `{…}`, and those of a type that the check has noted (N42).
+pub(crate) fn tokens_with_holes(src: &str, lo: usize, hi: usize, out: &mut Vec<Token>) {
+    let mut depth = 0i32;
+    for mut t in lex(&src[lo..hi], FileId(0)) {
+        if t.kind.is_trivia() {
+            let (a, z) = (t.span.lo as usize + lo, t.span.hi as usize + lo);
+            if src[a..z].starts_with(&NOTE[1..]) && z - a > 5 {
+                let end = out.len();
+                tokens_with_holes(src, a + NOTE.len() - 1, z - 2, out);
+                while out.len() > end && out.last().is_some_and(|t| t.kind == TokenKind::Eof) {
+                    out.pop();
+                }
+            }
+            continue;
+        }
+        // (Within a hole, up to the `}` that ends it.)
+        match t.kind {
+            TokenKind::LBrace => depth += 1,
+            TokenKind::RBrace => depth -= 1,
+            _ => {}
+        }
+        t.span = Span { lo: t.span.lo + lo as u32, hi: t.span.hi + lo as u32, ..t.span };
+        if lo > 0 && (depth < 0 || t.kind == TokenKind::Eof) {
+            return;
+        }
+        out.push(t);
+        if t.kind != TokenKind::InterpStr {
+            continue;
+        }
+        let text = t.span.text(src).as_bytes();
+        let (mut k, mut end) = (0, 0);
+        while k < text.len() {
+            if text[k] == b'{' && text.get(k + 1) == Some(&b'{') {
+                k += 2;
+                continue;
+            }
+            if text[k] == b'{' && k >= end {
+                let from = out.len();
+                tokens_with_holes(src, t.span.lo as usize + k + 1, t.span.hi as usize, out);
+                end = out.get(from..).and_then(|l| l.last()).map_or(k, |l| l.span.hi as usize - t.span.lo as usize);
+                // (What follows is not read together with the hole.)
+                out.push(t);
+            }
+            k += 1;
+        }
+    }
+}
+
 fn file_edits(src: &str, unit: &CompUnit, lifts: &[Lift], out: &mut Edits) {
-    let toks: Vec<Token> = lex(src, FileId(0)).into_iter().filter(|t| !t.kind.is_trivia()).collect();
+    let mut toks: Vec<Token> = Vec::new();
+    tokens_with_holes(src, 0, src.len(), &mut toks);
     let text = |i: usize| toks.get(i).map_or("", |t| t.span.text(src));
     // Where a bare inner name is short for one of which arguments: (from, to,
     // outer, arity, arguments, at the declaration).

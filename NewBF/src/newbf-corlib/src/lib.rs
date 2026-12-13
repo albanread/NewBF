@@ -89,10 +89,14 @@ pub fn prelude() -> &'static [(&'static str, &'static str)] {
         ("Queue.bf", include_str!("../bf/Queue.bf")),
         // N29: upstream's global container mixins (`ClearAndDeleteItems!`).
         ("Mixins.bf", include_str!("../bf/Mixins.bf")),
+        ("ScopeCStr.bf", include_str!("../bf/ScopeCStr.bf")),
         ("MethodApply.bf", include_str!("../bf/MethodApply.bf")),
         ("IO.bf", include_str!("../bf/IO.bf")),
         ("MemoryStream.bf", include_str!("../bf/MemoryStream.bf")),
         ("TimeSpan.bf", include_str!("../bf/TimeSpan.bf")),
+        // N42: the time of day; the environment's variables.
+        ("DateTime.bf", include_str!("../bf/DateTime.bf")),
+        ("EnvironmentMore.bf", include_str!("../bf/EnvironmentMore.bf")),
         // N4/DE-T0: the `event` backing store (verbs hand-emitted in sema).
         ("Delegate.bf", include_str!("../bf/Delegate.bf")),
         // N6: Action / Action<T…> / Func<…> / Predicate<T> (generic delegates).
@@ -146,15 +150,18 @@ pub fn left_out_unless(file: &str) -> Option<&'static [&'static str]> {
     Some(match file {
         "Numerics.bf" => &["float4", "int32_4", "bool4"],
         "RefCounted.bf" => &["RefCounted"],
+        "ScopeCStr.bf" => &["ToScopeCStr"],
         "FormatObjects.bf" => &["params"],
-        "FormatOwn.bf" => &["IFormattable", ":Q}"],
+        "FormatOwn.bf" => &["IFormattable", ":Q}", "DateTime"],
         "Random.bf" => &["Random", "gRand"],
         "Diagnostics.bf" => &["Debug", "Stopwatch"],
         "Threading.bf" => &["Thread", "Monitor", "WaitEvent"],
         "Interlocked.bf" => &["Interlocked"],
         "IO.bf" => &["File", "Directory", "Stream", "Path", "Environment", "Encoding"],
         "MemoryStream.bf" => &["MemoryStream"],
-        "TimeSpan.bf" => &["TimeSpan"],
+        "TimeSpan.bf" => &["TimeSpan", "DateTime"],
+        "DateTime.bf" => &["DateTime", "DayOfWeek"],
+        "EnvironmentMore.bf" => &["EnvironmentVariable", "Environment.Exit"],
         "ProgramArgs.bf" => &["String[]"],
         "BumpAllocator.bf" => &["BumpAllocator", "ListWithAlloc", "StringWithAlloc"],
         "Reflect.bf" => &[
@@ -172,10 +179,10 @@ pub fn left_out_unless(file: &str) -> Option<&'static [&'static str]> {
         "Queue.bf" => &["Queue"],
         "Probe.bf" => &["Probe"],
         "Option.bf" => &["Option"],
-        "TextMore.bf" => &[
+        "TextMore.bf" => &["CopyTo", "Slice(", 
             "PadLeft", "PadRight", ".Join(", "IsWhiteSpace", "IsNullOrWhiteSpace", "IndexOfAny", "DecodedChars", "Quote",
             "UTF8Enumerator", "char32", "RemoveFrom", "RemoveToEnd", ".Adjust(", "EndPtr", ".IsNull",
-            "TrueString", "FalseString", "IFormattable", ":Q}",
+            "TrueString", "FalseString", "IFormattable", ":Q}", "DateTime",
         ],
         "StringBytes.bf" => &["Span", "uint8", "ToRawData"],
         "TrimChar.bf" => &["Trim(", "TrimStart(", "TrimEnd("],
@@ -194,6 +201,10 @@ pub fn left_out_unless(file: &str) -> Option<&'static [&'static str]> {
         _ => return None,
     })
 }
+
+/// N42: libraries that a program names by their namespace; they are compiled
+/// as files of the program.
+pub const LIBRARIES: &[(&str, &str, &str)] = &[("System.Linq", "Linq.bf", include_str!("../bf/Linq.bf"))];
 
 /// Methods of our `List` that upstream's has not.
 pub const LIST_OWN: &[&str] = &["First", "Last", "Reverse", "Map", "Filter", "Fold"];
@@ -235,6 +246,8 @@ mod tests {
         let here = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let (mut bf, mut rs) = (Vec::new(), Vec::new());
         read(&here.join("bf"), "bf", &mut bf);
+        // (A library counts as a file of the program that asks for it.)
+        bf.retain(|(file, _)| !super::LIBRARIES.iter().any(|(_, f, _)| f == file));
         read(&here.join(".."), "rs", &mut rs);
         let word = |c: char| c.is_alphanumeric() || c == '_';
         let is_word = |text: &str, at: usize, n: usize| {

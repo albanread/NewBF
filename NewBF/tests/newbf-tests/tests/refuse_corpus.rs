@@ -1,6 +1,7 @@
 //! N39: what must not compile. Each `.bf` in `beef-tests/refuse-corpus/` is a
 //! program whose offending lines end with `// refuse: <text>`: an error that
 //! holds the text must be reported on each, and no error on any other line.
+//! `// warn: <text>` (N42) is the same for a warning.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -50,6 +51,16 @@ fn refused_lines_are_refused_and_no_others() {
         let src = std::fs::read_to_string(&path).expect("readable");
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
         let mut got = errors(&src, &name);
+        let mut warned = newbf_sema::take_warnings();
+        for (i, line) in src.lines().enumerate() {
+            let Some((_, want)) = line.split_once("// warn: ") else { continue };
+            let at = format!("{name}:{}: warning: ", i + 1);
+            match warned.iter().position(|w| w.starts_with(&at) && w.contains(want.trim())) {
+                Some(k) => drop(warned.remove(k)),
+                None => wrong.push(format!("{at}not warned of: {}", line.trim())),
+            }
+        }
+        wrong.extend(warned);
         for (i, line) in src.lines().enumerate() {
             let n = i as u32 + 1;
             let found = got.remove(&n).unwrap_or_default();

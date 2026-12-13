@@ -118,7 +118,17 @@ class List<T> : IEnumerable<T> {
 	// surface, so it works for any same-typed list.
 	// N33: any sequence of T (a list, a fixed-size array, a span, …).
 	public void AddRange(Span<T> items) {
-		for (int i = 0; i < items.Length; i++) { this.Add(items[i]); }
+		// (N42: they may be this list's own: the old block goes last.)
+		let count = items.Length;
+		let old = this.mItems;
+		if (this.mCount + count > this.mCap) {
+			while (this.mCount + count > this.mCap) { this.mCap = this.mCap * 2; }
+			this.mItems = Internal.Malloc(this.mCap * strideof(T));
+			for (int i = 0; i < this.mCount; i++) { this.mItems[i] = old[i]; }
+		}
+		for (int i = 0; i < count; i++) { this.mItems[this.mCount + i] = items.Ptr[i]; }
+		this.mCount = this.mCount + count;
+		if (old != this.mItems) { Internal.Free(old); }
 	}
 	public void AddRange<TEnum>(TEnum items) where TEnum : IEnumerable<T> {
 		for (let item in items.GetEnumerator()) {
