@@ -13817,7 +13817,17 @@ fn arg_is_pending(e: &Expr, src: &str) -> bool {
         // `Enum.Case(args)` has a `Member`/`Ident` callee, not a `DotIdent`, so
         // it stays concrete.
         Expr::Call { callee, .. } => matches!(&**callee, Expr::DotIdent { .. }),
+        // N41: `list.Add(("a", .(1)))`.
+        Expr::Tuple { elems, .. } => elems.iter().any(|e| arg_is_pending(tuple_elem(e), src)),
         _ => false,
+    }
+}
+
+/// The value of an element of a tuple, written with a name or without.
+fn tuple_elem(e: &Expr) -> &Expr {
+    match e {
+        Expr::Named { value, .. } => value,
+        e => e,
     }
 }
 
@@ -13841,6 +13851,8 @@ enum PendingKind<'a> {
     Any,
     /// N11: `new .(…)` / `scope .(…)` — takes a class formal.
     NewDot,
+    /// N41: a tuple of so many, one of which is pending: takes such a tuple.
+    Tuple(usize),
 }
 
 /// A classified argument slot for shape-gated resolution (§3.1): a `Concrete`
@@ -13898,6 +13910,7 @@ fn pending_kind<'a>(e: &'a Expr, src: &'a str) -> Option<PendingKind<'a>> {
             }
             _ => None,
         },
+        Expr::Tuple { elems, .. } if arg_is_pending(e, src) => Some(PendingKind::Tuple(elems.len())),
         _ => None,
     }
 }
@@ -13934,6 +13947,8 @@ fn pending_shape_compatible(kind: PendingKind, f: IrType, structs: &StructTable)
         // A `Ref` (class), int/float/ptr/void all disqualify.
         PendingKind::Ctor => matches!(f, IrType::Struct(_)),
         PendingKind::Any => true,
+        PendingKind::Tuple(n) => matches!(f, IrType::Struct(id)
+            if structs.defs[id.0 as usize].name.starts_with("$tuple$") && structs.defs[id.0 as usize].fields.len() == n),
         PendingKind::NewDot => {
             matches!(f, IrType::Ref(id) if matches!(structs.kinds.get(id.0 as usize), Some(StructKind::Ref)))
         }
@@ -22196,6 +22211,15 @@ impl<'a> Lowerer<'a> {
             }
             UnOp::Neg if t.is_int() => (self.fb.bin(IrBin::Sub, zero_of(t), v, t), t),
             UnOp::BitNot if t.is_int() => (self.fb.bin(IrBin::Xor, v, Value::int(-1, t), t), t),
+            // N41: of a `struct Id : int`.
+            UnOp::Neg | UnOp::BitNot
+                if let IrType::Struct(id) = t
+                    && let Some(&n) = self.structs.prim_backed.get(&id) =>
+            {
+                let a = self.coerce_cast(v, t, n);
+                let (v, vt) = self.unary_rest(op, a, n);
+                if vt == n { (self.coerce_cast(v, n, t), t) } else { (v, vt) }
+            }
             UnOp::Neg | UnOp::BitNot => (undef(t), t),
             UnOp::Not => (self.fb.cmp(CmpPred::Eq, v, zero_of(t)), IrType::Bool),
             // `*deref` / `&addr-of` need pointer lvalues — later. (PreInc/
@@ -23254,6 +23278,25 @@ impl<'a> Lowerer<'a> {
             r = self.fb.call(b.full_name, vec![r], b.ret);
             (lt, rt) = (a.ret, b.ret);
         }
+        // N41: two of a `struct Id : int`, or one and a whole number added to
+        // it: their numbers (an ordering of two stopped the program).
+        let num = |t: IrType| match t {
+            IrType::Struct(id) => self.structs.prim_backed.get(&id).copied(),
+            _ => None,
+        };
+        let same = lt == rt && matches!(op, AstBin::Eq | AstBin::Ne | AstBin::Lt | AstBin::Le | AstBin::Gt | AstBin::Ge | AstBin::Compare);
+        let sum = matches!(op, AstBin::Add | AstBin::Sub) && (rt.is_int() || lt.is_int())
+            || lt == rt && matches!(op, AstBin::Add | AstBin::Sub | AstBin::Mul | AstBin::Div | AstBin::Mod | AstBin::BitAnd | AstBin::BitOr | AstBin::BitXor);
+        if (same || sum)
+            && let Some(n) = num(lt).or(num(rt))
+            && let Some(whole) = num(lt).map(|_| lt).or(num(rt).map(|_| rt))
+        {
+            let a = self.coerce_cast(l, lt, n);
+            let b = self.coerce_cast(r, rt, n);
+            let (v, t) = self.binary_values(op, between, lhs, rhs, (a, n), (b, n), None, src);
+            if same { return (v, t) }
+            return (self.coerce_cast(v, t, whole), whole);
+        }
         // N37: a String and the text a `var s = "a"` holds, or that text and a
         // literal: by content (they compared addresses).
         if matches!(op, AstBin::Eq | AstBin::Ne) && !strict {
@@ -23418,6 +23461,15 @@ impl<'a> Lowerer<'a> {
 
     /// Emit a value-producing arithmetic/bitwise op of result type `ty`.
     fn arith(&mut self, op: AstBin, l: Value, r: Value, ty: IrType) -> Value {
+        // N41: `id += 2` of a `struct Id : int`.
+        if let IrType::Struct(id) = ty
+            && let Some(&n) = self.structs.prim_backed.get(&id)
+        {
+            let l = self.coerce_cast(l, ty, n);
+            let r = self.coerce_cast(r, ty, n);
+            let v = self.arith(op, l, r, n);
+            return self.coerce_cast(v, n, ty);
+        }
         let f = ty.is_float();
         let s = ty.is_signed();
         let irop = match op {
@@ -33698,6 +33750,15 @@ impl<'a> Lowerer<'a> {
                     v
                 } else if self.instance_operator(sym, slot.clone(), ty, None) {
                     self.fb.load(slot, ty)
+                } else if let IrType::Struct(id) = ty
+                    && let Some(&n) = self.structs.prim_backed.get(&id)
+                    && n.is_int()
+                {
+                    let a = self.coerce_cast(cur.clone(), ty, n);
+                    let a = self.fb.bin(IrBin::Add, a, Value::int(delta, n), n);
+                    let v = self.coerce_cast(a, n, ty);
+                    self.fb.store(slot, v.clone());
+                    v
                 } else {
                     self.diag_at(operand.span(), src, &format!("this type has no `operator{sym}`"));
                     undef(ty)

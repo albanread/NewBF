@@ -172,7 +172,7 @@ impl<'a> Index<'a> {
                     }
                     let here = self.place_in(*i, *p);
                     let tys: Vec<Ty> = params.iter().map(|p| self.ty(&p.ty, &here)).collect();
-                    let found = || Some(((*t).clone(), enum_operator_name(*name), self.ty(return_ty, &here), tys.clone()));
+                    let found = || Some(((*t).clone(), if self.files[p.file].user { enum_operator_name(*name) } else { CORLIB_MINUS.into() }, self.ty(return_ty, &here), tys.clone()));
                     if tys.iter().zip(of).all(|(p, t)| p == *t) {
                         return found();
                     }
@@ -245,6 +245,10 @@ pub fn enum_operator_symbol(name: &str) -> Option<&str> {
     let s = name.strip_prefix("operator")?.trim();
     (!s.is_empty() && !s.starts_with(|c: char| c.is_alphanumeric())).then_some(s)
 }
+
+/// N41: the corlib's files are not edited: `TimeSpan`'s `-` has this name there
+/// too, the one such operator it has.
+const CORLIB_MINUS: &str = "__nboperator_minus";
 
 /// What the operator of an enum whose name is at `name` is called.
 pub fn enum_operator_name(name: newbf_lexer::Span) -> String {

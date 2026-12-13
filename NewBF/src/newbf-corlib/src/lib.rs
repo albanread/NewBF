@@ -91,6 +91,8 @@ pub fn prelude() -> &'static [(&'static str, &'static str)] {
         ("Mixins.bf", include_str!("../bf/Mixins.bf")),
         ("MethodApply.bf", include_str!("../bf/MethodApply.bf")),
         ("IO.bf", include_str!("../bf/IO.bf")),
+        ("MemoryStream.bf", include_str!("../bf/MemoryStream.bf")),
+        ("TimeSpan.bf", include_str!("../bf/TimeSpan.bf")),
         // N4/DE-T0: the `event` backing store (verbs hand-emitted in sema).
         ("Delegate.bf", include_str!("../bf/Delegate.bf")),
         // N6: Action / Action<T…> / Func<…> / Predicate<T> (generic delegates).
@@ -151,6 +153,8 @@ pub fn left_out_unless(file: &str) -> Option<&'static [&'static str]> {
         "Threading.bf" => &["Thread", "Monitor", "WaitEvent"],
         "Interlocked.bf" => &["Interlocked"],
         "IO.bf" => &["File", "Directory", "Stream", "Path", "Environment", "Encoding"],
+        "MemoryStream.bf" => &["MemoryStream"],
+        "TimeSpan.bf" => &["TimeSpan"],
         "ProgramArgs.bf" => &["String[]"],
         "BumpAllocator.bf" => &["BumpAllocator", "ListWithAlloc", "StringWithAlloc"],
         "Reflect.bf" => &[
