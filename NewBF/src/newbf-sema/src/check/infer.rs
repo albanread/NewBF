@@ -3988,6 +3988,8 @@ impl<'a, 'x> Checker<'a, 'x> {
         let vals = self.given(&cands, args);
         self.friend -= friend;
         let chosen = self.resolve_call(&cands, args, &vals, known, n, span);
+        let opaque = if chosen.is_none() { self.opaque(&cands, args, &vals) } else { None };
+        let chosen = chosen.or(opaque.as_ref().map(|o| o.0));
         self.name_printed(&cands, chosen, args, &vals, name);
         let Some(i) = chosen else {
             self.leave_twins(&cands, n);
@@ -4162,7 +4164,8 @@ impl<'a, 'x> Checker<'a, 'x> {
         }
         let from_edit = self.edits.len();
         if let Some((k, _)) = twin {
-            self.edit(name.hi, format!("{}{k}", newbf_ir::TWIN_MARK));
+            let unless = opaque.map_or(String::new(), |o| format!("/*!{}*/", o.1));
+            self.edit(name.hi, format!("{}{k}{unless}", newbf_ir::TWIN_MARK));
         }
         if targs.is_empty() {
             self.infer_targs(&cands, i, name, args, &vals, twin.is_some());
@@ -4853,6 +4856,61 @@ impl<'a, 'x> Checker<'a, 'x> {
         best.map(|(_, i)| i)
     }
 
+    /// N42: `F(v)` of a `T v`, where `F<T>(T)` stands beside `F<T>(T[])`: the
+    /// one that takes any `T`. Which would be the better one where `T` is an
+    /// array is told to lowering, that refuses such an instance.
+    fn opaque(&self, cands: &[Cand<'a>], args: &[Expr], vals: &[Val]) -> Option<(usize, String)> {
+        fn open(t: &Ty) -> bool {
+            match t {
+                Ty::Param(_) => true,
+                Ty::Array(t, _) | Ty::Ptr(t) | Ty::Nullable(t) | Ty::Sized(t, _) => open(t),
+                Ty::Named(_, a) => a.iter().any(open),
+                Ty::Tuple(e) => e.iter().any(|(_, t)| open(t)),
+                _ => false,
+            }
+        }
+        // What `t` wants a type parameter in `v` to be.
+        fn asks<'t>(t: &'t Ty, v: &Ty, out: &mut Vec<&'t Ty>) {
+            match (t, v) {
+                (Ty::Param(_), _) => {}
+                (t, Ty::Param(_)) => out.push(t),
+                (Ty::Array(t, _), Ty::Array(v, _)) | (Ty::Ptr(t), Ty::Ptr(v)) | (Ty::Nullable(t), Ty::Nullable(v)) => asks(t, v, out),
+                (Ty::Named(i, a), Ty::Named(j, b)) if i == j => a.iter().zip(b.iter()).for_each(|(t, v)| asks(t, v, out)),
+                _ => {}
+            }
+        }
+        if !vals.iter().any(|v| open(&v.ty)) || !cands.iter().all(|c| self.twin(&c.mem).is_some()) {
+            return None;
+        }
+        let ok: Vec<usize> = (0..cands.len())
+            .filter(|&i| cands[i].tys.len() == vals.len() && self.takes(&cands[i], args) && self.fit(&cands[i], args, vals) != Tri::No)
+            .collect();
+        let wants = |i: usize| {
+            let mut out = Vec::new();
+            cands[i].tys.iter().zip(vals).for_each(|(t, v)| asks(t, &v.ty, &mut out));
+            out
+        };
+        let any: Vec<usize> = ok.iter().copied().filter(|&i| wants(i).is_empty()).collect();
+        let one = match any[..] {
+            [] => return None,
+            [i] => i,
+            _ => self.best(cands, &any, vals)?,
+        };
+        let mut kinds = Vec::new();
+        for t in ok.iter().flat_map(|&i| wants(i)) {
+            let kind = match t {
+                Ty::Array(..) | Ty::Ptr(_) => "ptr",
+                Ty::Nullable(_) => "Nullable",
+                Ty::Named(id, _) => self.ix.decls[*id].name,
+                _ => return None,
+            };
+            if !kinds.contains(&kind) {
+                kinds.push(kind);
+            }
+        }
+        (!kinds.is_empty()).then(|| (one, kinds.join(" ")))
+    }
+
     /// The one of `ok` that is better than each other: none of its parameters
     /// is worse, and one is closer to the argument (its type goes into the
     /// other's, not the other way). Of two alike, the one that is not generic.
@@ -4905,6 +4963,19 @@ impl<'a, 'x> Checker<'a, 'x> {
             let wide = |c: &Cand<'a>| c.tys.iter().filter(|t| matches!(t, Ty::Param(_))).count();
             if wide(x) != wide(y) {
                 return wide(x) < wide(y);
+            }
+            // (N42: `F(T[][])` before `F(T[])`.)
+            fn deep(t: &Ty) -> usize {
+                match t {
+                    Ty::Array(t, _) | Ty::Ptr(t) | Ty::Nullable(t) | Ty::Sized(t, _) => 1 + deep(t),
+                    Ty::Named(_, a) => a.iter().map(deep).sum::<usize>() + 1,
+                    Ty::Tuple(e) => e.iter().map(|(_, t)| deep(t)).sum::<usize>() + 1,
+                    _ => 0,
+                }
+            }
+            let depth = |c: &Cand<'a>| c.tys.iter().map(deep).sum::<usize>();
+            if depth(x) != depth(y) {
+                return depth(x) > depth(y);
             }
             // (What a `T` is here may meet the other as well.)
             let sure = ok.iter().all(|&i| self.meets(&cands[i], vals) != Tri::Maybe);
@@ -5379,9 +5450,10 @@ impl<'a, 'x> Checker<'a, 'x> {
             .own(m.owner, &[], name.text(self.ix.src(m.part.file)))
             .iter()
             .filter_map(shape)
-            .filter(|s| (s.0, &s.1, &s.2) == (me.0, &me.1, &me.2))
+            // (N42: or in the types, `F<T>(T a)` beside `F<T>(T[] a)`.)
+            .filter(|s| (s.0, s.1.len(), &s.2) == (me.0, me.1.len(), &me.2))
             .map(|s| {
-                asks |= !s.4;
+                asks |= !s.4 || s.1 != me.1;
                 s.3
             })
             .collect();

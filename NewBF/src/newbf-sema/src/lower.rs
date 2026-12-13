@@ -21760,6 +21760,7 @@ impl<'a> Lowerer<'a> {
                 })
             }
             Expr::Call { span, callee, args } => {
+                self.opaque_targs(callee, src);
                 // N31: `f.Invoke(args)` on a `function`/`delegate` local or
                 // parameter is `f(args)`.
                 if let Expr::Member { base, name, conditional: false, .. } = &**callee
@@ -31165,6 +31166,26 @@ impl<'a> Lowerer<'a> {
         self.scopes.pop();
         self.mixin_place = place;
         r
+    }
+
+    /// N42: `F/*!ptr List*/<T>(v)`: the checks took the `F` for any `T`, but
+    /// there is one for a pointer or a `List`, which `T` is in this instance.
+    fn opaque_targs(&self, callee: &Expr, src: &str) {
+        let Expr::Generic { base, args, .. } = callee else { return };
+        let Some(note) = src.get(..args.first().map_or(0, |a| a.span().lo as usize)).and_then(|b| b.trim_end().strip_suffix('<')?.strip_suffix("*/")) else { return };
+        let Some((_, kinds)) = note.rsplit_once("/*!") else { return };
+        for a in args {
+            let t = targ_ty(a, src, self.structs, self.env);
+            let is = |k: &str| match t {
+                IrType::Ptr => k == "ptr",
+                IrType::Ref(id) | IrType::Struct(id) => self.structs.defs[id.0 as usize].name.split('$').next() == Some(k),
+                _ => false,
+            };
+            if kinds.split(' ').any(is) {
+                let n = base.span().text(src);
+                self.diag_at(base.span(), src, &format!("which `{n}` is meant here depends on what `{}` is, and there is a closer one for this type, which NewBF cannot choose here", a.span().text(src)));
+            }
+        }
     }
 
     /// N42: whether `e` is a mixin or a block that ends with `ref a`.
