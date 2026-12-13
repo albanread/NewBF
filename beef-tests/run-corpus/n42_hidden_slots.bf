@@ -20,15 +20,15 @@ class Program {
     static int F<T>(T t) where T : A => t.mX;
     public static int Main() {
         B b = scope B(); C c = scope C(); A a = b;
-        Out.Line(scope $"{Call(b)} {Call(c)} {Call<A>(b)} {b.M()} {c.M()} {((B)c).M()} {a.M()} {((IM)b).M()}");
-        Out.Line(scope $"{Call(scope A3())} {Call(scope A2())} {scope A3().M()}");
-        Out.Line(scope $"{GetP(b)} {GetD(b)} {((IM)b).D()} {F(b)} {b.mX} {a.mX}");
-        SetP(b, 30); Out.Line(scope $"{b.mX} {a.mV} {a.mX}");
-        Set2(ref b, 40); Out.Line(scope $"{b.mX} {a.mV} {a.mX}");
-        X x = scope X(); Out.Line(scope $"{Call(x)} {x.M()} {GetP(x)} {x.P}");
-        S2 s = .(); s.mX = 3; Set2(ref s, 5); Out.Line(scope $"{Call(s)} {GetP(s)} {s.mX} {s.M()} {GetD(s)}");
-        IM i = s; Out.Line(scope $"{i.M()} {Call(i)} {GetP(i)}"); 
-        return Out.Done(
+        Seen.Line(scope $"{Call(b)} {Call(c)} {Call<A>(b)} {b.M()} {c.M()} {((B)c).M()} {a.M()} {((IM)b).M()}");
+        Seen.Line(scope $"{Call(scope A3())} {Call(scope A2())} {scope A3().M()}");
+        Seen.Line(scope $"{GetP(b)} {GetD(b)} {((IM)b).D()} {F(b)} {b.mX} {a.mX}");
+        SetP(b, 30); Seen.Line(scope $"{b.mX} {a.mV} {a.mX}");
+        Set2(ref b, 40); Seen.Line(scope $"{b.mX} {a.mV} {a.mX}");
+        X x = scope X(); Seen.Line(scope $"{Call(x)} {x.M()} {GetP(x)} {x.P}");
+        S2 s = .(); s.mX = 3; Set2(ref s, 5); Seen.Line(scope $"{Call(s)} {GetP(s)} {s.mX} {s.M()} {GetD(s)}");
+        IM i = s; Seen.Line(scope $"{i.M()} {Call(i)} {GetP(i)}"); 
+        return Seen.Done(
             "1 1 1 50 77 77 1 1\n" +
             "9 9 10\n" +
             "5 100 100 1 50 1\n" +
@@ -41,7 +41,7 @@ class Program {
 }
 
 /// Keeps the lines written, and at the end compares them with what they should be.
-static class Out {
+static class Seen {
     static String sText = new String() ~ delete _;
     public static void Line(StringView s) { sText.Append(s); sText.Append('\n'); }
     public static void Line(int n) { sText.AppendF("{}\n", n); }

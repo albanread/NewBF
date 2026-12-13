@@ -255,6 +255,12 @@ struct StructTable {
     unions: HashSet<StructId>,
     /// N40: what a value struct's `[CRepr]`, `[Packed(n)]` and `[Align(n)]` say.
     reprs: HashMap<StructId, Repr>,
+    /// N42: the program's own classes and structs whose fields upstream puts in
+    /// the order that leaves the least room between them: those that say
+    /// neither `[Ordered]` nor `[CRepr]` nor `[Packed]`.
+    own_order: HashSet<StructId>,
+    /// What `moves_fields` found, for this many fields.
+    moved: RefCell<HashMap<StructId, (usize, bool)>>,
     /// N20: every namespace segment declared (`namespace Tools.Sub` →
     /// `Tools`, `Sub`), so `Tools.Counter.sCount` drops its namespace.
     namespaces: HashSet<String>,
@@ -2869,6 +2875,9 @@ fn needs_explicit_layout(t: &StructTable, id: StructId) -> bool {
     if t.enum_cases.contains_key(&id) {
         return true;
     }
+    if std::iter::successors(Some(id), |c| t.bases[c.0 as usize]).any(|c| moves_fields(t, c)) {
+        return true;
+    }
     let mut cur = Some(id);
     while let Some(c) = cur {
         if !matches!(t.kinds[c.0 as usize], StructKind::Value) {
@@ -2884,6 +2893,96 @@ fn needs_explicit_layout(t: &StructTable, id: StructId) -> bool {
         cur = t.bases[c.0 as usize];
     }
     false
+}
+
+/// N42: whether the fields `id` itself declares do not lie in their order.
+fn moves_fields(t: &StructTable, id: StructId) -> bool {
+    if !t.own_order.contains(&id) {
+        return false;
+    }
+    let count = t.defs[id.0 as usize].fields.len();
+    let known = t.moved.borrow().get(&id).copied();
+    if let Some((n, moves)) = known
+        && n == count
+    {
+        return moves;
+    }
+    let moves = {
+        let nb = own_fields_from(t, id);
+        let of: Vec<(u64, u64)> = t.defs[id.0 as usize].fields[nb..].iter().map(|f| ty_layout(t, f.ty)).collect();
+        // (Of one alignment, there is nothing to move.)
+        of.iter().any(|f| f.1 != of[0].1) && {
+            let start = t.bases[id.0 as usize].map_or(0, |b| struct_layout(t, b).size);
+            fields_order(&of, start).iter().enumerate().any(|(i, k)| i != *k)
+        }
+    };
+    t.moved.borrow_mut().insert(id, (count, moves));
+    moves
+}
+
+/// N42: code outside of the program is given a struct whose fields do not lie
+/// as they are declared, which a struct for it has to say with `[CRepr]`.
+fn warn_moved_fields(params: &[newbf_parser::Param], at: Span, src: &str, file: &str, t: &StructTable, env: TyEnv) {
+    for p in params {
+        let ty = pointer_elem_env(&p.ty, src, t, env).unwrap_or_else(|| lower_ty_env(&p.ty, src, t, env));
+        if let IrType::Struct(id) = ty
+            && std::iter::successors(Some(id), |c| t.bases[c.0 as usize]).any(|c| moves_fields(t, c))
+        {
+            let (line, name) = (line_of(src, at), newbf_ir::user_name(&t.defs[id.0 as usize].name).into_owned());
+            crate::check::warn(format!(
+                "{file}:{line}: warning: the fields of `{name}` do not lie in the order they are declared in, as C's would: write `[CRepr]` before `struct {name}`"
+            ));
+        }
+    }
+}
+
+/// How many of the fields of `id` are those of its base.
+fn own_fields_from(t: &StructTable, id: StructId) -> usize {
+    let i = id.0 as usize;
+    t.bases[i].map_or(0, |b| t.defs[b.0 as usize].fields.len()).min(t.defs[i].fields.len())
+}
+
+/// N42: the order in which fields of these sizes and alignments lie from the
+/// byte `start` on, as upstream has it: the next one is always the first
+/// declared of the widest that would leave no room before it, and where any
+/// place does, those of the widest alignment go together.
+fn fields_order(of: &[(u64, u64)], start: u64) -> Vec<usize> {
+    let width = |a: u64| a.max(1).trailing_zeros() as usize;
+    let mut left: Vec<std::collections::VecDeque<usize>> = Vec::new();
+    for (i, f) in of.iter().enumerate() {
+        left.resize(left.len().max(width(f.1) + 1), Default::default());
+        left[width(f.1)].push_back(i);
+    }
+    let mut out = Vec::with_capacity(of.len());
+    let mut at = start;
+    while out.len() < of.len() {
+        while left.last().is_some_and(|w| w.is_empty()) {
+            left.pop();
+        }
+        let widest = left.len() - 1;
+        let mut w = (at.trailing_zeros() as usize).min(widest);
+        let mut any = false;
+        loop {
+            if let Some(i) = left[w].pop_front() {
+                out.push(i);
+                at = round_up(at, of[i].1) + of[i].0;
+                any = true;
+                if w != widest {
+                    break;
+                }
+            } else if w == 0 {
+                break;
+            } else {
+                w -= 1;
+            }
+        }
+        if !any {
+            let i = left.iter_mut().find_map(|w| w.pop_front()).expect("a field is left");
+            out.push(i);
+            at = round_up(at, of[i].1) + of[i].0;
+        }
+    }
+    out
 }
 
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -2951,11 +3050,7 @@ fn struct_layout(t: &StructTable, id: StructId) -> newbf_ir::ExplicitLayout {
         let align = align.max(da);
         return newbf_ir::ExplicitLayout { offsets, size, align };
     }
-    let base = match t.kinds[id.0 as usize] {
-        StructKind::Value => t.bases[id.0 as usize],
-        _ => None,
-    };
-    let (mut offsets, start, mut align, nb) = match base {
+    let (mut offsets, start, mut align, nb) = match t.bases[id.0 as usize] {
         Some(b) if needs_explicit_layout(t, id) => {
             let bl = struct_layout(t, b);
             let nb = t.defs[b.0 as usize].fields.len().min(fields.len());
@@ -2977,6 +3072,20 @@ fn struct_layout(t: &StructTable, id: StructId) -> newbf_ir::ExplicitLayout {
             let (fs, fa) = ty_layout(t, f.ty);
             offsets.push(off);
             size = size.max(off + fs);
+            align = align.max(fa);
+        }
+    } else if moves_fields(t, id) {
+        let of: Vec<(u64, u64)> = own.iter().map(|f| ty_layout(t, f.ty)).collect();
+        offsets.resize(nb + of.len(), 0);
+        // (Upstream puts what follows a struct in the room at that one's end.
+        // Here a copy of the struct may write to it.)
+        let mut off = start;
+        for i in fields_order(&of, start) {
+            let (fs, fa) = of[i];
+            off = round_up(off, fa);
+            offsets[nb + i] = off;
+            size = size.max(off + fs);
+            off += round_up(fs, fa);
             align = align.max(fa);
         }
     } else {
@@ -7141,6 +7250,14 @@ fn fill_members_at(
         {
             t.unions.insert(id);
         }
+        let ordered = td.attributes.iter().any(|a| {
+            let n = a.name.span().text(src);
+            let n = n.rsplit('.').next().unwrap_or(n);
+            matches!(n.strip_suffix("Attribute").unwrap_or(n), "Ordered" | "CRepr" | "Packed" | "Union")
+        });
+        if !ordered && matches!(kind, StructKind::Value | StructKind::Ref) && crate::projects::project_of(td.name.file) != 0 {
+            t.own_order.insert(id);
+        }
         // N40: `[CRepr]`, `[Packed]`, `[Align(16)]`.
         if matches!(kind, StructKind::Value) {
             let mut repr = Repr::default();
@@ -10090,13 +10207,21 @@ const ATTR_BUILTIN_MARKERS: &[&str] = &[
 /// The declared fields of `id` (not a class's `$header`), with their physical
 /// index in the struct body (which the backend turns into an offset).
 fn reflected_fields(structs: &StructTable, id: StructId) -> Vec<FieldMeta> {
-    structs.defs[id.0 as usize]
-        .fields
-        .iter()
-        .enumerate()
-        .filter(|(_, f)| !f.name.starts_with('$'))
-        .map(|(idx, f)| FieldMeta { name: f.name.clone(), ty: f.ty, field_index: idx as u32, query: None })
-        .collect()
+    // (N42: as upstream lists them: the type's own first, then its base's; the
+    // field of a property `P { get; set; }` is called `prop__P`.)
+    let fields = &structs.defs[id.0 as usize].fields;
+    let mut to = fields.len();
+    let mut out = Vec::with_capacity(to);
+    for c in std::iter::successors(Some(id), |c| structs.bases[c.0 as usize]) {
+        let from = own_fields_from(structs, c).min(to);
+        out.extend(fields[from..to].iter().enumerate().filter(|(_, f)| !f.name.starts_with('$')).map(|(i, f)| {
+            let name = newbf_ir::user_name(&f.name);
+            let name = name.strip_suffix("$prop").map_or(name.to_string(), |p| format!("prop__{p}"));
+            FieldMeta { name, ty: f.ty, field_index: (from + i) as u32, query: None }
+        }));
+        to = from;
+    }
+    out
 }
 
 /// One `MethodMeta` per overload, sorted by `(name, symbol)` so the order is
@@ -10104,9 +10229,10 @@ fn reflected_fields(structs: &StructTable, id: StructId) -> Vec<FieldMeta> {
 fn reflected_methods(structs: &StructTable, id: StructId) -> Vec<MethodMeta> {
     let mut ms: Vec<MethodMeta> = structs.methods[id.0 as usize]
         .iter()
+        .filter(|(name, _)| !name.contains(newbf_ir::VIA_MARK))
         .flat_map(|(name, sigs)| {
             sigs.iter().map(|sig| MethodMeta {
-                name: name.clone(),
+                name: newbf_ir::user_name(name).into_owned(),
                 symbol: sig.full_name.clone(),
                 param_count: explicit_param_count(sig),
                 query: None,
@@ -11815,6 +11941,7 @@ pub fn lower_program(files: &[SourceFile<'_>], _program: &Program) -> Module {
         .collect();
     newbf_ir::phase_time("  lower: prelude parse", t_lp);
     let t_rg = std::time::Instant::now();
+    crate::projects::set_files(prelude_units.len(), files.iter().map(|f| f.file));
     let mut gen_rewrites = rewrite_generators(&gen_inputs);
     // N41: a corlib file read again has the methods left out above again.
     for (i, src, unit) in &mut gen_rewrites {
@@ -12057,6 +12184,9 @@ fn lower_all(all: &[SourceFile<'_>]) -> Module {
         let id = StructId(i as u32);
         if needs_explicit_layout(&structs, id) {
             m.explicit_layouts.insert(i as u32, struct_layout(&structs, id));
+        }
+        if !matches!(structs.kinds[i], StructKind::Interface) {
+            m.inst_sizes.insert(i as u32, struct_layout(&structs, id).size);
         }
     }
     // RF-T3: assign each reflectable type a dense, **name-sorted** runtime
@@ -12628,7 +12758,7 @@ fn lower_all(all: &[SourceFile<'_>]) -> Module {
         if d.contains(crate::check::NOTE) {
             *d = crate::check::without_notes(d);
         }
-        if d.contains(newbf_ir::USER_MARK) || d.contains(newbf_ir::TWIN_MARK) || d.contains(newbf_ir::VIA_MARK) {
+        if d.contains("__nb") {
             *d = newbf_ir::user_name(d).into_owned();
         }
     }
@@ -14765,6 +14895,12 @@ fn lower_type_at(
                 }
                 if owner_id.is_some_and(|id| structs.absent_methods.contains(&(id, name.file.0, name.lo))) {
                     continue;
+                }
+                if matches!(body, MethodBody::None)
+                    && modifiers.iter().any(|(mo, _)| matches!(mo, Modifier::Extern))
+                    && crate::projects::project_of(name.file) != 0
+                {
+                    warn_moved_fields(params, *name, src, file_name, structs, env);
                 }
                 let elems = param_elems(params, src, structs, env);
                 // Reuse the table's mangled symbol (it disambiguates overloads)
@@ -29724,7 +29860,7 @@ impl<'a> Lowerer<'a> {
             return self.lower_array_new_init(elem, None, values, src);
         }
         if let Some(id) = dot_target.or_else(|| self.new_class_id(operand, src)) {
-            let size = self.fb.size_of(id);
+            let size = self.object_size(id);
             // MS-T7: a user-written `new T(…)` — name the site at the `new`
             // operand's span (the enclosing function comes from `self.fb`).
             let p = self.heap_alloc(
@@ -29837,8 +29973,14 @@ impl<'a> Lowerer<'a> {
         self.string_of(id, cstr)
     }
 
+    /// N42: what an object of the class `id` takes (upstream's `InstanceSize`,
+    /// which `Type.InstanceSize` gives too).
+    fn object_size(&self, id: StructId) -> Value {
+        Value::int(struct_layout(self.structs, id).size as i128, IrType::I64)
+    }
+
     fn string_of(&mut self, id: StructId, cstr: Value) -> Value {
-        let size = self.fb.size_of(id);
+        let size = self.object_size(id);
         // MS-T7: a target-typed String literal is compiler-synthesized sugar (not
         // a user `new`), so it carries no named site (memory-safety.md §B1).
         let p = self.heap_alloc(size, AllocKind::Object(id), IrType::Ref(id), None);
@@ -29870,7 +30012,7 @@ impl<'a> Lowerer<'a> {
         };
         // new String(): newbf_alloc the body, store the ClassVData header
         // (RF-T2: never null — String is a `StructKind::Ref`), run the 0-arg ctor.
-        let size = self.fb.size_of(id);
+        let size = self.object_size(id);
         // MS-T7: interpolated-string sugar is compiler-synthesized (not a user
         // `new`), so it carries no named site (memory-safety.md §B1).
         let s = self.heap_alloc(size, AllocKind::Object(id), IrType::Ref(id), None);
@@ -31240,7 +31382,7 @@ impl<'a> Lowerer<'a> {
         let Some(bid) = self.box_class(key, t) else { return (undef(obj), obj) };
         let b = match heap {
             Some(site) => {
-                let sz = self.fb.size_of(bid);
+                let sz = self.object_size(bid);
                 self.heap_alloc(sz, AllocKind::Object(bid), IrType::Ref(bid), Some(site))
             }
             // N37: an object that lives until its place in the program is
@@ -31250,7 +31392,7 @@ impl<'a> Lowerer<'a> {
                 let slot = self.fb.entry_null_slot();
                 let old = self.fb.load(slot.clone(), IrType::Ptr);
                 self.fb.call("newbf_free", vec![old], IrType::Void);
-                let sz = self.fb.size_of(bid);
+                let sz = self.object_size(bid);
                 let b = self.heap_alloc_boxed(sz, bid);
                 self.fb.store(slot.clone(), b.clone());
                 self.box_slots.push(slot);

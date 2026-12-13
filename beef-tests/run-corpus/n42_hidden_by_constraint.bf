@@ -26,14 +26,14 @@ class Program {
     static int Lst<T>(List<T> t) where T : IM { int n = 0; for (var x in t) n += x.M(); return n; }
     public static int Main() {
         B b = scope B(); C c = scope C();
-        Out.Line(scope $"{Call(b)} {Call(c)} {Call<A>(b)} {CallI(b)} {CallI(c)} {b.M()}");
-        Out.Line(scope $"{CallS(scope E())} {CallB(b)} {CallA(b)} {CallA(c)} {CallAI(b)} {CallAI(c)}");
+        Seen.Line(scope $"{Call(b)} {Call(c)} {Call<A>(b)} {CallI(b)} {CallI(c)} {b.M()}");
+        Seen.Line(scope $"{CallS(scope E())} {CallB(b)} {CallA(b)} {CallA(c)} {CallAI(b)} {CallAI(c)}");
         SB sb = .();
-        Out.Line(scope $"{Call(sb)} {CallI((IM)sb)}");
-        Out.Line(scope $"{G<B>.Go(b)} {G<C>.Go(c)} {G<SB>.Go(sb)}");
-        H<B> h = scope .(); h.mT = b; Out.Line(h.Go());
-        List<B> l = scope .(); l.Add(b); Out.Line(Lst(l));
-        return Out.Done(
+        Seen.Line(scope $"{Call(sb)} {CallI((IM)sb)}");
+        Seen.Line(scope $"{G<B>.Go(b)} {G<C>.Go(c)} {G<SB>.Go(sb)}");
+        H<B> h = scope .(); h.mT = b; Seen.Line(h.Go());
+        List<B> l = scope .(); l.Add(b); Seen.Line(Lst(l));
+        return Seen.Done(
             "11 33 11 11 33 2\n" +
             "107 22 11 11 11 11\n" +
             "44 44\n" +
@@ -44,7 +44,7 @@ class Program {
 }
 
 /// Keeps the lines written, and at the end compares them with what they should be.
-static class Out {
+static class Seen {
     static String sText = new String() ~ delete _;
     public static void Line(StringView s) { sText.Append(s); sText.Append('\n'); }
     public static void Line(int n) { sText.AppendF("{}\n", n); }

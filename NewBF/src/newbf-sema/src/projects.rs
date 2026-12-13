@@ -14,8 +14,11 @@ use std::collections::HashMap;
 
 use newbf_lexer::FileId;
 
-/// The file ids from here on are the corlib's and the compiler's own.
+/// The file ids from here on are the corlib's and the compiler's own; those
+/// from the second on say the place of a file, of the corlib's and then the
+/// program's, that was written anew.
 const OWN_FILES: u32 = 10_000;
+const ANEW: std::ops::Range<u32> = 50_000..100_000;
 
 #[derive(Default)]
 struct Projects {
@@ -23,6 +26,8 @@ struct Projects {
     of: HashMap<u32, u16>,
     /// Bit `b` of `sees[a]`: `a` depends on `b`.
     sees: Vec<u64>,
+    /// The corlib's files, by their number, and the program's, by their ids.
+    anew: (u32, Vec<FileId>),
 }
 
 thread_local! {
@@ -43,11 +48,23 @@ pub fn set_projects(files: &[(FileId, u16)], needs: &[Vec<u16>]) {
         }
         sees.push(all);
     }
-    PROJECTS.with(|x| *x.borrow_mut() = Projects { of: files.iter().map(|(f, p)| (f.0, *p)).collect(), sees });
+    PROJECTS.with(|x| *x.borrow_mut() = Projects { of: files.iter().map(|(f, p)| (f.0, *p)).collect(), sees, anew: (0, Vec::new()) });
+}
+
+/// The files that are lowered now, in their order.
+pub(crate) fn set_files(corlib: usize, files: impl Iterator<Item = FileId>) {
+    PROJECTS.with(|p| p.borrow_mut().anew = (corlib as u32, files.collect()));
 }
 
 /// The project of a file.
 pub(crate) fn project_of(file: FileId) -> u16 {
+    if ANEW.contains(&file.0) {
+        let old = PROJECTS.with(|p| {
+            let anew = &p.borrow().anew;
+            (file.0 - ANEW.start).checked_sub(anew.0).and_then(|i| anew.1.get(i as usize).copied())
+        });
+        return old.filter(|f| f.0 < ANEW.start).map_or(0, project_of);
+    }
     if file.0 >= OWN_FILES {
         return 0;
     }

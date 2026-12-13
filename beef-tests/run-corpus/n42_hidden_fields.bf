@@ -13,16 +13,16 @@ class Program {
     static String H<T>(T t) where T : A => t.mS;
     public static int Main() {
         B b = scope B(); A a = b; C c = scope C();
-        Out.Line(scope $"{b.mX} {a.mX} {((A)b).mX} {b.GetA()} {b.GetB()} {b.Q} {a.Q} {A.sN} {B.sN} {C.sN}");
-        Out.Line(scope $"{F(b)} {F<A>(b)} {F(c)} {b.mX} {b.Q}");
-        Out.Line(scope $"{c.mX} {c.GetC()} {c.GetB()} {c.GetA()} {((B)c).mX}");
-        Out.Line(scope $"{a.mS} {b.mS} {H(b)}");
+        Seen.Line(scope $"{b.mX} {a.mX} {((A)b).mX} {b.GetA()} {b.GetB()} {b.Q} {a.Q} {A.sN} {B.sN} {C.sN}");
+        Seen.Line(scope $"{F(b)} {F<A>(b)} {F(c)} {b.mX} {b.Q}");
+        Seen.Line(scope $"{c.mX} {c.GetC()} {c.GetB()} {c.GetA()} {((B)c).mX}");
+        Seen.Line(scope $"{a.mS} {b.mS} {H(b)}");
         T1 t = .(); S s = t;
-        Out.Line(scope $"{t.mX} {t.GetA()} {t.GetB()} {s.mX} {G(t)} {sizeof(T1)}");
+        Seen.Line(scope $"{t.mX} {t.GetA()} {t.GetB()} {s.mX} {G(t)} {sizeof(T1)}");
         b.mX++; b.mX = b.mX + 1; a.mX--; int* p = &b.mX; *p += 1;
-        Out.Line(scope $"{b.mX} {a.mX}");
-        var i = scope B() { mX = 77 }; Out.Line(scope $"{i.mX} {((A)i).mX}");
-        return Out.Done(
+        Seen.Line(scope $"{b.mX} {a.mX}");
+        var i = scope B() { mX = 77 }; Seen.Line(scope $"{i.mX} {((A)i).mX}");
+        return Seen.Done(
             "50 1 1 103 5010 9 3 4 5 5\n" +
             "6004 11005 6004 50 9\n" +
             "2.5 2.5 5015 604 50\n" +
@@ -34,7 +34,7 @@ class Program {
 }
 
 /// Keeps the lines written, and at the end compares them with what they should be.
-static class Out {
+static class Seen {
     static String sText = new String() ~ delete _;
     public static void Line(StringView s) { sText.Append(s); sText.Append('\n'); }
     public static void Line(int n) { sText.AppendF("{}\n", n); }

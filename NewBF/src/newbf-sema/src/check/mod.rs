@@ -125,6 +125,15 @@ thread_local! {
     static WARNINGS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+pub(crate) fn warn(message: String) {
+    WARNINGS.with(|w| {
+        let mut all = w.borrow_mut();
+        if !all.contains(&message) {
+            all.push(message);
+        }
+    });
+}
+
 /// N42: what the last program that was lowered on this thread is warned of:
 /// `file:line: warning: …`. None of it keeps the program from being built.
 pub fn take_warnings() -> Vec<String> {

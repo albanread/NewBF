@@ -77,7 +77,8 @@ class Program {
 		let o = scope Outer<int16>();
 		o.mSeed = 7;
 		if (Count2<Outer<int16>.Cursor, int16>(o.Walk(5)) != 5) { bad |= 16; }
-		if (SizeOf<Outer<int16>.Cursor>() != 16) { bad |= 32; }
+		// (N42: the `int` lies first.)
+		if (SizeOf<Outer<int16>.Cursor>() != 10) { bad |= 32; }
 		if (SizeOf<Outer<int16>.Cursor>() != sizeof(Outer<int16>.Cursor)) { bad |= 64; }
 		let l = scope List<Outer<int16>.Cursor>();
 		l.Add(o.Walk(2));

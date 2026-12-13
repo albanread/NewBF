@@ -13,16 +13,16 @@ class Program {
     static int Q(function int(int) f) => f(3);
     static int Q(function int(String) f) => f("xy");
     public static int Main() {
-        Out.Line(F(scope (s) => s.Length));
-        Out.Line(F(scope (s) => s + 1));
-        Out.Line(F(scope (s) => s.Length));
-        Out.Line(H(scope (a) => a > 0));
-        Out.Line(H(scope (a) => a + 5));
-        Out.Line(K(scope (a, b) => a));
-        Out.Line(Q((s) => s.Length));
-        Out.Line(Q((s) => s + 1));
-        G(scope (x) => { Out.Line(x.Length); });
-        return Out.Done(
+        Seen.Line(F(scope (s) => s.Length));
+        Seen.Line(F(scope (s) => s + 1));
+        Seen.Line(F(scope (s) => s.Length));
+        Seen.Line(H(scope (a) => a > 0));
+        Seen.Line(H(scope (a) => a + 5));
+        Seen.Line(K(scope (a, b) => a));
+        Seen.Line(Q((s) => s.Length));
+        Seen.Line(Q((s) => s + 1));
+        G(scope (x) => { Seen.Line(x.Length); });
+        return Seen.Done(
             "40\n" +
             "2\n" +
             "40\n" +
@@ -36,7 +36,7 @@ class Program {
 }
 
 /// Keeps the lines written, and at the end compares them with what they should be.
-static class Out {
+static class Seen {
     static String sText = new String() ~ delete _;
     public static void Line(StringView s) { sText.Append(s); sText.Append('\n'); }
     public static void Line(int n) { sText.AppendF("{}\n", n); }

@@ -12,14 +12,14 @@ class Program {
     static void S<T>() where T : A { T.sN += 2; T.sN = T.sN * 2; }
     public static int Main() {
         S<B>();
-        Out.Line(scope $"{N<B>()} {N<A>()} {K<A>()} {P<B>()} {Q<B>()}");
-        return Out.Done(
+        Seen.Line(scope $"{N<B>()} {N<A>()} {K<A>()} {P<B>()} {Q<B>()}");
+        return Seen.Done(
             "12 12 8 3 12\n");
     }
 }
 
 /// Keeps the lines written, and at the end compares them with what they should be.
-static class Out {
+static class Seen {
     static String sText = new String() ~ delete _;
     public static void Line(StringView s) { sText.Append(s); sText.Append('\n'); }
     public static void Line(int n) { sText.AppendF("{}\n", n); }

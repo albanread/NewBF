@@ -377,8 +377,8 @@ impl<'a> Checker<'a, '_> {
     /// extension's `base.M` still finds it.
     fn hidden_name(&self, n: &str, id: usize, of: Part<'a>) -> String {
         match self.ix.decls[id].parts.iter().position(|p| std::ptr::eq(p.td, of.td)) {
-            None | Some(0) => format!("{n}__root"),
-            Some(k) => format!("{n}__root{k}"),
+            None => format!("{n}{}0", newbf_ir::ROOT_MARK),
+            Some(k) => format!("{n}{}{k}", newbf_ir::ROOT_MARK),
         }
     }
 
