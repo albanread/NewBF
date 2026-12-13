@@ -4296,8 +4296,16 @@ impl<'a, 'x> Checker<'a, 'x> {
     fn is_printed(&self, t: &Ty) -> bool {
         match t {
             Ty::Array(..) | Ty::Tuple(_) => true,
+            Ty::Nullable(of) => matches!(**of, Ty::Prim(_)) || self.is_printed(of),
             // (A `char8*` is text.)
             Ty::Ptr(of) => **of != Ty::Prim(Prim::C8),
+            // N41: a `Result<int>` or an `int?`, though it converts to its value.
+            Ty::Named(_, of)
+                if self.ix.is_corlib(t, "Result")
+                    && of.first().is_some_and(|t| matches!(t, Ty::Prim(_)) || self.is_printed(t)) =>
+            {
+                true
+            }
             Ty::Named(i, _) => {
                 let d = &self.ix.decls[*i];
                 let text = self.ix.corlib_ty("StringView");

@@ -11734,7 +11734,13 @@ pub fn lower_program(files: &[SourceFile<'_>], _program: &Program) -> Module {
         .collect();
     newbf_ir::phase_time("  lower: prelude parse", t_lp);
     let t_rg = std::time::Instant::now();
-    let gen_rewrites = rewrite_generators(&gen_inputs);
+    let mut gen_rewrites = rewrite_generators(&gen_inputs);
+    // N41: a corlib file read again has the methods left out above again.
+    for (i, src, unit) in &mut gen_rewrites {
+        if *i < prelude_units.len() {
+            drop_methods(&mut unit.items, src, &unused);
+        }
+    }
     newbf_ir::phase_time("  lower: source pre-passes", t_rg);
     // N36: what the pre-passes made of the program's own files.
     if std::env::var_os("NEWBF_SRC_DUMP").is_some() {

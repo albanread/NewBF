@@ -15,6 +15,17 @@ class Program
 	static int SizeOf2<T>(T v) => sizeof(T);
 	static Counter sKept ~ delete _;
 
+	static Result<int> Half(int n)
+	{
+		if (n % 2 != 0) return .Err;
+		return n / 2;
+	}
+	static int? Find(int n)
+	{
+		if (n < 0) return null;
+		return n;
+	}
+
 	public static int32 Main()
 	{
 		int bad = 0;
@@ -37,6 +48,13 @@ class Program
 		List<String> names = scope .() { "ant", "cat", "eel" };
 		delegate int(String, StringView) compare = scope (x, y) => StringView(x).CompareTo(y);
 		if (names.BinarySearchAlt(StringView("cat"), compare) != 1 || names.BinarySearchAlt(StringView("dog"), compare) != ~2) bad++;
+		// A Result or a nullable that a call gives is printed as itself.
+		Console.WriteLine(Half(4));
+		Console.WriteLine(Half(3));
+		Console.WriteLine(Find(-1));
+		String o = scope .();
+		o.Append(Half(6));
+		if (o != "Ok(3)") { Console.WriteLine(o); bad++; }
 		return bad == 0 ? 42 : (.)bad;
 	}
 }

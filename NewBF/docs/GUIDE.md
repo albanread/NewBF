@@ -601,6 +601,41 @@ array, a delegate or an interface cannot be called this way
 `Delete`, `Directory.*`, `StreamReader`, `StreamWriter`, and `Path.GetTempPath`.
 These calls return `Result<bool, FileError>`.
 
+**Streams in memory, and lengths of time** (N41, `record_stream.bf`):
+`MemoryStream`, `FixedMemoryStream` and upstream's `Stream` (`Read<T>()`,
+`Write(v)`, `Peek<T>()`, `WriteStrSized32`, `Align`, `CopyTo`, `Position`,
+`Length`), of which a program may derive its own: `TryRead` and `TryWrite` give
+a `Result<int>`. A `FileStream` is read or written from its start: it has no
+`Length` yet, and setting its `Position` stops the program. `TimeSpan` is
+upstream's, but as text it has the invariant form alone (`1.02:03:04.0050000`).
+
+## Rules that N41 made as strict as upstream's
+
+- **A character and a number give a character** (`'a' + 1` is a `char8`), so
+  `int n = c + 1` and `sum + s[i]` need a cast: `(int)c`, `s[i] - '0'` (two
+  characters give a number). `IndexOf`, `Count` and `Length` are `int`: an
+  `int32` takes one with a cast.
+- **A type out of sight is refused**: one in a namespace needs the `using` or
+  the full name. (The corlib's own are found without.)
+- **A result of `Result` that is an error and that nobody looks at stops the
+  program**; `.IgnoreError()` says that it is meant. So does `.Value` of an
+  empty `T?`, and a cast of one to `T`.
+- **Division of whole numbers by 0** is an error for a constant, stops the
+  program where the checks are on, and is the processor's answer (0 on Arm)
+  where they are off.
+- **At compile time** a fault of the program (an index out of range, a
+  `FatalError`, a null) is an error of the call that started it.
+- **An extension's method replaces its type's** of the same parameters, for the
+  type's own code as well; `base.M()` in it calls the one replaced. One that
+  would replace a method of the corlib is refused, and so are two extensions
+  that replace one method.
+- **Of generic methods that differ in `where`**, the narrower clause that is met
+  wins, and a type's own method wins over an extension method of `this T`.
+
+`a?[i]` and `a?.b[i]` are null when `a` is (`null_index.bf`). `(c ? "" : view)`
+and `a ?? new .(3)` take the type of the other side (`joined_types.bf`).
+`s.Trim('-')` takes off a character.
+
 ## Threads
 
 `using System.Threading;` (N41; `threads_basic.bf`, `threads_sync.bf`,
@@ -1059,14 +1094,14 @@ past the end stop a program only where the memory guard is on.
   error). `Variant` (N38) has `Create`, `Get<T>`, `VariantType` and `Dispose`.
 - **Loud, not supported** (N38): the destructor of an allocation
   (`new () => … ~ …`), `typeof` of a pointer or an array.
-- **Refused or not found, though valid** (N40): an allocator given by a mixin
-  (`new:ScopedAlloc! X()`); `?[`; an operator of an enum, `d++`, whose value is
-  used; `new T[n]*(elements)`; a conversion operator declared by a plain enum;
-  `base.M()` in an extension that replaces `M`; a generic extension whose
-  parameters have other names than the type's; a generic type used with both
-  arrays and pointers that deletes its `T`; an argument left out before
-  `params`. The corlib has no `MemoryStream`, no `TimeSpan`, and no way to
-  start a thread.
+- **Refused or not found, though valid** (N40, N41): an allocator given by a
+  mixin (`new:ScopedAlloc! X()`); `new T[n]*(elements)`; `x++` of an enum's own
+  operator as a value, where `x` calls something; `?[` on what a call gives
+  (put it in a variable first); a conversion operator declared by a plain enum;
+  a generic extension whose parameters have other names than the type's; a
+  generic type used with both arrays and pointers that deletes its `T`; an
+  extension that adds constructors to a corlib type. The corlib has no
+  `SplitList`.
 - **`case let i as int`** is an error that says so (it compiled before N40 and
   was never true).
 - **`[Bitfield]`**: positions `Auto`, `Bits`, `BitsAt`, `ValueRange`
