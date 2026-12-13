@@ -14,6 +14,7 @@ fn main_takes_the_arguments() {
     assert_eq!(none.code(), Some(1), "newbf-driver run without arguments");
 
     let exe = std::env::temp_dir().join(format!("newbf_main_args_{}", std::process::id()));
+    newbf_llvm::build_runtime_for_tests();
     let built = Command::new(driver).args(["compile", prog, "-o"]).arg(&exe).output().expect("driver runs");
     assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
     let out = Command::new(&exe).args(ARGS).status().expect("program runs");

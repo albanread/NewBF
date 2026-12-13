@@ -171,6 +171,34 @@ pub fn emit_object(ir: &IrModule, path: &Path) -> Result<(), String> {
 /// `link_executable` joins the OS-specific staticlib name onto it.
 const RUNTIME_LIB_DIR: &str = env!("NEWBF_RUNTIME_LIB_DIR");
 
+/// N41, for the tests that link a program: make the runtime's staticlib from
+/// the sources as they are. `cargo test` builds newbf-runtime only as the
+/// library its crates use, so these tests linked whatever an earlier
+/// `cargo build` had left. Once per process; where there is no cargo (the
+/// tests run elsewhere, with `NEWBF_RUNTIME_LIB`) the library there is, is it.
+#[doc(hidden)]
+pub fn build_runtime_for_tests() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let (Ok(cargo), None) = (std::env::var("CARGO"), std::env::var_os("NEWBF_RUNTIME_LIB")) else { return };
+        let dir = std::path::Path::new(RUNTIME_LIB_DIR);
+        let mut cmd = std::process::Command::new(cargo);
+        cmd.args(["build", "--offline", "-q", "-p", "newbf-runtime"])
+            .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."));
+        match dir.file_name().and_then(|n| n.to_str()) {
+            Some("debug") | None => {}
+            Some(profile) => {
+                cmd.args(["--profile", profile]);
+            }
+        }
+        if let Some(target) = dir.parent() {
+            cmd.arg("--target-dir").arg(target);
+        }
+        let ok = cmd.status().is_ok_and(|s| s.success());
+        assert!(ok, "building newbf-runtime's staticlib for the tests failed");
+    });
+}
+
 /// Link `objects` (+ any `extra_libs`, e.g. `"user32.lib"`) into a native
 /// console `.exe` at `output`, driving MSVC `link.exe`. The CRT entry
 /// `mainCRTStartup` runs the C `main` our codegen emits — and, before it, the
@@ -435,6 +463,7 @@ mod tests {
         let (obj, exe) = temp_obj_exe(&format!("newbf_aotmeta_{pidn}"));
 
         emit_object(&m, &obj).expect("emit object");
+        super::build_runtime_for_tests();
         link_executable(&[&obj], &exe, &[]).expect("link exe");
         let status = std::process::Command::new(&exe).status().expect("run exe");
         // mSize(Widget) = ptr(8) + i32(4) + pad(4) = 16; the accessor + Type
@@ -513,6 +542,7 @@ mod tests {
         let (obj, exe) = temp_obj_exe(&format!("newbf_aot_{pid}"));
 
         emit_object(&m, &obj).expect("emit object");
+        super::build_runtime_for_tests();
         link_executable(&[&obj], &exe, &[]).expect("link exe");
         let status = std::process::Command::new(&exe).status().expect("run exe");
         assert_eq!(status.code(), Some(42), "AOT exe exit code");
@@ -557,6 +587,7 @@ mod tests {
         emit_object(&m, &obj).expect("emit object");
         // `kernel32.lib` is what `import_lib_for_dll("kernel32.dll")` yields —
         // in the full pipeline the driver derives this from the demanded set.
+        super::build_runtime_for_tests();
         link_executable(&[&obj], &exe, &["kernel32.lib"]).expect("link exe");
         let status = std::process::Command::new(&exe).status().expect("run exe");
         assert_eq!(status.code(), Some(7), "AOT Win32 call result");
@@ -590,6 +621,7 @@ mod tests {
         let map = dir.join(format!("newbf_map_{pid}.exe.map"));
 
         emit_object(&m, &obj).expect("emit object");
+        super::build_runtime_for_tests();
         link_executable(&[obj.as_path()], &exe, &[]).expect("link exe");
         let map_text = std::fs::read_to_string(&map).expect("link emitted a .map");
 

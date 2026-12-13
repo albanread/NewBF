@@ -23,7 +23,7 @@ mod mapsym;
 mod sig_lint;
 mod undef_lint;
 
-pub use aot::{emit_object, emit_object_to_memory, exe_extension, link_executable, obj_extension};
+pub use aot::{build_runtime_for_tests, emit_object, emit_object_to_memory, exe_extension, link_executable, obj_extension};
 pub use jit::{OrcJit, ir_reachable, jit_defined_functions};
 pub use lower::{emit_module, lower_to_string, verify_module};
 pub use mapsym::symbolicate;

@@ -302,7 +302,22 @@ fn real_vm_alloc_write_read_free() {
 // a local mutex shared across the mode-sensitive tests.
 
 use std::sync::Mutex as StdMutex;
-static MODE_TEST_LOCK: StdMutex<()> = StdMutex::new(());
+pub(crate) static MODE_TEST_LOCK: StdMutex<()> = StdMutex::new(());
+
+/// N41 (threads.rs): a guarded block made, filled, read back and freed, while
+/// other threads do the same.
+pub(crate) fn one_block(size: usize) -> bool {
+    let p = stomp_alloc(size, 3, 7);
+    let mine = &p as *const _ as u8;
+    // SAFETY: `size` bytes of this thread's own.
+    let whole = unsafe {
+        core::ptr::write_bytes(p, mine, size);
+        std::thread::yield_now();
+        (0..size).all(|i| core::ptr::read_volatile(p.add(i)) == mine)
+    };
+    stomp_free(p);
+    whole
+}
 
 #[test]
 fn default_mode_is_thunk_passthrough() {
@@ -371,5 +386,25 @@ fn comptime_bracket_tags_global_allocs() {
     );
     route_free(p);
     super::reset();
+    set_guard_mode(GuardMode::Thunk);
+}
+
+/// N41: a block is cleared in both modes, also one that was used before. (On
+/// macOS plain `malloc` would pass too, nearly always; on Linux it does not.)
+#[test]
+fn a_block_is_cleared_in_both_modes() {
+    let _g = MODE_TEST_LOCK.lock().unwrap();
+    for mode in [GuardMode::Thunk, GuardMode::Stomp] {
+        set_guard_mode(mode);
+        for size in [24usize, 112, 4096] {
+            for _ in 0..20 {
+                let p = route_alloc(size, -1, 0);
+                let bytes = unsafe { core::slice::from_raw_parts_mut(p, size) };
+                assert!(bytes.iter().all(|b| *b == 0), "{mode:?}, {size} bytes");
+                bytes.fill(0x55);
+                route_free(p);
+            }
+        }
+    }
     set_guard_mode(GuardMode::Thunk);
 }

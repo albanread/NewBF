@@ -160,11 +160,12 @@ impl<V: vm::Vm> Guard<V> {
         let verdict = self.ledger.note_free(ptr, free_site);
         let result = match verdict {
             FreeVerdict::FirstFree { base, num_pages } => {
-                self.stomp.quarantine(base, num_pages);
                 // Publish the quarantined range (lock-free) so the fault
-                // handler can name a use-after-free's allocation site.
+                // handler can name a use-after-free's allocation site. N41:
+                // before the pages go, as another thread may fault at once.
                 let site = self.ledger.get(ptr).map(|m| m.site_id);
                 crate::crash_dump::note_quarantined(base, num_pages * vm::PAGE_SIZE, site);
+                self.stomp.quarantine(base, num_pages);
                 Ok(())
             }
             FreeVerdict::DoubleFree => Err(FreeError::DoubleFree),
@@ -286,7 +287,7 @@ fn abort_on_bad_free(ptr: usize, kind: FreeError, site_id: Option<u32>) -> ! {
 // ──────────────────────────────────────────────────────────────────── //
 
 unsafe extern "C" {
-    fn malloc(size: usize) -> *mut u8;
+    fn calloc(count: usize, size: usize) -> *mut u8;
     fn free(ptr: *mut u8);
 }
 
@@ -296,8 +297,12 @@ unsafe extern "C" {
 pub fn route_alloc(size: usize, type_id: i32, site_id: u32) -> *mut u8 {
     match current_mode() {
         GuardMode::Thunk => {
-            // Passthrough. SAFETY: CRT malloc; size is a valid usize.
-            unsafe { malloc(size) }
+            // Passthrough. N41: cleared, as the guard's fresh pages are and as
+            // upstream's objects and arrays are; the compiler writes only the
+            // fields that have an initializer. macOS's `malloc` gives cleared
+            // blocks nearly always, musl's doesn't, so `malloc` here was
+            // right by luck. SAFETY: CRT calloc; size is a valid usize.
+            unsafe { calloc(1, size) }
         }
         GuardMode::Stomp => stomp_alloc(size, type_id, site_id),
     }
@@ -318,7 +323,7 @@ pub fn route_free(ptr: *mut u8) {
             if ptr.is_null() {
                 return;
             }
-            // SAFETY: per the contract, `ptr` came from `malloc` (Thunk mode).
+            // SAFETY: per the contract, `ptr` came from `calloc` (Thunk mode).
             unsafe { free(ptr) }
         }
         GuardMode::Stomp => stomp_free(ptr),
@@ -401,4 +406,4 @@ pub fn guard_exit_comptime() {
 // ──────────────────────────────────────────────────────────────────── //
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
