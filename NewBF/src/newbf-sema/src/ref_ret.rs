@@ -99,6 +99,7 @@ fn places(td: &TypeDecl, src: &str, all: (&HashSet<&str>, &HashSet<&str>), done:
                 refs.push(span.lo as usize);
             }
         };
+        let whole = body;
         let (body, arrow) = match body {
             MethodBody::Expr(e) => {
                 address(e);
@@ -110,16 +111,46 @@ fn places(td: &TypeDecl, src: &str, all: (&HashSet<&str>, &HashSet<&str>), done:
             }
             MethodBody::None => continue,
         };
-        let text = body.text(src);
-        if all.0.iter().chain(all.1).any(|n| text.contains(n)) {
-            continue;
+        // N40: what it asks of other such members is a place too.
+        let mut edits: Edits = refs.iter().map(|&lo| (lo, lo + "ref".len(), "&".to_string())).collect();
+        let own: HashSet<&str> = td
+            .members
+            .iter()
+            .filter(|m| ref_member(m).is_some())
+            .map(|m| name_of(m, src))
+            .filter(|n| !done.0.contains(n) && !done.1.contains(n))
+            .collect();
+        let mut asked = |e: &Expr| {
+            uses(e, src, done.0, done.1, &mut edits);
+            walk_exprs(e, &mut |x| {
+                let n = match x {
+                    Expr::Ident(n) if all.0.contains(n.text(src)) => *n,
+                    Expr::Call { callee, .. } => match &**callee {
+                        Expr::Ident(n) if all.1.contains(n.text(src)) => *n,
+                        _ => return true,
+                    },
+                    _ => return true,
+                };
+                if own.contains(n.text(src)) {
+                    let (lo, hi) = (x.span().lo as usize, x.span().hi as usize);
+                    edits.push((lo, lo, "(*ref_".to_string()));
+                    edits.push((hi, hi, if matches!(x, Expr::Ident(_)) { "())" } else { ")" }.to_string()));
+                }
+                true
+            });
+        };
+        match whole {
+            MethodBody::Expr(e) => asked(e),
+            MethodBody::Block(s) => for_each_stmt_expr(s, &mut asked),
+            MethodBody::None => {}
         }
+        edits.sort_by_key(|e| e.0);
         let mut copy = String::new();
         let mut at = body.lo as usize;
-        for &lo in &refs {
+        for (lo, hi, text) in edits {
             copy.push_str(&src[at..lo]);
-            copy.push('&');
-            at = lo + "ref".len();
+            copy.push_str(&text);
+            at = hi;
         }
         copy.push_str(&src[at..body.hi as usize]);
         let params: Vec<&str> = params.iter().map(|p| p.span.text(src)).collect();

@@ -34,3 +34,18 @@ class Null {
 		return r ?? n; // refuse: `??` cannot follow a `Result<int>`, which is never null
 	}
 }
+
+class Copies
+{
+	struct S { public int mX; }
+	static S Get() => .();
+	static void Take(params int32[] a) { }
+
+	static void Run()
+	{
+		Get().mX = 4; // refuse: cannot assign to a field of `Get()`
+		Get().mX++; // refuse: cannot change a field of `Get()`
+		int[] a = scope .(1, 2);
+		Take(params a); // refuse: `params` is given a `int[]` where the method takes `params int32[]`
+	}
+}

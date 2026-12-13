@@ -515,6 +515,8 @@ struct StructTable {
     /// the type it is written in. (One body served them all, as the last
     /// instance wanted it.)
     lambda_variants: RefCell<HashMap<String, Vec<LambdaVariant>>>,
+    /// N40: the program has a parameter that defaults to `Compiler.Caller…`.
+    asks_caller: bool,
     /// N40: the bodies being collected are a generic type's or method's.
     in_template: bool,
     /// N29: the inline lambdas written in a generic method's body: one no
@@ -660,6 +662,8 @@ struct AttrDataRaw {
 #[allow(dead_code)]
 #[derive(Clone)]
 struct MixinDef {
+    /// N40: the block a local mixin is declared in: it is known there alone.
+    within: Option<Span>,
     /// N40: the generic type it is a member of.
     template: Option<String>,
     /// The mixin's simple name (the registry is keyed by this; stored here too so
@@ -1159,6 +1163,7 @@ impl StructTable {
         fill_iface_members(files, &monos, &mut t);
         collect_iface_bases(files, &monos, &mut t);
         mint_struct_boxes(&mut t);
+        t.asks_caller = files.iter().any(|f| f.src.contains("Compiler.Caller"));
         t.names_object = files.iter().any(|f| {
             // (N40: the corlib's that take one.)
             ["Object", ".Invoke(", ".SetValue("].iter().any(|w| f.src.contains(w)) && !newbf_corlib::prelude().iter().any(|p| p.1 == f.src)
@@ -8809,9 +8814,16 @@ fn collect_mixins_stmt(stmt: &Stmt, src_file: usize, src: &str, t: &mut StructTa
             // A local mixin's body may itself host another local mixin.
             collect_mixins_stmt(body, src_file, src, t);
         }
-        Stmt::Block { stmts, .. } => {
+        Stmt::Block { stmts, span } => {
             for s in stmts {
+                let own = match s {
+                    Stmt::MixinDecl { name, .. } => Some((name.text(src), t.mixins.get(name.text(src)).map_or(0, |d| d.len()))),
+                    _ => None,
+                };
                 collect_mixins_stmt(s, src_file, src, t);
+                if let Some((n, at)) = own {
+                    t.mixins.get_mut(n).unwrap()[at].within = Some(*span);
+                }
             }
         }
         Stmt::Locals { decls, .. } => {
@@ -8877,6 +8889,7 @@ fn record_mixin(
     let yields_place = body_yields_place(&body);
     t.mixins.entry(name.clone()).or_default().push(MixinDef {
         name,
+        within: None,
         template: None,
         owner,
         generic_params: gparams,
@@ -15094,6 +15107,15 @@ fn lower_method(
     Some(lw.fb.finish())
 }
 
+/// N40: the place of a call.
+#[derive(Clone)]
+struct Caller {
+    call: usize,
+    line: usize,
+    file: String,
+    args: Vec<String>,
+}
+
 /// N40: a lambda's symbol under a binding of type parameters, the binding,
 /// and the type it is written in.
 type LambdaVariant = (String, Vec<(String, IrType)>, Option<StructId>);
@@ -15342,6 +15364,8 @@ struct Lowerer<'a> {
     /// N37: the arguments being lowered are of a call that may format them.
     fmt_call: bool,
     checked_call: usize,
+    /// N40: the call being made, for `Compiler.CallerLineNum` and its like.
+    caller: Option<Caller>,
     /// N36: where the `scope::` allocation being lowered begins.
     method_scope_at: Option<u32>,
     /// The same for the last place ([`Lowerer::lvalue`]).
@@ -15568,6 +15592,7 @@ impl<'a> Lowerer<'a> {
             arg_targs: Vec::new(),
             fmt_call: false,
             checked_call: 0,
+            caller: None,
             method_scope_at: None,
             last_place: None,
             held_bases: Vec::new(),
@@ -19854,7 +19879,8 @@ impl<'a> Lowerer<'a> {
                 // N40: so does a field (`mMap.TryGetValue(k, let v)`).
                 _ => self.owner_of(base, src),
             },
-            _ => None,
+            // (N40: `F(let x)` is this type's own `F`.)
+            _ => self.cur_type,
         };
         // (It may be a base's method.)
         let recv_owner = std::iter::successors(recv_owner, |id| self.structs.bases[id.0 as usize])
@@ -19986,6 +20012,31 @@ impl<'a> Lowerer<'a> {
         }
         // N37: a call nothing answers is an error where it is, whatever is done
         // with it (`if (Enum.Foo<T>(s) case .Ok)` was a silent `false`).
+        if self.structs.asks_caller
+            && matches!(e, Expr::Call { .. } | Expr::Prefix { kw: PrefixKw::New | PrefixKw::Scope | PrefixKw::Append, .. })
+            && self.caller.as_ref().is_none_or(|c| c.call != e as *const Expr as usize)
+        {
+            let args = match e {
+                Expr::Call { args, .. } => &args[..],
+                Expr::Prefix { operand, .. } if let Expr::Call { args, .. } = &**operand => &args[..],
+                _ => &[],
+            };
+            // (What a default calls is called where the default is asked for.)
+            let file = file_of_src(src);
+            let now = match &self.caller {
+                Some(c) if file.is_empty() => Caller { call: e as *const Expr as usize, ..c.clone() },
+                _ => Caller {
+                    call: e as *const Expr as usize,
+                    line: src.get(..e.span().lo as usize).map_or(0, |p| p.matches('\n').count() + 1),
+                    file,
+                    args: args.iter().map(|a| crate::check::without_notes(a.span().text(src))).collect(),
+                },
+            };
+            let was = self.caller.replace(now);
+            let r = self.expr(e, src);
+            self.caller = was;
+            return r;
+        }
         if matches!(e, Expr::Call { .. }) && self.checked_call != e as *const Expr as usize {
             self.checked_call = e as *const Expr as usize;
             let before = LOWER_DIAGS.with(|d| d.borrow().len());
@@ -23028,6 +23079,18 @@ impl<'a> Lowerer<'a> {
                 // reads, plain assignment, and compound assignment all work,
                 // since `lvalue` powers all three. Falls through to the
                 // instance path when the symbol isn't a registered static.
+                // N21: a type named in the current scope (`Foo` through a
+                // `using`, `NsB.Foo`) whose symbol prefix is not its name.
+                if let Some(p) = crate::scope::expr_path(base, src)
+                    && self.lookup(&p[0]).is_none()
+                    && let Some(reg) = crate::scope::rn_path(&p)
+                    && let Some(&id) = self.structs.by_name.raw(&reg)
+                {
+                    let sym = format!("{}{}", self.structs.prefixes[id.0 as usize], name.text(src));
+                    if let Some(&ty) = self.structs.statics.get(&sym) {
+                        return Some((self.fb.global_addr(sym), ty));
+                    }
+                }
                 if let Expr::Ident(s) = &**base {
                     let sym = format!("{}.{}", s.text(src), name.text(src));
                     if let Some(&ty) = self.structs.statics.get(&sym) {
@@ -23041,18 +23104,6 @@ impl<'a> Lowerer<'a> {
                         if let Some(&ty) = self.structs.statics.get(&sym) {
                             return Some((self.fb.global_addr(sym), ty));
                         }
-                    }
-                }
-                // N21: a type named in the current scope (`Foo` through a
-                // `using`, `NsB.Foo`) whose symbol prefix is not its name.
-                if let Some(p) = crate::scope::expr_path(base, src)
-                    && self.lookup(&p[0]).is_none()
-                    && let Some(reg) = crate::scope::rn_path(&p)
-                    && let Some(&id) = self.structs.by_name.raw(&reg)
-                {
-                    let sym = format!("{}{}", self.structs.prefixes[id.0 as usize], name.text(src));
-                    if let Some(&ty) = self.structs.statics.get(&sym) {
-                        return Some((self.fb.global_addr(sym), ty));
                     }
                 }
                 // N6: `Outer.Inner.sX` (a nested type's static through its
@@ -23239,7 +23290,10 @@ impl<'a> Lowerer<'a> {
         }
         let sig = pick_overload(&cands, &tys, true)?.clone();
         // An index of another type is another indexer's (`l[range]`).
-        if tys.iter().zip(&sig.params[1..]).any(|(t, p)| t != p && (matches!(t, IrType::Struct(_)) || matches!(p, IrType::Struct(_)))) {
+        // (N40: where there is one: `Find("a")` of a `StringView` is meant.)
+        let others = self.structs.methods[owner.0 as usize].get(&format!("{}{name}", if name == "this" { "get_" } else { "" }));
+        let others = cands.len() > 1 || others.is_some_and(|c| c.iter().any(|o| o.params.len() == sig.params.len() && o.params != sig.params));
+        if others && tys.iter().zip(&sig.params[1..]).any(|(t, p)| t != p && (matches!(t, IrType::Struct(_)) || matches!(p, IrType::Struct(_)))) {
             return None;
         }
         let elem = *self.structs.ret_elems.get(&sig.full_name)?;
@@ -23293,6 +23347,16 @@ impl<'a> Lowerer<'a> {
                 !self.structs.methods[owner.0 as usize].contains_key("ref_this")
                     && self.ptr_elem_of(base, src).is_none()
                     && by_value(owner, "get_this")
+            }
+            // N40: `Make().mX = 1`.
+            Expr::Call { callee, .. } => {
+                let (owner, n) = match strip_parens(callee) {
+                    Expr::Ident(n) if self.lookup(n.text(src)).is_none() => (self.cur_type, n),
+                    Expr::Member { base, name, conditional: false, .. } => (self.expr_struct_id(base, src), name),
+                    _ => return false,
+                };
+                let n = n.text(src);
+                owner.is_some_and(|o| self.ref_prop(o, n).is_none() && by_value(o, n))
             }
             _ => false,
         }
@@ -24027,8 +24091,14 @@ impl<'a> Lowerer<'a> {
             },
             _ => self.cur_type,
         };
+        let file = self.structs.srcs.iter().position(|s| &**s == src)?;
+        let at = callee.span().lo;
+        let known = |d: &&MixinDef| d.within.is_none_or(|w| d.src_file == file && w.lo <= at && at < w.hi && matches!(callee, Expr::Ident(_)));
         let far = |d: &MixinDef| {
-            let (mut id, mut n) = (on, 0);
+            if let Some(w) = d.within {
+                return -1 - i64::from(w.lo);
+            }
+            let (mut id, mut n) = (on, 0i64);
             while let Some(i) = id {
                 if d.owner == Some(i) || d.template.is_some() && d.template.as_deref() == self.structs.defs[i.0 as usize].name.split('$').next() {
                     return n;
@@ -24040,7 +24110,7 @@ impl<'a> Lowerer<'a> {
         let takes = |d: &&MixinDef| {
             d.params.len() == args.len() || d.params.len() > args.len() && d.params[args.len()..].iter().all(|p| p.default.is_some())
         };
-        let def = overloads.iter().filter(takes).min_by_key(|d| (d.params.len(), far(d))).cloned()?;
+        let def = overloads.iter().filter(known).filter(takes).min_by_key(|d| (far(d) >= 0, d.params.len(), far(d))).cloned()?;
         // N40: the arguments, each with the text it is of: those the call
         // leaves out are the mixin's own.
         let structs: &'a StructTable = self.structs;
@@ -24085,7 +24155,6 @@ impl<'a> Lowerer<'a> {
         //    user files are few; this runs only at a mixin call site). A miss
         //    (shouldn't happen) declines.
         // (N40: a body of another file is lowered with that file's text.)
-        self.structs.srcs.iter().position(|s| &**s == src)?;
         let caller_src_file = def.src_file;
 
         // 3. Build the call-site facts and run the strict gate. `has_this` is
@@ -24235,7 +24304,6 @@ impl<'a> Lowerer<'a> {
         //    param then loads the bound slot — args are never re-evaluated per use
         //    (proven by `mixin_arg_once`). `VarInfer` infers the slot type from
         //    the arg's lowered type (no declared-type coercion).
-        let mut arrays = Vec::new();
         let caller_env = self.env;
         let mut env: Vec<(String, IrType)> =
             def.generic_params.iter().zip(type_args).map(|(g, t)| (g.clone(), lower_value_ty(t, src, self.structs, self.env))).collect();
@@ -24250,7 +24318,10 @@ impl<'a> Lowerer<'a> {
         }
         let wider = !def.generic_params.is_empty() || !env.is_empty();
         env.extend(caller_env.iter().cloned());
+        // (Under a name of no other use until all are read: in `Swap!(b, a)` of
+        // `mixin Swap(var a, var b)` the arguments are the caller's.)
         for (p, &(a, src)) in def.params.iter().zip(args.iter()) {
+            let own_name = format!("\0{}", p.name);
             // N40: `ref x`, `out x`, `out var x`: the place itself.
             if matches!(p.kind, MixinParamKind::ByRef | MixinParamKind::Out)
                 || matches!(a, Expr::Prefix { kw: PrefixKw::Ref | PrefixKw::Out, .. })
@@ -24288,13 +24359,12 @@ impl<'a> Lowerer<'a> {
                         }
                     }
                 }
-                arrays.push((p.name.clone(), self.array_locals.contains(&p.name)));
                 if self.is_array_expr(place, src) {
-                    self.array_locals.insert(p.name.clone());
+                    self.array_locals.insert(own_name.clone());
                 } else {
-                    self.array_locals.remove(&p.name);
+                    self.array_locals.remove(&own_name);
                 }
-                self.bind(&p.name, at, t, elem);
+                self.bind(&own_name, at, t, elem);
                 continue;
             }
             // N40: a type parameter that this argument is the first to tell.
@@ -24327,16 +24397,15 @@ impl<'a> Lowerer<'a> {
                     }
                     _ => None,
                 };
-                arrays.push((p.name.clone(), self.array_locals.contains(&p.name)));
                 if self.is_array_expr(a, src) {
-                    self.array_locals.insert(p.name.clone());
+                    self.array_locals.insert(own_name.clone());
                 } else {
-                    self.array_locals.remove(&p.name);
+                    self.array_locals.remove(&own_name);
                 }
                 if place.is_none() {
                     self.fb.store(slot.clone(), v);
                 }
-                self.bind(&p.name, place.map_or(slot, |p| p.0), t, elem);
+                self.bind(&own_name, place.map_or(slot, |p| p.0), t, elem);
                 continue;
             }
             // A declared (non-`var`) param type target-types the arg (so a typed
@@ -24348,15 +24417,30 @@ impl<'a> Lowerer<'a> {
                     .as_ref()
                     .map(|t| lower_value_ty(t, body_src, self.structs, &env)),
             };
+            // A delegate or a function keeps how it is called (`f(x)`), and a
+            // lambda takes its parameters from the mixin's.
+            let field = |id: Option<StructId>, n: &Span| {
+                let n = n.text(src);
+                id.and_then(|id| self.structs.dlg_field_sig(id, n)).or_else(|| self.field_fn_sig(id, n))
+            };
+            let given = match strip_parens(a) {
+                Expr::Ident(n) if self.lookup(n.text(src)).is_none() => field(self.cur_type, n),
+                Expr::Ident(n) => self.fn_sigs.get(n.text(src)).cloned(),
+                Expr::Member { base, name, .. } => field(self.expr_struct_id(base, src), name),
+                _ => None,
+            };
+            let sig = p.ty.as_ref().and_then(|t| local_fn_sig_ty(t, body_src, self.structs, &env)).or(given);
+            if let Some(sig) = sig {
+                self.record_inline_lambda_sigs("", &[Some(sig.clone())], std::slice::from_ref(a));
+                self.fn_sigs.insert(own_name.clone(), sig);
+            }
             let place_elem = self.ptr_elem_of(a, src);
             // N40: whether the parameter is an array is the argument's. (A field
             // or local emptied by `DeleteAndNullify!` was freed as a pointer.)
-            let was = self.array_locals.contains(&p.name);
-            arrays.push((p.name.clone(), was));
             if matches!(p.ty, Some(AstType::Array { .. })) || self.is_array_expr(a, src) {
-                self.array_locals.insert(p.name.clone());
+                self.array_locals.insert(own_name.clone());
             } else {
-                self.array_locals.remove(&p.name);
+                self.array_locals.remove(&own_name);
             }
             // N15: a param the body assigns, bound to a caller local, is that
             // local (the body writes through, as upstream's mixins do).
@@ -24365,17 +24449,22 @@ impl<'a> Lowerer<'a> {
                 && body_assigns_param(&def.body, &p.name, body_src)
                 && declared.is_none_or(|d| d == lty)
             {
-                self.bind(&p.name, lslot, lty, if lty == IrType::Ptr { place_elem } else { None });
+                self.bind(&own_name, lslot, lty, if lty == IrType::Ptr { place_elem } else { None });
                 continue;
             }
             // N40: and so is a field or an element (`DeleteAndNullify!(a[0])`).
             if matches!(a, Expr::Ident(_) | Expr::Member { .. } | Expr::Index { .. })
                 && body_assigns_param(&def.body, &p.name, body_src)
             {
-                match self.lvalue(a, src) {
+                // (An indexer that gives a place: `Swap!(span[0], span[1])`.)
+                let place = match a {
+                    Expr::Index { base, args, .. } => self.ref_index(base, "this", args, src),
+                    _ => None,
+                };
+                match place.or_else(|| self.lvalue(a, src)) {
                     Some((place, t)) if declared.is_none_or(|d| d == t) => {
                         let elem = if t == IrType::Ptr { self.ptr_elem_of(a, src) } else { None };
-                        self.bind(&p.name, place, t, elem);
+                        self.bind(&own_name, place, t, elem);
                         continue;
                     }
                     _ => self.diag_at(a.span(), src, &format!("the mixin `{name}` assigns this argument, and it is not a place")),
@@ -24394,7 +24483,39 @@ impl<'a> Lowerer<'a> {
                 (Some(t), MixinParamKind::ByValue) => pointer_elem_env(t, body_src, self.structs, &env),
                 _ => self.ptr_elem_of(a, src),
             };
-            self.bind(&p.name, slot, slot_ty, elem);
+            self.bind(&own_name, slot, slot_ty, elem);
+        }
+
+        let told = (
+            self.fn_sigs.clone(),
+            self.array_locals.clone(),
+            self.let_locals.clone(),
+            self.local_names.clone(),
+            self.local_targs.clone(),
+        );
+        for p in &def.params {
+            let own_name = format!("\0{}", p.name);
+            let n = || p.name.clone();
+            if let Some(b) = self.scopes.last_mut().and_then(|s| s.remove(&own_name)) {
+                self.scopes.last_mut().unwrap().insert(n(), b);
+            }
+            match self.fn_sigs.remove(&own_name) {
+                Some(v) => self.fn_sigs.insert(n(), v),
+                None => self.fn_sigs.remove(&p.name),
+            };
+            match self.local_names.remove(&own_name) {
+                Some(v) => self.local_names.insert(n(), v),
+                None => self.local_names.remove(&p.name),
+            };
+            match self.local_targs.remove(&own_name) {
+                Some(v) => self.local_targs.insert(n(), v),
+                None => self.local_targs.remove(&p.name),
+            };
+            match self.array_locals.remove(&own_name) {
+                true => self.array_locals.insert(n()),
+                false => self.array_locals.remove(&p.name),
+            };
+            self.let_locals.remove(&p.name);
         }
 
         // 8. SPLICE the body, capturing the yield for a value-yielding call.
@@ -24450,9 +24571,7 @@ impl<'a> Lowerer<'a> {
         self.end_defers(scope_allocs_snap);
         self.loops.truncate(frame.caller_loops_len);
         self.mixin_stack.truncate(mixin_snap);
-        for (n, was) in arrays {
-            if was { self.array_locals.insert(n) } else { self.array_locals.remove(&n) };
-        }
+        (self.fn_sigs, self.array_locals, self.let_locals, self.local_names, self.local_targs) = told;
 
         // 10. Result. A value-yielding call returns the captured yield (or, after
         //     an always-escaping body where `terminated` is set, a dead-code
@@ -24765,6 +24884,8 @@ impl<'a> Lowerer<'a> {
     /// N10: lower a parameter's default value (its source text, re-parsed)
     /// against the parameter's type.
     fn lower_default(&mut self, text: &str, param_ty: IrType) -> Value {
+        let caller = self.caller_text(text);
+        let text = caller.as_deref().unwrap_or(text);
         let (e, pd) = newbf_parser::parse_expr(text, FileId(0));
         if !pd.is_empty() {
             return undef(param_ty);
@@ -24773,6 +24894,26 @@ impl<'a> Lowerer<'a> {
             .lower_arg_targeted(param_ty, &e, text)
             .unwrap_or_else(|| self.expr(&e, text));
         self.coerce(v, t, param_ty)
+    }
+
+    /// N40: what `Compiler.CallerLineNum` and its like are, as a parameter's
+    /// default: the place of the call.
+    fn caller_text(&self, text: &str) -> Option<String> {
+        let what = text.trim().strip_prefix("Compiler.Caller")?;
+        let c = self.caller.as_ref()?;
+        let quoted = |s: &str| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n"));
+        let path = std::path::Path::new(&c.file);
+        let part = |p: Option<&std::ffi::OsStr>| quoted(&p.unwrap_or_default().to_string_lossy());
+        Some(match what {
+            "LineNum" => c.line.to_string(),
+            "FilePath" => quoted(&c.file),
+            "FileName" => part(path.file_name()),
+            "FileDir" => part(path.parent().map(|p| p.as_os_str())),
+            "MemberName" => quoted(self.fb.name().rsplit('.').next()?.split('$').next()?),
+            "TypeName" => quoted(&shown_name(self.structs, self.cur_type?.0 as usize)),
+            "Project" => quoted(""),
+            w => quoted(c.args.get(w.strip_prefix("Expression[")?.strip_suffix(']')?.trim().parse::<usize>().ok()?)?),
+        })
     }
 
     /// N35: `x->M` / `x->M(…)` where `x`'s type declares `operator->`: the
@@ -27075,6 +27216,14 @@ impl<'a> Lowerer<'a> {
         if self.lookup(&p[0]).is_some() {
             return None;
         }
+        if let Some(reg) = crate::scope::rn_path(&p)
+            && let Some(&id) = self.structs.by_name.raw(&reg)
+        {
+            let sym = format!("{}{name}", self.structs.prefixes[id.0 as usize]);
+            if let Some(&ty) = self.structs.statics.get(&sym) {
+                return Some((sym, ty));
+            }
+        }
         let dotted = format!("{}.{name}", p.join("."));
         if let Some(&ty) = self.structs.statics.get(&dotted) {
             return Some((dotted, ty));
@@ -27084,14 +27233,6 @@ impl<'a> Lowerer<'a> {
             && let Some(sn) = prim_struct_name(kw).or_else(|| self.env_prim_struct(kw))
         {
             let sym = format!("{sn}.{name}");
-            if let Some(&ty) = self.structs.statics.get(&sym) {
-                return Some((sym, ty));
-            }
-        }
-        if let Some(reg) = crate::scope::rn_path(&p)
-            && let Some(&id) = self.structs.by_name.raw(&reg)
-        {
-            let sym = format!("{}{name}", self.structs.prefixes[id.0 as usize]);
             if let Some(&ty) = self.structs.statics.get(&sym) {
                 return Some((sym, ty));
             }

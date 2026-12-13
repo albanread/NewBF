@@ -3013,13 +3013,28 @@ impl<'a, 'x> Checker<'a, 'x> {
                         _ => Val::unknown(),
                     };
                 }
+                // `array.GetEnumerator()`: a `Span`'s.
+                if let Ty::Array(of, 1) | Ty::Sized(of, _) = &t
+                    && n == "GetEnumerator"
+                    && args.is_empty()
+                    && !conditional
+                    && let Some(w) = self.written(of)
+                    && let Some(span) = self.ix.generic_here(&["Span"], vec![(**of).clone()], &self.place)
+                {
+                    self.wrap(base.span(), format!("((Span<{w}>)("), "))");
+                    let m = self.ix.methods(&span, n);
+                    return m.first().map_or(Val::unknown(), |m| match m.m {
+                        Member::Method { return_ty, .. } => Val::of(self.ix.ty(return_ty, &self.ix.place_in(m.owner, m.part)).subst(&m.map)),
+                        _ => Val::unknown(),
+                    });
+                }
                 if matches!(t, Ty::Array(_, 1) | Ty::Sized(..))
                     && targs.is_empty()
                     && !conditional
                     && !through_type
                     && self.ix.ext_methods.contains(n)
                     && self.ix.members(&self.ix.corlib_ty("Array"), n).0.is_empty()
-                    && let Some(v) = self.extension_call(base, *name, args, &t)
+                    && let Some(v) = self.extension_call(base, *name, args, &t, &targs, callee)
                 {
                     return v;
                 }
@@ -3058,11 +3073,10 @@ impl<'a, 'x> Checker<'a, 'x> {
                 // no such method.)
                 let ours = newbf_corlib::LIST_OWN.contains(&n) && self.ix.is_corlib(&t, "List");
                 if (m.is_empty() || ours)
-                    && targs.is_empty()
                     && !conditional
                     && !through_type
                     && self.ix.ext_methods.contains(n)
-                    && let Some(v) = self.extension_call(base, *name, args, &b.ty)
+                    && let Some(v) = self.extension_call(base, *name, args, &b.ty, &targs, callee)
                 {
                     return v;
                 }
@@ -3272,6 +3286,20 @@ impl<'a, 'x> Checker<'a, 'x> {
         }
         // Lowering takes one with as many parameters before one with `params`.
         let fixed = cands[i].params.len() - 1.min(cands[i].params.len());
+        // `F(params strings)` of `params StringView[] s`: each would be read
+        // as what it is not.
+        if Self::variadic(&cands[i])
+            && let Some(Expr::Prefix { kw: PrefixKw::Params, operand, span, .. }) = args.get(fixed)
+            && let Ty::Array(x, 1) | Ty::Sized(x, _) = self.quietly(|c| c.expr(operand, &Ty::Unknown)).ty
+            && let Some(Ty::Array(p, 1)) = cands[i].tys.last()
+            && let Ty::Named(..) | Ty::Prim(_) = &*x
+            && let Ty::Named(..) | Ty::Prim(_) = &**p
+            && *x != **p
+            && !self.ix.is_corlib(p, "FormatArg")
+            && let (Some(x), Some(p)) = (self.written(&x), self.written(p))
+        {
+            self.refuse(*span, format!("`params` is given a `{x}[]` where the method takes `params {p}[]`"));
+        }
         if Self::variadic(&cands[i])
             && args.len() > fixed
             && !matches!(args[fixed], Expr::Prefix { kw: PrefixKw::Params, .. })
@@ -4285,7 +4313,15 @@ impl<'a, 'x> Checker<'a, 'x> {
 
     /// `x.F(a)` of an extension method that is generic, where lowering would
     /// not find it, or not its type arguments: `Type.F<…>(x, a)`.
-    fn extension_call(&mut self, base: &'a Expr, name: Span, args: &'a [Expr], on: &Ty) -> Option<Val> {
+    fn extension_call(
+        &mut self,
+        base: &'a Expr,
+        name: Span,
+        args: &'a [Expr],
+        on: &Ty,
+        targs: &[Ty],
+        callee: &'a Expr,
+    ) -> Option<Val> {
         let n = self.text(name);
         let mut cands: Vec<Cand<'a>> = Vec::new();
         for id in 0..self.ix.decls.len() {
@@ -4294,11 +4330,15 @@ impl<'a, 'x> Checker<'a, 'x> {
                 continue;
             }
             for m in self.ix.own(id, &[], n) {
-                if let Member::Method { params, return_ty, .. } = m.m
+                if let Member::Method { params, return_ty, generic_params, .. } = m.m
+                    && targs.len() <= generic_params.len()
                     && params.first().is_some_and(|p| matches!(p.modifier, Some((ParamModifier::This, _))))
                     && self.can_use(&m, &Ty::Unknown)
                 {
-                    cands.push(self.cand(m.clone(), params, Some(return_ty), &[]));
+                    let mut c = self.cand(m.clone(), params, Some(return_ty), targs);
+                    let told = c.gps.iter().copied().zip(targs.iter().cloned()).filter(|(_, t)| !left_open(t));
+                    c.mem.map.extend(told);
+                    cands.push(c);
                 }
             }
         }
@@ -4356,23 +4396,27 @@ impl<'a, 'x> Checker<'a, 'x> {
         }
         let twin = self.twin(&c.mem);
         let told = |g: &&str| c.tys.iter().any(|t| t.names(g));
+        // (Lowering does not see through a lambda to the type arguments.)
+        let lambda = args.iter().any(|a| matches!(crate::lower::lambda_core(a), Expr::Lambda { .. }));
+        let alone = alone && !(lambda && !c.gps.is_empty()) && targs.is_empty();
         if alone && (c.gps.is_empty() || twin.is_none() && c.gps.iter().all(told)) {
             return Some(ret);
         }
         let bound: Option<Vec<String>> =
-            c.gps.iter().map(|g| map.iter().find(|(n, _)| n == g).and_then(|(_, t)| self.written(t))).collect();
+            c.gps.iter().map(|g| map.iter().chain(&c.mem.map).find(|(n, _)| n == g).and_then(|(_, t)| self.written(t))).collect();
         // (`static { … }` of a namespace has no name.)
         let owner = if self.ix.decls[c.mem.owner].name.starts_with('{') {
             Some(String::new())
         } else {
             self.written(&self.ix.named(c.mem.owner, Vec::new())).map(|o| o + ".")
         };
-        let after = self.src.get(name.hi as usize..).unwrap_or("");
+        let end = if targs.is_empty() { name.hi } else { callee.span().hi };
+        let after = self.src.get(end as usize..).unwrap_or("");
         let open = after.len() - after.trim_start().len();
         let from_edit = self.edits.len();
         let of = cands[i].mem.owner;
         if let (Some(bound), Some(owner), true) = (bound, owner, after[open..].starts_with('(')) {
-            let (from, to) = (base.span().hi, name.hi + open as u32 + 1);
+            let (from, to) = (base.span().hi, end + open as u32 + 1);
             let lines = "\n".repeat(self.src[from as usize..to as usize].matches('\n').count());
             let mark = twin.map_or(String::new(), |(k, _)| format!("{}{k}", newbf_ir::TWIN_MARK));
             let of = if bound.is_empty() { String::new() } else { format!("<{}>", bound.join(", ")) };
