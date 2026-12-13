@@ -261,8 +261,11 @@ struct StructTable {
     /// the order that leaves the least room between them: those that say
     /// neither `[Ordered]` nor `[CRepr]` nor `[Packed]`.
     own_order: HashSet<StructId>,
-    /// What `moves_fields` found, for this many fields.
-    moved: RefCell<HashMap<StructId, (usize, bool)>>,
+    /// N43: the program's own, with those that say it. A field in one of them
+    /// may lie in the room at the end of the struct before it.
+    own_types: HashSet<StructId>,
+    /// What `placed` found, for this many fields.
+    moved: RefCell<HashMap<StructId, (usize, Placed)>>,
     /// N20: every namespace segment declared (`namespace Tools.Sub` →
     /// `Tools`, `Sub`), so `Tools.Counter.sCount` drops its namespace.
     namespaces: HashSet<String>,
@@ -2711,6 +2714,8 @@ fn register_tuple_shape_named(etys: &[IrType], names: &[String], t: &mut StructT
         t.defs[id.0 as usize].fields.push(FieldDef { name: i.to_string(), ty: *ety });
         t.field_elems[id.0 as usize].push(None);
     }
+    t.own_types.insert(id);
+    t.own_order.insert(id);
     t.tuples.insert(key, id);
     if names.iter().any(|n| !n.is_empty()) {
         t.tuple_names.insert(id, names.to_vec());
@@ -2905,10 +2910,10 @@ fn collect_namespaces(items: &[Item], src: &str, out: &mut HashSet<String>) {
 /// placed by [`struct_layout`], not by LLVM.
 fn needs_explicit_layout(t: &StructTable, id: StructId) -> bool {
     // N28: a payload enum puts its discriminant after the payload.
-    if t.enum_cases.contains_key(&id) {
+    if t.enum_cases.contains_key(&id) || empty_for_c(t, id) {
         return true;
     }
-    if std::iter::successors(Some(id), |c| t.bases[c.0 as usize]).any(|c| moves_fields(t, c)) {
+    if std::iter::successors(Some(id), |c| t.bases[c.0 as usize]).any(|c| placed(t, c) != Placed::InOrder) {
         return true;
     }
     let mut cur = Some(id);
@@ -2928,29 +2933,57 @@ fn needs_explicit_layout(t: &StructTable, id: StructId) -> bool {
     false
 }
 
-/// N42: whether the fields `id` itself declares do not lie in their order.
-fn moves_fields(t: &StructTable, id: StructId) -> bool {
-    if !t.own_order.contains(&id) {
-        return false;
+/// N42: where the fields that `id` itself declares lie.
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Placed {
+    /// One after the other, as LLVM has them.
+    #[default]
+    InOrder,
+    /// N43: in order, and one in the room at the end of the struct before it.
+    Closer,
+    Moved,
+}
+
+fn placed(t: &StructTable, id: StructId) -> Placed {
+    if !t.own_types.contains(&id) {
+        return Placed::InOrder;
     }
     let count = t.defs[id.0 as usize].fields.len();
     let known = t.moved.borrow().get(&id).copied();
-    if let Some((n, moves)) = known
+    if let Some((n, found)) = known
         && n == count
     {
-        return moves;
+        return found;
     }
-    let moves = {
-        let nb = own_fields_from(t, id);
-        let of: Vec<(u64, u64)> = t.defs[id.0 as usize].fields[nb..].iter().map(|f| ty_layout(t, f.ty)).collect();
-        // (Of one alignment, there is nothing to move.)
-        of.iter().any(|f| f.1 != of[0].1) && {
-            let start = t.bases[id.0 as usize].map_or(0, |b| struct_layout(t, b).size);
-            fields_order(&of, start).iter().enumerate().any(|(i, k)| i != *k)
-        }
+    let nb = own_fields_from(t, id);
+    let of: Vec<(u64, u64)> = t.defs[id.0 as usize].fields[nb..].iter().map(|f| ty_layout(t, f.ty)).collect();
+    // (Of one alignment, there is nothing to move.)
+    let moves = t.own_order.contains(&id) && of.iter().any(|f| f.1 != of[0].1) && {
+        let start = t.bases[id.0 as usize].map_or(0, |b| base_end(t, b));
+        fields_order(&of, start).iter().enumerate().any(|(i, k)| i != *k)
     };
-    t.moved.borrow_mut().insert(id, (count, moves));
-    moves
+    let found = match moves {
+        true => Placed::Moved,
+        false if of.iter().any(|f| round_up(f.0, f.1) != f.0) => Placed::Closer,
+        false => Placed::InOrder,
+    };
+    t.moved.borrow_mut().insert(id, (count, found));
+    found
+}
+
+/// Whether `id` is a `[CRepr]` struct with nothing in it: 1 byte, as in C++,
+/// and none where another struct derives from it.
+fn empty_for_c(t: &StructTable, id: StructId) -> bool {
+    t.reprs.get(&id).is_some_and(|r| r.c) && t.defs[id.0 as usize].fields.is_empty()
+}
+
+/// Where the fields begin that a type derived from `base` adds.
+fn base_end(t: &StructTable, base: StructId) -> u64 {
+    if empty_for_c(t, base) { 0 } else { struct_layout(t, base).size }
+}
+
+fn moves_fields(t: &StructTable, id: StructId) -> bool {
+    placed(t, id) == Placed::Moved
 }
 
 /// N42: code outside of the program is given a struct whose fields do not lie
@@ -3043,6 +3076,18 @@ fn ty_layout(t: &StructTable, ty: IrType) -> (u64, u64) {
     }
 }
 
+/// N43: which field of the enum `id` value `j` of the case with the
+/// discriminant `disc` is: the places of each case's values come after those
+/// of the fields in [`struct_layout`].
+fn payload_field(t: &StructTable, id: StructId, disc: i64, j: usize) -> u32 {
+    let cases = &t.enum_cases[&id];
+    let Some(k) = cases.iter().position(|c| c.1 == disc) else { return 1 + j as u32 };
+    if cases[k].2.len() <= 1 {
+        return 1 + j as u32;
+    }
+    (t.defs[id.0 as usize].fields.len() + cases[..k].iter().map(|c| c.2.len()).sum::<usize>() + j) as u32
+}
+
 fn round_up(n: u64, a: u64) -> u64 {
     n.div_ceil(a.max(1)) * a.max(1)
 }
@@ -3053,6 +3098,11 @@ fn round_up(n: u64, a: u64) -> u64 {
 /// derived struct starts its own fields at the base's size; a `[Union]`'s own
 /// fields all share one offset.
 fn struct_layout(t: &StructTable, id: StructId) -> newbf_ir::ExplicitLayout {
+    // (Of a fixed-size array, what `offsets` would say nobody asks.)
+    if let Some(&(elem, n)) = t.sized_info.get(&id) {
+        let (size, align) = ty_layout(t, elem);
+        return newbf_ir::ExplicitLayout { offsets: Vec::new(), size: round_up(size, align) * n, align };
+    }
     let fields = &t.defs[id.0 as usize].fields;
     // N28: a payload enum, as upstream lays it out: the payload fields
     // (`$p0..`) from offset 0, then the discriminant (field 0) right after
@@ -3077,6 +3127,22 @@ fn struct_layout(t: &StructTable, id: StructId) -> newbf_ir::ExplicitLayout {
             off += round_up(fs, fa);
             align = align.max(fa);
         }
+        // N43: the values of a case lie as those of a tuple do, each case for
+        // itself (`payload_field`). Above is where one that is alone lies.
+        if cases.iter().any(|c| c.2.len() > 1) {
+            size = 0;
+            for c in cases {
+                let of: Vec<(u64, u64)> = c.2.iter().map(|&ty| ty_layout(t, ty)).collect();
+                let first = offsets.len();
+                offsets.resize(first + of.len(), 0);
+                let mut end = 0;
+                for i in fields_order(&of, 0) {
+                    offsets[first + i] = round_up(end, of[i].1);
+                    end = offsets[first + i] + of[i].0;
+                }
+                size = size.max(end);
+            }
+        }
         let (ds, da) = ty_layout(t, fields[0].ty);
         offsets[0] = round_up(size, da);
         let size = offsets[0] + ds;
@@ -3087,7 +3153,7 @@ fn struct_layout(t: &StructTable, id: StructId) -> newbf_ir::ExplicitLayout {
         Some(b) if needs_explicit_layout(t, id) => {
             let bl = struct_layout(t, b);
             let nb = t.defs[b.0 as usize].fields.len().min(fields.len());
-            (bl.offsets, bl.size, bl.align, nb)
+            (bl.offsets, base_end(t, b), bl.align, nb)
         }
         _ => (Vec::new(), 0, 1, 0),
     };
@@ -3107,18 +3173,21 @@ fn struct_layout(t: &StructTable, id: StructId) -> newbf_ir::ExplicitLayout {
             size = size.max(off + fs);
             align = align.max(fa);
         }
-    } else if moves_fields(t, id) {
+    } else if placed(t, id) != Placed::InOrder {
         let of: Vec<(u64, u64)> = own.iter().map(|f| ty_layout(t, f.ty)).collect();
         offsets.resize(nb + of.len(), 0);
-        // (Upstream puts what follows a struct in the room at that one's end.
-        // Here a copy of the struct may write to it.)
-        let mut off = start;
-        for i in fields_order(&of, start) {
+        // What follows a struct may lie in the room at that one's end: a store
+        // of a struct writes its fields and no more. (A pass over the LLVM IR
+        // that makes a `memcpy` of a load and a store would write all of it.)
+        let order = match moves_fields(t, id) {
+            true => fields_order(&of, start),
+            false => (0..of.len()).collect(),
+        };
+        for i in order {
             let (fs, fa) = of[i];
-            off = round_up(off, fa);
+            let off = round_up(size, fa);
             offsets[nb + i] = off;
-            size = size.max(off + fs);
-            off += round_up(fs, fa);
+            size = off + fs;
             align = align.max(fa);
         }
     } else {
@@ -7420,8 +7489,11 @@ fn fill_members_at(
             let n = n.rsplit('.').next().unwrap_or(n);
             matches!(n.strip_suffix("Attribute").unwrap_or(n), "Ordered" | "CRepr" | "Packed" | "Union")
         });
-        if !ordered && matches!(kind, StructKind::Value | StructKind::Ref) && crate::projects::project_of(td.name.file) != 0 {
-            t.own_order.insert(id);
+        if matches!(kind, StructKind::Value | StructKind::Ref) && (crate::projects::project_of(td.name.file) != 0 || td.name.text(src) == "Nullable") {
+            t.own_types.insert(id);
+            if !ordered {
+                t.own_order.insert(id);
+            }
         }
         // N40: `[CRepr]`, `[Packed]`, `[Align(16)]`.
         if matches!(kind, StructKind::Value) {
@@ -11660,23 +11732,19 @@ fn collect_static_init_edit(td: &TypeDecl, owner: &str, src: &str, cx: &mut GenC
             && modifiers.iter().any(|(mo, _)| matches!(mo, Modifier::Static | Modifier::Const))
             && (!is_literal_init(e) || !matches!(e, Expr::Null(_)) && !is_number_ty(ty, src))
         {
-            let sp = strip_parens(e).span();
-            body.push_str(&format!("{} = {}; ", name.text(src), &src[sp.lo as usize..sp.hi as usize]));
+            body.push_str(&format!("{} = {}; ", name.text(src), one_line(strip_parens(e).span(), src)));
         }
         if let Member::Property { name, ty, init: Some(e), .. } = m
             && (!is_literal_init(e) || !matches!(**e, Expr::Null(_)) && !is_number_ty(ty, src))
         {
-            body.push_str(&format!("{} = {}; ", name.text(src), e.span().text(src)));
+            body.push_str(&format!("{} = {}; ", name.text(src), one_line(e.span(), src)));
         }
         // N37: `static this() { … }` runs after the initializers (it never
         // ran).
         if let Member::Constructor { modifiers, body: MethodBody::Block(b), .. } = m
             && modifiers.iter().any(|(mo, _)| matches!(mo, Modifier::Static))
         {
-            // On one line where it can be, so that the lines after it keep
-            // their numbers.
-            let text = b.span().text(src);
-            if text.contains("//") { ctors.push_str(text) } else { ctors.push_str(&text.replace('\n', " ")) }
+            ctors.push_str(&one_line(b.span(), src));
             ctors.push(' ');
         }
         // N29: a `static append` object with no initializer is constructed
@@ -11686,7 +11754,7 @@ fn collect_static_init_edit(td: &TypeDecl, owner: &str, src: &str, cx: &mut GenC
             && modifiers.iter().any(|(mo, _)| matches!(mo, Modifier::Append))
         {
             let sp = ty.span();
-            body.push_str(&format!("{} = new {}(); ", name.text(src), &src[sp.lo as usize..sp.hi as usize]));
+            body.push_str(&format!("{} = new {}(); ", name.text(src), one_line(sp, src)));
         }
     }
     body.push_str(&ctors);
@@ -11715,13 +11783,12 @@ fn collect_static_init_edit(td: &TypeDecl, owner: &str, src: &str, cx: &mut GenC
 /// upstream's EmitDtorBody). Neither ran.
 fn static_fini_body(td: &TypeDecl, src: &str) -> String {
     let is_static = |ms: &[(Modifier, Span)]| ms.iter().any(|(m, _)| matches!(m, Modifier::Static));
-    let one_line = |t: &str| if t.contains("//") { format!("{t}\n") } else { t.replace('\n', " ") };
     let mut out = String::new();
     for m in &td.members {
         if let Member::Destructor { modifiers, body: MethodBody::Block(b), .. } = m
             && is_static(modifiers)
         {
-            out.push_str(&one_line(b.span().text(src)));
+            out.push_str(&one_line(b.span(), src));
             out.push(' ');
         }
     }
@@ -11729,8 +11796,7 @@ fn static_fini_body(td: &TypeDecl, src: &str) -> String {
         if let Member::Field { modifiers, name, dtor: Some(d), .. } | Member::Property { modifiers, name, dtor: Some(d), .. } = m
             && is_static(modifiers)
         {
-            let sp = d.span();
-            let text = sp.text(src);
+            let text = &one_line(d.span(), src);
             // `_` is the field.
             let mut to = String::new();
             let mut at = 0;
@@ -11743,7 +11809,7 @@ fn static_fini_body(td: &TypeDecl, src: &str) -> String {
                 }
             }
             to.push_str(&text[at..]);
-            out.push_str(&format!("{{ {}; }} ", one_line(&to)));
+            out.push_str(&format!("{{ {to}; }} "));
         }
     }
     out
@@ -12772,7 +12838,7 @@ fn lower_all(all: &[SourceFile<'_>]) -> Module {
                 }
                 Some(None) => LOWER_DIAGS.with(|d| {
                     let at = pspans.first().map_or(0, |s| s.lo as usize);
-                    let line = lsrc.get(..at).map_or(0, |p| p.matches('\n').count() + 1);
+                    let line = line_at(lsrc, at as u32);
                     d.borrow_mut().push(format!(
                         "line {line}: error: NewBF cannot tell whether a parameter of this lambda is `ref` or a pointer: give it to a local of the delegate type first"
                     ));
@@ -13087,7 +13153,7 @@ fn span_place(all: &[SourceFile], file: u32, lo: u32) -> Option<String> {
         .enumerate()
         .find(|(i, sf)| sf.file.0 == file || file == GENERATOR_FILE_BASE + *i as u32)
         .map(|(_, sf)| {
-            let line = sf.src.get(..lo as usize).map_or(0, |p| p.matches('\n').count() + 1);
+            let line = line_at(sf.src, lo);
             format!("{}:{line}", if sf.name.is_empty() { "<input>" } else { sf.name })
         })
 }
@@ -14948,11 +15014,40 @@ fn type_codes(tys: &[IrType]) -> String {
 /// file:line`. Returns `1` when the span lies outside `src` (e.g. a span from a
 /// different file than the body's `src`, defensively clamped).
 pub(crate) fn line_of(src: &str, span: Span) -> u32 {
-    let lo = span.lo as usize;
-    if lo > src.len() {
-        return 1;
+    if span.lo as usize > src.len() { 1 } else { line_at(src, span.lo) as u32 }
+}
+
+/// What tells, in a line a source pass wrote, the line of the program's that
+/// the text after it was: `/*@line 12*/`.
+const LINE_MARK: &str = "/*@line ";
+
+/// The line the byte `lo` of `src` is on (0: it is past the end).
+pub(crate) fn line_at(src: &str, lo: u32) -> usize {
+    let Some(before) = src.get(..lo as usize) else { return 0 };
+    let line = &before[before.rfind('\n').map_or(0, |i| i + 1)..];
+    line.rfind(LINE_MARK)
+        .and_then(|i| line[i + LINE_MARK.len()..].split_once("*/")?.0.parse().ok())
+        .unwrap_or_else(|| before.as_bytes().iter().filter(|b| **b == b'\n').count() + 1)
+}
+
+/// `sp` of `src` on one line, so that the lines after it keep their numbers,
+/// with the mark of the line it was on wherever that changes.
+fn one_line(sp: Span, src: &str) -> String {
+    let text = sp.text(src);
+    let mark = |lo: usize| format!(" {LINE_MARK}{}*/", line_at(src, sp.lo + lo as u32));
+    let mut out = mark(0);
+    let mut at = 0;
+    for t in newbf_lexer::lex(text, FileId(0)) {
+        let (lo, hi) = (t.span.lo as usize, t.span.hi as usize);
+        if lo < at || hi <= lo {
+            continue;
+        }
+        let gap = &text[at..lo];
+        if gap.contains('\n') { out.push_str(&mark(lo)) } else if gap.contains("//") { out.push(' ') } else { out.push_str(gap) }
+        out.push_str(&text[lo..hi]);
+        at = hi;
     }
-    1 + src.as_bytes()[..lo].iter().filter(|&&b| b == b'\n').count() as u32
+    out
 }
 
 fn lower_type(
@@ -15030,7 +15125,7 @@ fn lower_type_at(
         if let Member::Field { ty, name, .. } = mem
             && matches!(ty.span().text(src), "var" | "let")
         {
-            let line = src[..name.lo as usize].matches('\n').count() + 1;
+            let line = line_at(src, name.lo);
             let msg = format!(
                 "{file_name}:{line}: error: cannot tell the type of the field `{}` from its initializer; write it",
                 name.text(src)
@@ -16818,6 +16913,11 @@ impl<'a> Lowerer<'a> {
     /// `other`'s own enum, else the unique payload-binding candidate that has
     /// the case.
     fn enum_hint_for(&self, other: &Expr, dot: &Expr, src: &str) -> Option<String> {
+        // (A case of an enum with values is no number.)
+        self.enum_named_by(other, dot, src).filter(|e| !self.structs.payload_enums.contains_key(e.as_str()))
+    }
+
+    fn enum_named_by(&self, other: &Expr, dot: &Expr, src: &str) -> Option<String> {
         if let Some(e) = self.enum_of_expr(other, src) {
             return Some(e);
         }
@@ -16958,7 +17058,7 @@ impl<'a> Lowerer<'a> {
     }
 
     fn diag_at(&self, s: Span, src: &str, msg: &str) {
-        let line = src.get(..s.lo as usize).map_or(0, |p| p.matches('\n').count() + 1);
+        let line = line_at(src, s.lo);
         let file = if self.file_name.is_empty() { file_of_src(src) } else { self.file_name.clone() };
         let msg = format!("{file}:{line}: error: {msg} (in `{}`)", self.fb.name());
         LOWER_DIAGS.with(|d| d.borrow_mut().push(msg));
@@ -21318,7 +21418,7 @@ impl<'a> Lowerer<'a> {
                 Some(c) if file.is_empty() => Caller { call: e as *const Expr as usize, ..c.clone() },
                 _ => Caller {
                     call: e as *const Expr as usize,
-                    line: src.get(..e.span().lo as usize).map_or(0, |p| p.matches('\n').count() + 1),
+                    line: line_at(src, e.span().lo),
                     file,
                     args: args.iter().map(|a| crate::check::without_notes(a.span().text(src))).collect(),
                 },
@@ -23395,7 +23495,7 @@ impl<'a> Lowerer<'a> {
                 self.switch(this);
                 let mut acc = Value::bool(true);
                 for (j, &fty) in ptys.iter().enumerate() {
-                    let e = self.field_eq(&ls, &rs, sid, (1 + j) as u32, fty);
+                    let e = self.field_eq(&ls, &rs, sid, payload_field(self.structs, sid, *disc, j), fty);
                     acc = self.fb.bin(IrBin::And, acc, e, IrType::Bool);
                 }
                 self.fb.store(out.clone(), acc);
@@ -23829,6 +23929,21 @@ impl<'a> Lowerer<'a> {
                     _ => None,
                 }
                 .unwrap_or_else(|| self.expr(rhs, src));
+            }
+            // N43: the same the other way round: `.Err == r`.
+            (None, None)
+                if matches!(op, AstBin::Eq | AstBin::Ne)
+                    && lhint.is_none()
+                    && !is_dot(rhs)
+                    && !is_dot_ctor(lhs)
+                    && (is_dot(lhs) || matches!(strip_parens(lhs), Expr::Call { callee, .. } if is_dot(callee))) =>
+            {
+                (r, rt) = self.expr(rhs, src);
+                (l, lt) = match rt {
+                    IrType::Struct(_) => self.lower_arg_targeted(rt, lhs, src),
+                    _ => None,
+                }
+                .unwrap_or_else(|| self.expr(lhs, src));
             }
             (None, None) if is_dot_ctor(rhs) && !is_dot_ctor(lhs) => {
                 (l, lt) = self.expr_enum_hinted(lhs, lhint.as_deref(), src);
@@ -24946,7 +25061,7 @@ impl<'a> Lowerer<'a> {
                 _ => self.expr(a, src),
             };
             let cv = self.coerce(v, t, ptys[i]);
-            let fa = self.fb.field_addr(slot.clone(), id, (1 + i) as u32);
+            let fa = self.fb.field_addr(slot.clone(), id, payload_field(self.structs, id, disc, i));
             self.fb.store(fa, cv);
         }
         // N28: the discriminant last: it sits in the tail padding of the
@@ -27077,15 +27192,11 @@ impl<'a> Lowerer<'a> {
         let Some((case, args)) = enum_pattern_args(pat, src) else {
             return;
         };
-        let ptys: Vec<IrType> = self
+        let (disc, ptys) = self
             .structs
             .enum_cases
             .get(&id)
-            .and_then(|cs| {
-                cs.iter()
-                    .find(|(n, _, _)| *n == case)
-                    .map(|(_, _, p)| p.clone())
-            })
+            .and_then(|cs| cs.iter().find(|(n, _, _)| *n == case).map(|(_, d, p)| (*d, p.clone())))
             .unwrap_or_default();
         // N28: by position (`.C(5, let b)` binds `b` to the second field), and
         // into a nested pattern (`.EE(.C(let a, _))`).
@@ -27093,14 +27204,14 @@ impl<'a> Lowerer<'a> {
             let Some(&fty) = ptys.get(j) else { continue };
             match a {
                 PatArg::Bind(bspan) => {
-                    let fa = self.fb.field_addr(slot.clone(), id, (1 + j) as u32);
+                    let fa = self.fb.field_addr(slot.clone(), id, payload_field(self.structs, id, disc, j));
                     self.bind(bspan.text(src), fa, fty, None);
                     self.note_payload_cands(bspan.text(src), self.scrut_cands.clone());
                     self.note_payload_fn_sig(id, &case, j, bspan.text(src));
                     self.note_payload_name(id, &case, j, bspan.text(src));
                 }
                 PatArg::Value(e) if is_case_shape(e) || matches!(strip_parens(e), Expr::Tuple { .. }) => {
-                    let fa = self.fb.field_addr(slot.clone(), id, (1 + j) as u32);
+                    let fa = self.fb.field_addr(slot.clone(), id, payload_field(self.structs, id, disc, j));
                     self.bind_part(&fa, fty, e, src);
                 }
                 _ => {}
@@ -27152,6 +27263,7 @@ impl<'a> Lowerer<'a> {
         let d = self.fb.load(da, i32t);
         if is_default_pattern(pat, src) {
             let mut c = self.fb.cmp(CmpPred::Eq, d, Value::int(0, i32t));
+            let disc = 0;
             let ptys = self
                 .structs
                 .enum_cases
@@ -27162,7 +27274,7 @@ impl<'a> Lowerer<'a> {
                 if !matches!(fty, IrType::Int { .. } | IrType::Bool | IrType::Float { .. } | IrType::Ptr) {
                     continue;
                 }
-                let fa = self.fb.field_addr(addr.clone(), id, (1 + j) as u32);
+                let fa = self.fb.field_addr(addr.clone(), id, payload_field(self.structs, id, disc, j));
                 let v = self.fb.load(fa, fty);
                 let z = self.fb.cmp(cmp_pred(AstBin::Eq, fty), v, zero_of(fty));
                 c = self.fb.select(c, z, Value::bool(false), IrType::Bool);
@@ -27193,7 +27305,7 @@ impl<'a> Lowerer<'a> {
                 self.diag_at(e.span(), src, &format!("the case `.{case}` has no payload field {}", j + 1));
                 continue;
             };
-            let fa = self.fb.field_addr(addr.clone(), id, (1 + j) as u32);
+            let fa = self.fb.field_addr(addr.clone(), id, payload_field(self.structs, id, disc, j));
             if let IrType::Struct(nid) = fty
                 && self.structs.enum_cases.contains_key(&nid)
                 && is_case_shape(e)
@@ -27265,18 +27377,18 @@ impl<'a> Lowerer<'a> {
         let Some((case, args)) = enum_pattern_args(pat, src) else {
             return;
         };
-        let ptys: Vec<IrType> = self
+        let (disc, ptys) = self
             .structs
             .enum_cases
             .get(&id)
-            .and_then(|cs| cs.iter().find(|(n, _, _)| *n == case).map(|(_, _, p)| p.clone()))
+            .and_then(|cs| cs.iter().find(|(n, _, _)| *n == case).map(|(_, d, p)| (*d, p.clone())))
             .unwrap_or_default();
         for (j, a) in args.iter().enumerate() {
             let Some(&fty) = ptys.get(j) else { continue };
             match a {
                 PatArg::Out(place) | PatArg::Ref(place) => {
                     let by_ref = matches!(a, PatArg::Ref(_));
-                    let fa = self.fb.field_addr(addr.clone(), id, (1 + j) as u32);
+                    let fa = self.fb.field_addr(addr.clone(), id, payload_field(self.structs, id, disc, j));
                     let Some((dst, dt)) = self.lvalue(place, src) else {
                         self.diag_at(place.span(), src, "`out` in a case pattern needs a storable place");
                         continue;
@@ -27297,7 +27409,7 @@ impl<'a> Lowerer<'a> {
                     if let IrType::Struct(nid) = fty
                         && self.structs.enum_cases.contains_key(&nid)
                     {
-                        let fa = self.fb.field_addr(addr.clone(), id, (1 + j) as u32);
+                        let fa = self.fb.field_addr(addr.clone(), id, payload_field(self.structs, id, disc, j));
                         self.enum_pat_outs(&fa, nid, e, matched, src);
                     }
                 }
@@ -27845,7 +27957,7 @@ impl<'a> Lowerer<'a> {
                     if let IrType::Struct(nid) = fty
                         && self.structs.enum_cases.contains_key(&nid)
                     {
-                        let fa = self.fb.field_addr(addr.clone(), id, (1 + j) as u32);
+                        let fa = self.fb.field_addr(addr.clone(), id, payload_field(self.structs, id, disc, j));
                         self.case_test_binds(lhs, &fa, nid, e, src);
                     }
                     continue;
@@ -27855,7 +27967,7 @@ impl<'a> Lowerer<'a> {
             // N14: copied into an entry-block slot, so the binding
             // dominates its uses also when the test ran on the right
             // side of a short-circuit `&&`.
-            let fa = self.fb.field_addr(addr.clone(), id, (1 + j) as u32);
+            let fa = self.fb.field_addr(addr.clone(), id, payload_field(self.structs, id, disc, j));
             let fv = self.fb.load(fa, fty);
             let slot = self.fb.alloca(fty);
             self.fb.store(slot.clone(), fv);
@@ -28017,12 +28129,15 @@ impl<'a> Lowerer<'a> {
     fn lower_sized_init(&mut self, target: IrType, args: &[Expr], at: &Expr, src: &str) -> (Value, IrType) {
         let IrType::Struct(id) = target else { return (zero_of(target), target) };
         let (elem, n) = self.structs.sized_info[&id];
-        let args = match args.split_last() {
-            Some((Expr::Ident(s), v)) if s.text(src) == "?" => v,
-            _ => args,
+        let (args, rest) = match args.split_last() {
+            Some((Expr::Ident(s), v)) if s.text(src) == "?" => (v, true),
+            _ => (args, false),
         };
-        if args.len() as u64 > n {
-            self.diag_at(at.span(), src, "too many elements for this fixed-size array");
+        let given = args.len() as u64;
+        if given > n {
+            self.diag_at(args[n as usize].span(), src, &format!("too many elements, {} more than the array has", given - n));
+        } else if given < n && !rest && args.last().is_some_and(|l| !comma_after(l, src)) {
+            self.diag_at(at.span(), src, &format!("too few elements, {} more are expected: end with `, ?)` to leave the rest", n - given));
         }
         let slot = self.fb.alloca(target);
         self.fb.store(slot.clone(), zero_of(target));
@@ -30242,10 +30357,9 @@ impl<'a> Lowerer<'a> {
         };
         if let (Value::Const(Const::Int(n, _)), Some(last)) = (count, values.last()) {
             let given = values.len() as i128;
-            let end = src.get(last.span().hi as usize..).unwrap_or("").trim_start();
             if given > *n {
                 self.diag_at(values[(*n).max(0) as usize].span(), src, &format!("too many elements, {} more than the array has", given - n));
-            } else if given < *n && !rest && end.starts_with(')') {
+            } else if given < *n && !rest && !comma_after(last, src) {
                 self.diag_at(last.span(), src, &format!("too few elements, {} more are expected: end with `, ?)` to leave the rest", n - given));
             }
         } else if let Some(last) = values.last() {
@@ -39705,6 +39819,20 @@ fn type_names(t: &AstType, g: &str, src: &str) -> bool {
 fn is_raw_alloc(e: &Expr, src: &str) -> bool {
     matches!(strip_parens(e), Expr::Prefix { operand, span, .. }
         if src.get(operand.span().hi as usize..span.hi as usize).is_some_and(|t| t.trim_start().starts_with('*')))
+}
+
+/// N43: whether a comma follows the last element of a list: `(1, 2, )`.
+fn comma_after(last: &Expr, src: &str) -> bool {
+    let mut rest = src.get(last.span().hi as usize..).unwrap_or("").trim_start();
+    loop {
+        rest = if let Some(r) = rest.strip_prefix("/*") {
+            r.split_once("*/").map_or("", |r| r.1).trim_start()
+        } else if let Some(r) = rest.strip_prefix("//") {
+            r.split_once('\n').map_or("", |r| r.1).trim_start()
+        } else {
+            return rest.starts_with(',');
+        };
+    }
 }
 
 fn strip_parens(e: &Expr) -> &Expr {

@@ -1127,7 +1127,7 @@ impl Lowerer<'_> {
                     let said = self.structs.case_payload_tys.get(&(id, d)).cloned().unwrap_or_default();
                     for (j, pt) in ptys.iter().enumerate() {
                         lit(self, if j == 0 { "(" } else { ", " });
-                        let a = self.fb.field_addr(at.clone(), id, (1 + j) as u32);
+                        let a = self.fb.field_addr(at.clone(), id, payload_field(self.structs, id, d, j));
                         let pv = self.fb.load(a, *pt);
                         let n = said.get(j).filter(|n| name_told(n, self.structs)).cloned();
                         self.append_value_text(pv, *pt, n, out, fmt_arg);
