@@ -288,3 +288,24 @@ fn an_index_out_of_range_stops_the_program_and_names_its_line() {
         assert!(text.contains(msg) && !out.status.success(), "case {which}: wanted `{msg}`, got:\n{text}");
     }
 }
+
+/// A text in quotes is the program's own: every method that would change it
+/// stops the program with a message, and one that leaves it as it is does not.
+#[cfg(unix)]
+#[test]
+fn changing_a_text_constant_stops_the_program() {
+    let src = std::fs::read_to_string(guard_corpus_dir().join("literal_changed.bf")).expect("program");
+    let dir = std::env::temp_dir();
+    for which in 0..=14 {
+        let path = dir.join(format!("newbf_literal_{}_{which}.bf", std::process::id()));
+        std::fs::write(&path, src.replace("Test(0);", &format!("Test({which});"))).expect("write");
+        let out = Command::new(env!("CARGO_BIN_EXE_guard_runner")).arg("run").arg(&path).output().expect("runs");
+        let _ = std::fs::remove_file(&path);
+        let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        if which == 14 {
+            assert!(text.contains("unchanged Beef pie ") && out.status.success(), "nothing is changed, got:\n{text}");
+        } else {
+            assert!(text.contains("a string literal cannot be changed") && !out.status.success(), "case {which} must stop, got:\n{text}");
+        }
+    }
+}

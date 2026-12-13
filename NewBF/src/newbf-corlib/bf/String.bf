@@ -197,13 +197,13 @@ class String {
 	public void ToUpper() {
 		for (int32 i = 0; i < this.mLength; i++) {
 			char8 c = this.mPtr[i];
-			if (c >= 'a' && c <= 'z') { this.mPtr[i] = c - 32; }
+			if (c >= 'a' && c <= 'z') { if (this.mCapacity == 0) { this.Grow(); } this.mPtr[i] = c - 32; }
 		}
 	}
 	public void ToLower() {
 		for (int32 i = 0; i < this.mLength; i++) {
 			char8 c = this.mPtr[i];
-			if (c >= 'A' && c <= 'Z') { this.mPtr[i] = c + 32; }
+			if (c >= 'A' && c <= 'Z') { if (this.mCapacity == 0) { this.Grow(); } this.mPtr[i] = c + 32; }
 		}
 	}
 
@@ -220,17 +220,18 @@ class String {
 		int lo = 0;
 		while (lo < this.mLength && String.IsWs(this.mPtr[lo])) { lo = lo + 1; }
 		if (lo == 0) { return; }
+		if (this.mCapacity == 0) { this.Grow(); }
 		for (int i = lo; i < this.mLength; i++) { this.mPtr[i - lo] = this.mPtr[i]; }
 		this.mLength = this.mLength - lo;
 	}
 	public void TrimEnd() {
-		while (this.mLength > 0 && String.IsWs(this.mPtr[this.mLength - 1])) { this.mLength = this.mLength - 1; }
+		while (this.mLength > 0 && String.IsWs(this.mPtr[this.mLength - 1])) { if (this.mCapacity == 0) { this.Grow(); } this.mLength = this.mLength - 1; }
 	}
 
 	// N40: in place, as upstream (it gave a new String).
 	public void Replace(char8 from, char8 to) {
 		for (int i = 0; i < this.mLength; i++) {
-			if (this.mPtr[i] == from) { this.mPtr[i] = to; }
+			if (this.mPtr[i] == from) { if (this.mCapacity == 0) { this.Grow(); } this.mPtr[i] = to; }
 		}
 	}
 	// The number of times `c` occurs in the string.
@@ -402,6 +403,7 @@ class String {
 	// ---- N7: upstream-shaped helpers -----------------------------------
 	// Empty the string (keeps the buffer).
 	public void Clear() {
+		if (this.mCapacity == 0) { if (this.mLength == 0) { return; } this.Grow(); }
 		this.mLength = 0;
 		this.mPtr[0] = (char8)0;
 	}
@@ -409,6 +411,8 @@ class String {
 	// (`v` may be a view of this string's own start).
 	public void Set(StringView v) {
 		if (v.mPtr == this.mPtr && v.mLength <= this.mLength) {
+			if (v.mLength == this.mLength) { return; }
+			if (this.mCapacity == 0) { this.Grow(); }
 			this.mLength = v.mLength;
 			this.mPtr[v.mLength] = (char8)0;
 			return;
