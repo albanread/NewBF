@@ -18,4 +18,6 @@ struct Multicast {
 	public int mCap;
 
 	public int Count { get { return this.mCount; } }
+	public bool HasListeners { get { return this.mCount != 0; } }
+	public bool IsEmpty { get { return this.mCount == 0; } }
 }

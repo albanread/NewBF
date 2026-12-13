@@ -222,10 +222,13 @@ fn targ_of_key(t: &StructTable, key: String) -> Option<String> {
 /// The type `Name<args>` is written somewhere.
 pub(super) fn note_type_targs(mangled: &str, args: &[AstType], tys: &[IrType], src: &str, t: &StructTable, env: &[(String, IrType)]) {
     for (i, (a, ty)) in args.iter().zip(tys).enumerate() {
-        let AstType::Path { segments, .. } = a else { continue };
-        if !ty.is_int() {
+        if !ty.is_int() && *ty != IrType::Ptr {
             continue;
         }
+        let AstType::Path { segments, .. } = a else {
+            note_targ(mangled, i, &name_of_ty(a, src, t).unwrap_or_default());
+            continue;
+        };
         let name = segments[0].name.text(src);
         match env.iter().position(|(n, _)| segments.len() == 1 && n == name) {
             None => note_targ(mangled, i, &name_of_ty(a, src, t).unwrap_or_default()),
@@ -242,7 +245,14 @@ pub(super) fn note_type_targs(mangled: &str, args: &[AstType], tys: &[IrType], s
 }
 
 /// The name of the value type `ty`, when the IR loses it.
+/// N40: what any `T[]` is called here. [`Lowerer::told`] does not tell it.
+const ARRAY: &str = "[]";
+
 pub(super) fn name_of_ty(ty: &AstType, src: &str, t: &StructTable) -> Option<String> {
+    // (Where it begins is not where its block does: `gives_freed_array`.)
+    if let AstType::Array { .. } = ty {
+        return Some(ARRAY.into());
+    }
     let AstType::Path { segments, .. } = ty else { return None };
     let seg = segments.last()?;
     if !seg.args.is_empty() {
@@ -284,7 +294,7 @@ fn targs_by(ty: &AstType, name: &dyn Fn(&AstType) -> Option<String>) -> Vec<Opti
 pub(super) fn register(items: &[Item], src: &str, t: &mut StructTable) {
     fn walk(td: &TypeDecl, src: &str, t: &mut StructTable) {
         let _sg = crate::scope::enter_decl(td);
-        let owner = td.name.text(src);
+        let owner = crate::scope::reg_name(td, src);
         for m in &td.members {
             let (name, ty) = match m {
                 Member::Method { name, return_ty, .. } => (name, return_ty),
@@ -352,7 +362,7 @@ impl Lowerer<'_> {
             && seg.args.is_empty()
             && let Some(t) = self.lookup_generic_param(seg.name.text(src))
         {
-            return t.is_int().then(|| format!("'{}", seg.name.text(src)));
+            return (t.is_int() || t == IrType::Ptr).then(|| format!("'{}", seg.name.text(src)));
         }
         name_of_ty(ty, src, self.structs)
     }
@@ -385,7 +395,7 @@ impl Lowerer<'_> {
     /// do not agree.
     pub(super) fn told(&self, name: Option<String>, at: Option<(Span, &str)>) -> Option<String> {
         let name = name?;
-        let Some(p) = name.strip_prefix('\'') else { return Some(name) };
+        let Some(p) = name.strip_prefix('\'') else { return Some(name).filter(|n| n != ARRAY) };
         if let Some(n) = self.env.iter().find(|(n, _)| n == p).and_then(|(_, t)| name_of_targ(*t)) {
             return Some(n);
         }
@@ -394,7 +404,7 @@ impl Lowerer<'_> {
             let t = &mut *t.borrow_mut();
             let names = t.before.get(&key).cloned().unwrap_or_default();
             t.asked.insert(key);
-            names
+            names.into_iter().map(|n| if n == ARRAY { String::new() } else { n }).collect::<BTreeSet<_>>()
         });
         // (`int64` and `int` look the same: where both are meant, `int`.)
         if names.iter().all(|n| matches!(n.as_str(), "" | "int64")) || names.iter().all(|n| matches!(n.as_str(), "" | "uint64")) {
@@ -418,6 +428,59 @@ impl Lowerer<'_> {
     /// these or the source does not say.
     pub(super) fn named_of_expr(&self, e: &Expr, src: &str) -> Option<String> {
         self.told(self.raw_name(e, src), Some((e.span(), src)))
+    }
+
+    /// N40: whether `e`, which is about to be freed, is a `T[]`: by its own
+    /// type, or by what its type parameter stands for here.
+    pub(super) fn gives_freed_array(&self, e: &Expr, src: &str) -> bool {
+        let Some(n) = self.raw_name(e, src) else { return false };
+        match n.strip_prefix('\'') {
+            Some(p) => self.stands_for_array(p, e, src),
+            None => n == ARRAY,
+        }
+    }
+
+    fn stands_for_array(&self, p: &str, e: &Expr, src: &str) -> bool {
+        let Some(key) = self.targ_key(p) else { return false };
+        let names = TARG_NAMES.with(|t| {
+            let t = &mut *t.borrow_mut();
+            let names = t.before.get(&key).cloned().unwrap_or_default();
+            t.asked.insert(key);
+            names
+        });
+        let arrays = names.contains(ARRAY);
+        if arrays && names.len() > 1 {
+            self.diag_at(e.span(), src, &format!("`{p}` is an array here and a pointer elsewhere, which are one type in NewBF's generics: it cannot tell which to free"));
+        }
+        arrays
+    }
+
+    /// The local `local` is the field `field` of `id`.
+    pub(super) fn note_member_targs(&mut self, local: &str, id: StructId, field: &str) {
+        if let Some(t) = self.member_fact(id, field, &self.structs.member_names.targs) {
+            self.local_targs.insert(local.to_string(), t);
+        }
+        let this = Expr::This(Span { file: FileId(0), lo: 0, hi: 0 });
+        if let Some(n) = self.member_name_of(id, field, Some(&this), "") {
+            self.local_names.insert(local.to_string(), n);
+        }
+    }
+
+    /// What the argument `e` of a mixin is called. (In the mixin this code's
+    /// `T` is not known: whether it is an array is told here.)
+    pub(super) fn said_name(&self, e: &Expr, src: &str) -> Option<String> {
+        self.array_or(self.raw_name(e, src)?, e, src)
+    }
+
+    pub(super) fn said_targs(&self, e: &Expr, src: &str) -> Option<Vec<Option<String>>> {
+        Some(self.targs_of_expr(e, src)?.into_iter().map(|n| self.array_or(n?, e, src)).collect())
+    }
+
+    fn array_or(&self, n: String, e: &Expr, src: &str) -> Option<String> {
+        match n.strip_prefix('\'') {
+            Some(p) if self.env.iter().any(|(n, t)| n == p && *t == IrType::Ptr) => self.stands_for_array(p, e, src).then(|| ARRAY.into()),
+            _ => Some(n),
+        }
     }
 
     /// The same, and no name where a type parameter has several.
@@ -453,12 +516,12 @@ impl Lowerer<'_> {
 
     /// A call of the generic method whose symbol is `sym` is lowered.
     pub(super) fn note_call_targs(&self, sym: &str, name: &str, argtys: &[IrType], targs: Option<&[AstType]>, args: &[Expr], src: &str) {
-        if !argtys.iter().any(|t| t.is_int()) {
+        if !argtys.iter().any(|t| t.is_int() || *t == IrType::Ptr) {
             return;
         }
         for (i, n) in self.call_targ_names(name, targs, args, src).into_iter().enumerate() {
             let Some(n) = n else { continue };
-            if !argtys.get(i).is_some_and(|t| t.is_int()) {
+            if !argtys.get(i).is_some_and(|t| t.is_int() || *t == IrType::Ptr) {
                 continue;
             }
             let Some(p) = n.strip_prefix('\'') else {
@@ -499,7 +562,9 @@ impl Lowerer<'_> {
     fn member_fact<T: Clone>(&self, id: StructId, name: &str, map: &HashMap<String, Option<T>>) -> Option<T> {
         let mut cur = Some(id);
         while let Some(c) = cur {
-            if let Some(f) = map.get(&format!("{}.{name}", self.owner_name(c))) {
+            let own = self.structs.defs[c.0 as usize].name.split('$').next().unwrap_or("");
+            let of = |n: &str| map.get(&format!("{n}.{name}"));
+            if let Some(f) = of(own).or_else(|| of(self.owner_name(c))) {
                 return f.clone();
             }
             cur = self.structs.bases[c.0 as usize];
@@ -532,7 +597,7 @@ impl Lowerer<'_> {
                 Expr::This(_) => {
                     let env = self.structs.monos.iter().find(|(m, _, _)| Some(*m) == self.cur_type).map(|m| &m.2)?;
                     let (n, t) = env.get(i)?;
-                    t.is_int().then(|| format!("'{n}"))
+                    (t.is_int() || *t == IrType::Ptr).then(|| format!("'{n}"))
                 }
                 recv => self.targs_of_expr(recv, src)?.get(i).cloned().flatten(),
             },
@@ -578,6 +643,7 @@ impl Lowerer<'_> {
                 Some(args.iter().map(|a| self.ty_name(a, src)).collect())
             }
             Expr::Prefix { kw: PrefixKw::New | PrefixKw::Scope, operand, .. } => self.targs_of_expr(operand, src),
+            Expr::Initializer { base, .. } => self.targs_of_expr(base, src),
             Expr::Cast { ty, .. } => Some(self.ty_targs(ty, src)),
             Expr::Tuple { elems, .. } => Some(elems.iter().map(|e| self.raw_name(e, src)).collect()),
             _ => None,

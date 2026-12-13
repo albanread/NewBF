@@ -266,9 +266,19 @@ struct DictionaryRefEnumerator<K, V> {
 	public void Dispose() { }
 }
 
+// N40: `for (var v in ref d.Values)`.
+struct ValueRefEnumerator<K, V> {
+	ValueEnumerator<K, V> mAt;
+
+	public this(ValueEnumerator<K, V> at) { mAt = at; }
+	public bool MoveNext() mut { return mAt.MoveNext(); }
+	public V* Current { get { return mAt.mValues + mAt.mIndex; } }
+	public void Dispose() { }
+}
+
 // N7: `d.Keys` / `d.Values` (upstream's KeyEnumerator / ValueEnumerator):
 // by-value cursors over the occupied slots; `foreach` takes them directly.
-struct KeyEnumerator<K, V> {
+struct KeyEnumerator<K, V> : IEnumerator<K> {
 	public K* mKeys;
 	public int32* mState;
 	public int mCap;
@@ -289,13 +299,14 @@ struct KeyEnumerator<K, V> {
 	public K Current { get { return this.mKeys[this.mIndex]; } }
 	public void Dispose() { }
 }
-struct ValueEnumerator<K, V> {
+struct ValueEnumerator<K, V> : IEnumerator<V> {
 	public V* mValues;
 	public int32* mState;
 	public int mCap;
 	public int mIndex;
 
 	public ValueEnumerator<K, V> GetEnumerator() { return this; }
+	public ValueRefEnumerator<K, V> GetRefEnumerator() { return ValueRefEnumerator<K, V>(this); }
 	public bool MoveNext() {
 		this.mIndex = this.mIndex + 1;
 		while (this.mIndex < this.mCap && this.mState[this.mIndex] != 1) {

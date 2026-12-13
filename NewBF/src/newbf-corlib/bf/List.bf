@@ -333,7 +333,7 @@ class List<T> : IEnumerable<T> {
 // N38: it reads the list itself, so `@x.Remove()` in a `for (let x in list)`
 // goes on with the element that took the removed one's place (ported from
 // upstream's List.bf, (c) 2019 BeefyTech LLC, MIT).
-struct ListEnumerator<T> {
+struct ListEnumerator<T> : IEnumerator<T> {
 	List<T> mList;
 	int mIndex;       // -1 before the first MoveNext
 

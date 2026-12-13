@@ -74,6 +74,7 @@ pub fn prelude() -> &'static [(&'static str, &'static str)] {
         ("IEnumerator.bf", include_str!("../bf/IEnumerator.bf")),
         ("List.bf", include_str!("../bf/List.bf")),
         ("ListMore.bf", include_str!("../bf/ListMore.bf")),
+        ("ListFrom.bf", include_str!("../bf/ListFrom.bf")),
         // N6: Dictionary<K, V> (upstream's API, open addressing).
         ("Dictionary.bf", include_str!("../bf/Dictionary.bf")),
         ("DictionaryMore.bf", include_str!("../bf/DictionaryMore.bf")),
@@ -155,9 +156,10 @@ pub fn left_out_unless(file: &str) -> Option<&'static [&'static str]> {
             "UTF8Enumerator", "char32", "RemoveFrom", "RemoveToEnd", ".Adjust(", "EndPtr", ".IsNull",
         ],
         "ListMore.bf" => &[
-            "Capacity", "AddFront", "FindIndex", "LastIndexOf", "RemoveAll", "GetAndRemove", "GetRange", "Resize", "CopyTo",
+            "Capacity", "AddFront", "Reversed", "FindIndex", "LastIndexOf", "RemoveAll", "GetAndRemove", "GetRange", "Resize", "CopyTo",
             "SetAll", "BinarySearch", "ClearAndDeleteItems", "GrowUnin", "GrowUnit", ".Insert(", "RemoveRangeFast", ".Set(",
         ],
+        "ListFrom.bf" => &[".Split(", ".Keys", ".Values", "Enumerator"],
         "DictionaryMore.bf" => &["GetValue", "ContainsValue", "GetAndRemove", "TryGet("],
         "DictionaryAlt.bf" => &["KeyAlt", "ValueAlt", "GetAlt", "RefAlt", "RemoveAlt", "TryAddAlt"],
         "EnumNames.bf" => &["Enum.Parse"],

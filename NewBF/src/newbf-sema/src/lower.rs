@@ -12380,6 +12380,9 @@ fn lower_all(all: &[SourceFile<'_>]) -> Module {
     crate::by_addr::target_last(&mut m);
     // N4: move the lowering diagnostics (unresolved bare names) into the module.
     m.diagnostics = LOWER_DIAGS.with(|d| std::mem::take(&mut *d.borrow_mut()));
+    if !m.diagnostics.is_empty() {
+        drop_unused_in_error(&structs, &mut m);
+    }
     place_diags(all, &mut m.diagnostics);
     m.diagnostics.dedup();
     inject_static_inits(&mut m);
@@ -12403,6 +12406,34 @@ fn lower_all(all: &[SourceFile<'_>]) -> Module {
     }
     newbf_ir::phase_time("  lower: tail+lint", t_ph);
     m
+}
+
+/// N40: an instance of a generic method, or a method of the corlib's, that
+/// nothing calls is left out if it cannot be compiled: instances are made of
+/// what looks like a call, and a corlib type has all its methods.
+fn drop_unused_in_error(structs: &StructTable, m: &mut Module) {
+    let of = |d: &str| d.rsplit_once("(in `").and_then(|(_, f)| f.strip_suffix("`)")).map(str::to_string);
+    let names: HashSet<String> = m.diagnostics.iter().filter_map(|d| of(d)).collect();
+    for name in names {
+        let simple = name.split(['$', '.']).next().unwrap_or("");
+        if !structs.gen_method_monos.iter().any(|g| g.sym == name)
+            && !(name.contains('$') && name.contains('.') && crate::scope::declared_in_corlib(simple))
+        {
+            continue;
+        }
+        let Some(at) = m.funcs.iter().position(|f| f.name == name) else { continue };
+        let f = m.funcs.remove(at);
+        let text = format!("{}{:?}{:?}{:?}", newbf_ir::format_ir(m), m.vtables, m.globals, m.type_meta);
+        let used = text.match_indices(&name).any(|(i, _)| {
+            !text[i + name.len()..].starts_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '$' | '.'))
+                && !text[..i].ends_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '$' | '.'))
+        });
+        if used {
+            m.funcs.insert(at, f);
+        } else {
+            m.diagnostics.retain(|d| of(d).as_deref() != Some(&name));
+        }
+    }
 }
 
 /// Whether the literal `n` may stand for a value of the integer type `t`. At
@@ -14968,6 +14999,7 @@ fn lower_method(
             lw.bind("_", fa, fty, structs.field_elems[id.0 as usize][fi as usize]);
             // N15: `~ _.Dispose()` of an event field.
             let fname = structs.defs[id.0 as usize].fields[fi as usize].name.clone();
+            lw.note_member_targs("_", id, &fname);
             // N18: `~ delete _` of a `T[]` field frees the array's block.
             let simple = structs.defs[id.0 as usize].name.split('$').next().unwrap_or("");
             let simple = simple.rsplit('.').next().unwrap_or("");
@@ -17293,7 +17325,7 @@ impl<'a> Lowerer<'a> {
                 // reads the length header and `delete a` frees the real block base.
                 // N37: or a `var b = a;` of one.
                 let copied = matches!(ty, None | Some(AstType::Var(_)))
-                    && init.as_ref().is_some_and(|e| self.is_array_expr(strip_parens(e), src));
+                    && init.as_ref().is_some_and(|e| self.is_array_expr(e, src));
                 let raw = init.as_ref().is_some_and(|e| is_raw_alloc(e, src));
                 if matches!(ty, Some(AstType::Array { .. })) || (new_elem.is_some() && !raw) || copied {
                     self.array_locals.insert(name.text(src).to_string());
@@ -18117,7 +18149,13 @@ impl<'a> Lowerer<'a> {
                             };
                             let (elem, _) =
                                 self.call_instance_on_ptr(&cur, this_cur, Vec::new());
-                            self.fb.store(var_slot.clone(), elem);
+                            // N40: `in ref d.Values`: the variable is the element.
+                            match self.structs.ret_elems.get(&cur.full_name) {
+                                Some(&el) if get_enum == "GetRefEnumerator" && elem_ty == IrType::Ptr => {
+                                    self.bind_foreach(*name, elem, el, src);
+                                }
+                                _ => self.fb.store(var_slot.clone(), elem),
+                            }
                             // `break`/`continue` target (cont, exit, depth). `depth`
                             // is the post-enumerator-frame length, so the hook frame
                             // sits below it (see (d)).
@@ -24328,8 +24366,17 @@ impl<'a> Lowerer<'a> {
         env.extend(caller_env.iter().cloned());
         // (Under a name of no other use until all are read: in `Swap!(b, a)` of
         // `mixin Swap(var a, var b)` the arguments are the caller's.)
+        let mut said = Vec::new();
+        let frees = matches!(&def.body, MethodBody::Block(s) if s.span().text(body_src).contains("delete"));
         for (p, &(a, src)) in def.params.iter().zip(args.iter()) {
             let own_name = format!("\0{}", p.name);
+            let named = match a {
+                Expr::Prefix { operand, .. } => &**operand,
+                a => a,
+            };
+            if frees {
+                said.push((own_name.clone(), self.said_name(named, src), self.said_targs(named, src)));
+            }
             // N40: `ref x`, `out x`, `out var x`: the place itself.
             if matches!(p.kind, MixinParamKind::ByRef | MixinParamKind::Out)
                 || matches!(a, Expr::Prefix { kw: PrefixKw::Ref | PrefixKw::Out, .. })
@@ -24501,6 +24548,14 @@ impl<'a> Lowerer<'a> {
             self.local_names.clone(),
             self.local_targs.clone(),
         );
+        for (own_name, name, targs) in said {
+            if let Some(n) = name {
+                self.local_names.insert(own_name.clone(), n);
+            }
+            if let Some(t) = targs {
+                self.local_targs.insert(own_name, t);
+            }
+        }
         for p in &def.params {
             let own_name = format!("\0{}", p.name);
             let n = || p.name.clone();
@@ -25819,7 +25874,7 @@ impl<'a> Lowerer<'a> {
             let fa = self.fb.field_addr(slot.clone(), id, i as u32);
             let n = &text[a..b];
             if n != "_" {
-                self.bind(n, fa, fty, None);
+                self.bind(n, fa, fty, self.structs.field_elems[id.0 as usize][i]);
             }
         }
     }
@@ -29121,7 +29176,7 @@ impl<'a> Lowerer<'a> {
         // Thunk mode (the run-corpus default) that goes straight to CRT `free`,
         // and the MS-T1 ledger keys each allocation by the alloc base too. So
         // only the symbol name changes (`free` → `newbf_free`); the −8 stays.
-        if self.is_array_expr(operand, src)
+        if (self.is_array_expr(operand, src) || self.gives_freed_array(operand, src))
         {
             let (ptr, _) = self.expr(operand, src);
             let done = self.skip_if_null(&ptr);

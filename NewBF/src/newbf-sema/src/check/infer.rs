@@ -987,6 +987,9 @@ impl<'a, 'x> Checker<'a, 'x> {
                     return;
                 }
                 self.narrow(e, &v.ty);
+                if matches!(v.ty, Ty::Array(..)) && !matches!(e, Expr::Prefix { .. }) {
+                    self.note(e, &v.ty);
+                }
                 // `let n = a?.b.mN;`
                 if asks_null(e)
                     && matches!(v.ty, Ty::Nullable(_))
@@ -2086,7 +2089,11 @@ impl<'a, 'x> Checker<'a, 'x> {
                 Val::unknown()
             }
             PrefixKw::Delete => {
-                self.expr(operand, &Ty::Unknown);
+                let v = self.expr(operand, &Ty::Unknown);
+                // (An array is freed from its length on.)
+                if matches!(v.ty, Ty::Array(..)) && !matches!(operand, Expr::Ident(_)) {
+                    self.note(operand, &v.ty);
+                }
                 Val::of(Ty::Void)
             }
             PrefixKw::Ref | PrefixKw::Out | PrefixKw::Mut => {
@@ -4583,7 +4590,7 @@ impl<'a, 'x> Checker<'a, 'x> {
             Ty::Named(i, _) => self.ix.decls[*i].is(TypeKind::Enum) && !self.ix.has_payload(*i),
             Ty::Prim(p) => p.is_char() || matches!(p, Prim::I64 | Prim::U64),
             // (What this code's own `T` is called, only its name says.)
-            Ty::Param(_) => true,
+            Ty::Param(_) | Ty::Array(..) | Ty::Ptr(_) => true,
             _ => false,
         };
         // (Lowering finds a `T` given as it is, or as a type's argument.)
@@ -4640,6 +4647,22 @@ impl<'a, 'x> Checker<'a, 'x> {
         // its own: `String("…")`.)
         let known = user && !cands.is_empty();
         let chosen = self.resolve_call(&cands, args, &vals, known, d.name, span);
+        if let Some(i) = chosen {
+            // (Lowering does not tell `this(IEnumerator<T>)` from the others.)
+            let iface = |t: &Ty| matches!(t, Ty::Named(i, _) if self.ix.decls[*i].is(TypeKind::Interface));
+            if cands.iter().any(|c| c.tys.iter().any(iface)) {
+                for (k, a) in args.iter().enumerate() {
+                    let Some(to) = self.param_at(&cands[i], args, k) else { continue };
+                    let from = &vals[k].ty;
+                    if matches!(to, Ty::Named(..))
+                        && (matches!(from, Ty::Array(..)) || iface(&to) && matches!(from, Ty::Named(i, _) if self.ix.decls[*i].is_value()))
+                        && let Some(t) = self.written(&to)
+                    {
+                        self.wrap(a.span(), format!("(({t})("), "))");
+                    }
+                }
+            }
+        }
         if let Some(i) = chosen
             && user
         {

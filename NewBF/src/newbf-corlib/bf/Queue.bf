@@ -94,7 +94,7 @@ class Queue<T> {
 	public QueueEnumerator<T> GetEnumerator() { return QueueEnumerator<T>(this); }
 }
 
-struct QueueEnumerator<T> {
+struct QueueEnumerator<T> : IEnumerator<T> {
 	Queue<T> mQueue;
 	int mIndex;
 

@@ -133,7 +133,7 @@ class HashSet<T> {
 	}
 }
 
-struct HashSetEnumerator<T> {
+struct HashSetEnumerator<T> : IEnumerator<T> {
 	public T* mItems;
 	public int32* mState;
 	public int mCap;

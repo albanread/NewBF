@@ -302,6 +302,8 @@ class String {
 	public void Append(StringView a, StringView b, StringView c) { this.Append(a, b); this.Append(c); }
 	public void Append(StringView a, StringView b, StringView c, StringView d) { this.Append(a, b); this.Append(c, d); }
 	public void Append(StringView a, StringView b, StringView c, StringView d, StringView e) { this.Append(a, b, c); this.Append(d, e); }
+	public void Append(String s, int offset) { this.Append(StringView(s).Substring(offset)); }
+	public void Append(String s, int offset, int length) { this.Append(StringView(s).Substring(offset, length)); }
 	public void Append(StringView s, int offset) { this.Append(s.Substring(offset)); }
 	public void Append(StringView s, int offset, int length) { this.Append(s.Substring(offset, length)); }
 	public void Append(char8* p, int length) { this.Append(StringView(p, length)); }

@@ -13,6 +13,7 @@ extension List<T> {
 		}
 		return -1;
 	}
+	public SpanReverseEnumerator<T> Reversed { get { Span<T> s = Span<T>(this.mItems, this.mCount); return SpanReverseEnumerator<T>(s); } }
 	public int LastIndexOf(T item) {
 		for (int i = this.mCount - 1; i >= 0; i--) {
 			if (this.mItems[i] == item) { return i; }

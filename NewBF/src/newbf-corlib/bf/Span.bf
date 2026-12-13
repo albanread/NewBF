@@ -210,7 +210,7 @@ struct Span<T>
 }
 
 // Upstream's nested `Span<T>.Enumerator`, at top level as List's is.
-struct SpanEnumerator<T>
+struct SpanEnumerator<T> : IEnumerator<T>
 {
 	private Span<T> mList;
 	private int mIndex;
@@ -259,7 +259,7 @@ struct SpanEnumerator<T>
 }
 
 // N32: upstream's nested `Span<T>.ReverseEnumerator`, at top level.
-struct SpanReverseEnumerator<T>
+struct SpanReverseEnumerator<T> : IEnumerator<T>
 {
 	private Span<T> mList;
 	private int mIndex;

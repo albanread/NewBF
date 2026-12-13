@@ -321,6 +321,7 @@ impl<'a> Index<'a> {
                 }
                 if ops { self.by_operator(v, to) } else { No }
             }
+            Ty::Array(..) if d.name == "IEnumerator" && !self.files[d.file].user => No,
             Ty::Array(..) | Ty::Ptr(_) if d.is(TypeKind::Interface) => Maybe,
             Ty::Array(..) | Ty::Ptr(_) | Ty::Tuple(_) | Ty::Nullable(_) | Ty::Sized(..) => {
                 if ops { self.by_operator(v, to) } else { No }
