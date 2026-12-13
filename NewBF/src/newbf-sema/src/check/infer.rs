@@ -48,6 +48,9 @@ pub(super) struct Method {
     pub ret: Option<Ty>,
     /// In a lambda or a local function.
     pub nested: bool,
+    /// Where its own locals begin: a lambda may name its parameters as it
+    /// likes.
+    base: usize,
     /// The types `return` gave, in a lambda whose own is to be found.
     rets: Vec<Ty>,
 }
@@ -109,6 +112,7 @@ pub(super) struct Checker<'a, 'x> {
     /// N42: set while a lambda is read to see whether a type suits it: the
     /// members that no number has, met so far.
     trial: Option<u32>,
+    pub warnings: Vec<String>,
 }
 
 /// An expression whose type this pass did not find.
@@ -191,6 +195,7 @@ impl<'a, 'x> Checker<'a, 'x> {
             edits: Vec::new(),
             twin_edits: Vec::new(),
             trial: None,
+            warnings: Vec::new(),
             open_twins: Default::default(),
             same_read: Default::default(),
             first: ix.files.iter().position(|f| f.user).unwrap_or(0),
@@ -801,6 +806,22 @@ impl<'a, 'x> Checker<'a, 'x> {
         self.ix.ty(&p.ty, &self.place)
     }
 
+    /// N42: a local of a name that another one has is a warning, as upstream
+    /// has it (its 4200): the name means the new one from there on.
+    fn named_before(&mut self, name: &'a str, at: Span) {
+        if self.quiet > 0 || name.starts_with("__newbf") || name == "_" {
+            return;
+        }
+        let Some(l) = self.locals.iter().skip(self.method.base).rev().find(|l| l.name == name) else { return };
+        let message = if l.kind == LocalKind::Param {
+            format!("the name `{name}` is a parameter's already: `var {name};` makes a copy of it that can be changed")
+        } else {
+            format!("the name `{name}` is a variable's already; here it means the new one")
+        };
+        let f = &self.ix.files[self.place.file];
+        self.warnings.push(format!("{}:{}: warning: {message}", f.name, crate::lower::line_of(f.src, at)));
+    }
+
     pub fn bind(&mut self, name: &'a str, val: Val, kind: LocalKind) {
         self.locals.push(Local { name, val, kind, declared: false, made: false, lambda: false, func: None, fault: self.fault });
     }
@@ -1001,6 +1022,7 @@ impl<'a, 'x> Checker<'a, 'x> {
                 let was = self.method.clone();
                 self.method.ret = Some(ret.clone());
                 self.method.nested = true;
+                self.method.base = n;
                 if let Stmt::Expr { expr, .. } = &**body {
                     if ret == Ty::Void { self.expr(expr, &Ty::Unknown) } else { self.want(expr, &ret) };
                 } else {
@@ -1102,6 +1124,9 @@ impl<'a, 'x> Checker<'a, 'x> {
         if stmt.starts_with("const") {
             val.k = init.and_then(|e| self.const_int(e)).filter(|_| matches!(val.ty, Ty::Prim(p) if p.is_int()));
             val.constant = val.k.is_none();
+        }
+        if !matches!((ty, init), (None, None)) {
+            self.named_before(text, name);
         }
         self.bind(text, val, kind);
         let l = self.locals.last_mut().expect("just bound");
@@ -2677,6 +2702,7 @@ impl<'a, 'x> Checker<'a, 'x> {
         let was = self.method.clone();
         self.method.ret = Some(ret.clone());
         self.method.nested = true;
+        self.method.base = n;
         self.method.rets.clear();
         let gives = match body {
             // `=> M`, `=> dlg`: the method or the delegate itself.
@@ -4131,6 +4157,7 @@ impl<'a, 'x> Checker<'a, 'x> {
         let quiet = std::mem::replace(&mut self.quiet, 0);
         let (out, edits, twins, fault) = (self.out.len(), self.edits.len(), self.twin_edits.len(), self.fault);
         let open = self.open_twins.clone();
+        let warned = self.warnings.len();
         let seen = std::mem::take(&mut self.seen);
         let read = self.same_read.clone();
         let (untyped, trial) = (self.untyped.take(), self.trial.replace(0));
@@ -4139,6 +4166,7 @@ impl<'a, 'x> Checker<'a, 'x> {
         self.out.truncate(out);
         self.edits.truncate(edits);
         self.twin_edits.truncate(twins);
+        self.warnings.truncate(warned);
         (self.fault, self.open_twins, self.seen, self.same_read) = (fault, open, seen, read);
         (self.untyped, self.trial, self.quiet) = (untyped, trial.map(|n| n + u32::from(!good)), quiet);
         (good, v.ty)

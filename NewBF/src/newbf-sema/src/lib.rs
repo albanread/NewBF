@@ -49,7 +49,7 @@ mod user_types;
 
 pub use api::{ApiImport, ResolvedApi, discover_extern_methods, resolve_apis};
 pub use build::SourceFile;
-pub use check::{CheckReport, check_report};
+pub use check::{CheckReport, check_report, take_warnings};
 pub use intern::{Interner, Symbol};
 pub use lower::{MIXIN_JOB, clear_mixin_texts, lower_program, set_bounds_checks, set_mixin_text};
 pub use projects::set_projects;

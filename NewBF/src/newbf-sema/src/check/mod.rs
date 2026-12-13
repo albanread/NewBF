@@ -121,6 +121,16 @@ pub(crate) fn edited(src: &str, edits: &[Edit], file: usize) -> Option<String> {
     Some(out)
 }
 
+thread_local! {
+    static WARNINGS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// N42: what the last program that was lowered on this thread is warned of:
+/// `file:line: warning: …`. None of it keeps the program from being built.
+pub fn take_warnings() -> Vec<String> {
+    WARNINGS.with(|w| std::mem::take(&mut *w.borrow_mut()))
+}
+
 /// Check the program's files against what the language allows.
 pub(crate) fn check(prelude: &[(&str, &str)], units: &[CompUnit], files: &[SourceFile<'_>]) -> (Vec<Refusal>, Vec<Edit>) {
     let mut ix = ty::Index::default();
@@ -136,6 +146,7 @@ pub(crate) fn check(prelude: &[(&str, &str)], units: &[CompUnit], files: &[Sourc
         c.file(at, &files[at - prelude.len()].unit.items);
     }
     crate::lower::set_vias(std::mem::take(&mut c.vias));
+    WARNINGS.with(|w| *w.borrow_mut() = std::mem::take(&mut c.warnings));
     c.finish()
 }
 
