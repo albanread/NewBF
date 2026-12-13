@@ -18,7 +18,7 @@ class Program {
 	static void Add(ref Geo.Pt p) { p.Move(2); p.x *= 10; }
 	static void Out(out int a, out String b) { a = 3; b = "q"; }
 	static int Opt(int a, int b = 2, int c = 3) => a * 100 + b * 10 + c;
-	static T Max<T>(T a, T b) where T : IComparable => a > b ? a : b;
+	static T Max<T>(T a, T b) where T : IOpComparable => a > b ? a : b;
 	static int Loop() { int s = 0; outer: for (int i < 5) { for (int j < 5) { if (j == 3) continue outer; if (i == 3) break outer; s += i * j; } } return s; }
 	static int Sw(int v) { switch (v) { case 1, 2: return 12; case 3: fallthrough; case 4: return 34; default: return 0; } }
 	static int32 Main() {

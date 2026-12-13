@@ -4,7 +4,7 @@
 // through `ref`, from literals / locals / `var` locals / casts — and still
 // spelled explicitly where wanted. Returns a bit per failed check.
 class Util {
-	public static T Max<T>(T a, T b) where T : IComparable<T> { return a > b ? a : b; }
+	public static T Max<T>(T a, T b) where T : IOpComparable { return a > b ? a : b; }
 }
 class Program {
 	static T Pick<T>(bool first, T a, T b) { return first ? a : b; }

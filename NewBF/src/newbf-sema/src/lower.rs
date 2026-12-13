@@ -11583,7 +11583,7 @@ pub fn lower_program(files: &[SourceFile<'_>], _program: &Program) -> Module {
                 // Our own fault; but not to be passed over.
                 let line = src[..(d.span.lo as usize).min(src.len())].matches('\n').count() as u32 + 1;
                 let message = format!("NewBF wrote out what it had worked out here, and cannot read it: {}", d.message);
-                refused.push(crate::check::Refusal { file: f.name.to_string(), line, message });
+                refused.push(crate::check::Refusal { file: f.name.to_string(), line, message, unsure: false, after: Vec::new() });
                 return None;
             }
             Some((src, unit))
@@ -11756,12 +11756,18 @@ pub fn lower_program(files: &[SourceFile<'_>], _program: &Program) -> Module {
 
 /// N39: the refusals first. What lowering said of the same line is left out:
 /// it is the same fault, met later and told with less.
-fn with_refusals(mut m: Module, refused: Vec<crate::check::Refusal>) -> Module {
+fn with_refusals(mut m: Module, mut refused: Vec<crate::check::Refusal>) -> Module {
+    let place = |d: &str| d.splitn(3, ':').take(2).map(|p| format!("{p}:")).collect::<String>();
+    let of = |r: &crate::check::Refusal| format!("{}:{}:", r.file, r.line);
+    // N40: of what the pass only supposes, what lowering finds a fault in too,
+    // there or where what came of it is used.
+    let found: HashSet<String> = m.diagnostics.iter().map(|d| place(d)).collect();
+    let after = |r: &crate::check::Refusal| r.after.iter().map(|l| format!("{}:{l}:", r.file)).collect::<Vec<_>>();
+    refused.retain(|r| !r.unsure || found.contains(&of(r)) || after(r).iter().any(|l| found.contains(l)));
     if refused.is_empty() {
         return m;
     }
-    let lines: HashSet<String> = refused.iter().map(|r| format!("{}:{}:", r.file, r.line)).collect();
-    let place = |d: &str| d.splitn(3, ':').take(2).map(|p| format!("{p}:")).collect::<String>();
+    let lines: HashSet<String> = refused.iter().flat_map(|r| after(r).into_iter().chain([of(r)])).collect();
     // (And what it says of one use of a generic method: the refusals say what
     // is wrong with the call.)
     let in_mono = |d: &str| d.rsplit_once("(in `").is_some_and(|(_, f)| f.contains('$'));

@@ -8,12 +8,12 @@
 | AppendDebugInfo.bf | no | 0 / 0 | AppendDebugInfo.bf:76: error: the type 'ObjAllocator' does not exist |
 | Arrays.bf | yes | 1 / 1 |  |
 | Bitfields.bf | yes | 1 / 1 |  |
-| Boxing.bf | no | 0 / 0 | Boxing.bf:74: error: cannot resolve '.Create(valA)': NewBF found no member, method or value for it (in 'Boxing.TestBasics') |
+| Boxing.bf | no | 0 / 0 | Boxing.bf:75: error: 'Variant' has no method 'GetBoxed' |
 | Cascades.bf | yes | 1 / 1 |  |
 | Comptime.bf | no | 0 / 0 | Comptime.bf:587: error: cannot iterate over 'Type.TypeDeclarations': NewBF knows no enumerator for its type (in 'Comptime.DeclWalks.CountDecls') |
-| ConstEval.bf | no | 0 / 0 | ConstEval.bf:18: error: cannot resolve '.C("InnerTest")': NewBF found no member, method or value for it (in 'ConstEval.EnumA.Inner.__newbf_sinit_00055_00001') |
+| ConstEval.bf | no | 0 / 0 | ConstEval.bf:76: error: 'Type' has no method 'GetFullName' |
 | ConstExprs.bf | no | 0 / 0 | ConstExprs.bf:156: error: no method 'GetGenericArg' matching these arguments on '(type as SpecializedGenericType)' (in 'ConstExprs.GetConstArg') |
-| ConstraintReification.bf | no | 0 / 0 | ConstraintReification.bf:41: error: cannot resolve 'Type.[Friend]GetType((.)typeId)': NewBF found no member, method or value for it (in 'ConstraintReification.G |
+| ConstraintReification.bf | no | 0 / 0 | ConstraintReification.bf:41: error: 'Type' has no method 'GetType' |
 | Constraints.bf | yes | 2 / 2 |  |
 | CrashCatcher.bf | yes | 0 / 0 |  |
 | CustomObjectAlloc.bf | yes | 1 / 1 |  |
@@ -28,8 +28,8 @@
 | Floats.bf | yes | 16 / 16 |  |
 | FuncRefs.bf | yes | 5 / 5 |  |
 | Functions.bf | yes | 7 / 7 |  |
-| Generics.bf | no | 0 / 0 | Generics.bf:482: error: cannot infer the type arguments of generic method 'MethodA' from these arguments; write them explicitly ('MethodA<…>(…)') (in 'Generics. |
-| Generics2.bf | no | 0 / 0 | Generics2.bf:123: error: no method 'GetNext' matching these arguments on 'e0' (in 'Generics2.SequenceEquals$R138S142i32') |
+| Generics.bf | no | 0 / 0 | Generics.bf:511: error: 'List<float>' has no method 'Sum' |
+| Generics2.bf | no | 0 / 0 | Generics2.bf:188: error: no method 'Mixin' matching these arguments on 'Compiler' (in '$lambda2') |
 | Globals.bf | yes | 6 / 6 |  |
 | Helper.bf | yes | 0 / 0 |  |
 | Indexers.bf | yes | 1 / 1 |  |
@@ -53,12 +53,12 @@
 | Objects.bf | yes | 2 / 2 |  |
 | Opaques.bf | yes | 1 / 1 |  |
 | Operators.bf | yes | 6 / 6 |  |
-| Params.bf | no | 0 / 0 | Params.bf:20: error: no method 'GetGenericArgType' matching these arguments on 'methodInfo' (in 'Params.StringFormatAttribute.OnMethodInit') |
+| Params.bf | no | 0 / 0 | Params.bf:20: error: 'MethodInfo' has no method 'GetGenericArgType' |
 | Precedence.bf | yes | 1 / 1 |  |
 | Program.bf | yes | 0 / 0 |  |
 | Properties.bf | yes | 1 / 1 |  |
-| Reflection.bf | no | 0 / 0 | Reflection.bf:292: error: cannot resolve 'defaultType = defaultType.UnderlyingType': NewBF found no member, method or value for it (in 'Reflection.ClassF.__newb |
-| Reflection2.bf | no | 0 / 0 | Reflection2.bf:14: error: undefined value reaches code: cmp ne is undef:i64 (in 'Reflection2.RemovePtr') |
+| Reflection.bf | no | 0 / 0 | Reflection.bf:352: error: 'Type' has no method 'CreateObject' |
+| Reflection2.bf | no | 0 / 0 | Reflection2.bf:14: error: 'Type' has no member 'IsPointer' |
 | ReflectionInvoke.bf | yes | 6 / 6 |  |
 | ScopeStackMark.bf | yes | 1 / 1 |  |
 | Scopes.bf | yes | 4 / 4 |  |
@@ -69,7 +69,7 @@
 | StructInit.bf | yes | 0 / 0 |  |
 | Structs.bf | no | 0 / 0 | Structs.bf:383: error: NewBF's corlib has no 'SplitList' yet |
 | Switches.bf | yes | 2 / 2 |  |
-| Threads.bf | no | 0 / 0 | Threads.bf:12: error: no constructor of the type takes these arguments (in 'Threads.TestJoinAfterJoined') |
+| Threads.bf | no | 0 / 0 | Threads.bf:13: error: 'Thread' has no method 'Start' |
 | TrackedAlloc.bf | yes | 0 / 0 |  |
 | Tuples.bf | yes | 3 / 3 |  |
 | TypeLookup.bf | yes | 0 / 0 |  |

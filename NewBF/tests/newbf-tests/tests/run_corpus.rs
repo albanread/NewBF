@@ -391,7 +391,7 @@ fn discarded_unresolved_call_is_a_diagnostic() {
     let (_module, emit) = newbf_comptime::run_emission(&files).expect("emission returns Ok");
     assert_eq!(emit.diagnostics.len(), 1, "{:?}", emit.diagnostics);
     let d = &emit.diagnostics[0];
-    assert!(d.contains("discarded.bf:5") && d.contains("Make().Got<int32>(5)"), "{d}");
+    assert!(d.contains("discarded.bf:5") && d.contains("`Box` has no method `Got`"), "{d}");
 }
 
 /// N23: no silent default allocator. A `new:q` / `delete:q` whose qualifier

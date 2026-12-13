@@ -38,6 +38,12 @@ pub(crate) struct Refusal {
     pub file: String,
     pub line: u32,
     pub message: String,
+    /// Said only where lowering finds a fault on the line too: it knows
+    /// members this pass does not.
+    pub unsure: bool,
+    /// The lines that use a variable made of what is wrong here: what
+    /// lowering says of them comes of it.
+    pub after: Vec<u32>,
 }
 
 impl Refusal {
@@ -180,5 +186,5 @@ pub fn check_report(files: &[SourceFile<'_>], corlib: &[SourceFile<'_>], its_bod
             (f.name.to_string(), crate::lower::line_of(f.src, u.at), u.kind, u.at.text(f.src).to_string(), u.first)
         })
         .collect();
-    CheckReport { refused: c.finish().0.iter().map(Refusal::text).collect(), read, untyped }
+    CheckReport { refused: c.finish().0.iter().filter(|r| !r.unsure).map(Refusal::text).collect(), read, untyped }
 }

@@ -21,7 +21,7 @@ class Program {
 	static Result<int> Chain(int a, int b) { let r = Div(a, b); if (r case .Err) return .Err; return r.Value + 1; }
 	static void Fill(int[] a, int v) { for (int i < a.Count) a[i] = v * i; } static void Ren(ref String s) { s = "new"; } static void App(String s) { s.Append("+"); } static int[] Mk(int n) { let r = new int[n]; Fill(r, 3); return r; }
 	static int Def(int a, int b = 2 * 3, String s = "d", bool q = false) => a + b + s.Length + (q ? 100 : 0);
-	static T Max<T>(T a, T b) where T : IOpLessThan => a < b ? b : a;
+	static T Max<T>(T a, T b) where T : IOpComparable => a < b ? b : a;
 	static int32 Main() {
 		let d = scope Dog(5); T("ctor", d.age == 8 && d.legs == 4 && d.mName == "dog");
 		Animal a = d; String o = scope .(); a.Say(o); T("say", o == "?woof" && a.Cost(3) == 6);

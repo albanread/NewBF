@@ -34,6 +34,8 @@ pub(super) struct Local<'a> {
     lambda: bool,
     /// It is a local function: what it takes and gives.
     func: Option<(Vec<Ty>, Ty)>,
+    /// The refusal of what it is made of.
+    fault: Option<usize>,
 }
 
 /// The method whose body is being read.
@@ -76,6 +78,8 @@ pub(super) struct Checker<'a, 'x> {
     /// Where a name of [`Index::same_names`] was read, by file and place.
     same_read: crate::fxmap::HashSet<(usize, u32)>,
     seen: crate::fxmap::HashSet<(usize, u32, String)>,
+    /// The refusal that the statement read now, or a variable in it, has had.
+    fault: Option<usize>,
     pub place: Place<'a>,
     /// The member that is read.
     pub of: Option<&'a Member>,
@@ -198,6 +202,7 @@ impl<'a, 'x> Checker<'a, 'x> {
             plain_tuple: false,
             untyped: None,
             read: 0,
+            fault: None,
         }
     }
 
@@ -482,13 +487,26 @@ impl<'a, 'x> Checker<'a, 'x> {
     }
 
     pub fn refuse(&mut self, at: Span, message: String) {
+        self.say(at, message, false);
+    }
+
+    /// `x.name`, which no type or extension known here has.
+    fn no_such(&mut self, at: Span, t: &Ty, what: &str) {
+        if matches!(t, Ty::Named(..)) && self.known_bases(t) && self.method.ret.as_ref() != Some(&Ty::Unknown) {
+            let message = format!("`{}` has no {what} `{}`", self.ix.show(t), self.text(at));
+            self.say(at, message, true);
+        }
+    }
+
+    fn say(&mut self, at: Span, message: String, unsure: bool) {
         if self.quiet > 0 {
             return;
         }
         let line = crate::lower::line_of(self.src, at);
         if self.seen.insert((self.place.file, line, message.clone())) {
             let file = self.ix.files[self.place.file].name.to_string();
-            self.out.push(Refusal { file, line, message });
+            self.out.push(Refusal { file, line, message, unsure, after: Vec::new() });
+            self.fault = Some(self.out.len() - 1);
         }
     }
 
@@ -585,6 +603,7 @@ impl<'a, 'x> Checker<'a, 'x> {
     fn member(&mut self, m: &'a Member, id: usize) {
         self.locals.clear();
         self.outs.clear();
+        self.fault = None;
         self.of = Some(m);
         let mods = modifiers(m);
         let is_static = has(mods, Modifier::Static);
@@ -608,6 +627,9 @@ impl<'a, 'x> Checker<'a, 'x> {
             }
             Member::Method { return_ty, name, generic_params, params, body, attributes, constraints, .. } => {
                 self.place.gps.extend(generic_params.iter().map(|g| g.name.text(self.src)));
+                for w in constraints {
+                    w.constraints.iter().for_each(|k| self.asked_type(k, true));
+                }
                 self.known_type(return_ty);
                 self.params(params, true);
                 let mut ret = self.ix.ty(return_ty, &self.place);
@@ -747,7 +769,7 @@ impl<'a, 'x> Checker<'a, 'x> {
     }
 
     pub fn bind(&mut self, name: &'a str, val: Val, kind: LocalKind) {
-        self.locals.push(Local { name, val, kind, declared: false, made: false, lambda: false, func: None });
+        self.locals.push(Local { name, val, kind, declared: false, made: false, lambda: false, func: None, fault: self.fault });
     }
 
     fn body(&mut self, b: &'a MethodBody, must_return: bool) {
@@ -767,6 +789,7 @@ impl<'a, 'x> Checker<'a, 'x> {
     // ── statements ──────────────────────────────────────────────────
 
     pub fn stmt(&mut self, s: &'a Stmt) {
+        self.fault = None;
         match s {
             Stmt::Block { span, stmts } => {
                 let n = self.locals.len();
@@ -1516,8 +1539,10 @@ impl<'a, 'x> Checker<'a, 'x> {
                         self.stmt(s);
                     }
                     let v = value.as_ref().map_or_else(Val::unknown, |v| self.expr(v, want));
-                    if self.out.len() > out {
+                    if self.out[out..].iter().any(|r| !r.unsure) {
                         self.out.truncate(out);
+                        self.fault = None;
+                        self.locals.iter_mut().for_each(|l| l.fault = l.fault.filter(|&f| f < out));
                         self.edits.truncate(edits);
                         self.twin_edits.retain(|t| t.0.end <= edits);
                         self.seen = seen;
@@ -2626,7 +2651,15 @@ impl<'a, 'x> Checker<'a, 'x> {
             return Val::unknown();
         }
         if let Some(l) = self.find_local(n) {
-            return l.val.clone();
+            let v = l.val.clone();
+            if self.quiet == 0
+                && let Some(i) = l.fault
+            {
+                let line = crate::lower::line_of(self.src, s);
+                self.out[i].after.push(line);
+                self.fault = Some(i);
+            }
+            return v;
         }
         if let Some((m, t)) = self.bare_member(n) {
             if matches!(m.m, Member::Field { .. } | Member::Property { .. }) {
@@ -2728,7 +2761,10 @@ impl<'a, 'x> Checker<'a, 'x> {
                     if m.is_empty() {
                         return match self.type_expr_member(base, name) {
                             Some(t) => Val::of(Ty::Meta(Rc::new(t))),
-                            None => Val::unknown(),
+                            None => {
+                                self.no_such(name, t, "member");
+                                Val::unknown()
+                            }
                         };
                     }
                 }
@@ -2750,7 +2786,10 @@ impl<'a, 'x> Checker<'a, 'x> {
                 // (A property may share its name with a method, as the corlib's
                 // `Length` does.)
                 let at = m.iter().position(|m| matches!(m.m, Member::Field { .. } | Member::Property { .. })).unwrap_or(0);
-                let Some(m) = m.into_iter().nth(at) else { return Val::unknown() };
+                let Some(m) = m.into_iter().nth(at) else {
+                    self.no_such(name, &t, "member");
+                    return Val::unknown();
+                };
                 if matches!(m.m, Member::Field { .. } | Member::Property { .. }) {
                     let through = self.through(base, &t);
                     self.accessible(&m, name, &through);
@@ -3251,7 +3290,10 @@ impl<'a, 'x> Checker<'a, 'x> {
                     self.args(args);
                     return match self.type_expr(callee) {
                         Some(t) if matches!(&t, Ty::Named(i, _) if self.ix.decls[*i].is_value()) => Val::of(t),
-                        _ => Val::unknown(),
+                        _ => {
+                            self.no_such(*name, &t, "method");
+                            Val::unknown()
+                        }
                     };
                 }
                 known &= sure;
@@ -3271,6 +3313,9 @@ impl<'a, 'x> Checker<'a, 'x> {
                     && let Some(v) = self.extension_call(base, *name, args, &b.ty, &targs, callee)
                 {
                     return v;
+                }
+                if m.is_empty() {
+                    self.no_such(*name, &t, "method");
                 }
                 (*name, self.as_cands(m, &targs))
             }

@@ -32,7 +32,14 @@ impl<'a> Checker<'a, '_> {
     }
 
     fn no_type(&mut self, at: Span, name: Span) {
-        if !self.names_type(Some(name)) || self.corlib_base() {
+        if self.corlib_base() {
+            return;
+        }
+        self.say_no_type(at, name);
+    }
+
+    fn say_no_type(&mut self, at: Span, name: Span) {
+        if !self.names_type(Some(name)) {
             return;
         }
         let n = self.text(name);
@@ -252,6 +259,19 @@ impl<'a> Checker<'a, '_> {
         })
     }
 
+    /// A type named as a base or in a `where` clause (which asks nothing
+    /// where the corlib lacks it).
+    pub fn asked_type(&mut self, t: &'a Type, clause: bool) {
+        if let Type::Path { segments, span } = t
+            && let Some(s) = segments.last()
+            && !matches!(self.text(s.name), "class" | "struct" | "enum" | "interface" | "new" | "delete" | "var" | "concrete" | "unmanaged" | "comptype")
+            && matches!(self.ix.resolve(t, &self.place), Found::Nothing)
+            && !(clause && UPSTREAM.lines().any(|l| l.strip_prefix('-').unwrap_or(l) == self.text(s.name)))
+        {
+            self.say_no_type(*span, s.name);
+        }
+    }
+
     /// Whether the name could be one a programmer wrote for a type.
     fn names_type(&self, s: Option<Span>) -> bool {
         s.is_some_and(|s| {
@@ -264,7 +284,11 @@ impl<'a> Checker<'a, '_> {
         let td: &'a newbf_parser::TypeDecl = part.td;
         let was = self.place.decl;
         for b in &td.bases {
+            self.asked_type(b, false);
             self.known_type(b);
+        }
+        for w in &td.constraints {
+            w.constraints.iter().for_each(|k| self.asked_type(k, true));
         }
         self.place.decl = was;
         if !matches!(td.kind, TypeKind::Class | TypeKind::Struct) || has(&td.modifiers, Modifier::Static) {
