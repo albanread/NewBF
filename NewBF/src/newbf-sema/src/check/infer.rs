@@ -110,6 +110,21 @@ pub(super) struct Untyped {
     pub first: bool,
 }
 
+/// Whether `e` is of a chain with a `?.` in it.
+fn asks_null(e: &Expr) -> bool {
+    match e {
+        Expr::Member { conditional: true, .. } => true,
+        Expr::Member { base, .. } | Expr::Index { base, .. } | Expr::Generic { base, .. } => asks_null(base),
+        Expr::Call { callee, .. } => asks_null(callee),
+        _ => false,
+    }
+}
+
+/// The `?` of `F<int, ?>(x)`.
+fn left_open(t: &Ty) -> bool {
+    matches!(t, Ty::Param(n) if &**n == "?")
+}
+
 fn kind_of(e: &Expr) -> &'static str {
     match e {
         Expr::Int(_) | Expr::Float(_) | Expr::Char(_) | Expr::Str(_) | Expr::Bool(_) | Expr::Null(_) => "literal",
@@ -289,6 +304,10 @@ impl<'a, 'x> Checker<'a, 'x> {
     }
 
     fn note(&mut self, e: &'a Expr, t: &Ty) {
+        // (`a?.b` is asked with what follows it: `stays_null`.)
+        if asks_null(e) {
+            return;
+        }
         if self.quiet > 0 || !matches!(t, Ty::Array(..) | Ty::Ptr(_) | Ty::Named(..) | Ty::Sized(_, Some(_))) {
             return;
         }
@@ -946,6 +965,13 @@ impl<'a, 'x> Checker<'a, 'x> {
                     return;
                 }
                 self.narrow(e, &v.ty);
+                // `let n = a?.b.mN;`
+                if asks_null(e)
+                    && matches!(v.ty, Ty::Nullable(_))
+                    && let Some(t) = self.written(&v.ty)
+                {
+                    self.wrap(e.span(), format!("({t})("), ")");
+                }
                 let mut val = Val::of(match v.ty {
                     Ty::Null | Ty::Void | Ty::Meta(_) => Ty::Unknown,
                     t => t,
@@ -1183,6 +1209,39 @@ impl<'a, 'x> Checker<'a, 'x> {
         v
     }
 
+    /// What `e`, before a `.`, is. (In `a?.b.c` the `.c` is of `b` itself:
+    /// where `a` is null, nothing after it is asked.)
+    fn base_expr(&mut self, e: &'a Expr) -> Val {
+        let v = self.expr(e, &Ty::Unknown);
+        match v.ty {
+            Ty::Nullable(t) if asks_null(e) => Val::of((*t).clone()),
+            _ => v,
+        }
+    }
+
+    /// The `.c` of `a?.b.c` is asked only where `a` is not null. Lowering
+    /// asks each dot by itself.
+    fn stays_null(&mut self, base: &Expr, name: Span, conditional: bool) {
+        let before = self.before(name);
+        if !conditional && self.quiet == 0 && asks_null(base) && before.ends_with('.') && !before.ends_with("..") {
+            self.edit(before.len() as u32 - 1, "?".into());
+        }
+    }
+
+    /// `a?.mN` of a value type is a `T?`.
+    fn maybe_null(&self, e: &Expr, v: Val) -> Val {
+        if !asks_null(e) {
+            return v;
+        }
+        match &v.ty {
+            Ty::Prim(_) | Ty::Tuple(_) => Val::of(Ty::Nullable(Rc::new(v.ty))),
+            Ty::Named(i, _) if self.ix.decls[*i].is_value() => Val::of(Ty::Nullable(Rc::new(v.ty))),
+            Ty::Named(i, _) if self.ix.decls[*i].is_ref() => v,
+            Ty::Ptr(_) | Ty::Array(..) | Ty::Fn { .. } | Ty::Nullable(_) | Ty::Void => v,
+            _ => Val::unknown(),
+        }
+    }
+
     /// Whether `e` is a name of methods or a namespace, or a word of the
     /// language: there is no type to find.
     fn names_no_value(&mut self, e: &'a Expr) -> bool {
@@ -1268,6 +1327,11 @@ impl<'a, 'x> Checker<'a, 'x> {
             Expr::Unary { op, operand, .. } => self.unary(*op, operand, want),
             Expr::PostInc { operand, .. } | Expr::PostDec { operand, .. } => {
                 let v = self.expr(operand, &Ty::Unknown);
+                if asks_null(operand) {
+                    // (As `a?.mN += 1`, which lowering does where `a` is not null.)
+                    let op = if matches!(e, Expr::PostInc { .. }) { " += 1" } else { " -= 1" };
+                    self.put(Span { lo: operand.span().hi, ..e.span() }, op.into());
+                }
                 self.modify(operand);
                 Val::of(v.ty)
             }
@@ -1283,19 +1347,23 @@ impl<'a, 'x> Checker<'a, 'x> {
                 self.locals.truncate(n);
                 self.join(a, b)
             }
-            Expr::Call { callee, args, span } => self.call(*span, callee, args, want),
-            Expr::MixinCall { callee, args, .. } => {
+            Expr::Call { callee, args, span } => {
+                let v = self.call(*span, callee, args, want);
+                self.maybe_null(e, v)
+            }
+            Expr::MixinCall { callee, args, span, type_args, .. } => {
                 self.callee_parts(callee);
                 let vals: Vec<Val> = args.iter().map(|a| self.expr(a, &Ty::Unknown)).collect();
-                self.mixin_gives(callee, &vals)
+                self.mixin_gives(callee, type_args, args, &vals, span.hi)
             }
             Expr::Index { base, args, .. } => self.index(base, args),
             Expr::Member { base, name, conditional, .. } => {
-                let b = self.expr(base, &Ty::Unknown);
+                let b = self.base_expr(base);
+                self.stays_null(base, *name, *conditional);
                 self.own_not_type(base, &b.ty, self.text(*name));
                 self.note(base, &b.ty);
                 let v = self.member_of(&b, *name, base);
-                if *conditional { Val::unknown() } else { v }
+                self.maybe_null(e, v)
             }
             Expr::DotIdent { name, span } => {
                 self.say_enum(*span, *name, want);
@@ -1476,6 +1544,11 @@ impl<'a, 'x> Checker<'a, 'x> {
             }
             UnOp::PreInc | UnOp::PreDec => {
                 let v = self.expr(operand, &Ty::Unknown);
+                if asks_null(operand) {
+                    let at = self.before(operand.span()).len() as u32;
+                    self.put(Span { lo: at - 2, hi: at, ..operand.span() }, String::new());
+                    self.edit(operand.span().hi, if op == UnOp::PreInc { " += 1" } else { " -= 1" }.into());
+                }
                 self.modify(operand);
                 Val::of(v.ty)
             }
@@ -1532,6 +1605,15 @@ impl<'a, 'x> Checker<'a, 'x> {
             BinOp::NullCoalesce => {
                 let l = self.expr(lhs, want);
                 let r = self.expr(rhs, want);
+                let never_null = match &l.ty {
+                    Ty::Prim(_) | Ty::Tuple(_) | Ty::Sized(..) => true,
+                    Ty::Named(i, _) => self.ix.decls[*i].is_value() && self.ix.symbol_gives("??", &[&l.ty, &r.ty]).is_none(),
+                    _ => false,
+                };
+                if never_null {
+                    let t = self.ix.show(&l.ty);
+                    self.refuse(lhs.span(), format!("`??` cannot follow a `{t}`, which is never null"));
+                }
                 return match l.ty {
                     Ty::Nullable(t) if *t == r.ty || matches!(rhs, Expr::DotIdent { .. }) => Val::of((*t).clone()),
                     t if t == r.ty => Val::of(t),
@@ -1574,6 +1656,20 @@ impl<'a, 'x> Checker<'a, 'x> {
                             && let Some(t) = self.written(t)
                         {
                             self.edit(s.hi, format!("({t})"));
+                        }
+                    }
+                    // `h.mArea == .() { x = 1 }`
+                    Expr::Initializer { base, .. } => {
+                        let dot = match &**base {
+                            Expr::Call { callee, .. } => &**callee,
+                            b => b,
+                        };
+                        if let Expr::DotIdent { span, name } = dot
+                            && self.text(*name) == "."
+                            && matches!(t, Ty::Named(..))
+                            && let Some(t) = self.written(t)
+                        {
+                            self.put(*span, t);
                         }
                     }
                     _ => {}
@@ -1661,7 +1757,7 @@ impl<'a, 'x> Checker<'a, 'x> {
             }
             return Val::unknown();
         }
-        let mut t = self.expr(target, &Ty::Unknown);
+        let mut t = self.base_expr(target);
         // (An object's own `+=` changes the object, not what holds it.)
         let own = !matches!(op, AssignOp::Assign)
             && matches!(&t.ty, Ty::Named(i, _) if self.ix.decls[*i].is(TypeKind::Class)
@@ -1766,7 +1862,10 @@ impl<'a, 'x> Checker<'a, 'x> {
     }
 
     fn index(&mut self, base: &'a Expr, args: &'a [Expr]) -> Val {
-        let b = self.expr(base, &Ty::Unknown);
+        let b = self.base_expr(base);
+        if asks_null(base) {
+            self.refuse(base.span(), "NewBF cannot index what a `?.` gives: put it in a variable first".to_string());
+        }
         self.note(base, &b.ty);
         let mut cands: Vec<Cand<'a>> = Vec::new();
         if let Ty::Named(..) = &b.ty {
@@ -1898,13 +1997,13 @@ impl<'a, 'x> Checker<'a, 'x> {
     }
 
     /// What a mixin's body ends with, of these arguments.
-    fn mixin_gives(&mut self, callee: &'a Expr, vals: &[Val]) -> Val {
+    fn mixin_gives(&mut self, callee: &'a Expr, type_args: &'a [Type], args: &'a [Expr], vals: &[Val], end: u32) -> Val {
         if self.quiet > 12 {
             return Val::unknown();
         }
         let (core, targs) = match callee {
             Expr::Generic { base, args, .. } => (&**base, args.iter().map(|a| self.ix.ty(a, &self.place)).collect::<Vec<_>>()),
-            c => (c, Vec::new()),
+            c => (c, type_args.iter().map(|a| self.ix.ty(a, &self.place)).collect()),
         };
         let mems = match core {
             Expr::Ident(s) => self.bare_members(self.text(*s)).map(|m| m.0).unwrap_or_default(),
@@ -1920,10 +2019,39 @@ impl<'a, 'x> Checker<'a, 'x> {
         let cands: Vec<Cand<'a>> = mems
             .into_iter()
             .filter_map(|m| match m.m {
-                Member::Mixin { params, .. } if params.len() == vals.len() => Some(self.cand(m, params, None, &targs)),
+                Member::Mixin { params, .. } => Some(self.cand(m, params, None, &targs)),
                 _ => None,
             })
             .collect();
+        // `Sum!(1, 2)` of `mixin Sum(params int[] a)`: lowering is given the array.
+        if let [c] = &cands[..]
+            && Self::variadic(c)
+            && vals.len() + 1 >= c.params.len()
+        {
+            let fixed = c.params.len() - 1;
+            let map = self.bind_targs(c, vals);
+            match args.get(fixed) {
+                Some(Expr::Prefix { kw: PrefixKw::Params, span, operand, .. }) => {
+                    self.put(Span { hi: operand.span().lo, ..*span }, String::new());
+                }
+                first => {
+                    let elem = match c.tys[fixed].subst(&map) {
+                        Ty::Array(e, 1) => (*e).clone(),
+                        Ty::Named(_, a) if a.len() == 1 => a[0].clone(),
+                        _ => Ty::Unknown,
+                    };
+                    let whole = vals.len() == c.params.len() && matches!(vals[fixed].ty, Ty::Array(..));
+                    if let Some(t) = self.written(&elem).filter(|_| !whole) {
+                        match (first, args.last()) {
+                            (Some(a), Some(z)) => self.wrap(Span { hi: z.span().hi, ..a.span() }, format!("scope {t}[]("), ")"),
+                            _ => self.edit(end - 1, format!("{}scope {t}[0]", if args.is_empty() { "" } else { ", " })),
+                        }
+                    }
+                }
+            }
+        }
+        let cands: Vec<Cand<'a>> =
+            cands.into_iter().filter(|c| c.params.len() == vals.len() || Self::variadic(c) && vals.len() + 1 >= c.params.len()).collect();
         let c = match &cands[..] {
             [c] => c,
             _ => match self.choose(&cands, vals) {
@@ -1931,6 +2059,20 @@ impl<'a, 'x> Checker<'a, 'x> {
                 None => return Val::unknown(),
             },
         };
+        // A parameter that is a `Span<T>` takes an array as one.
+        let map = self.bind_targs(c, vals);
+        for (k, a) in args.iter().enumerate().take(c.tys.len()) {
+            let t = c.tys[k].subst(&map);
+            let tail = Self::variadic(c) && k + 1 == c.tys.len();
+            if self.ix.is_corlib(&t, "Span") && (tail || matches!(vals[k].ty, Ty::Array(..) | Ty::Sized(..))) && let Some(t) = self.written(&t) {
+                let a = match a {
+                    Expr::Prefix { kw: PrefixKw::Params, operand, .. } => operand,
+                    a => a,
+                };
+                let z = if tail { args.last().map_or(a.span().hi, |z| z.span().hi) } else { a.span().hi };
+                self.wrap(Span { hi: z, ..a.span() }, format!("(({t})("), "))");
+            }
+        }
         let m = &c.mem;
         let Member::Mixin { params, body, .. } = m.m else { return Val::unknown() };
         let mut map: Vec<(&'a str, Ty)> = if targs.is_empty() { self.bind_targs(c, vals) } else { c.gps.iter().copied().zip(targs).collect() };
@@ -2542,7 +2684,7 @@ impl<'a, 'x> Checker<'a, 'x> {
             _ => Vec::new(),
         };
         at.gps.extend(gps.iter().copied());
-        let mut map: Vec<(&str, Ty)> = gps.iter().copied().zip(targs.iter().cloned()).collect();
+        let mut map: Vec<(&str, Ty)> = gps.iter().copied().zip(targs.iter().cloned()).filter(|(_, t)| !left_open(t)).collect();
         map.extend(mem.map.iter().map(|(n, t)| (*n, t.clone())));
         let ty = |t: &'a Type| self.ix.ty(t, &at).subst(&map);
         let tys = params.iter().map(|p| ty(&p.ty)).collect();
@@ -2659,9 +2801,22 @@ impl<'a, 'x> Checker<'a, 'x> {
     }
 
     fn call_gives(&mut self, span: Span, callee: &'a Expr, args: &'a [Expr], want: &Ty) -> Val {
+        // `F<int, ?>(x)` and `F<int...>(x)` leave some to the arguments.
+        let mut open = false;
         let (core, targs) = match callee {
             Expr::Generic { base, args, .. } => {
-                (&**base, args.iter().map(|a| self.ix.ty(a, &self.place)).collect::<Vec<_>>())
+                let mut of = Vec::new();
+                for a in args {
+                    match a {
+                        Type::Var(s) if self.text(*s) == "..." => open = true,
+                        Type::Var(s) if self.text(*s) == "?" => {
+                            open = true;
+                            of.push(Ty::Param("?".into()));
+                        }
+                        a => of.push(self.ix.ty(a, &self.place)),
+                    }
+                }
+                (&**base, of)
             }
             c => (c, Vec::new()),
         };
@@ -2726,7 +2881,8 @@ impl<'a, 'x> Checker<'a, 'x> {
                 }
             }
             Expr::Member { base, name, conditional, .. } => {
-                let b = self.expr(base, &Ty::Unknown);
+                let b = self.base_expr(base);
+                self.stays_null(base, *name, *conditional);
                 if let Ty::Ptr(of) = &b.ty
                     && self.text(*name) == "ToString"
                     && args.len() == 1
@@ -2971,6 +3127,23 @@ impl<'a, 'x> Checker<'a, 'x> {
             }
         }
         let i = i;
+        if open {
+            let c = &cands[i];
+            let found = self.bind_targs(c, &vals);
+            let all: Option<Vec<(&'a str, Ty)>> = (c.gps.iter().enumerate())
+                .map(|(k, g)| match targs.get(k) {
+                    Some(t) if !left_open(t) => Some((*g, t.clone())),
+                    _ => found.iter().find(|(n, t)| n == g && !t.is_unknown()).cloned(),
+                })
+                .collect();
+            let list = all.as_ref().and_then(|a| a.iter().map(|(_, t)| self.written(t)).collect::<Option<Vec<_>>>());
+            let (Some(all), Some(list), Expr::Generic { base, span, .. }) = (all, list, callee) else {
+                self.refuse(name, format!("the type arguments left out of `{n}` cannot be found from what it is given: write them"));
+                return Val::unknown();
+            };
+            self.put(Span { lo: base.span().hi, ..*span }, format!("<{}>", list.join(", ")));
+            return Val::of(c.ret.subst(&all));
+        }
         if let Some(k) = args.iter().position(|a| self.before(a.span()).ends_with(".."))
             && let Some(t) = cands[i].tys.get(k)
         {

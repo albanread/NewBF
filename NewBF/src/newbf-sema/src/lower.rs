@@ -12566,6 +12566,15 @@ fn tuple_decl_names(text: &str) -> Vec<String> {
     names
 }
 
+/// The `a` of `a?.b…`, and that expression where `a` is not null: `a.b…`.
+fn past_first_null(e: &Expr) -> Option<(&Expr, Expr)> {
+    let Expr::Member { span, base, name, conditional } = e else { return None };
+    if let Some((of, rest)) = past_first_null(base) {
+        return Some((of, Expr::Member { span: *span, base: Box::new(rest), name: *name, conditional: *conditional }));
+    }
+    conditional.then(|| (&**base, Expr::Member { span: *span, base: base.clone(), name: *name, conditional: false }))
+}
+
 /// N13: a side-effect-free name path: `a`, `this`, `a.b.c`.
 fn is_plain_path(e: &Expr) -> bool {
     match e {
@@ -24219,7 +24228,7 @@ impl<'a> Lowerer<'a> {
             // N40: whether the parameter is an array is the argument's.
             let was = self.array_locals.contains(&p.name);
             arrays.push((p.name.clone(), was));
-            if self.is_array_expr(a, src) {
+            if matches!(p.ty, Some(AstType::Array { .. })) || self.is_array_expr(a, src) {
                 self.array_locals.insert(p.name.clone());
             } else {
                 self.array_locals.remove(&p.name);
@@ -32067,7 +32076,8 @@ impl<'a> Lowerer<'a> {
         }
         // N13: `a?.F = v` does nothing (the value is not evaluated) when `a`
         // is null. The base is read twice, so only a plain name or field path.
-        if let Expr::Member { span, base, name, conditional: true } = target
+        // (N40: and so does `a?.b?.F = v`, asked from the left.)
+        if let Some((base, plain)) = past_first_null(target)
             && is_plain_path(base)
         {
             let (bv, bt) = self.expr(base, src);
@@ -32077,7 +32087,6 @@ impl<'a> Lowerer<'a> {
                 let nonnull = self.fb.cmp(CmpPred::Ne, bv, Value::Const(Const::Null));
                 self.fb.cond_br(nonnull, set_b, join_b);
                 self.switch(set_b);
-                let plain = Expr::Member { span: *span, base: base.clone(), name: *name, conditional: false };
                 let _ = self.assign(op, &plain, value, src);
                 self.fb.br(join_b);
                 self.switch(join_b);

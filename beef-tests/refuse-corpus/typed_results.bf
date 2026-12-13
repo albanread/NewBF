@@ -25,3 +25,12 @@ class Program {
 		return 0;
 	}
 }
+class Null {
+	public int mN = 3;
+	public int K() => 4;
+	static int Go(Null a, Result<int> r) {
+		int n = a?.mN; // refuse: cannot convert `int?` to `int`
+		if (a?.K() > 3) { n = a?.K() ?? 0; }
+		return r ?? n; // refuse: `??` cannot follow a `Result<int>`, which is never null
+	}
+}

@@ -17,7 +17,7 @@ class Use {
 class Program {
 	public static int32 Main() {
 		Use a = new Use();
-		int32 r = a?.M(.(0, 1)); // pending arg constructed in the nonnull block
+		int32 r = a?.M(.(0, 1)) ?? 0; // pending arg constructed in the nonnull block
 		int32 result = 0;
 		if (r == 1) {
 			result = a.M(.(1, 0)); // pending arg in the taken if-arm's block

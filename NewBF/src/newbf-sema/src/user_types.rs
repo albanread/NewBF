@@ -17,6 +17,8 @@
 //! members, variables and enum cases are left alone, and so is `Pool.x`
 //! inside a type with a member `Pool`, unless `x` is a static of the type.
 //!
+//! N40: so are two generic types of the program's own that share a name.
+//!
 //! Types that are not generic and are nested or in a namespace need none of
 //! this: scope.rs tells those apart.
 
@@ -60,9 +62,21 @@ pub(crate) fn rename(prelude: &[CompUnit], prelude_src: &[(&str, &str)], files: 
     for (unit, (_, src)) in prelude.iter().zip(prelude_src) {
         names(&unit.items, src, &mut corlib);
     }
-    decls.retain(|d| corlib.contains(&d.name) && d.ns != "System" && !d.ns.starts_with("System."));
+    // N40: two generic types of one name, in two namespaces or two types.
+    let mut seen: HashMap<(&str, usize), (&str, Option<&str>)> = HashMap::default();
+    let mut twice: HashSet<String> = HashSet::default();
+    for d in decls.iter().filter(|d| d.arity > 0) {
+        let place = (d.ns.as_str(), d.outer.as_deref());
+        if *seen.entry((&d.name, d.arity)).or_insert(place) != place {
+            twice.insert(d.name.clone());
+        }
+    }
+    decls.retain(|d| twice.contains(&d.name) || corlib.contains(&d.name) && d.ns != "System" && !d.ns.starts_with("System."));
     let mut n = 0;
     for d in &mut decls {
+        if d.arity == 0 && !corlib.contains(&d.name) {
+            continue;
+        }
         if d.arity > 0 || (d.ns.is_empty() && d.outer.is_none()) {
             n += 1;
             d.new_name = Some(format!("{}{USER_MARK}{n}", d.name));
@@ -436,6 +450,13 @@ fn file_edits(fi: usize, src: &str, unit: &CompUnit, decls: &[Decl]) -> Vec<(usi
                 continue;
             }
         }
+        // (The new name is the only one: `A.Box<int>` is it without the `A.`.)
+        let mut from = i;
+        while d.arity > 0 && from > 1 && kind(from - 1) == K::Dot && kind(from - 2) == K::Ident {
+            from -= 2;
+        }
+        let whole = from == 0 || !matches!(kind(from - 1), K::Dot | K::QuestionDot | K::DotDot);
+        let at = if whole { toks[from].span.lo as usize } else { at };
         out.push((at, t.span.hi as usize, new.clone()));
     }
     out

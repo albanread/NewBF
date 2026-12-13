@@ -28,13 +28,13 @@
 | Floats.bf | yes | 16 / 16 |  |
 | FuncRefs.bf | yes | 5 / 5 |  |
 | Functions.bf | yes | 7 / 7 |  |
-| Generics.bf | no | 0 / 0 | Generics.bf:527: error: cannot convert 'bool' to 'String' |
+| Generics.bf | no | 0 / 0 | Generics.bf:482: error: cannot infer the type arguments of generic method 'MethodA' from these arguments; write them explicitly ('MethodA<…>(…)') (in 'Generics. |
 | Generics2.bf | no | 0 / 0 | Generics2.bf:123: error: no method 'GetNext' matching these arguments on 'e0' (in 'Generics2.SequenceEquals$R138S142i32') |
 | Globals.bf | yes | 6 / 6 |  |
 | Helper.bf | yes | 0 / 0 |  |
 | Indexers.bf | yes | 1 / 1 |  |
 | Initializers.bf | yes | 1 / 1 |  |
-| Interfaces.bf | no | 0 / 0 | Interfaces.bf:199: error: cannot resolve '.()': NewBF found no member, method or value for it (in 'Interfaces.TestBasics') |
+| Interfaces.bf | no | 0 / 0 | Interfaces.bf:337: error: the name 'GetDefault' does not exist in the current context (an outside symbol needs an 'extern' with '[LinkName]') (in 'Interfaces.IP |
 | Interop.bf | no | 0 / 0 | Interop.bf:458: error: no method 'MethodA2' matching these arguments on 'sa0' (in 'Interop.TestBasics') |
 | Ints.bf | yes | 10 / 10 |  |
 | LambdaCaptureMarking.bf | yes | 4 / 4 |  |
@@ -46,7 +46,7 @@
 | MemoryIntrinsics.bf | yes | 1 / 1 |  |
 | MethodCalls.bf | yes | 1 / 1 |  |
 | MethodSelection.bf | no | 0 / 0 | MethodSelection.bf:149: error: cannot infer the type arguments of generic method 'MethodD' from these arguments; write them explicitly ('MethodD<…>(…)') (in 'Me |
-| Mixins.bf | no | 0 / 0 | Mixins.bf:178: error: the name 'ExtendSpan' does not exist in the current context (an outside symbol needs an 'extern' with '[LinkName]') (in 'Mixins.TestBasics |
+| Mixins.bf | no | 0 / 0 | Mixins.bf:189: error: cannot infer the type arguments of generic method 'GetVal' from these arguments; write them explicitly ('GetVal<…>(…)') (in 'Mixins.TestBa |
 | NullConditional.bf | yes | 3 / 3 |  |
 | Nullable.bf | yes | 3 / 3 |  |
 | Numerics.bf | yes | 11 / 11 |  |

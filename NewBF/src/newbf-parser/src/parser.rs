@@ -3049,6 +3049,9 @@ impl<'a> Parser<'a> {
                     TokenKind::Comma | TokenKind::Gt | TokenKind::Shr
                 ) {
                     Type::Var(self.cur().span)
+                } else if self.at(TokenKind::Question) && matches!(self.nth_kind(1), TokenKind::Comma | TokenKind::Gt) {
+                    // `F<int, ?>(x)`: that one is found from the arguments.
+                    Type::Var(self.bump().span)
                 } else if self.at_kw(Keyword::Const)
                     || matches!(
                         self.kind(),
@@ -3077,6 +3080,10 @@ impl<'a> Parser<'a> {
                     self.ty()
                 };
                 args.push(arg);
+                // `F<int...>(x)`: so are the rest.
+                if self.at(TokenKind::DotDotDot) && self.nth_kind(1) == TokenKind::Gt {
+                    args.push(Type::Var(self.bump().span));
+                }
                 if !self.eat(TokenKind::Comma) {
                     break;
                 }
