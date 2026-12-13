@@ -227,17 +227,6 @@ class String {
 		while (this.mLength > 0 && String.IsWs(this.mPtr[this.mLength - 1])) { this.mLength = this.mLength - 1; }
 	}
 
-	// N40: as upstream, the parts one after another, none of them copied (it
-	// was an array of new strings).
-	public StringSplitEnumerator Split(char8 separator) { return StringSplitEnumerator(this, separator); }
-	public StringSplitEnumerator Split(char8 separator, int count) { return StringSplitEnumerator(this, separator, count, StringSplitOptions.None); }
-	public StringSplitEnumerator Split(char8 separator, StringSplitOptions options) { return StringSplitEnumerator(this, separator, 0x7FFFFFFF, options); }
-	public StringSplitEnumerator Split(char8 separator, int count, StringSplitOptions options) { return StringSplitEnumerator(this, separator, count, options); }
-	public StringSplitEnumerator Split(StringView separator) { return StringSplitEnumerator(this, separator, 0x7FFFFFFF, StringSplitOptions.None); }
-	public StringSplitEnumerator Split(StringView separator, int count) { return StringSplitEnumerator(this, separator, count, StringSplitOptions.None); }
-	public StringSplitEnumerator Split(StringView separator, StringSplitOptions options) { return StringSplitEnumerator(this, separator, 0x7FFFFFFF, options); }
-	public StringSplitEnumerator Split(params char8[] separators) { return StringSplitEnumerator(this, separators); }
-
 	// N40: in place, as upstream (it gave a new String).
 	public void Replace(char8 from, char8 to) {
 		for (int i = 0; i < this.mLength; i++) {

@@ -123,6 +123,7 @@ pub fn prelude() -> &'static [(&'static str, &'static str)] {
         ("ProgramArgs.bf", include_str!("../bf/ProgramArgs.bf")),
         // N39: `Array.Sort(arr, …)`.
         ("Array.bf", include_str!("../bf/Array.bf")),
+        ("Split.bf", include_str!("../bf/Split.bf")),
         ("ArrayMore.bf", include_str!("../bf/ArrayMore.bf")),
         ("BumpAllocator.bf", include_str!("../bf/BumpAllocator.bf")),
         ("Diagnostics.bf", include_str!("../bf/Diagnostics.bf")),
@@ -148,6 +149,8 @@ pub fn left_out_unless(file: &str) -> Option<&'static [&'static str]> {
         ],
         "ComptimeInfo.bf" => &["GetField", "GetMethod", "ComptimeFieldInfo", "ComptimeMethodInfo", "MethodError"],
         "Array.bf" => &["Array."],
+        // (IO.bf and EnumNames.bf use it.)
+        "Split.bf" => &["Split", "Enum.Parse", "File", "Directory", "Stream", "Path", "Environment", "Encoding"],
         "ArrayMore.bf" => &[".CopyTo(", ".IndexOf", ".Contains", ".SetAll(", ".CArray("],
         "Pool.bf" | "Handle.bf" => &["Pool", "Handle"],
         "HashSet.bf" => &["HashSet"],
@@ -184,15 +187,15 @@ pub const LIST_OWN: &[&str] = &["First", "Last", "Reverse", "Map", "Filter", "Fo
 /// The test below holds the list to that.
 pub const UNUSED_METHODS: &[&str] = &[
     "AddRange", "Answer", "CStr", "ChangeExtension", "Clamp", "Collect", "CompareTo", "ContainsKey",
-    "CreateDirectory", "Enumerate", "Exists", "First", "GetAllocSize", "GetArgCount",
+    "CreateDirectory", "Enumerate", "Exists", "Filter", "First", "Fold", "GetAllocSize", "GetArgCount",
     "GetCustomAttributeCount", "GetDirectories", "GetDirectoryPath", "GetExecutableFilePath", "GetExtension",
     "GetFileName", "GetFileNameWithoutExtension", "GetFiles", "GetFullPath", "GetMethodCount", "GetOffset",
     "GetParamCount", "GetParamName", "GetProcessId", "GetSize", "GetStrArg", "GetSymbol", "GetTempPath",
-    "GetTimestamp", "GetTotalAllocSize", "GetTypeId", "IgnoreError", "IsControl", "IsFinite", "IsInfinity",
+    "GetTimestamp", "GetTotalAllocSize", "GetTypeId", "GetValueOrDefault", "IgnoreError", "IsControl", "IsFinite", "IsInfinity",
     "IsLetterOrDigit", "IsLower", "IsNaN", "IsNegative", "IsNullOrEmpty", "IsNumber", "IsUpper",
-    "Last", "Load", "MoveMask", "Parse", "PopBack", "PopFront", "RSqrt", "ReadLine",
-    "ReadToEnd", "RemoveAtFast", "RemoveFast", "RemoveRange", "Reset", "Restart", "Reverse", "Select", "Sign",
-    "Sleep", "Sort", "Split", "StartNew", "Stop", "Store", "StrEq", "ToArray", "Trim",
+    "Last", "Load", "Map", "MoveMask", "Parse", "PopBack", "PopFront", "RSqrt", "ReadLine",
+    "ReadToEnd", "RemoveAtFast", "RemoveFast", "RemoveFromEnd", "RemoveFromStart", "RemoveRange", "Reset", "Restart", "Reverse", "Select", "Sign",
+    "Sleep", "Slice", "Sort", "Split", "StartNew", "Stop", "Store", "StrEq", "ToArray", "ToRawData", "Trim",
 ];
 
 #[cfg(test)]

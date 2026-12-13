@@ -13814,6 +13814,18 @@ fn pick_overload<'s>(
     // gate only fires on `Pending` slots), so it is byte-for-byte the old
     // behavior. `structs` is unused on the all-concrete path (the enum-case gate
     // only reads it for `Pending(EnumCase)` slots), so a default table is sound.
+    //
+    // N40: these are the compiler's own calls: what the last call of the
+    // program noted of its arguments is not about them (`String.Append` of a
+    // name was the one of a `String` when that call had passed another pointer).
+    let noted = ARG_ELEMS.with(|e| e.take());
+    let picked = pick_overload_noted(cands, arg_tys, members);
+    ARG_ELEMS.with(|e| e.replace(noted));
+    picked
+}
+
+/// As [`pick_overload`], for the arguments last noted.
+fn pick_overload_noted<'s>(cands: &'s [MethodSig], arg_tys: &[IrType], members: bool) -> Option<&'s MethodSig> {
     let shapes: Vec<ArgShape> = arg_tys.iter().map(|t| ArgShape::Concrete(*t)).collect();
     pick_overload_shapes(cands, &shapes, members, &StructTable::default(), false)
 }
@@ -30104,6 +30116,7 @@ impl<'a> Lowerer<'a> {
                 let (v, vt) = only
                     .and_then(|pt| self.lower_arg_targeted(pt, entry, src))
                     .unwrap_or_else(|| self.expr(entry, src));
+                self.note_arg_elems(std::slice::from_ref(entry), vec![vt], src);
                 if let Some(sig) = pick_overload_dflt(cands, &[vt], true).cloned() {
                     let arg = self.coerce(v, vt, sig.params[1]);
                     let mut call_args = vec![obj.clone(), arg];
@@ -31915,7 +31928,7 @@ impl<'a> Lowerer<'a> {
         };
         let find = |sname: &str| {
             let id = *self.structs.by_name.get(sname)?;
-            self.structs.methods[id.0 as usize].get(mname).and_then(|c| pick_overload(c, &tys, false)).cloned()
+            self.structs.methods[id.0 as usize].get(mname).and_then(|c| pick_overload_noted(c, &tys, false)).cloned()
         };
         let sig = is_char.and_then(find).or_else(|| find(sname))?;
         let mut call_args = vec![self.coerce(rv, rt, sig.params[0])];
