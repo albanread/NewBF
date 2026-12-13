@@ -66,9 +66,9 @@ pub(super) struct Cand<'a> {
 pub(super) struct Checker<'a, 'x> {
     pub ix: &'x Index<'a>,
     pub out: Vec<Refusal>,
-    edits: Vec<super::Edit>,
+    pub edits: Vec<super::Edit>,
     /// The number of the program's first file.
-    first: usize,
+    pub first: usize,
     /// The edits that go with the own names of methods told apart by their
     /// `where` clauses (by the type and the name of them), and those of them
     /// that a call means for which only lowering, with the type arguments
@@ -647,7 +647,7 @@ impl<'a, 'x> Checker<'a, 'x> {
                     self.same_read.insert((self.place.file, name.lo));
                 }
                 if !named
-                    && (same || !constraints.is_empty())
+                    && (same || !generic_params.is_empty())
                     && let Some((k, of)) = self.ix.mem_of(m, id).and_then(|x| self.twin(&x))
                 {
                     self.twin_edits.push((self.edits.len()..self.edits.len() + 1, (of, self.text(*name))));
@@ -1411,9 +1411,12 @@ impl<'a, 'x> Checker<'a, 'x> {
             }
             Expr::Ident(s) => self.name(*s),
             Expr::This(_) => self.this(),
-            Expr::Base(_) => match self.place.decl.and_then(|d| self.ix.base_class(d)) {
+            Expr::Base(at) => match self.base_of_extension(*at) {
                 Some(t) => Val::of(t),
-                None => Val::unknown(),
+                None => match self.place.decl.and_then(|d| self.ix.base_class(d)) {
+                    Some(t) => Val::of(t),
+                    None => Val::unknown(),
+                },
             },
             Expr::Paren { inner, .. } => self.expr(inner, want),
             Expr::Unary { op, operand, .. } => self.unary(*op, operand, want),
@@ -1644,7 +1647,7 @@ impl<'a, 'x> Checker<'a, 'x> {
         }
     }
 
-    fn this(&self) -> Val {
+    pub fn this(&self) -> Val {
         let Some(id) = self.place.decl else { return Val::unknown() };
         let args: Vec<Ty> = self.ix.decls[id].gps.iter().map(|g| Ty::Param((*g).into())).collect();
         // `this` in an extension of `int` is the number.
@@ -4632,7 +4635,7 @@ impl<'a, 'x> Checker<'a, 'x> {
         }
         let shape = |m: &Mem<'a>| {
             let Member::Method { generic_params, params, modifiers, constraints, explicit_iface: None, return_ty, name, .. } = m.m else { return None };
-            if generic_params.is_empty() || constraints.is_empty() || has(modifiers, Modifier::Virtual) || has(modifiers, Modifier::Override) {
+            if generic_params.is_empty() || has(modifiers, Modifier::Virtual) || has(modifiers, Modifier::Override) {
                 return None;
             }
             // (Without what a call has told of its type parameters.)
@@ -4644,23 +4647,28 @@ impl<'a, 'x> Checker<'a, 'x> {
             let map: Vec<(&str, Ty)> = c.gps.iter().copied().zip(numbered.iter().map(|n| Ty::Param(n.as_str().into()))).collect();
             let tys: Vec<Ty> = c.tys.iter().map(|t| t.subst(&map)).collect();
             let refs: Vec<bool> = params.iter().map(|p| p.modifier.is_some()).collect();
-            Some((c.gps.len(), tys, refs, (m.part.file, name.lo)))
+            Some((c.gps.len(), tys, refs, (m.part.file, name.lo), constraints.is_empty()))
         };
         let Member::Method { name, .. } = m.m else { return None };
         if !self.ix.files[m.part.file].user {
             return None;
         }
         let me = shape(m)?;
+        // (One of them may ask for nothing: it takes what the others don't.)
+        let mut asks = false;
         let mut all: Vec<(usize, u32)> = self
             .ix
             .own(m.owner, &[], name.text(self.ix.src(m.part.file)))
             .iter()
             .filter_map(shape)
             .filter(|s| (s.0, &s.1, &s.2) == (me.0, &me.1, &me.2))
-            .map(|s| s.3)
+            .map(|s| {
+                asks |= !s.4;
+                s.3
+            })
             .collect();
         all.sort();
-        if all.len() < 2 { None } else { Some((all.iter().position(|p| *p == me.3)?, m.owner)) }
+        if all.len() < 2 || !asks { None } else { Some((all.iter().position(|p| *p == me.3)?, m.owner)) }
     }
 
     /// Which of them is meant depends on a type parameter here.
@@ -4675,18 +4683,26 @@ impl<'a, 'x> Checker<'a, 'x> {
     fn asks_more(&self, a: &Cand<'a>, b: &Cand<'a>) -> bool {
         let of = |c: &Cand<'a>| {
             let Member::Method { constraints, .. } = c.mem.m else { return Vec::new() };
+            let mut place = self.ix.place_in(c.mem.owner, c.mem.part);
+            place.gps.extend(c.gps.iter().copied());
             let src = self.ix.src(c.mem.part.file);
             let all = constraints.iter().flat_map(|w| {
                 let at = c.gps.iter().position(|g| *g == w.name.text(src));
-                w.constraints.iter().map(move |k| (at, k.span().text(src).trim()))
+                let place = place.clone();
+                w.constraints.iter().map(move |k| (at, k.span().text(src).trim(), self.ix.ty(k, &place)))
             });
-            all.filter(|(_, k)| !matches!(*k, "var" | "concrete")).collect::<Vec<_>>()
+            all.filter(|(_, k, _)| !matches!(*k, "var" | "concrete")).collect::<Vec<_>>()
         };
         let (a, b) = (of(a), of(b));
-        let said = |(i, k): &(Option<usize>, &str)| {
-            a.iter().any(|(j, l)| i == j && (k == l || *k == "struct" && matches!(*l, "enum" | "struct*")))
+        // (An interface is asked for by one that has it, too.)
+        let has = |l: &Ty, k: &Ty| matches!((l, k), (Ty::Named(l, _), Ty::Named(k, _)) if l != k && self.ix.derives(*l, *k) == Tri::Yes);
+        type Asked<'a> = (Option<usize>, &'a str, Ty);
+        let covers = |a: &[Asked<'a>], b: &[Asked<'a>]| {
+            b.iter().all(|(i, k, t)| {
+                a.iter().any(|(j, l, u)| i == j && (k == l || has(u, t) || *k == "struct" && matches!(*l, "enum" | "struct*")))
+            })
         };
-        b.iter().all(said) && a != b && a.len() >= b.len()
+        covers(&a, &b) && !covers(&b, &a)
     }
 
     /// N40: an array given for a `T` whose `GetEnumerator()` the method calls,
@@ -4888,8 +4904,10 @@ impl<'a, 'x> Checker<'a, 'x> {
             },
             _ => false,
         });
+        // (The type's own goes before an extension method for any type.)
+        let own = self.ix.ext_methods.contains(self.text(name)) && !has(modifiers(c.mem.m), Modifier::Static);
         // (A local that a lambda captured has no type where instances are made.)
-        if !(twins || self.method.nested || by_where || by_lambda || lambda || beside || made || bound.iter().any(|t| erased(t))) {
+        if !(twins || own || self.method.nested || by_where || by_lambda || lambda || beside || made || bound.iter().any(|t| erased(t))) {
             return;
         }
         if let Some(list) = bound.iter().map(|t| self.written(t)).collect::<Option<Vec<_>>>() {

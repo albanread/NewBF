@@ -1,4 +1,4 @@
-**Totals: 60/79 files compiled; 156/161 `[Test]` methods passed** (the total counts only files that compiled).
+**Totals: 60/79 files compiled; 157/161 `[Test]` methods passed** (the total counts only files that compiled).
 
 | file | compiled? | passed / total | first diagnostic |
 |---|---|---|---|
@@ -23,7 +23,7 @@
 | Enums.bf | yes | 4 / 4 |  |
 | Expressions.bf | yes | 2 / 2 |  |
 | ExtensionMethods.bf | yes | 1 / 1 |  |
-| Extensions.bf | yes | 2 / 6 | crashed or hung: Extensions.TestSharedData |
+| Extensions.bf | yes | 3 / 6 |  |
 | FileHandles.bf | yes | 0 / 0 |  |
 | Floats.bf | yes | 16 / 16 |  |
 | FuncRefs.bf | yes | 5 / 5 |  |
@@ -80,4 +80,4 @@
 | UsingStatic.bf | yes | 0 / 0 |  |
 | VarArgs.bf | no | 0 / 0 | VarArgs.bf:26: error: cannot resolve '.()': NewBF found no member, method or value for it (in 'VarArgsTests.MethodA') |
 | Virtuals.bf | yes | 2 / 2 |  |
-| TestsB | yes | 0 / 1 | crashed or hung: TestsB0.TestSharedData |
+| TestsB | yes | 0 / 1 |  |

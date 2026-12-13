@@ -1528,6 +1528,23 @@ fn gen_ext_call(
 ) -> Option<(StructId, Vec<IrType>, Vec<Expr>)> {
     let owners = t.gen_ext_owners.get(name)?;
     let [owner] = owners.as_slice() else { return None };
+    // N41: a method of the type itself that takes the arguments goes before
+    // one for any type. (But where upstream's `List` has no such method.)
+    if let Some(IrType::Ref(id) | IrType::Struct(id)) = infer_arg_ty(recv, src, t, env, lookup) {
+        let list = newbf_corlib::LIST_OWN.contains(&name) && t.prefixes[id.0 as usize].starts_with("List$");
+        let takes = |m: &MethodSig| {
+            let ptys = &m.params[usize::from(m.is_instance)..];
+            (ptys.len() == args.len()
+                || ptys.len() > args.len() && (args.len()..ptys.len()).all(|i| matches!(m.defaults.get(i), Some(Some(_)))))
+                && ptys.iter().zip(args).all(|(p, a)| {
+                    infer_arg_ty(a, src, t, env, lookup).is_none_or(|a| type_affinity(*p, a) > 0 || p.is_float() && a.is_int())
+                })
+        };
+        let mut up = std::iter::successors(Some(id), |c| t.bases[c.0 as usize]);
+        if !list && up.any(|c| t.methods[c.0 as usize].get(name).is_some_and(|v| v.iter().any(takes))) {
+            return None;
+        }
+    }
     let mut all = Vec::with_capacity(args.len() + 1);
     all.push(recv.clone());
     all.extend(args.iter().cloned());
@@ -7682,7 +7699,9 @@ fn iface_bound_is_met(b: &AstType, src: &str, env: TyEnv, arg: IrType, t: &Struc
         return true;
     }
     match arg {
-        IrType::Ref(cid) => cid == iid || t.iface_bases.get(cid.0 as usize).is_some_and(|v| v.contains(&iid)),
+        // (N41: also those of its base classes.)
+        IrType::Ref(cid) => std::iter::successors(Some(cid), |c| t.bases[c.0 as usize])
+            .any(|c| c == iid || t.iface_bases.get(c.0 as usize).is_some_and(|v| v.contains(&iid))),
         IrType::Struct(sid) => t.struct_ifaces.get(&sid).is_some_and(|v| v.contains(&iid)),
         _ => false,
     }
@@ -11985,13 +12004,23 @@ fn lower_all(all: &[SourceFile<'_>]) -> Module {
                     }
                 }
             }
+            let start = m.funcs.len();
             lower_type_at(decl, Some(*id), &prefix, env, decl_src, "", &structs, &mut m);
             // N29: and the generic extensions applied to it.
             if let Some(list) = gexts.get(&(name.clone(), env.len())) {
                 for &(ext, esrc) in list {
                     if structs.applied_exts.contains(&(*id, ext.name.file.0, ext.name.lo)) {
                         let eenv = generic_ext_env(ext, esrc, env);
+                        let theirs = m.funcs.len();
                         lower_type_at(ext, Some(*id), &prefix, &eenv, esrc, "", &structs, &mut m);
+                        // N41: what the extension declares again is the
+                        // extension's (for these type arguments).
+                        let again: HashSet<String> = m.funcs[theirs..].iter().map(|f| f.name.clone()).collect();
+                        let mut i = 0;
+                        m.funcs.retain(|f| {
+                            i += 1;
+                            i <= start || i > theirs || !again.contains(&f.name)
+                        });
                     }
                 }
             }

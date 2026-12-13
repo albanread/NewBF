@@ -300,8 +300,169 @@ impl<'a> Checker<'a, '_> {
         })
     }
 
+    /// N41: the member of the type's own declaration that the member `m` of
+    /// its extension `part` takes the place of: one of that name, with the
+    /// same parameters (upstream's rule within a project; `new` only keeps its
+    /// warning away). Where `m` says `new`, that of an extension before it
+    /// (of another project, upstream). Not where the extension is for some
+    /// type arguments only.
+    fn hidden_by(&self, m: &'a Member, id: usize, part: Part<'a>) -> Option<(&'a Member, Part<'a>)> {
+        let root = *self.ix.decls[id].parts.first()?;
+        let ours = [TypeKind::Class, TypeKind::Struct, TypeKind::Enum];
+        if part.td.kind != TypeKind::Extension || !part.td.constraints.is_empty() || !ours.contains(&root.td.kind) {
+            return None;
+        }
+        if has(modifiers(m), Modifier::New) {
+            let before: Vec<Part<'a>> = self.ix.decls[id].parts[1..].iter().copied().take_while(|p| !std::ptr::eq(p.td, part.td)).collect();
+            let free = |p: &&Part<'a>| p.td.constraints.is_empty() && self.ix.files[p.file].user;
+            if let Some(x) = before.iter().rev().filter(free).find_map(|p| Some((self.same_in(m, id, part, *p)?, *p))) {
+                return Some(x);
+            }
+        }
+        Some((self.same_in(m, id, part, root)?, root))
+    }
+
+    /// The member of `root` with the name and the parameters that `m` of
+    /// `part` has.
+    fn same_in(&self, m: &'a Member, id: usize, part: Part<'a>, root: Part<'a>) -> Option<&'a Member> {
+        type Sig<'a> = (&'a str, &'a [Param], usize, bool);
+        fn sig<'a>(m: &'a Member, src: &'a str) -> Option<Sig<'a>> {
+            match m {
+                Member::Method { name, params, generic_params, modifiers, explicit_iface: None, .. } => {
+                    Some((name.text(src), params, generic_params.len(), has(modifiers, Modifier::Static)))
+                }
+                Member::Property { name, index_params, modifiers, explicit_iface: None, .. } => {
+                    Some((name.text(src), index_params, usize::MAX, has(modifiers, Modifier::Static)))
+                }
+                _ => None,
+            }
+        }
+        let (src, root_src) = (self.ix.files[part.file].src, self.ix.files[root.file].src);
+        let mine = sig(m, src)?;
+        if !mine.0.starts_with(|c: char| c.is_alphabetic() || c == '_') || ["this", "operator"].contains(&mine.0) {
+            return None;
+        }
+        let args: Vec<Ty> = self.ix.decls[id].gps.iter().map(|g| Ty::Param((*g).into())).collect();
+        let map: Vec<(&str, Ty)> = part.td.generic_params.iter().map(|g| g.name.text(src)).zip(args).collect();
+        let (mut at, root_place) = (self.ix.place_in(id, part), self.ix.place_in(id, root));
+        at.gps.extend(part.td.generic_params.iter().map(|g| g.name.text(src)));
+        fn own<'a>(m: &'a Member, src: &'a str) -> Vec<&'a str> {
+            match m {
+                Member::Method { generic_params, .. } => generic_params.iter().map(|g| g.name.text(src)).collect(),
+                _ => Vec::new(),
+            }
+        }
+        let my_own = own(m, src);
+        at.gps.extend(&my_own);
+        root.td.members.iter().find(|r| {
+            let mut root_at = root_place.clone();
+            let its_own = own(r, root_src);
+            root_at.gps.extend(&its_own);
+            let mut map = map.clone();
+            map.extend(my_own.iter().copied().zip(its_own.iter().map(|n| Ty::Param((*n).into()))));
+            sig(r, root_src).is_some_and(|r| {
+                (r.0, r.1.len(), r.2, r.3) == (mine.0, mine.1.len(), mine.2, mine.3)
+                    && r.1.iter().zip(mine.1).all(|(a, b)| {
+                        let how = |p: &Param| p.modifier.map(|(m, _)| m).filter(|m| *m != newbf_parser::ParamModifier::Params);
+                        let (x, y) = (self.ix.ty(&a.ty, &root_at), self.ix.ty(&b.ty, &at).subst(&map));
+                        // (A type parameter is as good as a type here.)
+                        let filled: Vec<(&str, Ty)> = root_at.gps.iter().map(|g| (*g, Ty::Prim(super::ty::Prim::Int))).collect();
+                        how(a) == how(b) && x == y && !x.subst(&filled).is_unknown()
+                    })
+            })
+        })
+    }
+
+    /// The name that what an extension hides is compiled under: only the
+    /// extension's `base.M` still finds it.
+    fn hidden_name(&self, n: &str, id: usize, of: Part<'a>) -> String {
+        match self.ix.decls[id].parts.iter().position(|p| std::ptr::eq(p.td, of.td)) {
+            None | Some(0) => format!("{n}__root"),
+            Some(k) => format!("{n}__root{k}"),
+        }
+    }
+
+    /// Whether what `m` takes the place of, and so on to the type's own, has
+    /// its slot from this type and not from a base.
+    fn begins_slot(&self, m: &'a Member, id: usize, part: Part<'a>) -> bool {
+        match self.hidden_by(m, id, part) {
+            Some((old, at)) => self.begins_slot(old, id, at),
+            None => has(modifiers(m), Modifier::Virtual) || has(modifiers(m), Modifier::Abstract),
+        }
+    }
+
+    /// Give what the extension `part` hides another name.
+    fn hide_roots(&mut self, id: usize, part: Part<'a>) {
+        for m in &part.td.members {
+            // Of two extensions neither is nearer: upstream can't choose at a
+            // call. (Two of the same text are the same whichever it is, and a
+            // generator's later rounds say the same method with another body.)
+            let before: Vec<Part<'a>> = self.ix.decls[id].parts.iter().copied().take_while(|p| !std::ptr::eq(p.td, part.td)).collect();
+            let free = |p: &Part<'a>| p.td.kind == TypeKind::Extension && p.td.constraints.is_empty() && self.ix.files[p.file].user && self.ix.files[p.file].name != "<generated>";
+            if free(&part) && !has(modifiers(m), Modifier::New) && before.iter().any(|p| free(p) && self.same_in(m, id, part, *p).is_some_and(|o| o.span().text(self.ix.files[p.file].src) != self.text(m.span()))) {
+                let (Member::Method { name, .. } | Member::Property { name, .. }) = m else { continue };
+                let message = format!("two extensions of `{}` declare `{}` with the same parameters", self.ix.decls[id].name, self.text(*name));
+                self.refuse(*name, message);
+                continue;
+            }
+            let Some((old, root)) = self.hidden_by(m, id, part) else { continue };
+            let (Member::Method { name, modifiers: mods, .. } | Member::Property { name, modifiers: mods, .. }) = m else { continue };
+            let (Member::Method { name: was, modifiers: old_mods, .. } | Member::Property { name: was, modifiers: old_mods, .. }) = old
+            else {
+                continue;
+            };
+            if !self.ix.files[root.file].user {
+                let message = format!("an extension that replaces the corlib's `{}` is not supported yet", self.text(*name));
+                self.refuse(*name, message);
+                continue;
+            }
+            let of = |mods: &[(Modifier, Span)], k: Modifier| mods.iter().find(|(m, _)| *m == k).map(|(_, s)| *s);
+            let edit = |at: Span, text: String| super::Edit { file: root.file - self.first, at: at.lo, order: 1 << 41, over: at.hi - at.lo, text };
+            let mut edits = Vec::new();
+            if has(old_mods, Modifier::Abstract) {
+                edits.push(edit(old.span(), String::new()));
+            } else {
+                edits.push(edit(*was, self.hidden_name(self.text(*name), id, root)));
+                // (The slot of a base's method is the extension's now.)
+                if !self.begins_slot(old, id, root) {
+                    edits.extend(of(old_mods, Modifier::Override).map(|s| edit(s, String::new())));
+                }
+            }
+            if self.quiet == 0 {
+                self.edits.extend(edits);
+            }
+            if self.begins_slot(old, id, root)
+                && let Some(s) = of(mods, Modifier::Override)
+            {
+                self.put(s, "virtual".into());
+            }
+        }
+    }
+
+    /// `base.M` in an extension that hides its type's `M`: that one, and so
+    /// `base` is the object itself. The type of `base`, then.
+    pub fn base_of_extension(&mut self, at: Span) -> Option<Ty> {
+        let id = self.place.decl?;
+        let of = self.of?;
+        let part = *self.ix.decls[id].parts.iter().find(|p| p.td.members.iter().any(|x| std::ptr::eq(x, of)))?;
+        if part.td.kind != TypeKind::Extension {
+            return None;
+        }
+        let rest = &self.src[at.hi as usize..];
+        let name = rest.trim_start().strip_prefix('.')?.trim_start();
+        let n = &name[..name.find(|c: char| !c.is_alphanumeric() && c != '_').unwrap_or(name.len())];
+        let lo = at.hi + (rest.len() - name.len()) as u32;
+        let named = |m: &&'a Member| matches!(m, Member::Method { name, .. } | Member::Property { name, .. } if self.text(*name) == n);
+        let (_, hidden) = part.td.members.iter().filter(named).find_map(|m| self.hidden_by(m, id, part))?;
+        let hidden = self.hidden_name(n, id, hidden);
+        self.put(at, "this".into());
+        self.put(Span { lo, hi: lo + n.len() as u32, ..at }, hidden);
+        Some(self.this().ty)
+    }
+
     pub fn type_rules(&mut self, id: usize, part: Part<'a>) {
         let td: &'a newbf_parser::TypeDecl = part.td;
+        self.hide_roots(id, part);
         let was = self.place.decl;
         for b in &td.bases {
             self.asked_type(b, false);
@@ -331,10 +492,14 @@ impl<'a> Checker<'a, '_> {
             let Ty::Named(id, args) = &t else { break };
             let d = &self.ix.decls[*id];
             let name = d.name;
-            for p in &d.parts {
+            // (What an extension overrides in its own type comes first.)
+            for (p, abstracts) in d.parts.iter().map(|p| (p, false)).chain(d.parts.iter().map(|p| (p, true))) {
                 let src = self.ix.src(p.file);
                 for m in &p.td.members {
                     let mods = modifiers(m);
+                    if has(mods, Modifier::Abstract) != abstracts {
+                        continue;
+                    }
                     let (n, arity) = match m {
                         Member::Method { name, params, .. } => (name.text(src).to_string(), params.len()),
                         Member::Property { name, accessors, .. } => {
