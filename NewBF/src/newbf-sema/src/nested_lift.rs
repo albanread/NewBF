@@ -15,8 +15,8 @@
 
 use crate::fxmap::{HashMap, HashSet};
 
-use newbf_lexer::{FileId, Token, TokenKind, lex};
-use newbf_parser::{CompUnit, Member, Type, TypeDecl, TypeKind};
+use newbf_lexer::{FileId, Span, Token, TokenKind, lex};
+use newbf_parser::{CompUnit, Item, Member, Type, TypeDecl, TypeKind};
 
 use crate::const_type::{each_type, generic_args};
 
@@ -39,7 +39,9 @@ pub(crate) fn lift_edits(inputs: &[(&str, &CompUnit)]) -> Vec<Edits> {
         }
     }
     for (src, unit) in inputs {
-        each_type(&unit.items, &mut |td| find(td, src, &mut lifts));
+        let mut delegates = Vec::new();
+        delegates_of(&unit.items, &mut delegates);
+        each_type(&unit.items, &mut |td| find(td, src, &delegates, &mut lifts));
     }
     if lifts.is_empty() {
         return out;
@@ -69,9 +71,20 @@ pub(crate) fn lift_edits(inputs: &[(&str, &CompUnit)]) -> Vec<Edits> {
     out
 }
 
+/// The name and the whole of each delegate declared in `items`.
+fn delegates_of(items: &[Item], out: &mut Vec<(Span, Span)>) {
+    for i in items {
+        match i {
+            Item::Delegate { name, span, .. } => out.push((*name, *span)),
+            Item::Namespace { body: Some(b), .. } => delegates_of(b, out),
+            _ => {}
+        }
+    }
+}
+
 /// The nested types of `td` to lift: those that name a parameter of `td`, or
 /// another type that is lifted.
-fn find(td: &TypeDecl, src: &str, lifts: &mut Vec<Lift>) {
+fn find(td: &TypeDecl, src: &str, delegates: &[(Span, Span)], lifts: &mut Vec<Lift>) {
     if td.generic_params.is_empty() || td.kind == TypeKind::Extension {
         return;
     }
@@ -89,6 +102,12 @@ fn find(td: &TypeDecl, src: &str, lifts: &mut Vec<Lift>) {
         if let Member::TypeAlias { name, target, .. } = m
             && words(target.span().text(src)).iter().any(|w| on.contains(w))
         {
+            on.insert(name.text(src));
+        }
+    }
+    // (N41: and so does a delegate declared in it, which the parser has lifted.)
+    for (name, span) in delegates {
+        if td.span.lo <= span.lo && span.hi <= td.span.hi && words(span.text(src)).iter().any(|w| on.contains(w)) {
             on.insert(name.text(src));
         }
     }

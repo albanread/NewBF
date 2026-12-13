@@ -3983,7 +3983,11 @@ impl<'a, 'x> Checker<'a, 'x> {
             None => k,
         };
         if Self::variadic(c) && i + 1 >= c.params.len() {
-            return None;
+            // N41: `F(scope .(1, 2), scope .(3))` of `F(params int[][] rows)`.
+            return match c.tys.last() {
+                Some(Ty::Array(t, _)) if args.len() > c.params.len() && matches!(**t, Ty::Array(..)) => Some((**t).clone()),
+                _ => None,
+            };
         }
         c.tys.get(i).cloned()
     }

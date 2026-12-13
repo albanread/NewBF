@@ -488,6 +488,9 @@ struct StructTable {
     /// N16: each local function's `(return, params)` by its `$localfn{N}`
     /// symbol, so a sibling's body can call it through a captured env slot.
     local_fn_sigs: RefCell<HashMap<String, (IrType, Vec<IrType>)>>,
+    /// N41: what a call of it needs to know of its parameters, as of a
+    /// method's, and the `ref`s of those that are functions.
+    local_fn_params: RefCell<HashMap<String, LocalSig>>,
     /// N16: a generic local function, by its base `$localfn{N}` symbol: its
     /// type parameter names, return type and params (lowered per instance).
     gen_local_fns: HashMap<String, (Vec<String>, AstType, Vec<AstParam>)>,
@@ -4501,7 +4504,10 @@ fn record_method_inst<'a>(
             || matches!(a, AstType::Path { segments, .. } if segments.iter().any(|s| s.args.iter().any(|a| open(a, src, t, env))))
     }
     for a in targs {
-        if matches!(a, AstType::Path { segments, .. } if segments.iter().any(|s| !s.args.is_empty())) && !open(a, src, t, env) {
+        if matches!(a, AstType::Path { segments, .. }
+            if segments.iter().any(|s| !s.args.is_empty()) || segments.len() == 1 && t.alias_tpls.contains_key(segments[0].name.text(src)))
+            && !open(a, src, t, env)
+        {
             use_in_type(a, src, generics, gmethods, t, seen, monos, env);
         }
     }
@@ -4693,7 +4699,7 @@ fn record_method_inst_tys<'a>(
     if !fn_param_sigs.is_empty() {
         note_fn_refs(t, &mangled, params, mdecl_src, &env);
     }
-    t.param_enum_tys.insert(mangled.clone(), params.iter().map(|p| p.ty.span().text(mdecl_src).to_string()).collect());
+    t.param_enum_tys.insert(mangled.clone(), params.iter().map(|p| param_ty_text(&p.ty, mdecl_src)).collect());
     t.gen_method_sigs.insert(
         key,
         MethodSig {
@@ -4746,7 +4752,11 @@ fn targ_is_abstract(targ: &AstType, src: &str, t: &StructTable, env: &[(String, 
     let bound = env.iter().any(|(n, _)| n == name);
     let registered = t.by_name.contains_key(name)
         || t.enums.contains_key(name)
-        || t.payload_enums.contains_key(name);
+        || t.payload_enums.contains_key(name)
+        // N41: `M<Length>` of a `typealias`, and of a delegate's name.
+        || t.alias_tpls.contains_key(name)
+        || t.aliases.contains_key(name)
+        || t.delegate_sigs.contains_key(name);
     !bound && !registered && !is_primitive_name(name)
 }
 
@@ -5126,7 +5136,12 @@ fn collect_insts_stmt<'a>(
         Stmt::YieldReturn { value, .. } => collect_insts_expr(
             value, src, generics, gmethods, t, seen, monos, env, cur_owner, locals,
         ),
-        Stmt::LocalFunction { body, .. } => {
+        Stmt::LocalFunction { return_ty, generic_params, params, body, .. } => {
+            if generic_params.is_empty() {
+                for ty in params.iter().map(|p| &p.ty).chain([return_ty]) {
+                    use_in_type(ty, src, generics, gmethods, t, seen, monos, env);
+                }
+            }
             let mark = locals.len();
             collect_insts_stmt(body, src, generics, gmethods, t, seen, monos, env, cur_owner, locals);
             locals.truncate(mark);
@@ -7117,7 +7132,7 @@ fn fill_members_at(
                     if t.names_args {
                         t.param_names.insert(full_name.clone(), param_names(params, src));
                     }
-                    let tys = params.iter().map(|p| p.ty.span().text(src).to_string()).collect();
+                    let tys = params.iter().map(|p| param_ty_text(&p.ty, src)).collect();
                     t.param_enum_tys.insert(full_name.clone(), tys);
                     // (N40: a class's runs its base's itself, chain or none.)
                     if chain.is_some() || matches!(t.kinds[id.0 as usize], StructKind::Ref) {
@@ -7253,7 +7268,7 @@ fn fill_members_at(
                 }
                 t.param_enum_tys.insert(
                     full_name.clone(),
-                    params.iter().map(|p| p.ty.span().text(src).to_string()).collect(),
+                    params.iter().map(|p| param_ty_text(&p.ty, src)).collect(),
                 );
                 if !fn_param_sigs.is_empty() {
                     note_fn_refs(t, &full_name, params, src, env);
@@ -8727,6 +8742,9 @@ fn collect_local_fns_stmt<'a>(
             let rsig = ret_fn_sig_of_ty(return_ty, src, structs, &[]);
             structs.local_fn_syms.insert(*name, sym.clone());
             structs.local_fn_ret_asts.insert(sym.clone(), return_ty.clone());
+            if !params.is_empty() {
+                structs.param_enum_tys.insert(sym.clone(), params.iter().map(|p| param_ty_text(&p.ty, src)).collect());
+            }
             if let AstType::Pointer { inner, .. } | AstType::Array { inner, .. } = return_ty {
                 let el = lower_ty_env(inner, src, structs, &[]);
                 structs.ret_elems.insert(sym.clone(), el);
@@ -11409,8 +11427,19 @@ fn rewrite_generators(inputs: &[(&str, &CompUnit)]) -> Vec<(usize, String, CompU
         },
     ];
     let mut changed: Vec<Option<(String, CompUnit)>> = inputs.iter().map(|_| None).collect();
-    for stage in stages {
+    // N41: a copy of a method may name further ones, and types (`Mul<K>` gives
+    // a `Matrix<R, K>`): again, until there is nothing new.
+    let copies: [fn(&[(&str, &CompUnit)]) -> Vec<Vec<(usize, usize, String)>>; 2] =
+        [crate::const_type::const_type_edits, crate::const_generic::const_generic_edits];
+    let mut todo: std::collections::VecDeque<_> = stages.into_iter().enumerate().collect();
+    let mut rounds = 0;
+    while let Some((at, stage)) = todo.pop_front() {
         let edits = stage(&stage_inputs(inputs, &changed));
+        if at == 6 && rounds < 8 && edits.iter().any(|e| !e.is_empty()) {
+            rounds += 1;
+            todo.push_front((6, copies[1]));
+            todo.push_front((5, copies[0]));
+        }
         for (i, edits) in edits.into_iter().enumerate().filter(|(_, e)| !e.is_empty()) {
             let src = changed[i].as_ref().map_or(inputs[i].0, |(s, _)| s.as_str());
             let new_src = crate::const_type::apply(src, edits);
@@ -12742,7 +12771,18 @@ fn fn_ty_refs(ty: &AstType, src: &str, structs: &StructTable, env: TyEnv) -> Opt
             let name = segments.last()?.name.text(src);
             let args: Vec<&AstType> = segments.iter().flat_map(|s| s.args.iter()).collect();
             if args.is_empty() {
-                return structs.delegate_refs.get(&crate::scope::rn_ty(ty, src)?).cloned();
+                if let Some(refs) = structs.delegate_refs.get(&crate::scope::rn_ty(ty, src)?) {
+                    return Some(refs.clone());
+                }
+                // N41: `Seen` in the `Box<T>` that declares it (as in `delegate_sig_of`).
+                if segments.len() > 1 {
+                    return None;
+                }
+                return (1..=env.len()).find_map(|k| {
+                    let refs = structs.gen_delegate_refs.get(&(name.to_string(), k))?;
+                    let args: Vec<IrType> = env[..k].iter().map(|(_, t)| *t).collect();
+                    Some(refs.iter().map(|r| r.map(|t| subst_dlg_sig(&t, &[], &args).0)).collect())
+                });
             }
             let refs = structs.gen_delegate_refs.get(&(name.to_string(), args.len()))?;
             let args: Vec<IrType> = args.iter().map(|a| lower_value_ty(a, src, structs, env)).collect();
@@ -13587,6 +13627,9 @@ struct MethodSig {
     mutates: bool,
 }
 
+/// N41: see `StructTable::local_fn_params`.
+type LocalSig = std::rc::Rc<(MethodSig, Vec<Vec<Option<IrType>>>)>;
+
 /// N38: how an address is given (`ref`, `*`, `[]`) and what is there. N41: 3 is
 /// a delegate or `function`, with its signature ([`fn_sig_key`]).
 type ParamElem = Option<(u8, IrType)>;
@@ -13857,6 +13900,16 @@ fn pending_kind<'a>(e: &'a Expr, src: &'a str) -> Option<PendingKind<'a>> {
         },
         _ => None,
     }
+}
+
+/// The text of a parameter's type, for `param_enum_tys`. (N41: of `Button.Kind`
+/// beside a `Lst.Kind`, the name that enum has here.)
+fn param_ty_text(ty: &AstType, src: &str) -> String {
+    match ty {
+        AstType::Path { segments, .. } if segments.len() > 1 => crate::scope::rn_ty(ty, src),
+        _ => None,
+    }
+    .unwrap_or_else(|| ty.span().text(src).to_string())
 }
 
 /// The shape gate (§3.2): can a pending arg of `kind` target-type to formal
@@ -18240,7 +18293,7 @@ impl<'a> Lowerer<'a> {
                     _ => self.expr(iter, src),
                 };
                 // N38: a body that says `@x` has the enumerator itself.
-                let named = !name.text(src).starts_with('(') && body.span().text(src).contains(&format!("@{}", name.text(src)));
+                let named = body.span().text(src).contains(&format!("@{}", enumerator_name(*name, src)));
                 let gives = |id: StructId| self.structs.methods[id.0 as usize].contains_key("GetEnumerator");
                 let sigs = if let IrType::Ref(id) = coll_ty
                     && !(named && gives(id))
@@ -19049,6 +19102,26 @@ impl<'a> Lowerer<'a> {
             self.local_fn_ret_sigs.insert(name.text(src).to_string(), sig);
         }
         self.structs.local_fn_sigs.borrow_mut().insert(sym.clone(), (ret, ptys.clone()));
+        if !params.is_empty() {
+            let (t, env) = (self.structs, self.env);
+            let sig = MethodSig {
+                full_name: sym.clone(),
+                ret,
+                params: ptys.clone(),
+                is_instance: false,
+                variadic: params
+                    .last()
+                    .filter(|p| matches!(p.modifier, Some((ParamModifier::Params, _))))
+                    .and_then(|p| params_elem_env(&p.ty, src, t, env)),
+                param_fn_sigs: params.iter().map(|p| param_fn_sig(p, src, t, env)).collect(),
+                defaults: param_default_texts(params, src),
+                ins: Vec::new(),
+                elems: Vec::new(),
+                mutates: false,
+            };
+            let refs = params.iter().map(|p| fn_ty_refs(&p.ty, src, t, env).unwrap_or_default()).collect();
+            t.local_fn_params.borrow_mut().insert(sym.clone(), std::rc::Rc::new((sig, refs)));
+        }
         let slot = self.fb.entry_null_slot();
         let entry = (sym.clone(), ret, ptys, slot.clone());
         let cands = self.lf_by_name.entry(name.text(src).to_string()).or_default();
@@ -19056,6 +19129,35 @@ impl<'a> Lowerer<'a> {
         cands.push(entry.clone());
         self.local_fns.insert(name.text(src).to_string(), entry);
         slot
+    }
+
+    /// N41: before the arguments of a call of the local function `name` are
+    /// lowered: what its parameters that are functions ask of them.
+    fn prime_local_fn(&mut self, name: &str, args: &[Expr], src: &str) {
+        if !args.iter().any(|a| matches!(lambda_core(a), Expr::Lambda { .. } | Expr::Ident(_))) {
+            return;
+        }
+        let Some((sym, ..)) = self.local_fns.get(name) else { return };
+        let one = self.lf_by_name.get(name).map_or(&[][..], |c| &c[..]);
+        let mut of = one.iter().filter(|c| c.2.len() == args.len()).map(|c| &c.0);
+        let sym = match (of.next(), of.next()) {
+            (Some(s), None) => s,
+            (None, _) => sym,
+            _ => return,
+        };
+        let Some(told) = self.structs.local_fn_params.borrow().get(sym).cloned() else { return };
+        if told.0.param_fn_sigs.iter().all(|s| s.is_none()) {
+            return;
+        }
+        self.record_inline_lambda_sigs("", &told.0.param_fn_sigs, args);
+        for (a, refs) in args.iter().zip(&told.1).filter(|(_, r)| !r.is_empty()) {
+            if let Expr::Lambda { span, .. } = lambda_core(a)
+                && let Some(l) = self.lambda_sym(span)
+            {
+                self.structs.lambda_ref_params.borrow_mut().insert(l, refs.clone());
+            }
+        }
+        self.prime_fn_arg_target(std::slice::from_ref(&told.0), args, src);
     }
 
     /// N16: the local function `name(args)` calls: with overloads, the one
@@ -19214,6 +19316,9 @@ impl<'a> Lowerer<'a> {
         self.note_local_fn_call(&sym);
         let envv = self.local_fn_env(slot);
         let mut call_args = vec![envv];
+        // (N41: a lambda given for `delegate int(T)`.)
+        let sigs: Vec<_> = params.iter().map(|p| param_fn_sig(p, src, self.structs, &env)).collect();
+        self.record_inline_lambda_sigs("", &sigs, args);
         for (i, a) in args.iter().enumerate() {
             let (v, t) = self.arg_value(a, src);
             let pt = ptys.get(i).copied().unwrap_or(t);
@@ -21433,6 +21538,11 @@ impl<'a> Lowerer<'a> {
                     self.prime_fn_arg_target(&c, args, src);
                 }
                 if let Expr::Ident(s) = &**callee
+                    && self.local_fns.contains_key(s.text(src))
+                {
+                    self.prime_local_fn(s.text(src), args, src);
+                }
+                if let Expr::Ident(s) = &**callee
                     && args.iter().any(|a| arg_is_pending(a, src))
                 {
                     return self.lower_ident_call_pending(Some(&**callee), s.text(src), args, src);
@@ -21460,10 +21570,20 @@ impl<'a> Lowerer<'a> {
                         self.note_local_fn_call(&sym);
                         let envv = self.local_fn_env(envs);
                         let mut call_args: Vec<Value> = vec![envv];
+                        // N41: `params`, and what is left out.
+                        let told = self.structs.local_fn_params.borrow().get(&sym).cloned();
+                        if let Some(elem) = told.as_ref().and_then(|t| t.0.variadic) {
+                            call_args.extend(self.pack_variadic_args(&ptys, elem, arg_vals));
+                            return (self.fb.call(sym, call_args, ret), ret);
+                        }
+                        let given = arg_vals.len();
                         call_args.extend(arg_vals
                             .into_iter()
                             .enumerate()
                             .map(|(i, (v, t))| self.coerce(v, t, ptys.get(i).copied().unwrap_or(t))));
+                        if let Some(told) = told {
+                            self.append_defaults(&told.0, given, &mut call_args);
+                        }
                         return (self.fb.call(sym, call_args, ret), ret);
                     }
                     // A function-value local/param (`function R(P) f`): `f(args)`
@@ -22133,6 +22253,13 @@ impl<'a> Lowerer<'a> {
         (r, ty)
     }
 
+    /// N41: `new .(…)` or `scope .(…)` where one of the type `to` is wanted.
+    fn alloc_dot(&mut self, to: IrType, e: &Expr, src: &str) -> Option<(Value, IrType)> {
+        let Expr::Prefix { kw: PrefixKw::New | PrefixKw::Scope, operand, .. } = strip_parens(e) else { return None };
+        if !is_dot_new_operand(operand, src) { return None }
+        self.lower_arg_targeted(to, e, src)
+    }
+
     /// N37: the type of `c ? a : b` and `a ?? b`: pointers and objects stay
     /// what they are (they met in an `int`, so `c ? null : "x"` was one).
     fn join_type(&self, a: IrType, b: IrType) -> IrType {
@@ -22142,6 +22269,14 @@ impl<'a> Lowerer<'a> {
             (IrType::Ref(x), IrType::Struct(y)) | (IrType::Struct(y), IrType::Ref(x)) if x == y => IrType::Struct(x),
             (IrType::Ref(_), IrType::Ptr) => a,
             (IrType::Ptr, IrType::Ref(_)) => b,
+            // `c ? mAction : null`.
+            (IrType::Struct(x), IrType::Ptr) if self.structs.is_func(x) => a,
+            (IrType::Ptr, IrType::Struct(y)) if self.structs.is_func(y) => b,
+            // `s.IsEmpty ? "" : s` of a `StringView`: the text converts.
+            (IrType::Ref(x), IrType::Struct(_)) if Some(x) == self.structs.by_name.get("String").copied() => b,
+            (IrType::Struct(_), IrType::Ref(y)) if Some(y) == self.structs.by_name.get("String").copied() => a,
+            (IrType::Ptr, IrType::Struct(y)) if Some(y) == self.structs.by_name.get("StringView").copied() => b,
+            (IrType::Struct(x), IrType::Ptr) if Some(x) == self.structs.by_name.get("StringView").copied() => a,
             (IrType::Ref(x), IrType::Ref(y)) if x != y && self.class_is_a(x, y) => b,
             (IrType::Ref(x), IrType::Ref(y)) if x != y && self.class_is_a(y, x) => a,
             _ => common_type(a, b),
@@ -22183,9 +22318,12 @@ impl<'a> Lowerer<'a> {
         let is_null = self.fb.cmp(CmpPred::Eq, lv.clone(), zero_of(lt));
         self.fb.cond_br(is_null, rhs_b, lhs_b);
 
-        // The fallback arm runs only when `a` was null.
+        // The fallback arm runs only when `a` was null. (N41: `a ?? new .(3)`
+        // makes one of `a`'s type.)
         self.switch(rhs_b);
-        let (rv, rt) = self.expr(rhs, src);
+        let (rv, rt) = self
+            .alloc_dot(lt, rhs, src)
+            .unwrap_or_else(|| self.expr(rhs, src));
         let rhs_end = self.fb.current_block();
         // N29: `str ?? view` (a reference, then a value struct it converts
         // to) is the value struct, upstream's "only the lhs can be cast".
@@ -23685,9 +23823,17 @@ impl<'a> Lowerer<'a> {
                 if self.ref_prop(owner, n).is_some() {
                     return false;
                 }
-                if by_value(owner, &format!("get_{n}")) {
-                    let fields = &self.structs.defs[owner.0 as usize].fields;
-                    return !fields.iter().any(|f| f.name == n);
+                let get = format!("get_{n}");
+                let field = self.structs.defs[owner.0 as usize].fields.iter().find(|f| f.name == n);
+                if by_value(owner, &get) {
+                    return field.is_none();
+                }
+                // N41: an object the copy refers to is no copy
+                // (`accounts[id].Value.Owner = x` of a `Result<Account>`).
+                match field {
+                    Some(f) if matches!(f.ty, IrType::Ref(_) | IrType::Ptr) => return false,
+                    None if self.structs.methods[owner.0 as usize].contains_key(&get) => return false,
+                    _ => {}
                 }
                 matches!(self.structs.kinds[owner.0 as usize], StructKind::Value) && self.is_value_copy(base, src)
             }
@@ -24394,6 +24540,7 @@ impl<'a> Lowerer<'a> {
         let (partial, shapes) = self.lower_args_phase1(args, src);
         let cands = self.structs.methods[id.0 as usize].get(name)?;
         let sig = pick_overload_partial(cands, &shapes, false, self.structs)?.clone();
+        self.record_inline_lambda_sigs(&sig.full_name, &sig.param_fn_sigs, args);
         let call_args = self.finish_args(&sig.params.clone(), sig.variadic, partial, args, src, &sig.defaults.clone());
         Some((self.fb.call(sig.full_name, call_args, sig.ret), sig.ret))
     }
@@ -25833,15 +25980,40 @@ impl<'a> Lowerer<'a> {
                     self.note_payload_cands(bspan.text(src), self.scrut_cands.clone());
                     self.note_payload_fn_sig(id, &case, j, bspan.text(src));
                 }
-                PatArg::Value(e) if is_case_shape(e) => {
-                    if let IrType::Struct(nid) = fty
-                        && self.structs.enum_cases.contains_key(&nid)
-                    {
-                        let fa = self.fb.field_addr(slot.clone(), id, (1 + j) as u32);
-                        self.bind_enum_payload(&fa, nid, e, src);
-                    }
+                PatArg::Value(e) if is_case_shape(e) || matches!(strip_parens(e), Expr::Tuple { .. }) => {
+                    let fa = self.fb.field_addr(slot.clone(), id, (1 + j) as u32);
+                    self.bind_part(&fa, fty, e, src);
                 }
                 _ => {}
+            }
+        }
+    }
+
+    /// The names a nested pattern `e` gives parts of what is at `at`.
+    fn bind_part(&mut self, at: &Value, ty: IrType, e: &Expr, src: &str) {
+        let IrType::Struct(id) = ty else { return };
+        if is_case_shape(e) && self.structs.enum_cases.contains_key(&id) {
+            self.bind_enum_payload(at, id, e, src);
+        }
+        // N41: `.Err((let at, let why))`.
+        let Expr::Tuple { elems, .. } = strip_parens(e) else { return };
+        if !self.is_tuple_struct(id) {
+            return;
+        }
+        let ftys: Vec<IrType> = self.structs.defs[id.0 as usize].fields.iter().map(|f| f.ty).collect();
+        for (i, (e, fty)) in elems.iter().zip(ftys).enumerate() {
+            let a = self.fb.field_addr(at.clone(), id, i as u32);
+            match e {
+                Expr::Ident(s) if var_decl_before(*s, src) => self.bind(s.text(src), a, fty, None),
+                Expr::CondDecl { ty: Some(t), name, .. } => {
+                    let bt = lower_value_ty(t, src, self.structs, self.env);
+                    let v = self.fb.load(a, fty);
+                    let v = self.coerce(v, fty, bt);
+                    let local = self.fb.alloca(bt);
+                    self.fb.store(local.clone(), v);
+                    self.bind(name.text(src), local, bt, None);
+                }
+                e => self.bind_part(&a, fty, e, src),
             }
         }
     }
@@ -25905,6 +26077,23 @@ impl<'a> Lowerer<'a> {
             {
                 let sub = self.enum_pat_cond(&fa, nid, e, src).unwrap_or(Value::bool(false));
                 c = self.fb.select(c, sub, Value::bool(false), IrType::Bool);
+                continue;
+            }
+            // N41: `.Err((let at, 3))`, once the case is known to match.
+            if let Expr::Tuple { elems, .. } = strip_parens(e)
+                && matches!(fty, IrType::Struct(t) if self.is_tuple_struct(t))
+            {
+                let res = self.fb.alloca(IrType::Bool);
+                self.fb.store(res.clone(), Value::bool(false));
+                let (then, join) = (self.fb.create_block("pat.tuple"), self.fb.create_block("pat.join"));
+                self.fb.cond_br(c, then, join);
+                self.fb.switch_to(then);
+                let v = self.fb.load(fa, fty);
+                let (m, _) = self.tuple_case_test(v, fty, elems, e, src);
+                self.fb.store(res.clone(), m);
+                self.fb.br(join);
+                self.fb.switch_to(join);
+                c = self.fb.load(res, IrType::Bool);
                 continue;
             }
             // N40: text or a struct, by its `==`, once the case is known to match.
@@ -26233,8 +26422,8 @@ impl<'a> Lowerer<'a> {
     /// N38: `@x` in the body of `for (let x in …)`: the enumerator, or the
     /// index where the loop needs none (whose `.Index` it is).
     fn bind_enumerator(&mut self, name: Span, slot: Value, ty: IrType, src: &str) {
-        let nm = name.text(src);
-        if !nm.is_empty() && !nm.starts_with('(') {
+        let nm = enumerator_name(name, src);
+        if !nm.is_empty() {
             self.bind(&format!("@{nm}"), slot, ty, None);
         }
     }
@@ -29436,6 +29625,7 @@ impl<'a> Lowerer<'a> {
                     let formal: Vec<IrType> = ctor.params[1..].iter().copied().take(args.len()).collect();
                     let mut call_args = vec![p.clone()];
                     self.arg_enum_hints = self.enum_hints_of(&ctor.full_name);
+                    self.record_inline_lambda_sigs(&ctor.full_name, &ctor.param_fn_sigs, args);
                     call_args.extend(self.finish_args(&formal, None, partial, args, src, &ctor.defaults.clone()));
                     self.append_defaults(&ctor, args.len(), &mut call_args);
                     self.fb.call(ctor.full_name, call_args, IrType::Void);
@@ -30169,6 +30359,7 @@ impl<'a> Lowerer<'a> {
                 let formal: Vec<IrType> = ctor.params[1..].iter().copied().take(args.len()).collect();
                 let mut call_args = vec![slot.clone()];
                 self.arg_enum_hints = self.enum_hints_of(&ctor.full_name);
+                self.record_inline_lambda_sigs(&ctor.full_name, &ctor.param_fn_sigs, args);
                 call_args.extend(self.finish_args(&formal, None, partial, args, src, &ctor.defaults.clone()));
                 self.append_defaults(&ctor, args.len(), &mut call_args);
                 self.fb.call(ctor.full_name, call_args, IrType::Void);
@@ -31561,6 +31752,7 @@ impl<'a> Lowerer<'a> {
             let (partial, _shapes) = self.lower_args_phase1(args, src);
             let formal: Vec<IrType> = sig.params[leading..].to_vec();
             self.arg_enum_hints = self.enum_hints_of(&sig.full_name);
+            self.record_inline_lambda_sigs(&sig.full_name, &sig.param_fn_sigs, args);
             call_args.extend(self.finish_args(&formal, sig.variadic, partial, args, src, &sig.defaults.clone()));
         } else {
             let arg_vals: Vec<(Value, IrType)> =
@@ -32391,6 +32583,7 @@ impl<'a> Lowerer<'a> {
                     let formal: Vec<IrType> = sig.params[1..].to_vec();
                     let mut call_args = vec![this_v];
                     self.arg_enum_hints = self.enum_hints_of(&sig.full_name);
+                    self.record_inline_lambda_sigs(&sig.full_name, &sig.param_fn_sigs, args);
                     call_args.extend(self.finish_args(&formal, sig.variadic, partial, args, src, &sig.defaults.clone()));
                     let r = self.fb.call(sig.full_name, call_args, sig.ret);
                     return (r, sig.ret);
@@ -32412,6 +32605,7 @@ impl<'a> Lowerer<'a> {
                     // Static method: formals are the whole param list (no `this`).
                     let formal: Vec<IrType> = sig.params.clone();
                     self.arg_enum_hints = self.enum_hints_of(&sig.full_name);
+                    self.record_inline_lambda_sigs(&sig.full_name, &sig.param_fn_sigs, args);
                     let call_args = self.finish_args(&formal, sig.variadic, partial, args, src, &sig.defaults.clone());
                     let r = self.fb.call(sig.full_name, call_args, sig.ret);
                     return (r, sig.ret);
@@ -32442,6 +32636,7 @@ impl<'a> Lowerer<'a> {
                     call_args.push(body_ptr.clone());
                 }
                 self.arg_enum_hints = self.enum_hints_of(&sig.full_name);
+                self.record_inline_lambda_sigs(&sig.full_name, &sig.param_fn_sigs, args);
                 call_args.extend(self.finish_args(&formal, sig.variadic, partial, args, src, &sig.defaults.clone()));
                 // Virtual dispatch through the object's vtable when the method
                 // occupies a slot on the receiver's static type; else a direct
@@ -32551,7 +32746,10 @@ impl<'a> Lowerer<'a> {
             self.note_local_fn_call(&sym);
             let envv = self.local_fn_env(envs);
             let mut call_args = vec![envv];
-            call_args.extend(self.finish_args(&ptys, None, partial, args, src, &[]));
+            self.arg_enum_hints = self.enum_hints_of(&self.lf_base(&sym).0);
+            let told = self.structs.local_fn_params.borrow().get(&sym).cloned();
+            let (variadic, defaults) = told.as_ref().map_or((None, &[][..]), |t| (t.0.variadic, &t.0.defaults[..]));
+            call_args.extend(self.finish_args(&ptys, variadic, partial, args, src, defaults));
             return (self.fb.call(sym, call_args, ret), ret);
         }
 
@@ -32593,6 +32791,7 @@ impl<'a> Lowerer<'a> {
         if let Some(sig) = resolved {
             let formal: Vec<IrType> = sig.params.clone();
             self.arg_enum_hints = self.enum_hints_of(&sig.full_name);
+            self.record_inline_lambda_sigs(&sig.full_name, &sig.param_fn_sigs, args);
             let call_args = self.finish_args(&formal, sig.variadic, partial, args, src, &sig.defaults.clone());
             let r = self.fb.call(sig.full_name, call_args, sig.ret);
             return (r, sig.ret);
@@ -33611,10 +33810,10 @@ impl<'a> Lowerer<'a> {
         if from == to {
             return v;
         }
-        // N38: no `Type` at all (a `Type` is a value here).
+        // N38: no `Type` at all (a `Type` is a value here). N41: no function.
         if matches!(v, Value::Const(Const::Null))
             && let IrType::Struct(id) = to
-            && self.structs.by_name.get("Type") == Some(&id)
+            && (self.structs.by_name.get("Type") == Some(&id) || self.structs.is_func(id))
         {
             return Value::Const(Const::Zero(to));
         }
@@ -34122,6 +34321,16 @@ fn with_float(is_float: bool, int_op: IrBin, float_op: IrBin) -> IrBin {
 /// Float bit width, or 0 for non-floats (helper for [`common_type`]).
 fn float_bits(t: IrType) -> u16 {
     if t.is_float() { t.bit_width() } else { 0 }
+}
+
+/// The name whose `@name` is the enumerator of `for (name in …)`. (N41: of
+/// `for (let (a, b) in …)` it is the first one's, as upstream has it.)
+fn enumerator_name(name: Span, src: &str) -> &str {
+    let t = name.text(src);
+    match t.strip_prefix('(') {
+        Some(t) => t.split([',', ')']).next().unwrap_or("").trim().split_whitespace().last().unwrap_or(""),
+        None => t,
+    }
 }
 
 /// The common type two operands are promoted to for a binary op. Mirrors a

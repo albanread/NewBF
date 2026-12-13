@@ -229,8 +229,21 @@ pub(crate) fn const_type_edits(inputs: &[(&str, &CompUnit)]) -> Vec<Edits> {
         }
     }
     let mut made: HashSet<(usize, usize, String)> = HashSet::default();
+    // (N41: those an earlier round has made.)
+    let mut there: HashSet<String> = HashSet::default();
+    for (src, unit) in inputs.iter().filter(|(s, _)| s.contains("__newbf_c")) {
+        each_type(&unit.items, &mut |td| {
+            // (An extension may hold what the type writes at compile time.)
+            if td.kind != TypeKind::Extension {
+                there.insert(td.name.text(src).to_string());
+            }
+        });
+    }
     while let Some(w) = want.pop() {
         let t = &types[&w.name][w.which];
+        if there.contains(&w.new_name) {
+            continue;
+        }
         if made.len() > 1000 || !made.insert((t.file, t.lo, w.new_name.clone())) {
             continue;
         }

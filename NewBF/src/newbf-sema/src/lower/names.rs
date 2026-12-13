@@ -150,6 +150,11 @@ fn note_targ(sym: &str, i: usize, name: &str) {
 /// with, or the type argument it stands for.
 pub(super) fn param_enum(t: &StructTable, full_name: &str, k: usize) -> Option<String> {
     let n = t.param_enum_tys.get(full_name)?.get(k)?;
+    // N41: `Tools.Align`.
+    let n = match n.rsplit_once('.') {
+        Some((_, last)) if t.enums.contains_key(last) => &last.to_string(),
+        _ => n,
+    };
     if t.enums.contains_key(n.as_str()) {
         return (!t.payload_enums.contains_key(n.as_str())).then(|| n.clone());
     }

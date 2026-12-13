@@ -223,11 +223,53 @@ struct Int64 {
 struct Int {
 	public const int MaxValue = 9223372036854775807;
 	public const int MinValue = -9223372036854775807 - 1;
+	public static Result<int, ParseError> Parse(StringView s) {
+		int64 v = 0;
+		switch (NumberFormat.ParseInt(s, true, out v)) {
+		case 0:
+			return .Ok((int)v);
+		case 1: return .Err(.NoValue);
+		case 2: return .Err(.InvalidChar);
+		default: return .Err(.Overflow);
+		}
+	}
+	public static Result<int, ParseError> Parse(StringView s, NumberStyles style) {
+		uint64 v = 0;
+		bool neg = false;
+		switch (NumberFormat.ParseStyled(s, style, true, out v, out neg)) {
+		case 0:
+			if (neg) { return .Ok((int)(0 - v)); }
+			return .Ok((int)v);
+		case 1: return .Err(.NoValue);
+		case 2: return .Err(.InvalidChar);
+		default: return .Err(.Overflow);
+		}
+	}
 }
 
 struct UInt {
 	public const uint MaxValue = 0xFFFFFFFFFFFFFFFF;
 	public const uint MinValue = 0;
+	public static Result<uint, ParseError> Parse(StringView s) {
+		int64 v = 0;
+		switch (NumberFormat.ParseInt(s, false, out v)) {
+		case 0:
+			return .Ok((uint)v);
+		case 1: return .Err(.NoValue);
+		case 2: return .Err(.InvalidChar);
+		default: return .Err(.Overflow);
+		}
+	}
+	public static Result<uint, ParseError> Parse(StringView s, NumberStyles style) {
+		uint64 v = 0;
+		bool neg = false;
+		switch (NumberFormat.ParseStyled(s, style, false, out v, out neg)) {
+		case 0: return .Ok(v);
+		case 1: return .Err(.NoValue);
+		case 2: return .Err(.InvalidChar);
+		default: return .Err(.Overflow);
+		}
+	}
 }
 
 struct UInt64 {

@@ -114,6 +114,17 @@ extension List<T> {
 		}
 		return ~lo;
 	}
+	public int BinarySearchAlt<TAlt>(TAlt item, delegate int(T a, TAlt b) compare) {
+		int lo = 0;
+		int hi = this.mCount - 1;
+		while (lo <= hi) {
+			int mid = (lo + hi) / 2;
+			int c = compare(this.mItems[mid], item);
+			if (c == 0) { return mid; }
+			if (c < 0) { lo = mid + 1; } else { hi = mid - 1; }
+		}
+		return ~lo;
+	}
 	public int BinarySearch(T item) {
 		int lo = 0;
 		int hi = this.mCount - 1;

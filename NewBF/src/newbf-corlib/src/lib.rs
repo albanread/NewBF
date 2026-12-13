@@ -24,6 +24,7 @@ pub fn prelude() -> &'static [(&'static str, &'static str)] {
         // programs name.
         ("TextMore.bf", include_str!("../bf/TextMore.bf")),
         ("StringBytes.bf", include_str!("../bf/StringBytes.bf")),
+        ("TrimChar.bf", include_str!("../bf/TrimChar.bf")),
         ("Primitives.bf", include_str!("../bf/Primitives.bf")),
         // N27: System.Interop's C type aliases (c_int, c_long, …).
         ("Interop.bf", include_str!("../bf/Interop.bf")),
@@ -173,6 +174,7 @@ pub fn left_out_unless(file: &str) -> Option<&'static [&'static str]> {
             "TrueString", "FalseString", "IFormattable", ":Q}",
         ],
         "StringBytes.bf" => &["Span", "uint8", "ToRawData"],
+        "TrimChar.bf" => &["Trim(", "TrimStart(", "TrimEnd("],
         "ListMore.bf" => &[
             "Capacity", "AddFront", "Reversed", "FindIndex", "LastIndexOf", "RemoveAll", "GetAndRemove", "GetRange", "Resize", "CopyTo",
             "SetAll", "BinarySearch", "ClearAndDeleteItems", "GrowUnin", "GrowUnit", ".Insert(", "RemoveRangeFast", ".Set(",

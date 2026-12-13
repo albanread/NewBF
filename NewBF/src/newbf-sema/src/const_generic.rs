@@ -25,6 +25,10 @@ use newbf_parser::{CompUnit, Expr, Item, Member, MethodBody, ParamModifier, Type
 /// One generic method with const parameters.
 struct CgMethod {
     file: usize,
+    /// N41: its type, without what a copy of that type has after its name,
+    /// and the methods copied into it so far.
+    owner: String,
+    has: std::rc::Rc<Vec<String>>,
     /// The method's source range.
     lo: usize,
     hi: usize,
@@ -81,9 +85,13 @@ pub(crate) fn const_generic_edits(inputs: &[(&str, &CompUnit)]) -> Vec<Vec<(usiz
             let suffix: Vec<String> = c.values.iter().map(|v| crate::const_type::suffix_of(v)).collect();
             let new_name = format!("{}__newbf_c{}", c.name, suffix.join("_"));
             out[fi].push((c.lo, c.hi, c.replace.replace('\u{1}', &new_name)));
-            if made.insert((m.file, m.lo, new_name.clone())) {
-                let text = clone_text(m, inputs[m.file].0, &new_name, &c.values);
-                out[m.file].push((m.hi, m.hi, format!(" {text}")));
+            // N41: in every copy of its type (`a.Mul<2>(b)` of a `Matrix<2, 3>`).
+            let alike = methods[&c.name].iter().filter(|o| o.owner == m.owner && o.gparams == m.gparams && o.nparams == m.nparams);
+            for m in alike {
+                if !m.has.contains(&new_name) && made.insert((m.file, m.lo, new_name.clone())) {
+                    let text = clone_text(m, inputs[m.file].0, &new_name, &c.values);
+                    out[m.file].push((m.hi, m.hi, format!(" {text}")));
+                }
             }
         }
     }
@@ -101,6 +109,12 @@ fn index_items(items: &[Item], src: &str, fi: usize, out: &mut HashMap<String, V
 }
 
 fn index_type(td: &TypeDecl, src: &str, fi: usize, out: &mut HashMap<String, Vec<CgMethod>>) {
+    let owner = td.name.text(src).split("__newbf_c").next().unwrap_or_default();
+    let has = td.members.iter().filter_map(|m| match m {
+        Member::Method { name, .. } => Some(name.text(src)).filter(|n| n.contains("__newbf_c")).map(str::to_string),
+        _ => None,
+    });
+    let has = std::rc::Rc::new(has.collect::<Vec<_>>());
     for m in &td.members {
         match m {
             Member::Nested(inner) => index_type(inner, src, fi, out),
@@ -154,6 +168,8 @@ fn index_type(td: &TypeDecl, src: &str, fi: usize, out: &mut HashMap<String, Vec
                     .collect();
                 out.entry(name.text(src).to_string()).or_default().push(CgMethod {
                     file: fi,
+                    owner: owner.to_string(),
+                    has: has.clone(),
                     lo: span.lo as usize,
                     hi: span.hi as usize,
                     name_lo: name.lo as usize,
