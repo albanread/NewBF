@@ -15,6 +15,7 @@ use std::sync::Once;
 
 use inkwell::OptimizationLevel;
 use inkwell::context::Context;
+use inkwell::values::AsValueRef;
 use inkwell::targets::{
     CodeModel, FileType, InitializationConfig, RelocMode, Target, TargetMachine, TargetTriple,
 };
@@ -110,6 +111,10 @@ pub fn emit_object_to_memory(ir: &IrModule) -> Result<Vec<u8>, String> {
     newbf_ir::phase_time("  llvm: drop_unreachable", t);
     let t = std::time::Instant::now();
     let (tm, triple) = host_target_machine()?;
+    let name = triple.as_str().to_string_lossy().into_owned();
+    if !name.contains("windows") && !name.contains("apple") {
+        bootstrap_in_init_array(&module);
+    }
     // The object's triple + data layout must match the target machine or the
     // linker (and LLVM's own layout assumptions) disagree with the codegen.
     module.set_triple(&triple);
@@ -119,6 +124,30 @@ pub fn emit_object_to_memory(ir: &IrModule) -> Result<Vec<u8>, String> {
         .map_err(|e| e.to_string())?;
     newbf_ir::phase_time("  llvm: codegen", t);
     Ok(buf.as_slice().to_vec())
+}
+
+/// For an ELF target: the guard's bootstrap as a pointer in `.init_array`, in
+/// place of `@llvm.global_ctors` (which holds nothing else). LLVM writes that
+/// array to `.ctors` unless `TargetOptions::UseInitArray` is set, which its C
+/// API (inkwell's) cannot do, and musl's startup does not run `.ctors`: a
+/// program built with the guard ran without it, and without the crash handler.
+fn bootstrap_in_init_array(module: &inkwell::module::Module) {
+    let (Some(ctors), Some(bootstrap)) =
+        (module.get_global("llvm.global_ctors"), module.get_function("__newbf_aot_bootstrap"))
+    else {
+        return;
+    };
+    let f = bootstrap.as_global_value().as_pointer_value();
+    let slot = module.add_global(f.get_type(), None, "__newbf_init_array");
+    slot.set_initializer(&f);
+    // SAFETY: `slot` is a live global, and LLVM copies the name. (inkwell's
+    // set_section, on a Mac, writes ",.init_array", as Mach-O names one.)
+    unsafe { llvm_sys::core::LLVMSetSection(slot.as_value_ref(), c".init_array".as_ptr()) };
+    slot.set_linkage(inkwell::module::Linkage::Internal);
+    slot.set_alignment(8);
+    // SAFETY: no instruction or initializer refers to the array; LLVM itself
+    // is its only reader, at codegen, which comes after this.
+    unsafe { ctors.delete() };
 }
 
 /// N26: an executable needs only `main` and what it reaches. Every compile
@@ -294,7 +323,7 @@ pub fn link_executable(
 /// POSIX link: drive a C compiler driver over `objects` + the `newbf-runtime`
 /// staticlib into an executable at `output`. The C runtime's own startup runs
 /// the `main` our codegen emits; the guard bootstrap runs before it from
-/// `@llvm.global_ctors` (`__mod_init_func` on Mach-O, `.init_array` on ELF).
+/// `@llvm.global_ctors` (`__mod_init_func` on Mach-O, `.init_array` on ELF: bootstrap_in_init_array).
 ///
 /// The hooks, so ROSLIN's Linux builds need no code change:
 ///   * `NEWBF_CC` — the driver command, whitespace-split (default `cc`). For
