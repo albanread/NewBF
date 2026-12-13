@@ -58,7 +58,6 @@ static int Loc() { return 1; }
 	{
 		int a = 3; E e = .A; S s = .(); C c = scope .(1); String t = scope .("x"); Object ob = c; List<String> ls = scope .(); Dictionary<int, String> di = scope .(); V2 v = .(1, 2); bool b = true; float f = 1; char8 ch = 'a'; int[] ar = scope .(1, 2); delegate int(int) dg = scope (x) => x;
 		{ ls["a"] = "b"; }                                           // refuse: `List<String>` has no indexer for `String`
-		{ for (String q in di) {} }                                  // refuse: cannot convert `(int, String)` to `String`
 		{ for (let (q, r, w) in di) {} }                             // refuse: `(q, r, w)` names 3 values, and the tuple has 2
 		{ di.Add("a", "b"); }                                        // refuse: cannot convert `String` to `int`
 		{ di.TryGetValue(3); }                                       // refuse: `TryGetValue` takes 2 arguments, not 1

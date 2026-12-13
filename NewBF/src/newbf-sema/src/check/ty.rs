@@ -45,6 +45,7 @@ impl Prim {
             "ISigned" => signed || float,
             "IUnsigned" => unsigned,
             "ICharacter" => matches!(self, Prim::C8 | Prim::C16 | Prim::C32),
+            "IDisposable" => false,
             _ => return None,
         })
     }
@@ -790,6 +791,21 @@ impl<'a> Index<'a> {
         std::iter::successors(id, |&i| self.decls[i].outer)
     }
 
+    /// N43: the type declared before `id`, with its name and in its place.
+    pub fn twin_of(&self, id: usize) -> Option<usize> {
+        let d = &self.decls[id];
+        let project = |i: usize| self.files[self.decls[i].file].project;
+        self.by_name.get(d.name)?.iter().copied().take_while(|&i| i < id).find(|&i| {
+            let o = &self.decls[i];
+            o.td().is_some() && self.files[o.file].user && o.ns == d.ns && o.outer == d.outer && o.gps.len() == d.gps.len() && project(i) == project(id)
+        })
+    }
+
+    /// N43: the declaration that `name` with `n` arguments is, at `at`.
+    pub fn found(&self, name: &str, n: usize, at: &Place<'a>) -> Option<usize> {
+        self.lookup(name, n, at).ok()
+    }
+
     /// The type whose `name` with `n` arguments is meant at `at`.
     fn lookup(&self, name: &str, n: usize, at: &Place<'a>) -> Result<usize, Found> {
         let Some(ids) = self.by_name.get(name) else { return Err(Found::Nothing) };
@@ -909,6 +925,18 @@ impl<'a> Index<'a> {
 
     /// Its base class (or base struct), with its own type parameters in it.
     pub fn base_class(&self, id: usize) -> Option<Ty> {
+        // (N43: `class O : O.Inner` asks for itself.)
+        thread_local!(static ASKED: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) });
+        if ASKED.with(|a| a.borrow().contains(&id)) {
+            return None;
+        }
+        ASKED.with(|a| a.borrow_mut().push(id));
+        let base = self.base_class_of(id);
+        ASKED.with(|a| a.borrow_mut().pop());
+        base
+    }
+
+    fn base_class_of(&self, id: usize) -> Option<Ty> {
         let td = self.decls[id].td()?;
         let at = Place { decl: self.decls[id].outer, ..self.place_of(id) };
         let at = Place { gps: self.decls[id].gps.clone(), ..at };
@@ -1491,6 +1519,15 @@ impl<'a> Index<'a> {
             Ty::Const(n) => n.to_string(),
             Ty::Meta(t) => self.show(t),
             Ty::Event(t) => format!("Event<{}>", self.show(t)),
+        }
+    }
+
+    /// Whether a value of `t` is a reference for sure.
+    pub fn is_class_like(&self, t: &Ty) -> bool {
+        match t {
+            Ty::Array(..) => true,
+            Ty::Named(id, _) => self.decls[*id].is_ref(),
+            _ => false,
         }
     }
 

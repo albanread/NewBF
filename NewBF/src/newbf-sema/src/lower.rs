@@ -4692,6 +4692,7 @@ fn record_inst_tys<'a>(
         if !t.enumerators.is_empty() {
             t.made.insert(id, (name.to_string(), inst_env.clone()));
         }
+        let Some(_deep) = Deep::on(decl.name, name) else { return };
         // Transitively collect the instantiations this mono's *own body* needs,
         // with its concrete env (so `Stack<int32>` drags in `List<int32>`).
         // The owner of a bare generic-method call inside a generic *template*
@@ -4713,6 +4714,38 @@ fn record_inst_tys<'a>(
             collect_insts_type(ext, ext_src, generics, gmethods, t, seen, monos, &env, None);
         }
         monos.push((id, decl, decl_src, inst_env));
+    }
+}
+
+/// N43: how many generic types and methods deep the collector is, each needed
+/// by the one before. One that needs a longer one of itself stops there.
+struct Deep;
+
+thread_local! {
+    static DEEP: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+impl Deep {
+    fn on(at: Span, name: &str) -> Option<Deep> {
+        // (Upstream stops at 32 methods.)
+        if DEEP.get() >= 40 {
+            let msg = format!("{DIAG_AT}{}:{}{DIAG_AT}{DIAG_AT}: error: `{name}` has no end: it needs itself with longer and longer types", at.file.0, at.lo);
+            LOWER_DIAGS.with(|d| {
+                let mut d = d.borrow_mut();
+                if !d.contains(&msg) {
+                    d.push(msg);
+                }
+            });
+            return None;
+        }
+        DEEP.set(DEEP.get() + 1);
+        Some(Deep)
+    }
+}
+
+impl Drop for Deep {
+    fn drop(&mut self) {
+        DEEP.set(DEEP.get() - 1);
     }
 }
 
@@ -5021,6 +5054,7 @@ fn record_method_inst_tys<'a>(
         env: env.clone(),
         decl,
     });
+    let Some(_deep) = Deep::on(*method_name, name) else { return };
     // N6: and the instantiations its BODY needs under the same env (a local
     // `G<T> g` / a nested generic call `Other<T>(…)`), after the sig is
     // recorded so a self-recursive call dedups.
@@ -8492,13 +8526,14 @@ fn collect_lambdas_type<'a>(
         // N35: a property's accessors and expression bodies too.
         let generic = match m {
             Member::Method { generic_params, .. } => !generic_params.is_empty(),
+            Member::Mixin { .. } => true,
             _ => false,
         };
         structs.in_template = generic || !td.generic_params.is_empty();
         let before = inline.len();
         let bodies: Vec<&'a MethodBody> = match m {
             Member::Property { accessors, .. } => accessors.iter().map(|a| &a.body).collect(),
-            Member::Method { body, .. } => vec![body],
+            Member::Method { body, .. } | Member::Mixin { body, .. } => vec![body],
             _ => Vec::new(),
         };
         // N40: an instance field's initializer, and its destructor. (A static
@@ -8520,7 +8555,7 @@ fn collect_lambdas_type<'a>(
         for b in bodies {
             match b {
                 MethodBody::Expr(e) => collect_lambdas_expr(e, src, structs, inline),
-                MethodBody::Block(s) if matches!(m, Member::Property { .. }) => {
+                MethodBody::Block(s) if matches!(m, Member::Property { .. } | Member::Mixin { .. }) => {
                     collect_lambdas_stmt(s, src, structs, emits, inline);
                 }
                 _ => {}
@@ -12145,7 +12180,11 @@ pub fn lower_program(files: &[SourceFile<'_>], _program: &Program) -> Module {
     let user: Vec<(&str, &CompUnit)> = files.iter().map(|f| (f.src, f.unit)).collect();
     for k in 0..4 {
         let edits = match k {
-            0 => crate::user_types::rooted_edits(&user),
+            0 => {
+                let mut edits = crate::user_types::rooted_edits(&user);
+                crate::user_types::hashable_edits(&user, &mut edits);
+                edits
+            }
             1 => crate::iface_ext::static_default_edits(&stage_inputs(&user, &lifted)),
             _ => crate::nested_lift::lift_edits(&stage_inputs(&user, &lifted)),
         };
@@ -12166,7 +12205,13 @@ pub fn lower_program(files: &[SourceFile<'_>], _program: &Program) -> Module {
     let files = &files[..];
     // N39: what upstream refuses, said in the program's own words.
     let t_ck = std::time::Instant::now();
-    let (mut refused, edits) = crate::check::check(prelude, &prelude_units, files);
+    let (mut refused, edits, endless) = crate::check::check(prelude, &prelude_units, files);
+    if endless {
+        // (N43: what has no end is not begun.)
+        let mut m = Module::new("program");
+        m.diagnostics = refused.iter().map(crate::check::Refusal::text).collect();
+        return m;
+    }
     let told: Vec<Option<(String, CompUnit)>> = files
         .iter()
         .enumerate()
@@ -13891,7 +13936,7 @@ fn unknown_call_msg(name: &str, has_overloads: bool) -> String {
 
 /// N12: whether a constructor declaration is an initializer block
 /// `this { … }` (no parameter list), which runs before every constructor.
-fn is_init_block(span: Span, src: &str) -> bool {
+pub(crate) fn is_init_block(span: Span, src: &str) -> bool {
     let text = span.text(src);
     // N39: `int P { get; set; } = 8;` sets it as such a block does.
     if text.starts_with('=') {
@@ -18508,9 +18553,14 @@ impl<'a> Lowerer<'a> {
                     Expr::Prefix { kw: PrefixKw::Scope | PrefixKw::New, operand, .. } => operand,
                     e => e,
                 };
-                if let Expr::Call { callee, .. } = made
-                    && let Expr::Index { base, args: size, .. } = &**callee
-                    && (size.is_empty() || matches!(size[0], Expr::Int(_)))
+                // (N43: `scope int[n]`.)
+                let of = match made {
+                    Expr::Call { callee, .. } => Some((&**callee, false)),
+                    e if !std::ptr::eq(e, iter) => Some((e, true)),
+                    _ => None,
+                };
+                if let Some((Expr::Index { base, args: size, .. }, alone)) = of
+                    && (size.is_empty() || alone || matches!(size[0], Expr::Int(_)))
                     && match &**base {
                         Expr::Ident(el) => self.lookup(el.text(src)).is_none() && self.bare_member(el.text(src)).is_none(),
                         Expr::Tuple { .. } | Expr::TypeOf { .. } => true,
@@ -26215,6 +26265,8 @@ impl<'a> Lowerer<'a> {
         // below; to the gate they are names that are bound.
         let mut gate = def.clone();
         gate.yields_place = false;
+        // (N43: each place that writes it out has lambdas of its own.)
+        gate.has_lambda_or_localfn = false;
         // N40: a `ref` or `out` parameter is the place it is given.
         for p in &mut gate.params {
             if matches!(p.kind, MixinParamKind::ByRef | MixinParamKind::Out) {
@@ -26393,6 +26445,7 @@ impl<'a> Lowerer<'a> {
         //    (proven by `mixin_arg_once`). `VarInfer` infers the slot type from
         //    the arg's lowered type (no declared-type coercion).
         let caller_env = self.env;
+        let at_call = callee.span().lo;
         let targs_snap = self.mixin_targs.len();
         let written: Vec<_> = type_args.iter().map(|t| (lower_value_ty(t, src, self.structs, self.env), self.mixin_targ_of(t, src))).collect();
         // (A text is a `char8*` to all but the checks, which say `String`.)
@@ -26413,6 +26466,9 @@ impl<'a> Lowerer<'a> {
                 break;
             }
             at = self.structs.bases[id.0 as usize];
+        }
+        if def.has_lambda_or_localfn {
+            env.push((format!("$in{}_{}", callee.span().file.0, at_call), IrType::I1));
         }
         let wider = !def.generic_params.is_empty() || !env.is_empty();
         // (The caller's own `T` is not the mixin's.)
@@ -36559,6 +36615,9 @@ pub(crate) fn decode_char_literal(raw: &str) -> i128 {
     {
         return v as i128;
     }
+    if let Some(v) = body.strip_prefix('\\').and_then(newbf_lexer::text::surrogate) {
+        return v as i128;
+    }
     body.trim_start_matches('\\').chars().next().map_or(0, |c| c as i128)
 }
 
@@ -37065,10 +37124,27 @@ fn param_ir_ty(p: &AstParam, src: &str, structs: &StructTable, env: TyEnv) -> Ir
 
 
 
+/// N43: `before` up to the `:` that it ends with, but for comments.
+pub(crate) fn before_comments(before: &str) -> Option<&str> {
+    let mut b = before.trim_end();
+    loop {
+        if let Some(l) = b.strip_suffix(':') {
+            return Some(l);
+        }
+        let at = match b.ends_with("*/") {
+            true => b.rfind("/*")?,
+            false => {
+                let line = b.rfind('\n').map_or(0, |n| n + 1);
+                line + b[line..].find("//")?
+            }
+        };
+        b = b[..at].trim_end();
+    }
+}
+
 /// N22: the label written before the statement at byte `lo` (`OUTER: for`).
 fn stmt_label(src: &str, lo: usize) -> Option<String> {
-    let before = src.get(..lo)?.trim_end();
-    let before = before.strip_suffix(':')?.trim_end();
+    let before = before_comments(src.get(..lo)?)?.trim_end();
     if before.ends_with(':') {
         return None; // `::`
     }

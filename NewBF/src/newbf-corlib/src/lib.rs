@@ -159,7 +159,7 @@ pub fn left_out_unless(file: &str) -> Option<&'static [&'static str]> {
         "Interlocked.bf" => &["Interlocked"],
         "IO.bf" => &["File", "Directory", "Stream", "Path", "Environment", "Encoding"],
         "MemoryStream.bf" => &["MemoryStream"],
-        "TimeSpan.bf" => &["TimeSpan", "DateTime"],
+        "TimeSpan.bf" => &["TimeSpan", "DateTime", "DayOfWeek"],
         "DateTime.bf" => &["DateTime", "DayOfWeek"],
         "EnvironmentMore.bf" => &["EnvironmentVariable", "Environment.Exit"],
         "ProgramArgs.bf" => &["String[]"],

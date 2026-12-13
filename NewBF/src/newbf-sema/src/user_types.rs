@@ -138,6 +138,31 @@ pub(crate) fn rooted_edits(files: &[(&str, &CompUnit)]) -> Vec<Vec<(usize, usize
     files.iter().enumerate().map(|(fi, (src, unit))| file_edits(fi, src, unit, &decls)).collect()
 }
 
+/// N43: upstream's every object, number, enum and struct with a hash is an
+/// `IHashable`, and what can be asked of one an `Object` does: where it is the
+/// type of something (and not a base, or in a `where`), it is an `Object`.
+pub(crate) fn hashable_edits(files: &[(&str, &CompUnit)], out: &mut [Vec<(usize, usize, String)>]) {
+    const NAME: &str = "IHashable";
+    if !files.iter().any(|(src, _)| src.contains(NAME)) || files.iter().any(|(src, _)| src.contains("interface IHashable")) {
+        return;
+    }
+    for ((src, _), out) in files.iter().zip(out) {
+        let toks: Vec<Token> = lex(src, FileId(0)).into_iter().filter(|t| !t.kind.is_trivia()).collect();
+        let text = |i: usize| toks.get(i).map_or("", |t| t.span.text(src));
+        for i in 0..toks.len() {
+            if toks[i].kind != TokenKind::Ident || text(i) != NAME {
+                continue;
+            }
+            let (before, after) = (text(i.wrapping_sub(1)), text(i + 1));
+            let name = after != "where" && after.starts_with(|c: char| c.is_alphabetic() || c == '_' || c == '@');
+            if matches!(before, "<" | "as" | "is" | "ref") || matches!(after, ">" | ")" | "[" | "*" | "?") || name {
+                out.push((toks[i].span.lo as usize, toks[i].span.hi as usize, "Object".into()));
+            }
+        }
+        out.sort_by_key(|e| e.0);
+    }
+}
+
 /// Whether `src` names something through `System.` outside a `using` or
 /// `namespace`.
 fn says_system(src: &str) -> bool {

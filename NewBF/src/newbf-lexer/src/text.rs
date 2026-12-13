@@ -30,6 +30,14 @@ pub fn escape_value(rest: &str) -> Option<(u32, usize)> {
     Some((simple, 1))
 }
 
+/// N43: `u{D800}` .. `u{DFFF}`: half of a pair of UTF-16, and no character by
+/// itself; `'\u{D800}'` is a `char16`.
+pub fn surrogate(rest: &str) -> Option<u32> {
+    let body = rest.strip_prefix("u{")?;
+    let v = u32::from_str_radix(&body[..body.find('}')?], 16).ok()?;
+    (0xD800..0xE000).contains(&v).then_some(v)
+}
+
 /// The same as a character of a string: an `x80`..`xFF` byte has none
 /// (NewBF's literals are UTF-8 text).
 pub fn escape_char(rest: &str) -> Option<(char, usize)> {

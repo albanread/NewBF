@@ -7,7 +7,7 @@ using System.Collections;
 struct Pt {
 	public int32 x;
 	public int32 y; public int64 z1; public int64 z2;
-	public this(int32 a, int32 b) { x = a; y = b; }
+	public this(int32 a, int32 b) { x = a; y = b; z1 = 0; z2 = 0; }
 }
 delegate int32 Fold<T>(List<T> items);
 class Program {

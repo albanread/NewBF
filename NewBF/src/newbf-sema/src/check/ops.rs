@@ -180,7 +180,12 @@ impl<'a> Index<'a> {
         // place to look for an operator; nor is `String` beside a number.)
         let (view, string) = (|t: &Ty| self.is_corlib(t, "StringView"), |t: &Ty| self.is_corlib(t, "String"));
         let sum = matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod);
-        let odd = |t: &Ty| matches!(t, Ty::Prim(p) if !p.is_char()) || matches!(t, Ty::Ptr(_) | Ty::Array(..));
+        let odd = |t: &Ty| match t {
+            Ty::Prim(p) => !p.is_char(),
+            // (A constant text may be added to a constant `char8*`.)
+            Ty::Ptr(t) => **t != Ty::Prim(Prim::C8),
+            t => matches!(t, Ty::Array(..)),
+        };
         if sum && (view(l) && view(r) || string(l) && odd(r) || odd(l) && string(r)) {
             return true;
         }
@@ -229,7 +234,8 @@ impl<'a> Index<'a> {
                 _ => false,
             },
             BinOp::Eq | BinOp::Ne => match (a, b) {
-                (Object, Whole | Real | Bool) | (Whole | Real | Bool, Object) => true,
+                // (An `Object` may hold one, and it is boxed to compare.)
+                (Object, Whole | Real | Bool) | (Whole | Real | Bool, Object) => !self.is_corlib(l, "Object") && !self.is_corlib(r, "Object"),
                 (Object, Struct) | (Struct, Object) => !(self.converts(&Val::of(l.clone()), r, None) != Tri::No || self.converts(&Val::of(r.clone()), l, None) != Tri::No),
                 (Pointer, Real | Bool) | (Real | Bool, Pointer) => true,
                 (Struct, Whole | Real | Bool | Pointer) | (Whole | Real | Bool | Pointer, Struct) => true,

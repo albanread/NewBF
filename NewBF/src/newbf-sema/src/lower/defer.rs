@@ -414,7 +414,10 @@ impl Lowerer<'_> {
         if at.is_none() && d.src.contains("\n$defer") {
             self.default_at = Some(d.st.span());
         }
+        // (A `break` in it is none of the loop around it.)
+        let loops = std::mem::take(&mut self.loops);
         self.stmt(&d.st, &d.src);
+        self.loops = loops;
         self.default_at = at;
         self.deferring = was;
         self.leave_src(named);

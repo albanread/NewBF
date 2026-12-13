@@ -468,7 +468,8 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
-        if !any_decl || !self.eat(TokenKind::RParen) || self.diagnostics.len() != save.diag_len {
+        // (N43: one is no tuple: `*((int*)p) = 5`.)
+        if !any_decl || elems.len() < 2 || !self.eat(TokenKind::RParen) || self.diagnostics.len() != save.diag_len {
             self.restore(save);
             return None;
         }

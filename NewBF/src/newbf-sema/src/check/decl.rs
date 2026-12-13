@@ -188,7 +188,16 @@ impl<'a> Checker<'a, '_> {
                 self.only_constant(size, "the size of a fixed-size array");
                 self.known_type(inner)
             }
-            Type::Pointer { inner, .. } | Type::Nullable { inner, .. } | Type::Array { inner, .. } => self.known_type(inner),
+            Type::Nullable { inner, span, .. } => {
+                // (`struct Nullable<T> where T : struct`.)
+                let of = self.ix.ty(inner, &self.place);
+                if self.ix.is_class_like(&of) {
+                    let of = self.ix.show(&of);
+                    self.refuse(*span, format!("`{of}?`: only a struct, an enum or a number can be nullable, and a `{of}` can be null as it is"));
+                }
+                self.known_type(inner)
+            }
+            Type::Pointer { inner, .. } | Type::Array { inner, .. } => self.known_type(inner),
             Type::Tuple { elems, .. } => elems.iter().for_each(|e| self.known_type(e)),
             Type::Function { return_ty, params, .. } => {
                 self.known_type(return_ty);
@@ -628,6 +637,8 @@ impl<'a> Checker<'a, '_> {
         let td: &'a newbf_parser::TypeDecl = part.td;
         self.hide_roots(id, part);
         self.declared_twice(id, part);
+        self.methods_twice(part);
+        self.type_twice(id, part);
         let was = self.place.decl;
         for b in &td.bases {
             self.asked_type(b, false);
@@ -682,6 +693,94 @@ impl<'a> Checker<'a, '_> {
                 self.refuse(*name, format!("a field named `{n}` has already been declared in `{}`, at {at}", self.ix.decls[id].name));
             }
         }
+    }
+
+    /// N43: two methods of one name in one body that take the same: lowering
+    /// had the first of them.
+    fn methods_twice(&mut self, part: Part<'a>) {
+        type Told = (String, Vec<(Option<newbf_parser::ParamModifier>, Ty)>);
+        let mut seen: crate::fxmap::HashMap<String, Vec<(Told, Span)>> = Default::default();
+        for m in &part.td.members {
+            let (what, name, gps, params, wheres, attributes, ret) = match m {
+                Member::Method { name, generic_params, params, constraints, attributes, explicit_iface: None, return_ty, .. } => {
+                    ("", *name, &generic_params[..], &params[..], &constraints[..], attributes, Some(return_ty))
+                }
+                // (`this { … }` of the fields: as many as one likes.)
+                Member::Constructor { span, .. } if crate::lower::is_init_block(*span, self.src) => continue,
+                Member::Constructor { span, generic_params, params, constraints, attributes, modifiers, .. } => {
+                    let what = if has(modifiers, Modifier::Static) { "static this" } else { "this" };
+                    (what, *span, &generic_params[..], &params[..], &constraints[..], attributes, None)
+                }
+                Member::Mixin { name, generic_params, params, constraints, attributes, .. } => {
+                    ("mixin ", *name, &generic_params[..], &params[..], &constraints[..], attributes, None)
+                }
+                Member::Destructor { span, modifiers, attributes, .. } => {
+                    let what = if has(modifiers, Modifier::Static) { "static ~this" } else { "~this" };
+                    (what, *span, &[][..], &[][..], &[][..], attributes, None)
+                }
+                _ => continue,
+            };
+            // (`[Comptime]`, `[AllowAppend]`, `[Checked]` are others to it.)
+            if !attributes.is_empty() || matches!(ret, Some(Type::Function { is_delegate: false, .. })) {
+                continue;
+            }
+            let shown: String = if what.ends_with("this") {
+                what.rsplit(' ').next().unwrap_or(what).into()
+            } else {
+                self.text(name).split_whitespace().collect::<Vec<_>>().join("")
+            };
+            if what.is_empty() && !shown.starts_with(|c: char| c.is_alphabetic() || c == '_') {
+                continue;
+            }
+            let key = if what.ends_with("this") { what.to_string() } else { format!("{what}{shown}") };
+            let own: Vec<(&str, Ty)> = gps.iter().enumerate().map(|(i, g)| (self.text(g.name), Ty::Param(format!("\u{1}{i}").into()))).collect();
+            let mut at = self.place.clone();
+            at.gps.extend(gps.iter().map(|g| self.text(g.name)));
+            let mut told: Vec<_> = params
+                .iter()
+                .map(|p| {
+                    (p.modifier.map(|m| m.0), self.ix.ty(&p.ty, &at).subst(&own))
+                })
+                .collect();
+            if shown.starts_with("operator")
+                && let Some(r) = ret
+            {
+                told.push((None, self.ix.ty(r, &at).subst(&own)));
+            }
+            if told.iter().any(|(_, t)| t.is_open()) {
+                continue;
+            }
+            let asks: String = wheres.iter().map(|w| self.text(w.span)).collect::<String>().split_whitespace().collect();
+            let mutates = [Modifier::Mut, Modifier::Implicit, Modifier::Explicit].map(|k| has(modifiers(m), k));
+            let told = (format!("{asks} {mutates:?} {}", gps.len()), told);
+            let all = seen.entry(key).or_default();
+            if let Some((_, first)) = all.iter().find(|(t, _)| *t == told) {
+                let line = crate::lower::line_of(self.src, *first);
+                let kind = if what == "mixin " { "a mixin" } else if what.ends_with("this") { "a" } else { "a method" };
+                let msg = match kind {
+                    "a" => format!("`{shown}` with these parameters has already been declared, at line {line}"),
+                    k => format!("{k} `{shown}` with these parameters has already been declared, at line {line}"),
+                };
+                let at = Span { hi: name.hi.min(name.lo + 4), ..name };
+                self.refuse(if what.ends_with("this") { at } else { name }, msg);
+            } else {
+                all.push((told, name));
+            }
+        }
+    }
+
+    /// N43: two types of one name in one place.
+    fn type_twice(&mut self, id: usize, part: Part<'a>) {
+        let d = &self.ix.decls[id];
+        if part.td.kind == TypeKind::Extension || d.name.starts_with('{') {
+            return;
+        }
+        let Some(first) = self.ix.twin_of(id) else { return };
+        let o = &self.ix.decls[first];
+        let f = &self.ix.files[o.file];
+        let Some(td) = o.td() else { return };
+        let at = format!("{}:{}", f.name, crate::lower::line_of(f.src, td.name));
+        self.refuse(part.td.name, format!("a type named `{}` has already been declared here, at {at}", d.name));
     }
 
     /// The abstract methods of the bases that nobody wrote.

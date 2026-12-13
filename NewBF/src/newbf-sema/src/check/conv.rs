@@ -351,6 +351,11 @@ impl<'a> Index<'a> {
     }
 
     /// A conversion operator of either type, or of a type they derive from.
+    /// Whether it is an operator for sure that makes a `to` of `v`.
+    pub fn converted_by(&self, v: &Val, to: &Ty) -> bool {
+        self.by_operator(v, to, false) == Yes
+    }
+
     fn by_operator(&self, v: &Val, to: &Ty, cast: bool) -> Tri {
         let mut best = No;
         for owner in [&v.ty, to] {
@@ -436,6 +441,10 @@ impl<'a> Index<'a> {
                 if self.by_operator(v, to, true) != No { Maybe } else { No }
             }
             (Ty::Named(a, _), Ty::Prim(_)) if self.decls[*a].is(TypeKind::Class) => {
+                if self.by_operator(v, to, true) != No { Maybe } else { No }
+            }
+            (Ty::Tuple(_), Ty::Prim(_) | Ty::Ptr(_) | Ty::Array(..)) => No,
+            (Ty::Tuple(_), Ty::Named(b, _)) if self.decls[*b].is(TypeKind::Class) && !self.is_corlib(to, "Object") => {
                 if self.by_operator(v, to, true) != No { Maybe } else { No }
             }
             (Ty::Prim(_), Ty::Named(b, _)) if self.decls[*b].is(TypeKind::Class) => {

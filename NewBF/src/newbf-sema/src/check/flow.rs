@@ -56,6 +56,8 @@ struct Flow<'a, 'c, 'i, 'x> {
     consts: Vec<(&'a str, Option<bool>)>,
     /// The `out` parameters, by their number in `vars`.
     outs: usize,
+    /// The fields to fill in, the same way.
+    fields: std::ops::Range<usize>,
     ret_at: Span,
     at: Unset,
     /// What is unset where each loop or `switch` is left: its label, whether
@@ -105,14 +107,21 @@ impl<'a> Checker<'a, '_> {
         }
         let outs = std::mem::take(&mut self.outs);
         let n = outs.len();
+        // N43: and the fields that a struct's constructor has to fill in; a
+        // parameter of the name stands before them.
+        let (fields, params) = std::mem::take(&mut self.fields);
         let mut f = Flow {
             c: self,
-            vars: outs.iter().map(|o| Var { name: o, at: body.span(), reported: false, touched: false, done: false }).collect(),
-            scope: outs.iter().enumerate().map(|(i, o)| (*o, Some(i))).collect(),
+            vars: outs.iter().chain(&fields).map(|o| Var { name: o, at: body.span(), reported: false, touched: false, done: false }).collect(),
+            scope: (fields.iter().enumerate().map(|(i, f)| (*f, Some(n + i))))
+                .chain(params.into_iter().map(|p| (p, None)))
+                .chain(outs.iter().enumerate().map(|(i, o)| (*o, Some(i))))
+                .collect(),
             consts: Vec::new(),
             outs: n,
+            fields: n..n + fields.len(),
             ret_at: body.span(),
-            at: Some((0..n).collect()),
+            at: Some((0..n + fields.len()).collect()),
             exits: Vec::new(),
             region: Region { from: None, inner_else: false },
             objects: Vec::new(),
@@ -173,7 +182,7 @@ impl<'a> Flow<'a, '_, '_, '_> {
         let n = self.text(s);
         let Some(id) = self.scope.iter().rev().find(|(m, _)| *m == n).and_then(|(_, v)| *v) else { return };
         let v = &self.vars[id];
-        if v.done || part && v.touched {
+        if v.done || part && v.touched || self.fields.contains(&id) {
             return;
         }
         if self.at.as_ref().is_some_and(|a| a.contains(&id)) && !v.reported {
@@ -191,6 +200,35 @@ impl<'a> Flow<'a, '_, '_, '_> {
             self.vars[v].reported = true;
             let n = self.vars[v].name;
             self.c.refuse(self.ret_at, format!("the method can end here without a value for the `out` parameter `{n}`"));
+        }
+        let Some(at) = &self.at else { return };
+        let left: Vec<usize> = at.iter().copied().filter(|v| self.fields.contains(v) && !self.vars[*v].reported).collect();
+        if !left.is_empty() {
+            let names: Vec<String> = left.iter().map(|&v| format!("`{}`", self.vars[v].name)).collect();
+            left.iter().for_each(|&v| self.vars[v].reported = true);
+            let m = format!("the constructor of a struct gives every field a value, and can end here without one for {}", names.join(", "));
+            self.c.refuse(self.ret_at, m);
+        }
+    }
+
+    /// All the fields may have their values now: `this` was given away.
+    fn filled(&mut self) {
+        if let Some(at) = &mut self.at
+            && !self.fields.is_empty()
+        {
+            at.retain(|v| !self.fields.contains(v));
+        }
+    }
+
+    /// The field `name` of `this` is set (or a property, which sets what it
+    /// likes).
+    fn set_own(&mut self, name: &'a str) {
+        if let Some(v) = self.fields.clone().find(|&v| self.vars[v].name == name) {
+            if let Some(at) = &mut self.at {
+                at.retain(|x| *x != v);
+            }
+        } else if self.c.own_method(name) {
+            self.filled();
         }
     }
 
@@ -421,9 +459,14 @@ impl<'a> Flow<'a, '_, '_, '_> {
 
     /// `name: while (…)`
     fn label_of(&self, s: Span) -> Option<&'a str> {
-        let b = self.c.src.get(..s.lo as usize)?.trim_end().strip_suffix(':')?.trim_end();
+        let b = crate::lower::before_comments(self.c.src.get(..s.lo as usize)?)?.trim_end();
         let i = b.rfind(|c: char| !c.is_alphanumeric() && c != '_').map_or(0, |i| i + 1);
         let before = b[..i].trim_end();
+        // (A line's comment before it.)
+        let before = match before.rfind('\n').map_or(before, |n| &before[n + 1..]) {
+            l if l.contains("//") => "",
+            _ => before,
+        };
         // (`case x:` before a block is no label.)
         (!b[i..].is_empty() && (before.is_empty() || before.ends_with([';', '{', '}', ':', '/', ')']))).then_some(&b[i..])
     }
@@ -533,7 +576,12 @@ impl<'a> Flow<'a, '_, '_, '_> {
     /// The place an assignment writes to.
     fn target(&mut self, e: &'a Expr) {
         match e {
-            Expr::Ident(s) => self.set(self.c.text(*s)),
+            Expr::Ident(s) => {
+                let n = self.c.text(*s);
+                if self.fields.is_empty() || self.scope.iter().any(|(m, _)| *m == n) { self.set(n) } else { self.set_own(n) }
+            }
+            Expr::This(_) => self.filled(),
+            Expr::Member { base, name, .. } if matches!(**base, Expr::This(_)) && !self.fields.is_empty() => self.set_own(self.c.text(*name)),
             Expr::Paren { inner, .. } => self.target(inner),
             // A struct filled in field by field: as if all at once.
             Expr::Member { base, .. } => self.target(base),
@@ -543,6 +591,22 @@ impl<'a> Flow<'a, '_, '_, '_> {
             }
             Expr::Tuple { elems, .. } => elems.iter().for_each(|a| self.target(a)),
             e => self.expr(e),
+        }
+    }
+
+    /// N43: what the right side of an `&&` or a `||` declared (the names from
+    /// `n` on) has no value where that side was not read. (Upstream refuses
+    /// to declare anything there.)
+    fn skipped(&mut self, n: usize, at: &mut Unset) {
+        let Some(at) = at else { return };
+        for (name, id) in &mut self.scope[n..] {
+            let id = *id.get_or_insert_with(|| {
+                self.vars.push(Var { name, at: self.ret_at, reported: false, touched: false, done: false });
+                self.vars.len() - 1
+            });
+            if !at.contains(&id) {
+                at.push(id);
+            }
         }
     }
 
@@ -559,9 +623,11 @@ impl<'a> Flow<'a, '_, '_, '_> {
                 (b, a)
             }
             Expr::Binary { op: BinOp::And, lhs, rhs, .. } => {
-                let (yes, no) = self.cond(lhs);
+                let (yes, mut no) = self.cond(lhs);
                 self.at = yes.clone();
+                let n = self.scope.len();
                 let (yes2, no2) = self.cond(rhs);
+                self.skipped(n, &mut no);
                 if self.in_if {
                     return (yes2, meet(no, no2));
                 }
@@ -571,9 +637,11 @@ impl<'a> Flow<'a, '_, '_, '_> {
                 (yes2, meet(no, no2))
             }
             Expr::Binary { op: BinOp::Or, lhs, rhs, .. } => {
-                let (yes, no) = self.cond(lhs);
+                let (mut yes, no) = self.cond(lhs);
                 self.at = no;
+                let n = self.scope.len();
                 let (yes2, no) = self.cond(rhs);
+                self.skipped(n, &mut yes);
                 (meet(yes, yes2), no)
             }
             e => {
@@ -687,6 +755,16 @@ impl<'a> Flow<'a, '_, '_, '_> {
                 if matches!(word, "nameof" | "comptype" | "decltype" | "rettype" | "default" | "typeof" | "sizeof" | "alignof" | "strideof") {
                     return;
                 }
+                if !self.fields.is_empty()
+                    && match &**callee {
+                        Expr::Ident(s) => self.c.own_method(self.c.text(*s)),
+                        Expr::Generic { .. } => true,
+                        Expr::Member { base, .. } => matches!(**base, Expr::This(_) | Expr::Base(_)),
+                        _ => false,
+                    }
+                {
+                    self.filled();
+                }
                 match &**callee {
                     // A method's name, unless it is a variable.
                     Expr::Generic { .. } => {}
@@ -695,7 +773,12 @@ impl<'a> Flow<'a, '_, '_, '_> {
                     Expr::Member { base, .. } => self.receiver(base),
                     c => self.expr(c),
                 }
-                args.iter().for_each(|a| self.expr(a));
+                for a in args {
+                    match a {
+                        Expr::Ident(s) if self.c.after_word(*s, "var") || self.c.after_word(*s, "let") => self.declare(self.c.text(*s)),
+                        a => self.expr(a),
+                    }
+                }
                 let n = match &**callee {
                     Expr::Ident(s) => self.text(*s),
                     Expr::Member { name, .. } => self.text(*name),
@@ -707,6 +790,7 @@ impl<'a> Flow<'a, '_, '_, '_> {
             }
             Expr::MixinCall { callee, args, .. } => {
                 // It may set what it is given, and it may not come back.
+                self.filled();
                 for a in args {
                     match a {
                         Expr::Ident(s) => self.set(self.c.text(*s)),
@@ -726,13 +810,19 @@ impl<'a> Flow<'a, '_, '_, '_> {
                 self.expr(base);
                 args.iter().for_each(|a| self.expr(a));
             }
+            Expr::This(_) => self.filled(),
             Expr::Member { base, .. } => match &**base {
+                Expr::This(_) => {}
                 // Upstream does not look at the object a member is read of.
                 Expr::Ident(s) if self.is_object(*s) => self.read_as(*s, true),
                 b => self.receiver(b),
             },
             Expr::Prefix { kw, operand, .. } => match kw {
                 PrefixKw::Out => self.out(operand),
+                PrefixKw::Ref | PrefixKw::Mut if !self.fields.is_empty() => {
+                    self.expr(operand);
+                    self.target(operand);
+                }
                 PrefixKw::Sizeof | PrefixKw::Alignof | PrefixKw::Strideof | PrefixKw::Typeof | PrefixKw::Nameof | PrefixKw::Comptype | PrefixKw::Default => {}
                 PrefixKw::New | PrefixKw::Scope | PrefixKw::Append | PrefixKw::Box => self.made(operand),
                 _ => self.expr(operand),

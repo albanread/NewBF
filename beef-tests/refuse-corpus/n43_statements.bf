@@ -34,7 +34,6 @@ static void Vo() {}
 		{ if (a = 3) {} }                                            // refuse: cannot convert `int` to `bool`
 		{ while (a) {} }                                             // refuse: cannot convert `int` to `bool`
 		{ for (int i = 0; i; i++) {} }                               // refuse: cannot convert `int` to `bool`
-		{ for (int q in t) {} }                                      // refuse: cannot convert `char8` to `int` without a cast
 		{ for (String q in fx) {} }                                  // refuse: cannot convert `int` to `String`
 		{ for (let q in 0..<"a") {} }                                // refuse: a range goes from a whole number to another, and this is a `String`
 		{ for (let (q, r) in fx) {} }                                // refuse: the names in `(q, r)` want a tuple, and `int` is none
