@@ -9,8 +9,12 @@
 //! **Decided:** NewBF emits run-time attribute data only for classes marked
 //! `[Reflect]`, and an attribute of a value type is built by `Invoke` in
 //! upstream; the types these calls name are known where they are written, so
-//! the answer is folded there. A receiver that is not a `typeof` (or a local
-//! holding one) keeps the run-time path.
+//! the answer is folded there.
+//!
+//! N42: of a receiver that is not a `typeof` (or a local holding one) the
+//! helper asks at run time: `field.GetCustomAttribute<A>()` of a `FieldInfo`,
+//! a `MethodInfo` or a `Type` goes through every place of the program that
+//! carries an `A`. (Not those of a generic type.)
 
 use newbf_parser::{Expr, Item, Member, MethodBody, TypeDecl};
 
@@ -90,7 +94,7 @@ fn type_edits(td: &TypeDecl, src: &str, fi: usize, prefix: &str, ix: &UsingIndex
                     let recv_ty = match &**recv {
                         Expr::TypeOf { ty, .. } => Some(ty.span().text(src).to_string()),
                         Expr::Ident(n) => Some(format!("\u{1}{}", n.text(src))),
-                        _ => None,
+                        e => Some(format!("\u{2}{}", e.span().text(src))),
                     };
                     if let Some(rt) = recv_ty {
                         found.push((span.lo, span.hi, rt, aty.span().text(src).to_string(), name.text(src) == "HasCustomAttribute"));
@@ -117,12 +121,42 @@ fn type_edits(td: &TypeDecl, src: &str, fi: usize, prefix: &str, ix: &UsingIndex
         }
         let locals = typeof_locals(bspan.text(src));
         for (lo, hi, recv, aty, is_has) in found {
-            let tyt = match recv.strip_prefix('\u{1}') {
-                Some(local) => match locals.iter().rev().find(|(n, _)| n == local) {
-                    Some((_, t)) => t.clone(),
-                    None => continue,
-                },
-                None => recv,
+            let known = match (recv.strip_prefix('\u{1}'), recv.strip_prefix('\u{2}')) {
+                (Some(local), _) => locals.iter().rev().find(|(n, _)| n == local).map(|(_, t)| t.clone()),
+                (_, Some(_)) => None,
+                _ => Some(recv.clone()),
+            };
+            let Some(tyt) = known else {
+                let helper = format!("__newbf_attr_{fi}_{lo}");
+                let want = aty.rsplit('.').next().unwrap_or(&aty).trim();
+                let new = if ix.resolve(&path, &aty).is_some_and(|k| ix.is_class(&k)) { "new " } else { "" };
+                let (ret, none) = if is_has { ("bool".to_string(), "false") } else { (format!("Result<{aty}>"), ".Err") };
+                let mut of = [String::new(), String::new(), String::new()];
+                for (ty, member, a) in ix.carriers(want) {
+                    let i = member.map_or(0, |(m, _)| 1 + m as usize);
+                    let name = member.map_or(String::new(), |(_, n)| format!(" && __n == \"{n}\""));
+                    let body = if is_has {
+                        "return true;".to_string()
+                    } else {
+                        let named: String = a.named.iter().map(|(n, v)| format!("__a.{n} = {v}; ")).collect();
+                        format!("var __a = {new}{aty}({}); {named}return .Ok(__a);", a.pos.join(", "))
+                    };
+                    of[i].push_str(&format!(" if (__t == typeof({ty}){name}) {{ {body} }}"));
+                }
+                let [types, fields, methods] = of;
+                helpers.push_str(&format!(" static {ret} {helper}(Type __t) {{{types} return {none}; }}"));
+                for (of, checks) in [("FieldInfo", fields), ("MethodInfo", methods)] {
+                    if checks.is_empty() && !src.contains(if of == "FieldInfo" { "GetField" } else { "GetMethod" }) {
+                        continue;
+                    }
+                    helpers.push_str(&format!(
+                        " static {ret} {helper}({of} __m) {{ Type __t = __m.DeclaringType; StringView __n = __m.Name;{checks} return {none}; }}"
+                    ));
+                }
+                let recv_hi = lo as usize + recv.len() - 1;
+                out.push((lo as usize, lo as usize, format!("{helper}(")));
+                out.push((recv_hi, hi as usize, ")".to_string()));
+                continue;
             };
             let key = if tyt.trim() == "Self" { Some(path.clone()) } else { ix.resolve(&path, &tyt) };
             let Some(key) = key else { continue };

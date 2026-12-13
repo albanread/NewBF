@@ -38,6 +38,8 @@ pub(super) struct Local<'a> {
     generic: Option<Rc<Generic<'a>>>,
     /// The refusal of what it is made of.
     fault: Option<usize>,
+    /// N42: where an argument (`let x`) declares it.
+    at: u32,
 }
 
 struct Generic<'a> {
@@ -131,6 +133,8 @@ pub(super) struct Checker<'a, 'x> {
     pub quiet: u32,
     /// Above zero: in the arguments of a `[Friend]` call, which it is for too.
     friend: u32,
+    /// N42: names that two locals had at once.
+    hidden: crate::fxmap::HashSet<&'a str>,
     /// What the last call takes where its `.. x` stands.
     given_ty: Option<Ty>,
     /// The expressions without a type, where someone asks for them, and how
@@ -221,6 +225,18 @@ fn kind_of(e: &Expr) -> &'static str {
     }
 }
 
+/// N42: whether more than one character is between the quotes of `'…'`.
+fn long_char(text: &str) -> bool {
+    let Some(t) = text.strip_prefix('\'').and_then(|t| t.strip_suffix('\'')) else { return false };
+    let Some(esc) = t.strip_prefix('\\') else { return t.chars().nth(1).is_some() };
+    let rest = match esc.as_bytes().first() {
+        Some(b'x') => esc.get(3..),
+        Some(b'u') => esc.find('}').map(|i| &esc[i + 1..]),
+        _ => esc.get(1..),
+    };
+    rest.is_some_and(|r| !r.is_empty())
+}
+
 impl<'a, 'x> Checker<'a, 'x> {
     pub fn new(ix: &'x Index<'a>) -> Self {
         Checker {
@@ -244,6 +260,7 @@ impl<'a, 'x> Checker<'a, 'x> {
             outs: Vec::new(),
             quiet: 0,
             friend: 0,
+            hidden: Default::default(),
             given_ty: None,
             plain_tuple: false,
             untyped: None,
@@ -876,7 +893,10 @@ impl<'a, 'x> Checker<'a, 'x> {
     }
 
     pub fn bind(&mut self, name: &'a str, val: Val, kind: LocalKind) {
-        self.locals.push(Local { name, val, kind, declared: false, made: false, lambda: false, func: None, generic: None, fault: self.fault });
+        if self.locals.iter().any(|l| l.name == name) {
+            self.hidden.insert(name);
+        }
+        self.locals.push(Local { name, val, kind, declared: false, made: false, lambda: false, func: None, generic: None, fault: self.fault, at: 0 });
     }
 
     fn body(&mut self, b: &'a MethodBody, must_return: bool) {
@@ -935,7 +955,14 @@ impl<'a, 'x> Checker<'a, 'x> {
                 if let Some(e) = els {
                     self.embedded(e);
                 }
-                self.locals.truncate(n);
+                // N42: but what `!d.TryGetValue(k, let v)` declares stays, up
+                // to the first `&&` or `||`.
+                let stay = crate::lower::staying_names(cond, self.src);
+                let mut at = 0;
+                self.locals.retain(|l| {
+                    at += 1;
+                    at <= n || stay.contains(l.name)
+                });
             }
             Stmt::While { cond, body, .. } => {
                 let n = self.locals.len();
@@ -1577,6 +1604,9 @@ impl<'a, 'x> Checker<'a, 'x> {
                 Val::of(Ty::Prim(if t.ends_with(['f', 'F']) { Prim::F32 } else { Prim::F64 }))
             }
             Expr::Char(s) => {
+                if long_char(self.text(*s)) {
+                    self.refuse(*s, "too many characters in a character literal".to_string());
+                }
                 let n = crate::lower::decode_char_literal(self.text(*s));
                 let p = if n < 0x80 {
                     Prim::C8
@@ -1676,8 +1706,9 @@ impl<'a, 'x> Checker<'a, 'x> {
             // `int[3](1, 2, 3)`, `int[?](1, 2)`
             Expr::Call { callee, args, .. }
                 if let Expr::Index { base, args: size, .. } = &**callee
-                    && let (Expr::Ident(n), [size]) = (&**base, &size[..])
-                    && self.find_local(self.text(*n)).is_none()
+                    && let [size] = &size[..]
+                    && matches!(&**base, Expr::Ident(_) | Expr::Generic { .. } | Expr::Tuple { .. })
+                    && !matches!(&**base, Expr::Ident(n) if self.find_local(self.text(*n)).is_some())
                     && let Some(of) = self.type_expr(base) =>
             {
                 for a in args {
@@ -2407,6 +2438,12 @@ impl<'a, 'x> Checker<'a, 'x> {
             }
             vals.push(self.expr(a, &want));
         }
+        if let (Ty::Sized(of, _), [a], [v]) = (&b.ty, args, &vals[..])
+            && ["Range", "ClosedRange", "IndexRange"].iter().any(|n| self.ix.is_corlib(&v.ty, n))
+        {
+            let of = self.ix.show(of);
+            self.refuse(a.span(), format!("a fixed-size array has no indexer for a range: take a `Span<{of}>` of it"));
+        }
         // `a[1...2]` is a view of those.
         if let (Ty::Array(t, 1), [Expr::Binary { op: BinOp::Range | BinOp::ClosedRange, .. }]) = (&b.ty, args)
             && let Some(s) = self.ix.generic_here(&["Span"], vec![(**t).clone()], &self.place)
@@ -2652,7 +2689,12 @@ impl<'a, 'x> Checker<'a, 'x> {
         let Expr::Ident(s) = e else { return false };
         if self.after_word(*s, "let") || self.after_word(*s, "var") {
             let kind = if self.after_word(*s, "let") { LocalKind::Let } else { LocalKind::Var };
-            self.bind(self.text(*s), Val::unknown(), kind);
+            if !self.locals.iter().any(|l| l.name == self.text(*s) && l.at == s.lo) {
+                self.bind(self.text(*s), Val::unknown(), kind);
+                if let Some(l) = self.locals.last_mut() {
+                    l.at = s.lo;
+                }
+            }
             return true;
         }
         if let Some(n) = self.name_after(*s) {
@@ -3353,6 +3395,8 @@ impl<'a, 'x> Checker<'a, 'x> {
                     if m.is_empty() {
                         return match self.type_expr_member(base, name) {
                             Some(t) => Val::of(Ty::Meta(Rc::new(t))),
+                            // N42: `Outer<int>.Inner.F()`
+                            None if self.ix.nests(t, n) => Val::unknown(),
                             None => {
                                 self.no_such(name, t, "member");
                                 Val::unknown()
@@ -3515,6 +3559,17 @@ impl<'a, 'x> Checker<'a, 'x> {
                     self.unalias(e.span(), *s, t);
                 }
                 t
+            }
+            // N42: `(int, String)[2](…)`.
+            Expr::Tuple { elems, .. } if elems.len() > 1 => {
+                let mut of = Vec::new();
+                for e in elems {
+                    if matches!(e, Expr::Ident(n) if self.find_local(self.text(*n)).is_some()) {
+                        return None;
+                    }
+                    of.push((None, self.type_expr(e)?));
+                }
+                Some(Ty::Tuple(of.into()))
             }
             // N42: `v as int[]`.
             Expr::Index { base, args, .. } if args.is_empty() => Some(Ty::Array(Rc::new(self.type_expr(base)?), 1)),
@@ -3915,7 +3970,10 @@ impl<'a, 'x> Checker<'a, 'x> {
                     && !through_type
                     && self.ix.ext_methods.contains(n)
                     // (`Array.Reverse(a)` is another.)
-                    && self.ix.members(&self.ix.corlib_ty("Array"), n).0.iter().all(|m| matches!(m.m, Member::Method { modifiers, .. } if has(modifiers, Modifier::Static)))
+                    && self.ix.members(&self.ix.corlib_ty("Array"), n).0.iter().all(|m| match m.m {
+                        Member::Method { modifiers, .. } => has(modifiers, Modifier::Static),
+                        _ => self.no_call(&self.member_ty(m)),
+                    })
                     && let Some(v) = self.extension_call(base, *name, args, &t, &targs, callee)
                 {
                     return v;
@@ -3928,6 +3986,27 @@ impl<'a, 'x> Checker<'a, 'x> {
                 let (mut m, sure) = self.ix.members(&t, n);
                 if let Some(Member::EnumCase { .. }) = m.first().map(|m| m.m) {
                     return self.case_of(&t, n, args);
+                }
+                // N42: `list.Count(f)`: no field or property of the name is
+                // meant that cannot be called, and no method that does not take
+                // as many arguments, where an extension is about.
+                let fit = |m: &Mem<'a>| match m.m {
+                    Member::Method { params, .. } => {
+                        let least = params.iter().filter(|p| p.default.is_none() && !matches!(p.modifier, Some((ParamModifier::Params, _)))).count();
+                        let most = if params.iter().any(|p| matches!(p.modifier, Some((ParamModifier::Params, _)))) { usize::MAX } else { params.len() };
+                        (least..=most).contains(&args.len())
+                    }
+                    _ => !self.no_call(&self.member_ty(m)),
+                };
+                if !m.is_empty()
+                    && !conditional
+                    && !through_type
+                    && self.ix.ext_methods.contains(n)
+                    && !m.iter().any(fit)
+                    && !self.ix.methods(&t, n).iter().any(fit)
+                    && let Some(v) = self.extension_call(base, *name, args, &b.ty, &targs, callee)
+                {
+                    return v;
                 }
                 if let Some(Member::Field { .. } | Member::Property { .. }) = m.first().map(|m| m.m) {
                     let m = m.remove(0);
@@ -4298,9 +4377,13 @@ impl<'a, 'x> Checker<'a, 'x> {
             return;
         }
         let name = s.text(self.src);
-        if self.find_local(name).is_none() {
+        // (N42: another variable of the name is hidden by this one.)
+        if !self.locals.iter().any(|l| l.name == name && l.at == s.lo) {
             let kind = if self.after_word(*s, "let") { LocalKind::Let } else { LocalKind::Var };
             self.bind(name, Val::unknown(), kind);
+            if let Some(l) = self.locals.last_mut() {
+                l.at = s.lo;
+            }
         }
         if (tell || matches!(t, Ty::Array(..) | Ty::Ptr(_))) && let Some(w) = self.written(&t) {
             self.edit(s.lo, format!("/*:{w}*/"));
@@ -5641,6 +5724,15 @@ impl<'a, 'x> Checker<'a, 'x> {
         }
     }
 
+    /// What can never be called: a number, a text, a struct.
+    fn no_call(&self, t: &Ty) -> bool {
+        match t {
+            Ty::Prim(_) | Ty::Array(..) | Ty::Sized(..) | Ty::Tuple(_) => true,
+            Ty::Named(i, _) => self.ix.decls[*i].is_value(),
+            _ => false,
+        }
+    }
+
     /// `x.F(a)` of an extension method that is generic, where lowering would
     /// not find it, or not its type arguments: `Type.F<…>(x, a)`.
     fn extension_call(
@@ -5700,6 +5792,7 @@ impl<'a, 'x> Checker<'a, 'x> {
                 let c = &cands[i];
                 c.tys.len() == vals.len()
                     && !Self::variadic(c)
+                    && !args.iter().zip(&c.tys[1..]).any(|(a, t)| matches!(crate::lower::lambda_core(a), Expr::Lambda { .. }) && self.no_call(t))
                     && c.tys.iter().zip(&vals).all(|(t, v)| self.ix.converts(v, t, None) != Tri::No)
                     && self.meets(c, &vals) != Tri::No
             })
@@ -5841,7 +5934,11 @@ impl<'a, 'x> Checker<'a, 'x> {
         }
         let by_where = !c.gps.iter().all(told);
         // (Nor does it look into every argument: `F(Vec(1, 2))`.)
-        let by_value = |s: &Span| self.find_local(self.text(*s)).is_some_and(|l| !l.declared && !l.made && l.kind != LocalKind::Param);
+        // (N42: nor which of several locals of a name is meant.)
+        let by_value = |s: &Span| {
+            self.hidden.contains(self.text(*s))
+                || self.find_local(self.text(*s)).is_some_and(|l| !l.declared && !l.made && l.kind != LocalKind::Param)
+        };
         let made = args.iter().any(|a| match a {
             // (`let x`, which is to have the type.)
             Expr::Ident(s) if self.after_word(*s, "let") || self.after_word(*s, "var") => true,

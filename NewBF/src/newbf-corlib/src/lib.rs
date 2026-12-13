@@ -179,7 +179,7 @@ pub fn left_out_unless(file: &str) -> Option<&'static [&'static str]> {
         "Queue.bf" => &["Queue"],
         "Probe.bf" => &["Probe"],
         "Option.bf" => &["Option"],
-        "TextMore.bf" => &[
+        "TextMore.bf" => &["CopyTo", "Slice(", 
             "PadLeft", "PadRight", ".Join(", "IsWhiteSpace", "IsNullOrWhiteSpace", "IndexOfAny", "DecodedChars", "Quote",
             "UTF8Enumerator", "char32", "RemoveFrom", "RemoveToEnd", ".Adjust(", "EndPtr", ".IsNull",
             "TrueString", "FalseString", "IFormattable", ":Q}",

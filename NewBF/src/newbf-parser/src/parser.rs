@@ -2137,7 +2137,9 @@ impl<'a> Parser<'a> {
         let lo = self.start();
         let save = self.save();
         let return_ty = self.ty();
-        if self.diagnostics.len() > save.diag_len || !self.at(TokenKind::Ident) {
+        // (N42: `(void)F();` is a call: there is no tuple of one.)
+        let cast = matches!(&return_ty, Type::Tuple { elems, .. } if elems.len() == 1);
+        if cast || self.diagnostics.len() > save.diag_len || !self.at(TokenKind::Ident) {
             self.restore(save);
             return None;
         }
@@ -2225,7 +2227,9 @@ impl<'a> Parser<'a> {
         let save = self.save();
         let ty = self.ty();
         // Demand: no errors, current is Ident, next is `=`/`;`/`,`/`)`.
-        if self.diagnostics.len() > save.diag_len || !self.at(TokenKind::Ident) {
+        // (N42: `(void)n;` is a cast: there is no tuple of one.)
+        let cast = matches!(&ty, Type::Tuple { elems, .. } if elems.len() == 1);
+        if cast || self.diagnostics.len() > save.diag_len || !self.at(TokenKind::Ident) {
             self.restore(save);
             return None;
         }

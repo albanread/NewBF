@@ -1160,6 +1160,13 @@ impl<'a> Index<'a> {
         found(id, args)
     }
 
+    /// Whether `t`, or what it derives from, declares a type called `n`.
+    pub fn nests(&self, t: &Ty, n: &str) -> bool {
+        let Ty::Named(id, _) = t else { return false };
+        let of = self.bases_deep(*id);
+        self.by_name.get(n).is_some_and(|l| l.iter().any(|&i| self.decls[i].outer.is_some_and(|o| o == *id || of.contains(&o))))
+    }
+
     /// The type a declaration is, with these arguments: an alias is what it
     /// names.
     pub fn decl_ty(&self, id: usize, args: Vec<Ty>) -> Found {

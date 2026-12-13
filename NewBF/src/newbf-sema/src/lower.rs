@@ -1875,7 +1875,10 @@ fn member_ty_of(t: &StructTable, owner: StructId, n: &str, this_ok: bool) -> Opt
             return Some(ty);
         }
     }
-    None
+    // N42: a global of a `static { }` block.
+    let all = t.using_statics.iter().filter(|(of, _)| of == "*");
+    let mut found = all.filter_map(|(_, p)| t.statics.get(&format!("{p}{n}")).copied());
+    found.next().filter(|ty| found.all(|o| o == *ty))
 }
 
 fn infer_targs(
@@ -2636,13 +2639,25 @@ fn sized_ctor_type(callee: &Expr) -> Option<AstType> {
     let Expr::Index { span, base, args } = strip_parens(callee) else { return None };
     // N33: also `T[?](…)` (the parser's `?` placeholder; `sized_len` reads
     // the length recorded for it).
-    let (Expr::Ident(n), [size]) = (&**base, args.as_slice()) else { return None };
+    let [size] = args.as_slice() else { return None };
+    // N42: also `(int, String)[2](…)`, `List<int>[2](…)`.
+    fn named(e: &Expr) -> Option<AstType> {
+        Some(match e {
+            Expr::Ident(n) => AstType::Path { span: *n, segments: vec![TypeSeg { name: *n, args: vec![] }] },
+            Expr::Generic { .. } => ctor_type_path(e)?,
+            Expr::Tuple { span, elems } => {
+                AstType::Tuple { span: *span, elems: elems.iter().map(named).collect::<Option<_>>()?, names: vec![None; elems.len()] }
+            }
+            _ => return None,
+        })
+    }
+    let inner = Box::new(named(base)?);
     if !matches!(size, Expr::Int(_)) && size.span().hi.saturating_sub(size.span().lo) != 1 {
         return None;
     }
     Some(AstType::Sized {
         span: *span,
-        inner: Box::new(AstType::Path { span: *n, segments: vec![TypeSeg { name: *n, args: vec![] }] }),
+        inner,
         size: Box::new(size.clone()),
     })
 }
@@ -5604,7 +5619,7 @@ fn collect_insts_expr<'a>(
     // N29: `new Own<int>()` / `scope A<float>.Map<int16>()` of a typealias
     // demands its target's monomorph.
     if let Expr::Prefix { kw: PrefixKw::New | PrefixKw::Scope, operand, .. } = e
-        && let Some(path) = ctor_type_path(operand, src)
+        && let Some(path) = ctor_type_path(operand)
         && let AstType::Path { segments, .. } = &path
         && segments.last().is_some_and(|l| t.alias_tpls.contains_key(l.name.text(src)))
     {
@@ -6628,8 +6643,9 @@ fn enum_pattern_args<'a>(pat: &'a Expr, src: &str) -> Option<(String, Vec<PatArg
             let args = args
                 .iter()
                 .map(|a| match a {
-                    Expr::Ident(s) if s.text(src) == "_" => PatArg::Skip,
-                    Expr::Ident(s) if s.text(src) != "default" => PatArg::Bind(*s),
+                    Expr::Ident(s) if matches!(s.text(src), "_" | "?") => PatArg::Skip,
+                    // N42: a name that is there already is a value to compare.
+                    Expr::Ident(s) if var_decl_before(*s, src) => PatArg::Bind(*s),
                     Expr::Prefix { kw: PrefixKw::Out, operand, .. } => PatArg::Out(operand),
                     Expr::Prefix { kw: PrefixKw::Ref, operand, .. } => PatArg::Ref(operand),
                     e => PatArg::Value(e),
@@ -10013,7 +10029,32 @@ fn pattern_names(p: &Expr, src: &str, out: &mut HashSet<String>) {
 }
 
 /// The names behind a `let` or a `var` in `e`.
-fn declared_names(e: &Expr, src: &str, out: &mut HashSet<String>) {
+/// N42: what the condition of an `if` declares that stays after it, as
+/// upstream: by an `out` argument or a pattern, before any `&&` or `||`.
+pub(crate) fn staying_names(cond: &Expr, src: &str) -> HashSet<String> {
+    let mut first = cond;
+    while let Expr::Paren { inner: e, .. }
+    | Expr::Unary { op: newbf_parser::UnOp::Not, operand: e, .. }
+    | Expr::Binary { op: AstBin::And | AstBin::Or, lhs: e, .. } = first
+    {
+        first = e;
+    }
+    let mut out = HashSet::default();
+    if !matches!(first, Expr::CondDecl { .. }) {
+        declared_names(first, src, &mut out);
+    }
+    out
+}
+
+/// What was told of the name `n` is told again, or nothing.
+fn told_back<T>(is: &mut HashMap<String, T>, was: &mut HashMap<String, T>, n: &str) {
+    match was.remove(n) {
+        Some(t) => is.insert(n.to_string(), t),
+        None => is.remove(n),
+    };
+}
+
+pub(crate) fn declared_names(e: &Expr, src: &str, out: &mut HashSet<String>) {
     let mut words = e.span().text(src).split(|c: char| !(c.is_alphanumeric() || c == '_')).filter(|w| !w.is_empty());
     while let Some(w) = words.next() {
         if matches!(w, "let" | "var")
@@ -15468,11 +15509,9 @@ fn lower_type_at(
                 // indexer's bracket params (`this[i]`) are the accessor's explicit
                 // params — bound in the body just like a method's.
                 let nm = prop_nm(td, member, src);
-                // N40: a nested payload enum is known by its own name.
-                let new_prefix = match owner_id {
-                    Some(id) if env.is_empty() && td.kind == TypeKind::Enum => structs.prefixes[id.0 as usize].as_str(),
-                    _ => new_prefix,
-                };
+                // N42: as `fill_members_at` named them (a type nested in a generic
+                // one that has nothing of its parameters is there once).
+                let new_prefix = owner_id.map_or(new_prefix, |id| structs.prefixes[id.0 as usize].as_str());
                 let is_static = modifiers
                     .iter()
                     .any(|(mo, _)| matches!(mo, Modifier::Static));
@@ -16309,6 +16348,10 @@ struct Lowerer<'a> {
     gen_owner_override: Option<StructId>,
     /// N25: the `if` being lowered already has its own `scope` frame.
     if_scope_frame: bool,
+    /// N42: the slot each `out var x` got.
+    out_sites: HashMap<(usize, u32), Value>,
+    /// N42: the names a condition declares have their scope already.
+    cond_names_held: bool,
     /// N28: an `if` whose condition is one `x case .C(out a)` test: its
     /// `out` stores wait in `pending_case_outs` for the then-branch.
     case_out_defer: bool,
@@ -16488,6 +16531,8 @@ impl<'a> Lowerer<'a> {
             want_fn_any: false,
             gen_owner_override: None,
             if_scope_frame: false,
+            out_sites: HashMap::default(),
+            cond_names_held: false,
             case_out_defer: false,
             pending_case_outs: Vec::new(),
             lf_early: HashSet::default(),
@@ -16987,6 +17032,18 @@ impl<'a> Lowerer<'a> {
             return self.fn_sigs.get(base).and_then(|(_, p)| p.get(k).copied());
         }
         self.lookup(n).map(|(_, ty)| ty).or_else(|| member_ty_of(self.structs, self.cur_type?, n, self.this_slot.is_some()))
+    }
+
+    /// N42: whether `t`, which was written as an expression, is a type here.
+    fn written_type(&self, t: &AstType, src: &str) -> bool {
+        match t {
+            AstType::Tuple { elems, .. } => elems.iter().all(|e| self.written_type(e, src)),
+            AstType::Path { segments, .. } => {
+                let first = segments[0].name.text(src);
+                self.lookup(first).is_none() && (segments.iter().any(|s| !s.args.is_empty()) || self.names_a_type(first))
+            }
+            _ => false,
+        }
     }
 
     /// N8: `M(args)` / `T.M(args)` / `x.M(args)` naming a generic method with
@@ -17861,6 +17918,41 @@ impl<'a> Lowerer<'a> {
     fn stmt_inner(&mut self, s: &Stmt, src: &str) {
         if self.terminated {
             return;
+        }
+        // N42: what the condition of a `while`, or of an `if` behind its first
+        // `&&`, declares is for that statement alone: after it, the name is
+        // what it was.
+        let held = std::mem::take(&mut self.cond_names_held);
+        if let Stmt::If { cond, .. } | Stmt::While { cond, .. } = s
+            && !held
+        {
+            let mut gone = HashSet::default();
+            declared_names(cond, src, &mut gone);
+            if matches!(s, Stmt::If { .. }) {
+                for n in staying_names(cond, src) {
+                    gone.remove(&n);
+                }
+            }
+            if !gone.is_empty() {
+                let mut told = self.locals_told();
+                self.scopes.push(HashMap::default());
+                self.cond_names_held = true;
+                self.stmt_inner(s, src);
+                let mut made = self.scopes.pop().unwrap_or_default();
+                for n in &gone {
+                    made.remove(n);
+                    told_back(&mut self.fn_sigs, &mut told.0, n);
+                    told_back(&mut self.local_names, &mut told.3, n);
+                    told_back(&mut self.local_targs, &mut told.4, n);
+                    for (is, was) in [(&mut self.array_locals, &told.1), (&mut self.let_locals, &told.2)] {
+                        if was.contains(n) { is.insert(n.clone()) } else { is.remove(n) };
+                    }
+                }
+                if let Some(top) = self.scopes.last_mut() {
+                    top.extend(made);
+                }
+                return;
+            }
         }
         // N10: every instruction this statement emits carries its span, so the
         // undef lint (and any later diagnostic) can name the source line.
@@ -20943,9 +21035,20 @@ impl<'a> Lowerer<'a> {
     /// N26: declare the `x` of an `out var x` argument (index `i` of a call
     /// to `callee` with `nargs` arguments), typed by the parameter.
     fn declare_out_var(&mut self, callee: &Expr, nargs: usize, i: usize, n: Span, src: &str) {
-        if self.lookup(n.text(src)).is_some() {
+        // N42: (where this very place has declared it; another variable of the
+        // name is hidden, not written to)
+        let site = (src.as_ptr() as usize, n.lo);
+        let there = self.lookup(n.text(src)).map(|(at, _)| at);
+        if there.is_some() && there.as_ref() == self.out_sites.get(&site) {
             return;
         }
+        self.declare_out_var_new(callee, nargs, i, n, src);
+        if let Some((at, _)) = self.lookup(n.text(src)) {
+            self.out_sites.insert(site, at);
+        }
+    }
+
+    fn declare_out_var_new(&mut self, callee: &Expr, nargs: usize, i: usize, n: Span, src: &str) {
         // N40: its type as the checks found it, of overloads that differ in it.
         let noted = src[..n.lo as usize].strip_suffix("*/").and_then(|b| Some(&b[b.rfind("/*:")? + 3..]));
         let noted = noted.map(|text| (newbf_parser::parse_type(text, FileId(0)).0, text));
@@ -21235,9 +21338,7 @@ impl<'a> Lowerer<'a> {
         if let Expr::Call { callee, args, .. } = e
             && let Some(ty) = sized_ctor_type(callee)
             && let AstType::Sized { inner, .. } = &ty
-            && let AstType::Path { span: n, .. } = &**inner
-            && self.lookup(n.text(src)).is_none()
-            && self.names_a_type(n.text(src))
+            && self.written_type(inner, src)
         {
             match lower_ty_env(&ty, src, self.structs, self.env) {
                 t @ IrType::Struct(id) if self.structs.sized_info.contains_key(&id) => {
@@ -24321,7 +24422,17 @@ impl<'a> Lowerer<'a> {
                     BareName::Static(sym, ty) => Some((self.fb.global_addr(sym), ty)),
                 }
             }),
-            Expr::This(_) => self.this_slot.clone(),
+            // N42: a struct's `this` is the place it points at (`ref this` and
+            // `&this` gave the variable that holds the address).
+            Expr::This(_) => {
+                let (slot, t) = self.this_slot.clone()?;
+                match t {
+                    IrType::Ref(id) if matches!(self.structs.kinds[id.0 as usize], StructKind::Value) => {
+                        Some((self.fb.load(slot, t), IrType::Struct(id)))
+                    }
+                    _ => Some((slot, t)),
+                }
+            }
             // N10: `*p = v` stores through a typed pointer.
             Expr::Unary { op: UnOp::Deref, operand, .. } => {
                 let elem = self.ptr_elem_of(operand, src);
@@ -26365,6 +26476,9 @@ impl<'a> Lowerer<'a> {
     fn arg_elem(&self, a: &Expr, src: &str) -> ParamElem {
         let place = |e: &Expr| match strip_parens(e) {
             Expr::Ident(n) if var_decl_before(*n, src) => None,
+            Expr::This(_) if let Some((_, IrType::Ref(id))) = self.this_slot && matches!(self.structs.kinds[id.0 as usize], StructKind::Value) => {
+                Some(IrType::Struct(id))
+            }
             Expr::Index { base, args, .. } if args.len() == 1 && self.ptr_elem_of(base, src).is_some() => self.ptr_elem_of(base, src),
             Expr::Unary { op: UnOp::Deref, operand, .. } => self.ptr_elem_of(operand, src),
             Expr::Index { base, .. }
@@ -28178,7 +28292,7 @@ impl<'a> Lowerer<'a> {
         // N35: a lambda argument takes its parameter types from the
         // constructor's delegate parameter.
         self.prime_ctor_lambdas(id, args, src);
-        let vals: Vec<(Value, IrType)> = args.iter().map(|a| self.expr(a, src)).collect();
+        let vals: Vec<(Value, IrType)> = args.iter().map(|a| self.this_struct(a).unwrap_or_else(|| self.expr(a, src))).collect();
         let tys: Vec<IrType> = vals.iter().map(|(_, t)| *t).collect();
         self.note_arg_elems(args, tys.clone(), src);
         let ctor = self.structs.ctor_for_tys(id, &tys).or_else(|| {
@@ -28248,7 +28362,7 @@ impl<'a> Lowerer<'a> {
             return;
         };
         self.prime_ctor_lambdas(target, args, src);
-        let arg_vals: Vec<(Value, IrType)> = args.iter().map(|a| self.expr(a, src)).collect();
+        let arg_vals: Vec<(Value, IrType)> = args.iter().map(|a| self.this_struct(a).unwrap_or_else(|| self.expr(a, src))).collect();
         let arg_tys: Vec<IrType> = arg_vals.iter().map(|(_, t)| *t).collect();
         self.note_arg_elems(args, arg_tys.clone(), src);
         let this = self.fb.load(this_slot, this_ty);
@@ -28444,7 +28558,7 @@ impl<'a> Lowerer<'a> {
         args: &[Expr],
         src: &str,
     ) -> Option<(Value, IrType)> {
-        let arg_vals: Vec<(Value, IrType)> = args.iter().map(|a| self.expr(a, src)).collect();
+        let arg_vals: Vec<(Value, IrType)> = args.iter().map(|a| self.this_struct(a).unwrap_or_else(|| self.expr(a, src))).collect();
         self.try_indexer_get_vals(base, arg_vals, src)
     }
 
@@ -28530,7 +28644,7 @@ impl<'a> Lowerer<'a> {
         src: &str,
     ) -> Option<(Value, IrType)> {
         let (body_ptr, owner) = self.struct_base(base, src)?;
-        let arg_vals: Vec<(Value, IrType)> = args.iter().map(|a| self.expr(a, src)).collect();
+        let arg_vals: Vec<(Value, IrType)> = args.iter().map(|a| self.this_struct(a).unwrap_or_else(|| self.expr(a, src))).collect();
         if let [arg] = arg_vals.as_slice() {
             self.check_seq(owner, &body_ptr, arg, base.span(), src);
         }
@@ -28588,7 +28702,7 @@ impl<'a> Lowerer<'a> {
         src: &str,
     ) -> Option<(Value, IrType)> {
         let (body_ptr, owner) = self.struct_base(base, src)?;
-        let arg_vals: Vec<(Value, IrType)> = args.iter().map(|a| self.expr(a, src)).collect();
+        let arg_vals: Vec<(Value, IrType)> = args.iter().map(|a| self.this_struct(a).unwrap_or_else(|| self.expr(a, src))).collect();
         if let [arg] = arg_vals.as_slice() {
             self.check_seq(owner, &body_ptr, arg, base.span(), src);
         }
@@ -29040,7 +29154,7 @@ impl<'a> Lowerer<'a> {
         }
         // N29: a typealias names the class (`new Own<int>()`,
         // `scope ClassA<float>.AliasA2<int16>()`).
-        let path = ctor_type_path(operand, src)?;
+        let path = ctor_type_path(operand)?;
         let AstType::Path { segments, .. } = &path else { return None };
         if !self.structs.alias_tpls.contains_key(segments.last()?.name.text(src))
             && !(segments.len() == 1 && self.structs.aliases.contains_key(segments[0].name.text(src)))
@@ -29239,7 +29353,7 @@ impl<'a> Lowerer<'a> {
             Expr::TypeOf { ty, .. } => Some(lower_ty_env(ty, src, self.structs, self.env)),
             // N38: `new List<String>[n]`, N40: `new Outer.Inner[n]`.
             Expr::Generic { .. } | Expr::Member { .. } => {
-                let path = ctor_type_path(base, src)?;
+                let path = ctor_type_path(base)?;
                 match lower_ty_env(&path, src, self.structs, self.env) {
                     IrType::Ptr => None,
                     t => Some(t),
@@ -31834,6 +31948,23 @@ impl<'a> Lowerer<'a> {
         (v, t)
     }
 
+    /// N42: `this` in a struct, given to a parameter, is the struct and not its
+    /// address: the overload for a `String` or a pointer was taken.
+    fn this_struct(&mut self, a: &Expr) -> Option<(Value, IrType)> {
+        let Expr::This(_) = strip_parens(a) else { return None };
+        let (slot, t) = self.this_slot.clone()?;
+        let id = match t {
+            IrType::Ref(id) => id,
+            IrType::Ptr => self.cur_type?,
+            _ => return None,
+        };
+        if !matches!(self.structs.kinds[id.0 as usize], StructKind::Value) {
+            return None;
+        }
+        let at = self.fb.load(slot, t);
+        Some((self.fb.load(at, IrType::Struct(id)), IrType::Struct(id)))
+    }
+
     fn arg_value_of(&mut self, a: &Expr, src: &str) -> (Value, IrType) {
         if !self.lit_targets.is_empty()
             && let Some((v, bits)) = self.lit_targets.remove(&a.span())
@@ -31846,6 +31977,9 @@ impl<'a> Lowerer<'a> {
             && let Some(r) = self.fn_targeted(&ptys, None, false, a, src)
         {
             return r;
+        }
+        if let Some(v) = self.this_struct(a) {
+            return v;
         }
         // N35: `params xs`: see `pack_variadic_args`.
         if let Expr::Prefix { span: at, kw: PrefixKw::Params, operand, .. } = a {
@@ -35799,7 +35933,7 @@ fn is_dot_new_operand(e: &Expr, src: &str) -> bool {
 }
 
 /// N29: a `new`/`scope` operand's callee as a type path (`A<int>.B<float>`).
-fn ctor_type_path(e: &Expr, src: &str) -> Option<AstType> {
+fn ctor_type_path(e: &Expr) -> Option<AstType> {
     fn segs(e: &Expr, out: &mut Vec<TypeSeg>) -> bool {
         match e {
             Expr::Ident(s) => {
@@ -35824,9 +35958,8 @@ fn ctor_type_path(e: &Expr, src: &str) -> Option<AstType> {
             _ => false,
         }
     }
-    let _ = src;
     let callee = match e {
-        Expr::Paren { inner, .. } => return ctor_type_path(inner, src),
+        Expr::Paren { inner, .. } => return ctor_type_path(inner),
         Expr::Call { callee, .. } => &**callee,
         other => other,
     };
