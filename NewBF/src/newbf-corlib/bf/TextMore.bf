@@ -195,3 +195,8 @@ extension Char32 {
 	}
 	public static bool IsControl(char32 self) { return (int)self <= 0x1F || ((int)self >= 0x7F && (int)self <= 0x9F); }
 }
+
+extension Boolean {
+	public const String TrueString = "True";
+	public const String FalseString = "False";
+}

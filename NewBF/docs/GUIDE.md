@@ -880,6 +880,68 @@ when n > 3:`, `case (3, let z):`, and the same after `x case`; `var a = 1, b =
 2;`; `int P { get; set; } = 8;` and `String S { get; } = new String() ~ delete
 _;`; `text[1...3]`, `text[^1]`; `Vec v = .(1, 2) + .(3, 4);`.
 
+**N40: ordinary programs.** Each of these has programs in the run corpus
+(`valid_*.bf`, `ordinary_programs_*.bf`, and the ones named).
+
+- *Strings as upstream's.* `s.Substring(a, n)` is a `StringView` of the
+  string's own characters, `s.Replace(a, b)` changes the string in place,
+  and `s.Split(',')` (characters, a text, a count, `.RemoveEmptyEntries`) is
+  an enumerator of views: `for (let part in s.Split(','))`. A `bool` is
+  written `True` or `False`. `String` and `StringView` have upstream's
+  constructors.
+- *Numbers.* `int64` is a type of its own, apart from `int`; so are `uint64`
+  and `uint`, characters and enums, as type arguments and in overloads
+  (`overload_same_number.bf`). A literal takes the smallest overload it fits.
+- *Null-conditional.* `a?.x` of a value type is a `T?`, so `int n = a?.x;`
+  is an error and `a?.x ?? 0` is right. `a?.b.c` stops at a null `a`; `a` is
+  evaluated once (`null_conditional_chains.bf`). `??` on what is never null
+  is an error.
+- *Arrays* have `CopyTo`, `IndexOf`, `Contains` and `SetAll`
+  (`array_methods.bf`), can be elements of lists, dictionaries and arrays
+  (`array_in_element.bf`), and go to a generic method that takes an
+  `IEnumerable<T>` (`arrays_as_sequences.bf`). Every place of an array with
+  several dimensions is checked by itself.
+- *Generic code.* Extension methods of generic types chain, as BeefLinq
+  writes them: `list.Where(…).Select(…).ToList(…)` (`generic_chains.bf`),
+  with `decltype(default(T).GetEnumerator())`. `F<int, ?>` and `F<int...>`
+  leave the rest to be found (`named_type_args.bf`); two generic types may
+  differ only in their number of parameters (`generics_of_one_name.bf`);
+  `Self` and `SelfOuter`; a lambda in generic code is made for each set of
+  types. A type argument that does not meet a `where` is an error at the
+  call.
+- *Delegates and functions.* A delegate type may be declared in a class and
+  held by a property; a lambda, a method or a local goes into a `function`
+  field (`fn_field_assign.bf`); a `function` is C's pointer, so one from
+  `dlsym` can be called and ours can be given to C (`fn_c_pointer.bf`); the
+  arguments of a delegate may be `let x` and `var x`
+  (`out_of_delegates.bf`). An untyped lambda (`var f = (a) => a;`) is an
+  error.
+- *Making things.* `new int`, `new int(5)`, `new S() { a = 1 }` of a struct
+  (`pointers_made.bf`); `params` in constructors
+  (`params_in_constructors.bf`); fields and the values of properties are set
+  in the order they are written, the derived class's first
+  (`field_init_order.bf`).
+- *Enums.* Operators of an enum's own (`enum_operators.bf`), `Enum.Parse<E>`,
+  `Enum.GetValues<E>()`, cases that hold lists, dictionaries and arrays or
+  their own enum (`enums_of_collections.bf`).
+- *Names.* A type is found through the `using`s of its own namespace, and
+  an extension method only where its namespace is seen
+  (`extensions_by_namespace.bf`, `names_in_two_namespaces.bf`). A property
+  written for an interface (`int IFace.V => 3;`) is another one than the
+  type's own (`explicit_properties.bf`).
+- *Mixins* see the caller's names first, and may be given by another
+  mixin's arguments (`mixin_arguments.bf`). `[CRepr]`, `[Packed]` and
+  `[Align(n)]` set a struct's layout.
+- *Corlib:* `Queue<T>`, `IDisposable`, `Array.Copy`, more of `Math`,
+  `List`, `Dictionary` and `String`, `Compiler.CallerFilePath`,
+  `CallerLineNum` and `CallerMemberName` as default arguments,
+  `Environment.TickCount`. `Dictionary.Add` of a key that is there stops the
+  program. A type that upstream's corlib has and ours has not is said to be
+  missing by name.
+- *Errors* are said once: a name, member or method that is not there is
+  named with its type, and what follows from it on other lines is left out
+  (`refuse-corpus/said_once.bf`, `no_member.bf`).
+
 **What is not checked** (N39). The check of types speaks only where it is sure:
 an expression whose type it cannot work out is left alone, as is the body of a
 generic method once its types are put in. A cast to the wrong class and an index
@@ -889,7 +951,6 @@ past the end stop a program only where the memory guard is on.
 
 - **Keywords cannot be names.** Beef reserves every keyword, so `bool
   append` is an error. Upstream's corlib writes `doAppend`.
-- **`Result<void, E>`** is not supported: use `Result<bool, E>`.
 - **Inference of generic type arguments** reads only simple arguments:
   literals, locals and parameters, `var` locals initialized from those,
   `ref`/`out`, casts, `recv.M()` by M's return type, a type argument of
@@ -908,10 +969,6 @@ past the end stop a program only where the memory guard is on.
   type, return type, other `==` operand or `Result<T, E>` argument), and
   whose name belongs to more than one enum, is an "ambiguous" error. Write
   it qualified: `FileError.NotFound`.
-- **Strings**: `Replace(char8, char8)` returns a new string, and `Split`
-  returns a `String[]` rather than an enumerator. (`Trim`, `ToUpper` and
-  `ToLower` change the string in place, as upstream's do:
-  `string_trim.bf`.)
 - **Object initializers** take fields, settable properties and `Add`
   entries (`.() { mB = 345, ValC = 456, 567.8f, 789 }`,
   `default_params_initializer.bf`), `[k] = v`, and blocks and member
@@ -919,8 +976,7 @@ past the end stop a program only where the memory guard is on.
 - **Default parameter values** (`F(int a, int b = 5)`, then `F(1)`) work for
   methods and constructors. The default is re-read from its source text at
   each call, so it should be a constant or a static name.
-- `T?` of a class is plain `T`. Lifted `/` and `%` on nullables are not
-  supported.
+- `T?` of a class is plain `T`.
 - **`get mut` / `M() mut` overloads** (N21): a `mut` accessor or method
   beside a plain one is chosen on a mutable receiver (a local not bound by
   `let`, `this`, a bare field, a field of one, an element); the plain one on
@@ -943,13 +999,18 @@ past the end stop a program only where the memory guard is on.
   copy, like `S this`.
 - **`Object`** (N36): a pointer or an array does not go into one (an
   error). `Variant` (N38) has `Create`, `Get<T>`, `VariantType` and `Dispose`.
-- **Loud, not supported** (N37): jagged `int[2][]`. N38:
-  the destructor of an allocation (`new () => … ~ …`), `typeof` of a pointer or
-  an array.
-- **A pointer from C as a `function`** (N38): `(function int(int))ptr` of an
-  address that C gave (`dlsym`) compiles, and the call passes its arguments one
-  place off: NewBF's `function` values take a hidden first argument. Declare
-  the C function `extern` and write `=> Name`.
+- **Loud, not supported** (N38): the destructor of an allocation
+  (`new () => … ~ …`), `typeof` of a pointer or an array.
+- **Refused or not found, though valid** (N40): an allocator given by a mixin
+  (`new:ScopedAlloc! X()`); `?[`; an operator of an enum, `d++`, whose value is
+  used; `new T[n]*(elements)`; a conversion operator declared by a plain enum;
+  `base.M()` in an extension that replaces `M`; a generic extension whose
+  parameters have other names than the type's; a generic type used with both
+  arrays and pointers that deletes its `T`; an argument left out before
+  `params`. The corlib has no `MemoryStream`, no `TimeSpan`, and no way to
+  start a thread.
+- **`case let i as int`** is an error that says so (it compiled before N40 and
+  was never true).
 - **`[Bitfield]`**: positions `Auto`, `Bits`, `BitsAt`, `ValueRange`
   and their `…Rev`/`…At` forms work; `BitRange` and `ValueRangeAt` do not
   (the property is left out, so a use is a "no member" error). The setter
@@ -979,11 +1040,6 @@ past the end stop a program only where the memory guard is on.
 - **A member named like a type** (`Tank Tank { get; set; }`; N36): in
   `Tank.x` the name is the member's unless `x` is a static of the type.
 - **Anonymous struct types** are not supported.
-- **Enums**: a payload enum keeps its tag first (`{tag, payload…}`), so its
-  size can differ from upstream's (an enum with `case Two(int a, int b)`
-  is 24 bytes; upstream's is 17). Moving the tag after the payload changes
-  every payload read and write, and nothing in the corpus depends on the
-  size, so it waits (N18).
 - **A call to an unknown name is an error**, also on Windows. Declare a C
   function with `[LinkName("sym")] static extern …` (see "C symbols the
   corlib links").

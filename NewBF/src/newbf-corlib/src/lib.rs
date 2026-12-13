@@ -161,6 +161,7 @@ pub fn left_out_unless(file: &str) -> Option<&'static [&'static str]> {
         "TextMore.bf" => &[
             "PadLeft", "PadRight", ".Join(", "IsWhiteSpace", "IsNullOrWhiteSpace", "IndexOfAny", "DecodedChars", "Quote",
             "UTF8Enumerator", "char32", "RemoveFrom", "RemoveToEnd", ".Adjust(", "EndPtr", ".IsNull",
+            "TrueString", "FalseString",
         ],
         "ListMore.bf" => &[
             "Capacity", "AddFront", "Reversed", "FindIndex", "LastIndexOf", "RemoveAll", "GetAndRemove", "GetRange", "Resize", "CopyTo",
