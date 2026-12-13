@@ -98,5 +98,42 @@ namespace System
 			delete val;
 			val = null;
 		}
+
+		// N42: `new:ScopedAlloc! T()`: room for a small object in the scope's
+		// own memory and for a large one on the heap, both given back when the
+		// scope ends, and the object's destructor called first.
+		public static mixin ScopedAlloc<T>(int size, int align)
+		{
+			void* data;
+			if (size <= 128)
+			{
+				data = scope:mixin [Align(16)] uint8[size]* ( ? );
+				if (typeof(T).IsObject)
+					defer:mixin delete:null Internal.UnsafeCastToObject(data);
+			}
+			else
+			{
+				data = new [Align(16)] uint8[size]* ( ? );
+				defer:mixin delete data;
+				if (typeof(T).IsObject)
+					defer:mixin delete:null Internal.UnsafeCastToObject(data);
+			}
+			data
+		}
+
+		public static mixin ScopedAllocZero(int size, int align)
+		{
+			void* data;
+			if (size <= 128)
+			{
+				data = scope:mixin [Align(16)] uint8[size]*;
+			}
+			else
+			{
+				data = new [Align(16)] uint8[size]*;
+				defer:mixin delete data;
+			}
+			data
+		}
 	}
 }

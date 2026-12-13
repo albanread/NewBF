@@ -65,9 +65,10 @@ struct Type {
 	public bool IsUnion { get { return (this.mFlags & 4) != 0; } }
 	public bool IsEnum { get { return (this.mFlags & (8 | 512)) != 0; } }
 	public bool IsTypedPrimitive { get { return (this.mFlags & 8) != 0; } }
-	public bool IsValueType { get { return (this.mFlags & (1 | 16 | 256)) == 0; } }
+	public bool IsValueType { get { return (this.mFlags & (1 | 16 | 256 | 1024)) == 0; } }
 	public bool IsObject { get { return (this.mFlags & 1) != 0; } }
-	public bool IsStruct { get { return (this.mFlags & (1 | 2 | 8 | 16 | 256)) == 0; } }
+	public bool IsStruct { get { return (this.mFlags & (1 | 2 | 8 | 16 | 256 | 1024)) == 0; } }
+	public bool IsInterface { get { return (this.mFlags & 1024) != 0; } }
 	public bool IsPointer { get { return (this.mFlags & 16) != 0; } }
 	public bool IsArray { get { return (this.mFlags & 32) != 0; } }
 	public bool IsSizedArray { get { return (this.mFlags & 256) != 0; } }

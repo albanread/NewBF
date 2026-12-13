@@ -42,7 +42,7 @@ class Program {
 		F8(); Log.Flush("F8", "x d5 ");
 		F9(); Log.Flush("F9", "end qz");
 		F10(); Log.Flush("F10", "8 d2 ");
-		F11(); Log.Flush("F11", "m n 3 n m n ");
+		F11(); Log.Flush("F11", "m n 3 n m n 1 3 ");
 		Log.N(F12().Value); Log.Flush("F12", "1 0 7 ");
 		int v = 0; F13(ref v); Log.N(v); Log.N(F14()); Log.Flush("F13", "15 1 ");
 		return Log.sBad;

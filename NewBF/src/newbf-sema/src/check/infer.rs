@@ -860,7 +860,15 @@ impl<'a, 'x> Checker<'a, 'x> {
         } else {
             format!("the name `{name}` is a variable's already; here it means the new one")
         };
+        self.warn_at(at.lo, &message);
+    }
+
+    fn warn_at(&mut self, at: u32, message: &str) {
+        if self.quiet > 0 {
+            return;
+        }
         let f = &self.ix.files[self.place.file];
+        let at = Span::new(newbf_lexer::FileId(0), at, at);
         self.warnings.push(format!("{}:{}: warning: {message}", f.name, crate::lower::line_of(f.src, at)));
     }
 
@@ -919,21 +927,21 @@ impl<'a, 'x> Checker<'a, 'x> {
             Stmt::If { cond, then, els, .. } => {
                 let n = self.locals.len();
                 self.cond(cond);
-                self.scoped(then);
+                self.embedded(then);
                 // What the condition's pattern names is for the first branch.
                 if let Some(e) = els {
-                    self.scoped(e);
+                    self.embedded(e);
                 }
                 self.locals.truncate(n);
             }
             Stmt::While { cond, body, .. } => {
                 let n = self.locals.len();
                 self.cond(cond);
-                self.scoped(body);
+                self.embedded(body);
                 self.locals.truncate(n);
             }
             Stmt::DoWhile { body, cond, .. } => {
-                self.scoped(body);
+                self.embedded(body);
                 // (`do { … }` alone has an empty name for its condition.)
                 if !matches!(cond, Expr::Ident(s) if self.text(*s).is_empty()) {
                     self.cond(cond);
@@ -950,7 +958,7 @@ impl<'a, 'x> Checker<'a, 'x> {
                 for u in update.iter().chain(update_extra) {
                     self.expr(u, &Ty::Unknown);
                 }
-                self.scoped(body);
+                self.embedded(body);
                 self.locals.truncate(n);
             }
             Stmt::ForEach { ty, name, iter, body, .. } => {
@@ -1016,7 +1024,7 @@ impl<'a, 'x> Checker<'a, 'x> {
                     let ty = if ty.is_some() { want } else { elem };
                     self.bind(text, Val::of(ty), kind);
                 }
-                self.scoped(body);
+                self.embedded(body);
                 self.locals.truncate(n);
             }
             Stmt::Return { span, value } => {
@@ -1083,6 +1091,30 @@ impl<'a, 'x> Checker<'a, 'x> {
             Stmt::MixinDecl { name, .. } => self.bind(self.text(*name), Val::unknown(), LocalKind::Var),
             Stmt::Empty(_) | Stmt::YieldBreak { .. } | Stmt::Break { .. } | Stmt::Continue { .. } | Stmt::Error(_) => {}
         }
+    }
+
+    /// The statement of an `if` or a loop. N42: without braces it is a scope
+    /// all the same, and what waits for its end does not wait.
+    fn embedded(&mut self, s: &'a Stmt) {
+        let plain = |sp: Span, word: &str| {
+            let after = self.text(sp).trim_start().strip_prefix(word).map(str::trim_start);
+            after.is_some_and(|t| !t.starts_with(':')).then_some(sp.lo)
+        };
+        let said = match s {
+            Stmt::Defer { span, .. } => plain(*span, "defer")
+                .map(|at| (at, "this `defer` runs at once, at the end of the `if` or the loop's round: `defer::` waits for the end of the method")),
+            Stmt::Expr { expr: Expr::Assign { value, target, .. }, .. }
+                if matches!(&**value, Expr::Prefix { kw: PrefixKw::Scope, .. })
+                    && matches!(&**target, Expr::Ident(s) if self.find_local(self.text(*s)).is_some()) =>
+            {
+                plain(value.span(), "scope").map(|at| (at, "this is gone at once, at the end of the `if` or the loop's round: `scope::` lives to the end of the method"))
+            }
+            _ => None,
+        };
+        if let Some((at, what)) = said {
+            self.warn_at(at, what);
+        }
+        self.scoped(s);
     }
 
     fn scoped(&mut self, s: &'a Stmt) {
@@ -1629,9 +1661,11 @@ impl<'a, 'x> Checker<'a, 'x> {
                 self.dot(*name, want)
             }
             Expr::Prefix { kw, operand, qualifier, .. } => {
-                let _ = qualifier;
                 let v = self.prefix(*kw, operand, want);
                 self.fill(e.span(), operand, &v.ty);
+                if let (PrefixKw::New, Some(q)) = (kw, qualifier) {
+                    self.mixin_alloc(*q, operand, &v.ty);
+                }
                 v
             }
             Expr::Generic { .. } => self.type_expr(e).map_or_else(Val::unknown, |t| Val::of(Ty::Meta(Rc::new(t)))),
@@ -2318,6 +2352,56 @@ impl<'a, 'x> Checker<'a, 'x> {
             }
             _ => Val::unknown(),
         }
+    }
+
+    /// N42: `new:Name! T()` (or of an object whose class has a mixin `Alloc`)
+    /// asks the mixin for the room: `new:(Name!<T>(size, align)) T()`, of
+    /// which lowering knows the size.
+    fn mixin_alloc(&mut self, q: Span, made: &'a Expr, t: &Ty) {
+        let text = self.text(q);
+        let generic = |m: &Mem<'a>| matches!(m.m, Member::Mixin { generic_params, .. } if !generic_params.is_empty());
+        let (name, generic) = if let Some(n) = text.strip_suffix('!') {
+            let n = n.trim_end();
+            let all = self.bare_members(n).map(|m| m.0).unwrap_or_default();
+            let local = || self.src.contains(&format!("mixin {n}<"));
+            (n.to_string(), if all.is_empty() { local() } else { all.iter().any(generic) })
+        } else {
+            let on = match self.find_local(text) {
+                Some(l) => l.val.ty.clone(),
+                None => match self.bare_member(text) {
+                    Some((m, _)) => self.member_ty(&m),
+                    None => return,
+                },
+            };
+            let found = ["AllocTyped", "Alloc"].iter().find_map(|n| {
+                let m = self.ix.members(&on, n).0;
+                m.iter().any(|m| matches!(m.m, Member::Mixin { .. })).then(|| (format!("{text}.{n}"), m.iter().any(generic)))
+            });
+            match found {
+                Some(f) => f,
+                None => return,
+            }
+        };
+        // (Of `T[n]*` a pointer, of a struct itself.)
+        let raw = matches!(made, Expr::Index { .. }) || matches!(made, Expr::Call { callee, .. } if matches!(**callee, Expr::Index { .. }));
+        let of = match t {
+            Ty::Ptr(s) if !raw => (**s).clone(),
+            Ty::Array(..) => {
+                return self.refuse(q, format!("`new:{text}`: NewBF cannot make an array through a mixin: `new:{text} T[n]*` it can"));
+            }
+            t => t.clone(),
+        };
+        // (`new:M! T()`, `new:M! List<T>()`: as it is written there.)
+        let as_said = || match made {
+            Expr::Call { callee, .. } if matches!(**callee, Expr::Ident(_) | Expr::Generic { .. } | Expr::Member { .. }) => Some(self.text(callee.span()).to_string()),
+            _ => None,
+        };
+        let targs = match (generic, self.written(&of).or_else(as_said)) {
+            (false, _) => String::new(),
+            (true, Some(w)) => format!("<{w}>"),
+            (true, None) => return self.refuse(q, format!("`new:{text}`: NewBF does not tell the type made here: write it")),
+        };
+        self.put(q, format!("({name}!{targs}(__newbf_size, __newbf_align))"));
     }
 
     /// N42: `new [&] () => A ~ B`: `B` is a second lambda, that the corlib

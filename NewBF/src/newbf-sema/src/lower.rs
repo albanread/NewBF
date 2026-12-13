@@ -9548,9 +9548,8 @@ struct MixinFrame {
     /// inside the body targets `self.loops.last()` (the caller's innermost loop).
     /// Snapshotted for MX-T4's empty-loop guard verification.
     caller_loops_len: usize,
-    /// N37: its `scope_allocs` frame, and how many name scopes reach into it.
-    frame: usize,
-    scopes: usize,
+    /// N42: the `scope_allocs` frame that `scope:mixin` in it means.
+    target: usize,
     /// The nesting depth of this splice (1 at the outermost mixin call, +1 per
     /// nested `Name!(…)` inside a spliced body). Bounded by `MIXIN_MAX_DEPTH`.
     depth: usize,
@@ -14343,6 +14342,15 @@ fn dlg_box_key(ret: IrType, ps: &[IrType]) -> String {
 }
 
 /// N36: `scope:: T()`, an allocation for the whole method.
+fn body_text_has(b: &MethodBody, src: &str, what: &str) -> bool {
+    let sp = match b {
+        MethodBody::Block(s) => s.span(),
+        MethodBody::Expr(e) => e.span(),
+        MethodBody::None => return false,
+    };
+    sp.text(src).contains(what)
+}
+
 fn is_method_scope(e: &Expr, src: &str) -> bool {
     matches!(e, Expr::Prefix { kw: PrefixKw::Scope, qualifier: None, span, .. }
         if span.text(src).strip_prefix("scope").is_some_and(|r| r.trim_start().starts_with("::")))
@@ -16013,6 +16021,15 @@ fn emit_closure(
 /// the element type — see [`Lowerer::lookup_elem`].
 type Binding = (Value, IrType, Option<IrType>);
 
+/// What a [`Lowerer`] knows of the locals by their names.
+type Told = (
+    HashMap<String, (IrType, Vec<IrType>)>,
+    crate::fxmap::HashSet<String>,
+    crate::fxmap::HashSet<String>,
+    HashMap<String, String>,
+    HashMap<String, Vec<Option<String>>>,
+);
+
 struct Lowerer<'a> {
     fb: FunctionBuilder,
     ret_ty: IrType,
@@ -16259,6 +16276,14 @@ struct Lowerer<'a> {
     /// class). `heap_alloc` of the object takes it and asks the allocator for
     /// the memory instead of `newbf_alloc`.
     custom_alloc: Option<(Value, StructId)>,
+    /// N42: the mixin call that the pending `new` has its room from.
+    mixin_alloc: Option<(Span, String)>,
+    /// N42: the frame of the statement of an `if` or a loop without braces.
+    no_braces: Option<usize>,
+    /// N42: the labels around, each with its `scope_allocs` frame.
+    frame_labels: Vec<(String, usize)>,
+    /// N42: the type parameters of the mixins around, with their names.
+    mixin_targs: Vec<(String, Option<String>)>,
     /// N23: the pending allocator could not serve the allocation.
     custom_alloc_failed: bool,
     /// MS-T7: the module's heap-allocation site table. `heap_alloc` records one
@@ -16366,6 +16391,10 @@ impl<'a> Lowerer<'a> {
             mixin_stack: Vec::new(),
             file_name: file_name.to_string(),
             custom_alloc: None,
+            mixin_alloc: None,
+            no_braces: None,
+            frame_labels: Vec::new(),
+            mixin_targs: Vec::new(),
             custom_alloc_failed: false,
             fallthrough: Vec::new(),
             labels: Vec::new(),
@@ -17408,7 +17437,10 @@ impl<'a> Lowerer<'a> {
     /// N37: the end of a `=> e` body: what `e` made with `scope` goes, after
     /// its value is there.
     fn end_expr_body(&mut self, v: Option<Value>, src: &str) {
-        if self.scope_allocs.iter().all(|f| f.1.is_empty()) {
+        if self.terminated {
+            return self.end_defers(0);
+        }
+        if self.scope_allocs.iter().all(|f| f.1.is_empty()) && self.defer_lists.is_empty() {
             return self.ret(v);
         }
         let slot = v.map(|v| {
@@ -17419,6 +17451,7 @@ impl<'a> Lowerer<'a> {
         self.run_cleanups(Vec::new(), 0, src);
         let v = slot.map(|s| self.fb.load(s, self.ret_ty));
         self.ret(v);
+        self.end_defers(0);
     }
 
     /// Ensure the current (fall-through) block has a terminator.
@@ -17467,12 +17500,70 @@ impl<'a> Lowerer<'a> {
         if matches!(s, Stmt::For { .. } | Stmt::While { .. } | Stmt::DoWhile { .. } | Stmt::Switch { .. } | Stmt::ForEach { .. })
             && let Some(label) = stmt_label(src, s.span().lo as usize)
         {
-            self.labels.push((label, self.loops.len()));
-            self.stmt_inner(s, src);
+            self.labels.push((label.clone(), self.loops.len()));
+            self.labeled_stmt(s, &label, src);
             self.labels.pop();
             return;
         }
+        if matches!(s, Stmt::Block { .. })
+            && let Some(label) = stmt_label(src, s.span().lo as usize)
+        {
+            return self.labeled_stmt(s, &label, src);
+        }
         self.stmt_inner(s, src);
+    }
+
+    /// What is known of the locals by their names.
+    fn locals_told(&self) -> Told {
+        (
+            self.fn_sigs.clone(),
+            self.array_locals.clone(),
+            self.let_locals.clone(),
+            self.local_names.clone(),
+            self.local_targs.clone(),
+        )
+    }
+
+    fn tell(&mut self, t: Told) -> Told {
+        use std::mem::replace;
+        (
+            replace(&mut self.fn_sigs, t.0),
+            replace(&mut self.array_locals, t.1),
+            replace(&mut self.let_locals, t.2),
+            replace(&mut self.local_names, t.3),
+            replace(&mut self.local_targs, t.4),
+        )
+    }
+
+    /// N42: `scope:LABEL T()`, `defer:LABEL …` and `M!:LABEL()` wait for the
+    /// end of the statement of that label.
+    fn labeled_stmt(&mut self, s: &Stmt, label: &str, src: &str) {
+        if self.terminated || !s.span().text(src).contains(&format!(":{label}")) {
+            return self.stmt_inner(s, src);
+        }
+        let frame = self.scope_allocs.len();
+        self.defers.push(Vec::new());
+        self.scope_allocs.push((self.fb.current_block(), Vec::new()));
+        self.frame_labels.push((label.to_string(), frame));
+        self.defer_list(frame, 0);
+        self.stmt_inner(s, src);
+        if !self.terminated {
+            self.run_cleanups(Vec::new(), frame, src);
+        }
+        self.frame_labels.pop();
+        self.scope_allocs.pop();
+        self.defers.pop();
+        self.end_defers(frame);
+    }
+
+    /// The `scope_allocs` frame that `:word` names: the method's (nothing),
+    /// that of the mixin's call, or a label's.
+    fn frame_named(&self, word: &str) -> Option<usize> {
+        match word {
+            "" => Some(1.min(self.scope_allocs.len().saturating_sub(1))),
+            "mixin" => self.mixin_stack.last().map(|m| m.target),
+            l => self.frame_labels.iter().rev().find(|f| f.0 == l).map(|f| f.1),
+        }
     }
 
     /// N35: the call that stands for a mixin with computed text: the text's
@@ -17514,6 +17605,19 @@ impl<'a> Lowerer<'a> {
             self.diag_at(l, src, &format!("no enclosing loop or switch is labeled `{name}`"));
         }
         found
+    }
+
+    /// N42: the statement of an `if` or a loop: a scope of its own, braces or
+    /// not (in `for (…) scope T();` each `T` goes before the next is made).
+    fn embedded(&mut self, s: &Stmt, src: &str) {
+        match s {
+            Stmt::Expr { .. } | Stmt::Defer { .. } => {
+                self.no_braces = Some(self.scope_allocs.len());
+                self.block(std::slice::from_ref(s), src);
+                self.no_braces = None;
+            }
+            s => self.stmt(s, src),
+        }
     }
 
     /// The statements of a block, or of a `switch` arm, in their own scope.
@@ -18220,6 +18324,7 @@ impl<'a> Lowerer<'a> {
                 }
                 self.scope_allocs.pop();
                 self.defers.pop();
+                self.end_defers(self.scope_allocs.len());
             }
             Stmt::If {
                 cond, then, els, ..
@@ -18251,13 +18356,13 @@ impl<'a> Lowerer<'a> {
                     let v = self.coerce(v, fty, dt);
                     self.fb.store(dst, v);
                 }
-                self.stmt(then, src);
+                self.embedded(then, src);
                 if !self.terminated {
                     self.fb.br(join_b);
                 }
                 if let Some(e) = els {
                     self.switch(else_b);
-                    self.stmt(e, src);
+                    self.embedded(e, src);
                     if !self.terminated {
                         self.fb.br(join_b);
                     }
@@ -18277,7 +18382,7 @@ impl<'a> Lowerer<'a> {
                 self.terminated = true;
                 self.switch(body_b);
                 self.loops.push((head, exit, self.scope_allocs.len())); // continue → re-test the head
-                self.stmt(body, src);
+                self.embedded(body, src);
                 self.loops.pop();
                 if !self.terminated {
                     self.fb.br(head);
@@ -18292,7 +18397,7 @@ impl<'a> Lowerer<'a> {
                 self.fb.br(body_b);
                 self.switch(body_b);
                 self.loops.push((cond_b, exit, self.scope_allocs.len()));
-                self.stmt(body, src);
+                self.embedded(body, src);
                 self.loops.pop();
                 // N40: `do { … }` alone runs once.
                 let once = matches!(cond, Expr::Ident(s) if s.lo == s.hi);
@@ -18351,7 +18456,7 @@ impl<'a> Lowerer<'a> {
                 // body → cont
                 self.switch(body_b);
                 self.loops.push((cont, exit, self.scope_allocs.len()));
-                self.stmt(body, src);
+                self.embedded(body, src);
                 self.loops.pop();
                 if !self.terminated {
                     self.fb.br(cont);
@@ -18496,7 +18601,7 @@ impl<'a> Lowerer<'a> {
                     self.terminated = true;
                     self.switch(body_b);
                     self.loops.push((cont, exit, self.scope_allocs.len()));
-                    self.stmt(body, src);
+                    self.embedded(body, src);
                     self.loops.pop();
                     if !self.terminated {
                         self.fb.br(cont);
@@ -18571,7 +18676,7 @@ impl<'a> Lowerer<'a> {
                     self.terminated = true;
                     self.switch(body_b);
                     self.loops.push((cont, exit, self.scope_allocs.len()));
-                    self.stmt(body, src);
+                    self.embedded(body, src);
                     self.loops.pop();
                     if !self.terminated {
                         self.fb.br(cont);
@@ -20536,6 +20641,40 @@ impl<'a> Lowerer<'a> {
         r
     }
 
+    /// N42: `scope:mixin T()`: the object lives as long as the scope the mixin
+    /// was called in.
+    fn mixin_scope_alloc(&mut self, e: &Expr, frame: usize, src: &str) -> (Value, IrType) {
+        let was = self.method_scope_at.replace(e.span().lo);
+        let top = self.scope_allocs.len() - 1;
+        let before = self.scope_allocs[top].1.len();
+        let env = self.last_closure_env.take();
+        let mut r = self.expr(e, src);
+        self.method_scope_at = was;
+        let env = std::mem::replace(&mut self.last_closure_env, env);
+        let mine = if self.scope_allocs[top].1.len() > before { self.scope_allocs[top].1.pop() } else { None };
+        let (obj, site) = match mine {
+            Some(ScopeAlloc::Direct { val, id, .. }) => (val, defer::DeferSite::Free(Some(id))),
+            Some(ScopeAlloc::Slot { slot, id, .. }) => (self.fb.load(slot, IrType::Ptr), defer::DeferSite::Free(Some(id))),
+            Some(ScopeAlloc::RawSlot { slot, .. }) => (self.fb.load(slot, IrType::Ptr), defer::DeferSite::Free(None)),
+            Some(other) => {
+                self.scope_allocs[top].1.push(other);
+                self.diag_at(e.span(), src, "`scope:mixin` of a struct with a destructor is not supported yet");
+                return r;
+            }
+            None => match env {
+                Some(env) => (env, defer::DeferSite::Free(None)),
+                None => return r,
+            },
+        };
+        let keep = self.fb.alloca(r.1);
+        self.fb.store(keep.clone(), r.0);
+        let li = self.defer_list(frame, 0);
+        self.adopt_frame(frame);
+        self.add_node(li, vec![(obj, IrType::Ptr)], site);
+        r.0 = self.fb.load(keep, r.1);
+        r
+    }
+
     fn chain_alloc(&mut self, obj: Value, id: Option<StructId>) -> ScopeAlloc {
         let slot = self.fb.entry_null_slot();
         let node = self.heap_alloc(Value::int(16, IrType::I64), AllocKind::Raw, IrType::Ptr, None);
@@ -20883,12 +21022,6 @@ impl<'a> Lowerer<'a> {
             }
             return r;
         }
-        if self.scope_allocs.len() > 2
-            && self.method_scope_at != Some(e.span().lo)
-            && is_method_scope(e, src)
-        {
-            return self.method_scope_alloc(e, src);
-        }
         if !self.structs.type_members.is_empty()
             && let Some(e2) = self.member_not_type(e, src)
         {
@@ -20956,6 +21089,9 @@ impl<'a> Lowerer<'a> {
         // it); `scope $"…"` frees it with the enclosing scope.
         if let Expr::Prefix { kw: kw @ (PrefixKw::New | PrefixKw::Scope), operand, .. } = e
             && let Expr::Interp { parts, .. } = strip_parens(operand)
+            && (self.method_scope_at == Some(e.span().lo)
+                || self.mixin_stack.is_empty() && self.scope_allocs.len() <= 2
+                || !e.span().text(src).trim_start_matches("scope").trim_start().starts_with(':'))
         {
             let (v, t) = self.lower_interp(parts, src);
             if *kw == PrefixKw::Scope
@@ -21010,6 +21146,24 @@ impl<'a> Lowerer<'a> {
             })
         {
             return self.expr(&e2, src);
+        }
+        // (The object itself, after what is done with it.)
+        if self.scope_allocs.len() > 2
+            && self.method_scope_at != Some(e.span().lo)
+            && is_method_scope(e, src)
+        {
+            return self.method_scope_alloc(e, src);
+        }
+        if let Expr::Prefix { kw: PrefixKw::Scope, qualifier: Some(q), .. } = e
+            && q.text(src) != "append"
+            && self.method_scope_at != Some(e.span().lo)
+        {
+            let q = q.text(src);
+            if let Some(frame) = self.frame_named(q) {
+                return self.mixin_scope_alloc(e, frame, src);
+            }
+            let what = if q == "mixin" { "the scope that a mixin is called in, and this is no mixin".into() } else { format!("what is labeled `{q}`, and nothing around it is") };
+            self.diag_at(e.span(), src, &format!("`scope:{q}` lives as long as {what}"));
         }
         // N35: `d.TryGetValue(k, let v)` is `out let v`, as upstream.
         if let Expr::Call { span, callee, args } = e
@@ -22140,6 +22294,17 @@ impl<'a> Lowerer<'a> {
                 span,
                 qualifier: Some(q),
             } if self.custom_alloc.is_none() && !matches!(q.text(src), "mixin" | "append") => {
+                // N42: `new:(Name!(__newbf_size, __newbf_align)) T()`.
+                if q.text(src).contains("__newbf_size") {
+                    let was = self.mixin_alloc.replace((*q, src.to_string()));
+                    let without = Expr::Prefix { kw: PrefixKw::New, operand: operand.clone(), span: *span, qualifier: None };
+                    let r = self.expr(&without, src);
+                    if self.mixin_alloc.take().is_some() {
+                        self.diag_at(*q, src, "NewBF cannot make this through a mixin");
+                    }
+                    self.mixin_alloc = was;
+                    return r;
+                }
                 // N22: `new:alloc T()` — `heap_alloc` takes the allocator.
                 // N23: a qualifier that is no allocator, or an allocation the
                 // allocator cannot serve, is an error, never the default heap.
@@ -25221,6 +25386,21 @@ impl<'a> Lowerer<'a> {
         let mixin_snap = self.mixin_stack.len();
         let loops_snap = self.loops.len();
 
+        // N42: what `:mixin` means in it: the scope of the call, or the one
+        // `M!::()` and `M!:LABEL()` name.
+        let after = src.get(callee.span().hi as usize..).unwrap_or("").trim_start().strip_prefix('!').unwrap_or("").trim_start();
+        let target_frame = match after.strip_prefix(':').map(str::trim_start) {
+            None => scope_allocs_snap.saturating_sub(1),
+            Some(r) => {
+                let r = r.strip_prefix(':').unwrap_or(r);
+                let word = r.split(|c: char| !(c.is_alphanumeric() || c == '_')).next().unwrap_or("");
+                self.frame_named(word).unwrap_or_else(|| {
+                    self.diag_at(callee.span(), src, &format!("`{name}!:{word}`: nothing around it is labeled `{word}`"));
+                    scope_allocs_snap.saturating_sub(1)
+                })
+            }
+        };
+
         // 6. Push the lockstep frame (mirrors `Stmt::Block`, 6200-6202) so params
         //    + body-locals live in a fresh scope and don't leak into the caller.
         self.scopes.push(HashMap::default());
@@ -25238,10 +25418,18 @@ impl<'a> Lowerer<'a> {
             // `self.loops.last()` (the caller's innermost). Snapshotted for the
             // empty-loop guard (checked above) and the post-splice restore.
             caller_loops_len: loops_snap,
-            frame: scope_allocs_snap,
-            scopes: scopes_snap + 1,
+            target: target_frame,
             depth,
         });
+
+        // N42: a `scope:mixin` or `defer:mixin` waits for the end of the
+        // caller's scope, whose list must be there before any exit.
+        if matches!(&def.body, MethodBody::Block(_) | MethodBody::Expr(_))
+            && body_text_has(&def.body, body_src, ":mixin")
+            && !self.defer_drain
+        {
+            self.defer_list(target_frame, 0);
+        }
 
         // 7. PARAM-BIND-ONCE (§3.3 step 6): evaluate each arg EXACTLY ONCE in the
         //    caller's context, store into a fresh alloca, and bind the param name
@@ -25250,8 +25438,10 @@ impl<'a> Lowerer<'a> {
         //    (proven by `mixin_arg_once`). `VarInfer` infers the slot type from
         //    the arg's lowered type (no declared-type coercion).
         let caller_env = self.env;
+        let targs_snap = self.mixin_targs.len();
+        let written: Vec<_> = type_args.iter().map(|t| (lower_value_ty(t, src, self.structs, self.env), self.mixin_targ_of(t, src))).collect();
         let mut env: Vec<(String, IrType)> =
-            def.generic_params.iter().zip(type_args).map(|(g, t)| (g.clone(), lower_value_ty(t, src, self.structs, self.env))).collect();
+            def.generic_params.iter().zip(written).map(|(g, (t, n))| self.mixin_targ_named(g, t, n)).collect();
         // (Those of the generic class it is a member of.)
         let mut at = own.as_ref().and_then(|o| o.0);
         while let Some(id) = at {
@@ -25311,7 +25501,8 @@ impl<'a> Lowerer<'a> {
                         if !env.iter().any(|(n, _)| n == g)
                             && let Some(told) = self.mixin_targ(of, g, t, elem, body_src)
                         {
-                            env.push((g.clone(), self.targ_by(told, place, src)));
+                            let n = self.mixin_targ_by(of, g, place, src, body_src);
+                            env.push(self.mixin_targ_named(g, told, n));
                         }
                     }
                 }
@@ -25342,7 +25533,10 @@ impl<'a> Lowerer<'a> {
                 let told: Vec<_> = untold.iter().map(|g| ((*g).clone(), self.mixin_targ(of, g, t, elem, body_src))).collect();
                 for (g, t) in told {
                     match t {
-                        Some(t) => env.push((g, self.targ_by(t, a, src))),
+                        Some(t) => {
+                            let n = self.mixin_targ_by(of, &g, a, src, body_src);
+                            env.push(self.mixin_targ_named(&g, t, n));
+                        }
                         None => self.diag_at(a.span(), src, &format!("cannot tell what `{g}` of the mixin `{name}` is from this argument")),
                     }
                 }
@@ -25442,13 +25636,7 @@ impl<'a> Lowerer<'a> {
             self.bind(&own_name, slot, slot_ty, elem);
         }
 
-        let told = (
-            self.fn_sigs.clone(),
-            self.array_locals.clone(),
-            self.let_locals.clone(),
-            self.local_names.clone(),
-            self.local_targs.clone(),
-        );
+        let told = self.locals_told();
         for (own_name, name, targs) in said {
             if let Some(n) = name {
                 self.local_names.insert(own_name.clone(), n);
@@ -25529,13 +25717,37 @@ impl<'a> Lowerer<'a> {
             loops_snap, frame.caller_loops_len,
             "MixinFrame.caller_loops_len must equal the pre-splice loop depth"
         );
+        // N42: what the mixin deferred and made with `scope` ends with it (it
+        // was forgotten), after its value is there.
+        let mut yielded = yielded;
+        if !self.terminated {
+            let defs: Vec<_> = self.defers[defers_snap..].iter().flatten().cloned().collect();
+            let any = !defs.is_empty()
+                || self.scope_allocs[scope_allocs_snap..].iter().any(|f| !f.1.is_empty())
+                || !self.lists_from(scope_allocs_snap).is_empty();
+            if any {
+                let slot = match &yielded {
+                    Some((v, t)) if !matches!(t, IrType::Void) && !matches!(v, Value::Const(_)) => {
+                        let slot = self.fb.alloca(*t);
+                        self.fb.store(slot.clone(), v.clone());
+                        Some((slot, *t))
+                    }
+                    _ => None,
+                };
+                self.run_cleanups(defs, scope_allocs_snap, body_src);
+                if let Some((slot, t)) = slot {
+                    yielded = Some((self.fb.load(slot, t), t));
+                }
+            }
+        }
         self.scopes.truncate(scopes_snap);
         self.defers.truncate(defers_snap);
         self.scope_allocs.truncate(scope_allocs_snap);
         self.end_defers(scope_allocs_snap);
         self.loops.truncate(frame.caller_loops_len);
         self.mixin_stack.truncate(mixin_snap);
-        (self.fn_sigs, self.array_locals, self.let_locals, self.local_names, self.local_targs) = told;
+        self.tell(told);
+        self.mixin_targs.truncate(targs_snap);
 
         // 10. Result. A value-yielding call returns the captured yield (or, after
         //     an always-escaping body where `terminated` is set, a dead-code
@@ -26858,11 +27070,11 @@ impl<'a> Lowerer<'a> {
             self.fb.store(var.clone(), v);
             self.scopes.push(HashMap::default());
             self.bind(text, var, to, None);
-            self.stmt(body, src);
+            self.embedded(body, src);
             self.scopes.pop();
             return;
         }
-        self.stmt(body, src);
+        self.embedded(body, src);
     }
 
     /// N38: `@x` in the body of `for (let x in …)`: the enumerator, or the
@@ -28667,6 +28879,22 @@ impl<'a> Lowerer<'a> {
             Some(None) => self.diag_at(ty.span(), src, "NewBF does not tell which pointer or array this is the `typeof` of"),
             None => {}
         }
+        // N42: `void`, and an interface.
+        let plain = match resolved {
+            IrType::Void => Some(("void.$type".to_string(), "void".to_string(), None, 0, 2)),
+            IrType::Ref(id) if is_interface(self.structs, id) => {
+                let i = id.0 as usize;
+                Some((format!("{}$itype", type_global_name(&self.structs.prefixes[i])), shown_name(self.structs, i), None, 8, 1024))
+            }
+            _ => None,
+        };
+        if let Some(spec) = plain {
+            let g = note_value_type(spec);
+            return (self.fb.global_addr(g), result_ty);
+        }
+        if made.is_none() && !(PRELUDE_FILE_BASE..GENERATOR_FILE_BASE).contains(&ty.span().file.0) {
+            self.diag_at(ty.span(), src, &format!("NewBF does not tell the `typeof` of `{}` here", ty.span().text(src)));
+        }
         // Non-class / unresolved → the registry sentinel (never null).
         (self.fb.global_addr(TYPE_UNKNOWN_GLOBAL.to_string()), result_ty)
     }
@@ -28812,8 +29040,8 @@ impl<'a> Lowerer<'a> {
     fn alloc_qualifier_diag(&mut self, q: Span, src: &str, is_new: bool) -> Option<String> {
         let qn = q.text(src);
         let kw = if is_new { "new" } else { "delete" };
-        if src.get(q.hi as usize..).is_some_and(|t| t.trim_start().starts_with('!')) {
-            return Some(format!("`{kw}:{qn}!`: mixin allocators are not supported yet"));
+        if qn.ends_with('!') {
+            return Some(format!("`{kw}:{qn}`: NewBF does not find this mixin"));
         }
         if matches!(qn, "append") || qn == "null" && !is_new || self.custom_allocator(q, src).is_some() {
             return None;
@@ -28912,6 +29140,22 @@ impl<'a> Lowerer<'a> {
             AllocKind::Raw => Some(None),
             AllocKind::Array { .. } => None,
         };
+        if obj.is_some()
+            && let Some((q, src)) = self.mixin_alloc.take()
+        {
+            // N42: the room comes from a mixin, and is cleared here.
+            self.scopes.push(Default::default());
+            let align = obj.flatten().map_or(16, |id| ty_layout(self.structs, IrType::Struct(id)).1.max(8));
+            for (n, v) in [("__newbf_size", size.clone()), ("__newbf_align", Value::int(align as i128, IrType::I64))] {
+                let at = self.fb.alloca(IrType::I64);
+                self.fb.store(at.clone(), v);
+                self.bind(n, at, IrType::I64, None);
+            }
+            let (p, _) = self.expr(&newbf_parser::parse_expr_at(&src, q), &src);
+            self.scopes.pop();
+            self.fb.call("memset", vec![p.clone(), Value::int(0, IrType::I32), size], IrType::Ptr);
+            return p;
+        }
         if let Some(obj) = obj
             && let Some((alloc, aid)) = self.custom_alloc.take()
         {
@@ -29342,6 +29586,27 @@ impl<'a> Lowerer<'a> {
                 set(self, "mKind", kind(5));
                 set(self, "mStr", out);
                 set(self, "mOwned", Value::bool(true));
+            }
+            // N42: a `T` that is an array, or a pointer, in generic code.
+            IrType::Ptr
+                if let Some((_, name)) = key.as_deref().filter(|k| names::is_ptr_name(k)).and_then(|k| k.split_once('|'))
+                    && name != "char8*" =>
+            {
+                let pid = self.structs.by_name.raw("__NewBFPointer").copied().filter(|_| !name.ends_with(']'));
+                if let Some(pid) = pid {
+                    let p = self.fb.alloca(IrType::Struct(pid));
+                    let of = if name == "void*" { Value::Const(Const::Null) } else { Value::str(name.to_string()) };
+                    for (f, v) in [("mVal", v), ("mType", of)] {
+                        if let Some(i) = field_pos(self.structs, pid, f) {
+                            let a = self.fb.field_addr(p.clone(), pid, i as u32);
+                            self.fb.store(a, v);
+                        }
+                    }
+                    let p = self.fb.load(p, IrType::Struct(pid));
+                    return self.make_format_arg_of(p, IrType::Struct(pid), elem, true);
+                }
+                set(self, "mKind", kind(7));
+                set(self, "mCStr", Value::str(name.to_string()));
             }
             // A string literal (`char8*`, NUL-terminated).
             IrType::Ptr => {
@@ -30666,6 +30931,7 @@ impl<'a> Lowerer<'a> {
         let _ = span;
         self.scope_allocs.pop();
         self.defers.pop();
+        self.end_defers(self.scope_allocs.len());
         self.scopes.pop();
         r
     }

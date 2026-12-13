@@ -293,7 +293,7 @@ fn tuple_name(elems: &[Option<String>]) -> Option<String> {
 const ARRAY: &str = "[]";
 
 /// A name that tells an array or a pointer, which show as nothing.
-fn is_ptr_name(n: &str) -> bool {
+pub(super) fn is_ptr_name(n: &str) -> bool {
     n.starts_with(ARRAY) || n.starts_with('*')
 }
 
@@ -538,6 +538,9 @@ impl Lowerer<'_> {
         if let Some(n) = self.env.iter().find(|(n, _)| n == p).and_then(|(_, t)| name_of_targ(*t)) {
             return Some(n);
         }
+        if let Some((_, n)) = self.mixin_targs.iter().rev().find(|(g, _)| g == p) {
+            return n.clone().filter(|n| !is_ptr_name(n));
+        }
         let key = self.targ_key(p)?;
         let names = TARG_NAMES.with(|t| {
             let t = &mut *t.borrow_mut();
@@ -580,6 +583,9 @@ impl Lowerer<'_> {
     }
 
     fn stands_for_array(&self, p: &str, e: &Expr, src: &str) -> bool {
+        if let Some((_, n)) = self.mixin_targs.iter().rev().find(|(g, _)| g == p) {
+            return n.as_ref().is_some_and(|n| n.starts_with(ARRAY));
+        }
         let Some(key) = self.targ_key(p) else { return false };
         let names = TARG_NAMES.with(|t| {
             let t = &mut *t.borrow_mut();
@@ -607,18 +613,64 @@ impl Lowerer<'_> {
     /// N42: the `Type` of the pointer or the array that the type parameter
     /// `p` is here; `Err` where it is several.
     pub(super) fn ptr_targ(&self, p: &str) -> Result<Option<(String, String)>, ()> {
-        let Some(key) = self.targ_key(p) else { return Ok(None) };
-        let names = TARG_NAMES.with(|t| {
-            let t = &mut *t.borrow_mut();
-            let names = t.before.get(&key).cloned().unwrap_or_default();
-            t.asked.insert(key);
-            names
-        });
+        let names = self.ptr_names(p);
         if names.len() > 1 {
             return Err(());
         }
         let of = names.first().and_then(|n| n.strip_prefix(ARRAY).or_else(|| n.strip_prefix('*'))?.split_once('|'));
         Ok(of.map(|(k, n)| (k.to_string(), n.to_string())))
+    }
+
+    fn ptr_names(&self, p: &str) -> BTreeSet<String> {
+        if let Some((_, n)) = self.mixin_targs.iter().rev().find(|(g, _)| g == p) {
+            return n.iter().cloned().collect();
+        }
+        let Some(key) = self.targ_key(p) else { return BTreeSet::new() };
+        TARG_NAMES.with(|t| {
+            let t = &mut *t.borrow_mut();
+            let names = t.before.get(&key).cloned().unwrap_or_default();
+            t.asked.insert(key);
+            names
+        })
+    }
+
+    /// N42: the name `n` as the caller of a mixin knows it, whose own `T` the
+    /// mixin does not.
+    fn name_here(&self, n: Option<String>) -> Option<String> {
+        let n = n?;
+        match n.strip_prefix('\'') {
+            Some(p) if self.lookup_generic_param(p) == Some(IrType::Ptr) => {
+                let names = self.ptr_names(p);
+                (names.len() == 1).then(|| names.into_iter().next()).flatten().filter(|n| !n.is_empty())
+            }
+            Some(_) => self.told(Some(n), None),
+            None => Some(n),
+        }
+    }
+
+    /// The type parameter `g` of a mixin is `t`, as `name` says.
+    pub(super) fn mixin_targ_named(&mut self, g: &str, t: IrType, name: Option<String>) -> (String, IrType) {
+        let n = self.name_here(name);
+        self.mixin_targs.push((g.to_string(), n.clone()));
+        (g.to_string(), match n {
+            Some(n) if !n.starts_with('(') => called(t, n),
+            _ => t,
+        })
+    }
+
+    /// What `g`, in the type `of` of the parameter that `e` is given for, is.
+    pub(super) fn mixin_targ_by(&self, of: &AstType, g: &str, e: &Expr, src: &str, body_src: &str) -> Option<String> {
+        let AstType::Path { segments, .. } = of else { return None };
+        let last = segments.last()?;
+        if last.args.is_empty() {
+            return (last.name.text(body_src) == g).then(|| self.raw_name(e, src)).flatten();
+        }
+        let at = last.args.iter().position(|a| matches!(a, AstType::Path { segments, .. } if segments.len() == 1 && segments[0].name.text(body_src) == g))?;
+        self.targs_of_expr(e, src)?.get(at)?.clone()
+    }
+
+    pub(super) fn mixin_targ_of(&self, ty: &AstType, src: &str) -> Option<String> {
+        self.ty_name(ty, src)
     }
 
     /// The local `local` is the field `field` of `id`.
@@ -638,8 +690,8 @@ impl Lowerer<'_> {
         self.array_or(self.raw_name(e, src)?, e, src)
     }
 
-    /// N42: `t`, that the argument `e` has told a mixin's type parameter to
-    /// be, with its name.
+    /// N42: `t`, that the argument `e` has told a type parameter to be, with
+    /// its name.
     pub(super) fn targ_by(&self, t: IrType, e: &Expr, src: &str) -> IrType {
         match t.is_int().then(|| self.quiet_name_of(e, src)).flatten() {
             Some(n) => called(t, n),
@@ -968,6 +1020,21 @@ impl Lowerer<'_> {
                 self.arg_boxes.push((v.clone(), n));
             }
             return;
+        }
+        // N42: a `T` that is a pointer or an array here.
+        if t == IrType::Ptr
+            && let Some(n) = self.raw_name(e, src)
+            && let Some(p) = n.strip_prefix('\'')
+            && self.lookup_generic_param(p) == Some(IrType::Ptr)
+        {
+            let names = self.ptr_names(p);
+            match names.first() {
+                Some(_) if names.len() > 1 => self.diag_at(e.span(), src, &format!(
+                    "`{p}` is one pointer or array here and another elsewhere, which are one type in NewBF's generics: it cannot tell which to show or box"
+                )),
+                Some(n) if !n.is_empty() => self.arg_boxes.push((v.clone(), n.clone())),
+                _ => {}
+            }
         }
         if let IrType::Struct(id) = t
             && self.is_tuple_struct(id)

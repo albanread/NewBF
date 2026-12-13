@@ -565,7 +565,8 @@ impl<'a> Parser<'a> {
                 } else
                 if matches!(self.kind(), TokenKind::Ident | TokenKind::Keyword(_)) {
                     self.bump();
-                    Some(q)
+                    // (N42: `new:ScopedAlloc! T()`, with its `!`.)
+                    if matches!(kw, PrefixKw::New) && self.eat(TokenKind::Bang) { Some(self.finish(q.lo)) } else { Some(q) }
                 } else {
                     self.error("expected qualifier after `:`");
                     None

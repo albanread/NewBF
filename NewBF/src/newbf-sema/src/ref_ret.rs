@@ -271,8 +271,17 @@ fn stmt_uses(s: &Stmt, src: &str, props: &HashSet<&str>, methods: &HashSet<&str>
 }
 
 fn uses(e: &Expr, src: &str, props: &HashSet<&str>, methods: &HashSet<&str>, out: &mut Edits) {
+    // (`R!(a)` calls a mixin, whatever else is called `R`.)
+    let mut mixins = Vec::new();
+    walk_exprs(e, &mut |x| {
+        if let Expr::MixinCall { callee, .. } = x {
+            mixins.push(callee.span().lo);
+        }
+        true
+    });
     let mut f = |x: &Expr| {
         let hit = match x {
+            Expr::Ident(n) if mixins.contains(&n.lo) => false,
             Expr::Ident(n) | Expr::Member { name: n, conditional: false, .. } => props.contains(n.text(src)),
             Expr::Call { callee, .. } => {
                 let mut c = &**callee;

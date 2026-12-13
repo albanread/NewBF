@@ -379,7 +379,7 @@ namespace P6
 			if (h2.mSum != 42) return 11;
 			mixin Keep(int n) { scope:mixin int[n] }
 			int[] kept = null;
-			if (a == 1) { kept = Keep!:mixin(5); kept[4] = 6; }
+			if (a == 1) { kept = Keep!::(5); kept[4] = 6; }
 			if (kept.Count != 5) return 13;
 			return 0;
 		}
