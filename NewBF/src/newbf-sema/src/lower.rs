@@ -215,6 +215,8 @@ struct StructTable {
     /// for it, and back: the name and the type of the value.
     val_boxes: HashMap<String, StructId>,
     box_vals: HashMap<StructId, (String, IrType)>,
+    /// N42: what the elements of the tuples in the boxes of a key are called.
+    tuple_boxes: RefCell<HashMap<String, std::collections::BTreeSet<String>>>,
     /// N19: the static-member prefixes `using static X;` brings into scope
     /// (`"Tests.Outer"` → `"Tests.Outer."` and `"Outer."`). Program-wide: a
     /// bare name falls back to them only when nothing else resolves it.
@@ -510,6 +512,8 @@ struct StructTable {
     /// N16: a generic local function, by its base `$localfn{N}` symbol: its
     /// type parameter names, return type and params (lowered per instance).
     gen_local_fns: HashMap<String, (Vec<String>, AstType, Vec<AstParam>)>,
+    /// N42: those whose bodies use their type parameters.
+    local_fn_generic: HashSet<Span>,
     /// N16: generic local function instances asked for by a call:
     /// `(base symbol, instance symbol, type arguments)`, emitted from a
     /// worklist (an instance's body may ask for more).
@@ -4079,7 +4083,19 @@ fn emit_box_texts(structs: &StructTable, m: &mut Module, string: StructId) -> Ha
         let none = HashMap::default();
         let mut lw = Lowerer::new(fb, IrType::Void, &none, structs, &[], None, "", &mut m.alloc_sites);
         let v = if en { Value::Param(0) } else { lw.fb.load(Value::Param(0), *ty) };
-        lw.append_value_text(v, *ty, en.then(|| key.clone()), &Value::Param(1), IrType::Struct(fa));
+        let names = structs.tuple_boxes.borrow().get(key).cloned().unwrap_or_default();
+        if names.len() > 1 {
+            let show = |n: &str| if n.is_empty() { "numbers".to_string() } else { format!("`{n}`") };
+            let all: Vec<String> = names.iter().map(|n| show(n)).collect();
+            LOWER_DIAGS.with(|d| {
+                d.borrow_mut().push(format!(
+                    "error: tuples of {} are put into `Object`s, which are one type there: NewBF cannot tell how to show them",
+                    all.join(" and of ")
+                ))
+            });
+        }
+        let name = if en { Some(key.clone()) } else { names.into_iter().next() };
+        lw.append_value_text(v, *ty, name, &Value::Param(1), IrType::Struct(fa));
         lw.ret(None);
         let f = lw.fb.finish();
         m.add_function(f);
@@ -4679,11 +4695,25 @@ fn record_method_inst<'a>(
     }
     // N40: a type argument's own instance first (`M<Box<int>>`), as
     // `record_inst` has it: it was a pointer where nothing else named it yet.
+    // N42: so a tuple's shape and its elements' (`M<(A, B)>`).
     fn open(a: &AstType, src: &str, t: &StructTable, env: TyEnv) -> bool {
         targ_is_abstract(a, src, t, env)
-            || matches!(a, AstType::Path { segments, .. } if segments.iter().any(|s| s.args.iter().any(|a| open(a, src, t, env))))
+            || match a {
+                AstType::Path { segments, .. } => segments.iter().any(|s| s.args.iter().any(|a| open(a, src, t, env))),
+                AstType::Tuple { elems, .. } => elems.iter().any(|a| open(a, src, t, env)),
+                AstType::Nullable { inner, .. } | AstType::Array { inner, .. } | AstType::Pointer { inner, .. } | AstType::Sized { inner, .. } => {
+                    open(inner, src, t, env)
+                }
+                _ => false,
+            }
+    }
+    if targs.iter().any(|a| open(a, src, t, env)) {
+        return;
     }
     for a in targs {
+        if matches!(a, AstType::Tuple { .. } | AstType::Nullable { .. } | AstType::Sized { .. } | AstType::Array { .. } | AstType::Pointer { .. }) {
+            use_in_type(a, src, generics, gmethods, t, seen, monos, env);
+        }
         if matches!(a, AstType::Path { segments, .. }
             if segments.iter().any(|s| !s.args.is_empty()) || segments.len() == 1 && t.alias_tpls.contains_key(segments[0].name.text(src)))
             && !open(a, src, t, env)
@@ -5316,7 +5346,7 @@ fn collect_insts_stmt<'a>(
         Stmt::YieldReturn { value, .. } => collect_insts_expr(
             value, src, generics, gmethods, t, seen, monos, env, cur_owner, locals,
         ),
-        Stmt::LocalFunction { return_ty, generic_params, params, body, .. } => {
+        Stmt::LocalFunction { name, return_ty, generic_params, params, body, .. } => {
             if generic_params.is_empty() {
                 for ty in params.iter().map(|p| &p.ty).chain([return_ty]) {
                     use_in_type(ty, src, generics, gmethods, t, seen, monos, env);
@@ -5325,6 +5355,16 @@ fn collect_insts_stmt<'a>(
             let mark = locals.len();
             collect_insts_stmt(body, src, generics, gmethods, t, seen, monos, env, cur_owner, locals);
             locals.truncate(mark);
+            let told = match generic_params.as_slice() {
+                [] => Vec::new(),
+                _ => EXTRA_LOCALS.with(|e| e.borrow().iter().filter(|(at, _)| at == name).map(|(_, t)| t.clone()).collect::<Vec<_>>()),
+            };
+            for tys in told {
+                let mut env = env.to_vec();
+                env.extend(generic_params.iter().zip(&tys).filter_map(|(g, ty)| Some((g.name.text(src).to_string(), ty.found(t)?))));
+                collect_insts_stmt(body, src, generics, gmethods, t, seen, monos, &env, cur_owner, locals);
+                locals.truncate(mark);
+            }
         }
         Stmt::YieldBreak { .. } => {}
         Stmt::For {
@@ -8897,6 +8937,11 @@ fn lambda_bodies_in<'a>(e: &'a Expr, out: &mut Vec<&'a Stmt>) {
     }
 }
 
+/// Whether the text of a body has `n` as a word.
+fn type_word(text: &str, n: &str) -> bool {
+    text.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| w == n)
+}
+
 fn collect_local_fns_stmt<'a>(
     stmt: &'a Stmt,
     src: &'a str,
@@ -8922,6 +8967,11 @@ fn collect_local_fns_stmt<'a>(
             let sym = format!("$localfn{}", structs.local_fn_syms.len());
             structs.local_fn_syms.insert(*name, sym.clone());
             let gnames = generic_params.iter().map(|g| g.name.text(src).to_string()).collect();
+            let gnames: Vec<String> = gnames;
+            let text = body.span().text(src);
+            if text.contains('<') && gnames.iter().any(|g| type_word(text, g)) {
+                structs.local_fn_generic.insert(*name);
+            }
             structs.gen_local_fns.insert(sym.clone(), (gnames, return_ty.clone(), params.clone()));
             emits.push((sym, IrType::Void, params, &**body, src, None));
             collect_local_fns_stmt(body, src, structs, emits);
@@ -10822,10 +10872,16 @@ pub(crate) fn walk_exprs<'a>(e: &'a Expr, f: &mut dyn FnMut(&'a Expr) -> bool) {
             walk_exprs(then, f);
             walk_exprs(els, f);
         }
-        Expr::Call { callee, args, .. } | Expr::Index { base: callee, args, .. } => {
+        Expr::Call { callee, args, .. } | Expr::MixinCall { callee, args, .. } | Expr::Index { base: callee, args, .. } => {
             walk_exprs(callee, f);
             args.iter().for_each(|x| walk_exprs(x, f));
         }
+        // N42: `$"{q.Place}"`.
+        Expr::Interp { parts, .. } => parts.iter().for_each(|p| {
+            if let InterpPart::Hole(x) = p {
+                walk_exprs(x, f);
+            }
+        }),
         Expr::Tuple { elems, .. } => elems.iter().for_each(|x| walk_exprs(x, f)),
         Expr::Lambda { body, .. } => for_each_stmt_expr(body, &mut |x| walk_exprs(x, f)),
         Expr::Block { stmts, value, .. } => {
@@ -12019,9 +12075,12 @@ pub fn lower_program(files: &[SourceFile<'_>], _program: &Program) -> Module {
     let mut extra_n: Vec<TupElem> = Vec::new();
     let mut extra_s: Vec<TupElem> = Vec::new();
     let mut extra_b: Vec<(String, TupElem)> = Vec::new();
+    let mut extra_l: Vec<(Span, Vec<TupElem>)> = Vec::new();
     names::targ_names_start();
     for round in 0.. {
         EXTRA_BOXES.with(|e| *e.borrow_mut() = extra_b.clone());
+        EXTRA_LOCALS.with(|e| *e.borrow_mut() = extra_l.clone());
+        MISSING_LOCALS.with(|e| e.borrow_mut().clear());
         MISSING_BOXES.with(|e| e.borrow_mut().clear());
         EXTRA_TUPLES.with(|e| *e.borrow_mut() = extra.clone());
         EXTRA_NULLABLES.with(|e| *e.borrow_mut() = extra_n.clone());
@@ -12035,12 +12094,15 @@ pub fn lower_program(files: &[SourceFile<'_>], _program: &Program) -> Module {
         let missing_s = MISSING_SPANS.with(|e| std::mem::take(&mut *e.borrow_mut()));
         let mut fresh_b = MISSING_BOXES.with(|e| std::mem::take(&mut *e.borrow_mut()));
         fresh_b.retain(|b| !extra_b.contains(b));
+        let mut fresh_l = MISSING_LOCALS.with(|e| std::mem::take(&mut *e.borrow_mut()));
+        fresh_l.retain(|l| !extra_l.contains(l));
         let fresh: Vec<Vec<TupElem>> = missing.into_iter().filter(|s| !extra.contains(s)).collect();
         let fresh_n: Vec<TupElem> = missing_n.into_iter().filter(|s| !extra_n.contains(s)).collect();
         let fresh_s: Vec<TupElem> = missing_s.into_iter().filter(|s| !extra_s.contains(s)).collect();
         let names_changed = names::targ_names_round();
-        if (fresh.is_empty() && fresh_n.is_empty() && fresh_s.is_empty() && fresh_b.is_empty() && !names_changed) || round == 6 {
+        if (fresh.is_empty() && fresh_n.is_empty() && fresh_s.is_empty() && fresh_b.is_empty() && fresh_l.is_empty() && !names_changed) || round == 6 {
             EXTRA_BOXES.with(|e| e.borrow_mut().clear());
+            EXTRA_LOCALS.with(|e| e.borrow_mut().clear());
             EXTRA_TUPLES.with(|e| e.borrow_mut().clear());
             EXTRA_NULLABLES.with(|e| e.borrow_mut().clear());
             EXTRA_SPANS.with(|e| e.borrow_mut().clear());
@@ -12048,6 +12110,7 @@ pub fn lower_program(files: &[SourceFile<'_>], _program: &Program) -> Module {
         }
         extra_s.extend(fresh_s);
         extra_b.extend(fresh_b);
+        extra_l.extend(fresh_l);
         for f in fresh {
             if !extra.contains(&f) {
                 extra.push(f);
@@ -12097,6 +12160,26 @@ enum TupElem {
     Names(Vec<String>),
 }
 
+impl TupElem {
+    fn of(ty: IrType, t: &StructTable) -> TupElem {
+        match ty {
+            IrType::Struct(id) => TupElem::Struct(t.defs[id.0 as usize].name.clone()),
+            IrType::Ref(id) => TupElem::Ref(t.defs[id.0 as usize].name.clone()),
+            other => TupElem::Plain(other),
+        }
+    }
+
+    fn found(&self, t: &StructTable) -> Option<IrType> {
+        let id = |n: &String| t.defs.iter().position(|d| &d.name == n).map(|i| StructId(i as u32));
+        match self {
+            TupElem::Plain(ty) => Some(*ty),
+            TupElem::Struct(n) => id(n).map(IrType::Struct),
+            TupElem::Ref(n) => id(n).map(IrType::Ref),
+            TupElem::Names(_) => None,
+        }
+    }
+}
+
 thread_local! {
     /// N29: tuple shapes lowering met without a registered struct.
     static MISSING_TUPLES: RefCell<Vec<Vec<TupElem>>> = const { RefCell::new(Vec::new()) };
@@ -12114,6 +12197,10 @@ thread_local! {
     /// class; and those to make one for.
     static MISSING_BOXES: RefCell<Vec<(String, TupElem)>> = const { RefCell::new(Vec::new()) };
     static EXTRA_BOXES: RefCell<Vec<(String, TupElem)>> = const { RefCell::new(Vec::new()) };
+    /// N42: what the type parameters of a generic local function (by where its
+    /// name stands) were in the calls of it, for the generics it uses itself.
+    static MISSING_LOCALS: RefCell<Vec<(Span, Vec<TupElem>)>> = const { RefCell::new(Vec::new()) };
+    static EXTRA_LOCALS: RefCell<Vec<(Span, Vec<TupElem>)>> = const { RefCell::new(Vec::new()) };
     /// N32: the value types' `Type` globals this lowering round named (ids
     /// from `VALUE_TYPE_ID_BASE`, never a class registry index).
     static VALUE_TYPES: RefCell<Vec<ValueTypeMeta>> = const { RefCell::new(Vec::new()) };
@@ -17419,6 +17506,7 @@ impl<'a> Lowerer<'a> {
         // be built at once, so a call before its declaration works.
         let mut hoisted: HashSet<Span> = HashSet::default();
         let mut block_locals: HashSet<&str> = HashSet::default();
+        let not_word = |c: char| !(c.is_alphanumeric() || c == '_');
         {
             for st in stmts {
                 if let Stmt::Locals { decls, .. } = st {
@@ -17435,8 +17523,17 @@ impl<'a> Lowerer<'a> {
                         self.stmt(d, src);
                         hoisted.insert(*span);
                     } else {
-                        block_locals.insert(name.text(src));
+                        // (`let (a, b) = …` is two.)
+                        block_locals.extend(name.text(src).split(not_word).filter(|w| !w.is_empty()));
                     }
+                }
+                // N42: `F(let a, out int b);`
+                if let Stmt::Expr { expr: at, .. } | Stmt::If { cond: at, .. } = d
+                    && stmts.iter().any(|s| matches!(s, Stmt::LocalFunction { .. }))
+                {
+                    let words: Vec<&str> = at.span().text(src).split(not_word).filter(|w| !w.is_empty()).collect();
+                    block_locals.extend(words.windows(2).filter(|w| matches!(w[0], "let" | "var")).map(|w| w[1]));
+                    block_locals.extend(words.windows(3).filter(|w| w[0] == "out").map(|w| w[2]));
                 }
             }
         }
@@ -17445,7 +17542,7 @@ impl<'a> Lowerer<'a> {
                 && !body
                     .span()
                     .text(src)
-                    .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                    .split(not_word)
                     .any(|w| block_locals.contains(w))
             {
                 self.stmt(st, src);
@@ -19515,7 +19612,7 @@ impl<'a> Lowerer<'a> {
                 if ts.len() != gnames.len() {
                     return None;
                 }
-                ts.iter().map(|t| lower_ty_env(t, src, self.structs, self.env)).collect()
+                ts.iter().map(|t| names::named_targ(t, src, self.structs, self.env, lower_ty_env(t, src, self.structs, self.env))).collect()
             }
             None => {
                 if params.len() != args.len() {
@@ -19535,7 +19632,7 @@ impl<'a> Lowerer<'a> {
                         matches!(&p.ty, AstType::Path { segments, .. }
                             if segments.len() == 1 && segments[0].name.text(src) == g && segments[0].args.is_empty())
                     })?;
-                    out.push(infer_arg_ty(&args[ix], src, self.structs, self.env, &lookup)?);
+                    out.push(self.targ_by(infer_arg_ty(&args[ix], src, self.structs, self.env, &lookup)?, &args[ix], src));
                 }
                 out
             }
@@ -19545,10 +19642,18 @@ impl<'a> Lowerer<'a> {
         let ret = lower_value_ty(&ret_ast, src, self.structs, &env);
         let ptys: Vec<IrType> = params.iter().map(|p| param_ir_ty(p, src, self.structs, &env)).collect();
         let isym = format!("{sym}<{}>", targs.iter().map(|t| format!("{t:?}")).collect::<Vec<_>>().join(","));
+        self.note_local_targs(&isym, &targs, targs_ast.map(|t| t.as_slice()), src);
         {
             let mut insts = self.structs.local_fn_insts.borrow_mut();
             if !insts.iter().any(|(_, i, _)| *i == isym) {
                 insts.push((sym.clone(), isym.clone(), targs.clone()));
+                // (Only a generic in its body needs to know.)
+                if let Some((at, _)) = self.structs.local_fn_syms.iter().find(|(_, s)| **s == gbase)
+                    && self.structs.local_fn_generic.contains(at)
+                {
+                    let tys = targs.iter().map(|t| TupElem::of(*t, self.structs)).collect();
+                    MISSING_LOCALS.with(|m| m.borrow_mut().push((*at, tys)));
+                }
             }
         }
         self.note_local_fn_call(&sym);
@@ -24783,6 +24888,7 @@ impl<'a> Lowerer<'a> {
             && !matches!(strip_parens(e), Expr::Null(_) | Expr::DotIdent { .. } | Expr::Lambda { .. })
         {
             let (v, t) = self.expr(e, src);
+            self.note_arg_targs(&v, t, e, src);
             self.box_line = line_of(src, e.span());
             return Some(match self.box_key_expr(e, t, src) {
                 Some(key) => {
@@ -25119,6 +25225,8 @@ impl<'a> Lowerer<'a> {
             };
             if frees {
                 said.push((own_name.clone(), self.said_name(named, src), self.said_targs(named, src)));
+            } else if let Some(n) = self.quiet_name_of(named, src) {
+                said.push((own_name.clone(), Some(n), None));
             }
             // N40: `ref x`, `out x`, `out var x`: the place itself.
             if matches!(p.kind, MixinParamKind::ByRef | MixinParamKind::Out)
@@ -25153,7 +25261,7 @@ impl<'a> Lowerer<'a> {
                         if !env.iter().any(|(n, _)| n == g)
                             && let Some(told) = self.mixin_targ(of, g, t, elem, body_src)
                         {
-                            env.push((g.clone(), told));
+                            env.push((g.clone(), self.targ_by(told, place, src)));
                         }
                     }
                 }
@@ -25184,7 +25292,7 @@ impl<'a> Lowerer<'a> {
                 let told: Vec<_> = untold.iter().map(|g| ((*g).clone(), self.mixin_targ(of, g, t, elem, body_src))).collect();
                 for (g, t) in told {
                     match t {
-                        Some(t) => env.push((g, t)),
+                        Some(t) => env.push((g, self.targ_by(t, a, src))),
                         None => self.diag_at(a.span(), src, &format!("cannot tell what `{g}` of the mixin `{name}` is from this argument")),
                     }
                 }
@@ -29777,6 +29885,7 @@ impl<'a> Lowerer<'a> {
         // is an object already stays itself.
         if let Expr::Prefix { kw: PrefixKw::Box, operand: inner, span, .. } = operand {
             let (v, t) = self.expr(inner, src);
+            self.note_arg_targs(&v, t, inner, src);
             if matches!(v, Value::Const(Const::Str(_)))
                 && let Some(&s) = self.structs.by_name.raw("String")
             {
@@ -30967,7 +31076,7 @@ impl<'a> Lowerer<'a> {
         }
         if self.fmt_call
             && let Some(inner) = nullable_inner(self.structs, t)
-            && inner.is_int()
+            && names::loses(self.structs, inner)
         {
             if let Some(key) = self.inner_name(a, src) {
                 self.arg_boxes.push((v.clone(), key));
@@ -31371,15 +31480,19 @@ impl<'a> Lowerer<'a> {
         {
             let IrType::Struct(id) = t else { unreachable!() };
             let slot = self.fb.alloca(t);
-            self.fb.store(slot.clone(), v);
+            self.fb.store(slot.clone(), v.clone());
             let a = self.fb.field_addr(slot.clone(), id, 1);
             let has = self.fb.load(a, IrType::Bool);
             let a = self.fb.field_addr(slot, id, 0);
-            let v = self.fb.load(a, inner);
-            let (b, _) = self.box_value(v, inner, &key, heap);
+            let w = self.fb.load(a, inner);
+            if let Some(n) = self.arg_box_of(&v).map(str::to_string) {
+                self.arg_boxes.push((w.clone(), n));
+            }
+            let (b, _) = self.box_value(w, inner, &key, heap);
             return (self.fb.select(has, b, Value::Const(Const::Null), IrType::Ptr), obj);
         }
         let Some(bid) = self.box_class(key, t) else { return (undef(obj), obj) };
+        self.note_tuple_box(&v, t, key);
         let b = match heap {
             Some(site) => {
                 let sz = self.object_size(bid);

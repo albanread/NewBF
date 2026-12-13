@@ -209,6 +209,18 @@ impl Ty {
         }
     }
 
+    /// The same, but the code's own type parameters are known.
+    pub fn is_open(&self) -> bool {
+        match self {
+            Ty::Unknown | Ty::Meta(_) | Ty::Event(_) => true,
+            Ty::Named(_, a) => a.iter().any(Ty::is_open),
+            Ty::Ptr(t) | Ty::Array(t, _) | Ty::Sized(t, _) | Ty::Nullable(t) => t.is_open(),
+            Ty::Tuple(e) => e.iter().any(|(_, t)| t.is_open()),
+            Ty::Fn { ret, params, .. } => ret.is_open() || params.iter().any(Ty::is_open),
+            _ => false,
+        }
+    }
+
     /// Whether the type parameter `p` is in it.
     pub fn names(&self, p: &str) -> bool {
         match self {

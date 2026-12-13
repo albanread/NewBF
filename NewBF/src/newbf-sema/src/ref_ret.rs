@@ -49,6 +49,10 @@ pub(crate) fn ref_return_edits(inputs: &[(&str, &CompUnit)]) -> Vec<Edits> {
             }
         });
     }
+    // N42: `q?.Place` is no place: the getter that gives the value is asked.
+    let asked = |n: &str| inputs.iter().any(|(src, _)| src.contains(&format!("?.{n}")));
+    props.retain(|n| !asked(n));
+    methods.retain(|n| !asked(n));
     for (fi, (src, unit)) in inputs.iter().enumerate() {
         if src.contains("ref ") {
             each_type(&unit.items, &mut |td| places(td, src, (&all_props, &all_methods), (&props, &methods), &mut out[fi]));

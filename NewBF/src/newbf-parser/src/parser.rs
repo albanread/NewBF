@@ -402,6 +402,7 @@ impl<'a> Parser<'a> {
                             | TokenKind::Semicolon
                             | TokenKind::RBracket
                             | TokenKind::RBrace
+                            | TokenKind::Eof
                     )
                 {
                     self.bump(); // ?
@@ -5038,7 +5039,15 @@ fn interp_expr_len(hole: &str) -> usize {
                     return i; // format separator
                 }
             }
-            b',' if depth == 0 => return i,
+            // (N42: another begins the next of `Pair<K, V>.sCount`'s.)
+            b',' if depth == 0 => {
+                let rest = hole[i + 1..].trim_start();
+                let rest = rest.strip_prefix(['-', '+']).unwrap_or(rest);
+                let after = rest.trim_start_matches(|c: char| c.is_ascii_digit());
+                if after.len() < rest.len() && (after.trim().is_empty() || after.trim_start().starts_with(':')) {
+                    return i;
+                }
+            }
             _ => {}
         }
         i += 1;

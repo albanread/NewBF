@@ -63,6 +63,21 @@ pub(super) fn targ_names_start() {
     NAMED.with(|n| n.borrow_mut().clear());
 }
 
+/// The number type `ty` under the name `n`.
+fn called(ty: IrType, n: String) -> IrType {
+    if n == "uint8" || n == ARRAY || !ty.is_int() {
+        return ty;
+    }
+    ty.named(NAMED.with(|all| {
+        let mut all = all.borrow_mut();
+        let at = all.iter().position(|x| *x == n).unwrap_or_else(|| {
+            all.push(n);
+            all.len() - 1
+        });
+        u16::try_from(at + 1).unwrap_or(0)
+    }))
+}
+
 /// The type argument `e`, which lowers to the number `ty`, with its name.
 pub(super) fn named_targ(e: &AstType, src: &str, t: &StructTable, env: &[(String, IrType)], ty: IrType) -> IrType {
     if !ty.is_int() {
@@ -76,15 +91,7 @@ pub(super) fn named_targ(e: &AstType, src: &str, t: &StructTable, env: &[(String
         return *bound;
     }
     match name_of_ty(e, src, t) {
-        Some(n) if n != "uint8" => ty.named(NAMED.with(|all| {
-            let mut all = all.borrow_mut();
-            let at = all.iter().position(|x| *x == n).unwrap_or_else(|| {
-                all.push(n);
-                all.len() - 1
-            });
-            u16::try_from(at + 1).unwrap_or(0)
-        })),
-        Some(_) => ty,
+        Some(n) => called(ty, n),
         None => match t.expand_alias(e, src, env) {
             Some((target, tsrc, aenv)) => named_targ(&target, &tsrc, t, &aenv, ty),
             None => match e {
@@ -227,7 +234,7 @@ fn targ_of_key(t: &StructTable, key: String) -> Option<String> {
 /// The type `Name<args>` is written somewhere.
 pub(super) fn note_type_targs(mangled: &str, args: &[AstType], tys: &[IrType], src: &str, t: &StructTable, env: &[(String, IrType)]) {
     for (i, (a, ty)) in args.iter().zip(tys).enumerate() {
-        if !ty.is_int() && *ty != IrType::Ptr {
+        if !loses(t, *ty) {
             continue;
         }
         let AstType::Path { segments, .. } = a else {
@@ -249,6 +256,36 @@ pub(super) fn note_type_targs(mangled: &str, args: &[AstType], tys: &[IrType], s
     }
 }
 
+/// Whether the IR type of a value does not say all that its own does.
+pub(super) fn loses(t: &StructTable, ty: IrType) -> bool {
+    let tuple = |ty: IrType| matches!(ty, IrType::Struct(id) if t.defs[id.0 as usize].name.starts_with("$tuple$"));
+    ty.is_int() || ty == IrType::Ptr || tuple(ty) || nullable_inner(t, ty).is_some_and(tuple)
+}
+
+/// N42: the names in that of a tuple, `(Col,,(char8,))`.
+fn names_in(name: &str) -> Option<Vec<Option<String>>> {
+    let inner = name.strip_prefix('(')?.strip_suffix(')')?;
+    let (mut deep, mut from, mut out) = (0, 0, Vec::new());
+    for (i, c) in inner.char_indices().chain([(inner.len(), ',')]) {
+        match c {
+            '(' => deep += 1,
+            ')' => deep -= 1,
+            ',' if deep == 0 => {
+                out.push(Some(inner[from..i].to_string()).filter(|n| !n.is_empty()));
+                from = i + 1;
+            }
+            _ => {}
+        }
+    }
+    Some(out)
+}
+
+/// The name of a tuple whose elements are called so; none where none is.
+fn tuple_name(elems: &[Option<String>]) -> Option<String> {
+    let names: Vec<&str> = elems.iter().map(|n| n.as_deref().filter(|n| *n != ARRAY && !n.contains('\'')).unwrap_or("")).collect();
+    names.iter().any(|n| !n.is_empty()).then(|| format!("({})", names.join(",")))
+}
+
 /// The name of the value type `ty`, when the IR loses it.
 /// N40: what any `T[]` is called here. [`Lowerer::told`] does not tell it.
 const ARRAY: &str = "[]";
@@ -257,6 +294,13 @@ pub(super) fn name_of_ty(ty: &AstType, src: &str, t: &StructTable) -> Option<Str
     // (Where it begins is not where its block does: `gives_freed_array`.)
     if let AstType::Array { .. } = ty {
         return Some(ARRAY.into());
+    }
+    if let AstType::Tuple { elems, .. } = ty {
+        return tuple_name(&elems.iter().map(|e| name_of_ty(e, src, t)).collect::<Vec<_>>());
+    }
+    // (A `(Col, int)?` is called what its value is.)
+    if let AstType::Nullable { inner, .. } = ty {
+        return name_of_ty(inner, src, t).filter(|n| n.starts_with('('));
     }
     let AstType::Path { segments, .. } = ty else { return None };
     let seg = segments.last()?;
@@ -367,7 +411,11 @@ impl Lowerer<'_> {
             && seg.args.is_empty()
             && let Some(t) = self.lookup_generic_param(seg.name.text(src))
         {
-            return (t.is_int() || t == IrType::Ptr).then(|| format!("'{}", seg.name.text(src)));
+            return loses(self.structs, t).then(|| format!("'{}", seg.name.text(src)));
+        }
+        // (A tuple's are told here: `(A, B)` is none of this code's own.)
+        if let AstType::Tuple { elems, .. } = ty {
+            return tuple_name(&elems.iter().map(|e| self.told(self.ty_name(e, src), None)).collect::<Vec<_>>());
         }
         name_of_ty(ty, src, self.structs)
     }
@@ -379,6 +427,13 @@ impl Lowerer<'_> {
     /// The names type parameter `p` of the code being lowered has.
     fn targ_key(&self, p: &str) -> Option<String> {
         let sym = self.fb.name();
+        // N42: of a generic local function.
+        if let Some((base, _)) = sym.strip_prefix("$localfn").and_then(|s| s.split_once(['{', '<']))
+            && let Some((gps, ..)) = self.structs.gen_local_fns.get(&format!("$localfn{base}"))
+            && let Some(i) = gps.iter().position(|g| g == p)
+        {
+            return Some(format!("{sym}/{i}"));
+        }
         let of_type = self.structs.monos.iter().find(|(m, _, _)| Some(*m) == self.cur_type);
         let outer = of_type.map_or(0, |m| m.2.len());
         if let Some(m) = self.structs.gen_method_monos.iter().find(|m| m.sym == sym)
@@ -432,7 +487,7 @@ impl Lowerer<'_> {
     /// enum, `uint8`, `char8`, `char16` or `char32`. `None` when it is none of
     /// these or the source does not say.
     pub(super) fn named_of_expr(&self, e: &Expr, src: &str) -> Option<String> {
-        self.told(self.raw_name(e, src), Some((e.span(), src)))
+        self.told(self.raw_name(e, src), Some((e.span(), src))).filter(|n| !n.starts_with('('))
     }
 
     /// N40: whether `e`, which is about to be freed, is a `T[]`: by its own
@@ -477,6 +532,15 @@ impl Lowerer<'_> {
         self.array_or(self.raw_name(e, src)?, e, src)
     }
 
+    /// N42: `t`, that the argument `e` has told a mixin's type parameter to
+    /// be, with its name.
+    pub(super) fn targ_by(&self, t: IrType, e: &Expr, src: &str) -> IrType {
+        match t.is_int().then(|| self.quiet_name_of(e, src)).flatten() {
+            Some(n) => called(t, n),
+            None => t,
+        }
+    }
+
     pub(super) fn said_targs(&self, e: &Expr, src: &str) -> Option<Vec<Option<String>>> {
         Some(self.targs_of_expr(e, src)?.into_iter().map(|n| self.array_or(n?, e, src)).collect())
     }
@@ -490,13 +554,16 @@ impl Lowerer<'_> {
 
     /// The same, and no name where a type parameter has several.
     pub(super) fn quiet_name_of(&self, e: &Expr, src: &str) -> Option<String> {
-        self.told(self.raw_name(e, src), None)
+        self.told(self.raw_name(e, src), None).filter(|n| !n.starts_with('('))
     }
 
     /// The name of the first type argument of `e`'s type: a `T?`'s.
     pub(super) fn inner_name(&self, e: &Expr, src: &str) -> Option<String> {
-        let n = self.targs_of_expr(e, src)?.into_iter().next()?;
-        self.told(n, Some((e.span(), src)))
+        let at = Some((e.span(), src));
+        match self.targs_of_expr(e, src).and_then(|t| t.into_iter().next()) {
+            Some(n) => self.told(n, at),
+            None => self.told(self.raw_name(e, src), at).filter(|n| n.starts_with('(')),
+        }
     }
 
     /// The names of the type arguments of the call `callee(args)` of a generic
@@ -521,12 +588,12 @@ impl Lowerer<'_> {
 
     /// A call of the generic method whose symbol is `sym` is lowered.
     pub(super) fn note_call_targs(&self, sym: &str, name: &str, argtys: &[IrType], targs: Option<&[AstType]>, args: &[Expr], src: &str) {
-        if !argtys.iter().any(|t| t.is_int() || *t == IrType::Ptr) {
+        if !argtys.iter().any(|t| loses(self.structs, *t)) {
             return;
         }
         for (i, n) in self.call_targ_names(name, targs, args, src).into_iter().enumerate() {
             let Some(n) = n else { continue };
-            if !argtys.get(i).is_some_and(|t| t.is_int() || *t == IrType::Ptr) {
+            if !argtys.get(i).is_some_and(|t| loses(self.structs, *t)) {
                 continue;
             }
             let Some(p) = n.strip_prefix('\'') else {
@@ -535,6 +602,20 @@ impl Lowerer<'_> {
             };
             let Some(key) = self.targ_key(p) else { continue };
             TARG_NAMES.with(|t| t.borrow_mut().passed.insert((key, format!("{sym}/{i}"))));
+        }
+    }
+
+    /// N42: the same of the instance `sym` of a generic local function.
+    pub(super) fn note_local_targs(&self, sym: &str, tys: &[IrType], targs: Option<&[AstType]>, src: &str) {
+        for (i, t) in targs.unwrap_or_default().iter().enumerate().filter(|(i, _)| tys.get(*i).is_some_and(|t| loses(self.structs, *t))) {
+            let n = self.ty_name(t, src).unwrap_or_default();
+            match n.strip_prefix('\'').map(|p| self.targ_key(p)) {
+                None => note_targ(sym, i, &n),
+                Some(Some(key)) => {
+                    TARG_NAMES.with(|t| t.borrow_mut().passed.insert((key, format!("{sym}/{i}"))));
+                }
+                Some(None) => {}
+            }
         }
     }
 
@@ -602,7 +683,7 @@ impl Lowerer<'_> {
                 Expr::This(_) => {
                     let env = self.structs.monos.iter().find(|(m, _, _)| Some(*m) == self.cur_type).map(|m| &m.2)?;
                     let (n, t) = env.get(i)?;
-                    (t.is_int() || *t == IrType::Ptr).then(|| format!("'{n}"))
+                    loses(self.structs, *t).then(|| format!("'{n}"))
                 }
                 recv => self.targs_of_expr(recv, src)?.get(i).cloned().flatten(),
             },
@@ -732,6 +813,7 @@ impl Lowerer<'_> {
                 }
             }
             Expr::Unary { op: UnOp::BitNot, operand, .. } => self.raw_name(operand, src),
+            Expr::Tuple { elems, .. } => tuple_name(&elems.iter().map(|e| self.told(self.raw_name(e, src), None)).collect::<Vec<_>>()),
             _ => None,
         }
     }
@@ -775,12 +857,38 @@ impl Lowerer<'_> {
 
     /// Keep the names of the elements of the tuple `v`, which `e` gave.
     pub(super) fn note_arg_targs(&mut self, v: &Value, t: IrType, e: &Expr, src: &str) {
+        if matches!(nullable_inner(self.structs, t), Some(IrType::Struct(id)) if self.is_tuple_struct(id)) {
+            if let Some(n) = self.inner_name(e, src) {
+                self.arg_boxes.push((v.clone(), n));
+            }
+            return;
+        }
         if let IrType::Struct(id) = t
             && self.is_tuple_struct(id)
-            && let Some(t) = self.targs_of_expr(e, src)
+            && let Some(t) = self.targs_of_expr(e, src).filter(|t| !t.is_empty()).or_else(|| {
+                // N42: a generic's `T` that stands for a tuple.
+                names_in(&self.told(self.raw_name(e, src), Some((e.span(), src)))?)
+            })
         {
             self.arg_targs.push((v.clone(), t));
         }
+    }
+
+    /// What the elements of the tuple `v` are called, where it is known.
+    pub(super) fn said_of_tuple(&self, v: &Value) -> Option<Vec<Option<String>>> {
+        let by_targs = self.arg_targs.iter().rev().find(|(a, _)| a == v).map(|(_, t)| t.clone());
+        by_targs.or_else(|| names_in(&self.arg_boxes.iter().rev().find(|(a, _)| a == v)?.1))
+    }
+
+    /// N42: the tuple `v` goes into a box of the class `key`.
+    pub(super) fn note_tuple_box(&self, v: &Value, t: IrType, key: &str) {
+        let IrType::Struct(id) = t else { return };
+        if !self.is_tuple_struct(id) || !self.structs.defs[id.0 as usize].fields.iter().any(|f| loses(self.structs, f.ty)) {
+            return;
+        }
+        let said = self.said_of_tuple(v).unwrap_or_default();
+        let said: Vec<Option<String>> = said.into_iter().map(|n| self.told(n, None)).collect();
+        self.structs.tuple_boxes.borrow_mut().entry(key.to_string()).or_default().insert(tuple_name(&said).unwrap_or_default());
     }
 
     /// Whether the compiler gives the struct `id` its text: a payload enum or
@@ -798,7 +906,7 @@ impl Lowerer<'_> {
         let own = matches!(t, IrType::Struct(id) if self.structs.methods[id.0 as usize].contains_key("ToString"));
         match t {
             IrType::Struct(id) if self.is_tuple_struct(id) && !own => {
-                let said = self.arg_targs.iter().rev().find(|(a, _)| *a == v).map(|(_, t)| t.clone()).unwrap_or_default();
+                let said = self.said_of_tuple(&v).or_else(|| names_in(name.as_deref()?)).unwrap_or_default();
                 let at = self.fb.alloca(t);
                 self.fb.store(at.clone(), v);
                 lit(self, "(");
@@ -810,6 +918,9 @@ impl Lowerer<'_> {
                     let a = self.fb.field_addr(at.clone(), id, i as u32);
                     let fv = self.fb.load(a, ft);
                     let n = self.told(said.get(i).cloned().flatten(), None);
+                    if let Some(of) = n.as_deref().and_then(names_in) {
+                        self.arg_targs.push((fv.clone(), of));
+                    }
                     self.append_value_text(fv, ft, n, out, fmt_arg);
                 }
                 lit(self, ")");
