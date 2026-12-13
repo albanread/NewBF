@@ -140,7 +140,7 @@ class String {
 	}
 
 	// Index of the first occurrence of `c`, or -1 if not present.
-	public int32 IndexOf(char8 c) {
+	public int IndexOf(char8 c) {
 		for (int32 i = 0; i < this.mLength; i++) {
 			if (this.mPtr[i] == c) { return i; }
 		}
@@ -179,7 +179,7 @@ class String {
 
 	// Index of the first occurrence of `needle` (byte-for-byte), or -1. The empty
 	// needle matches at 0. Naive O(n*m) scan — fine for the corlib slice.
-	public int32 IndexOf(String needle) {
+	public int IndexOf(String needle) {
 		int32 n = needle.Length();
 		if (n == 0) { return 0; }
 		for (int32 i = 0; i + n <= this.mLength; i++) {
@@ -234,7 +234,7 @@ class String {
 		}
 	}
 	// The number of times `c` occurs in the string.
-	public int32 Count(char8 c) {
+	public int Count(char8 c) {
 		int32 n = 0;
 		for (int32 i = 0; i < this.mLength; i++) {
 			if (this.mPtr[i] == c) { n = n + 1; }
@@ -242,7 +242,7 @@ class String {
 		return n;
 	}
 	// Index of the last occurrence of `c`, or -1 if not present.
-	public int32 LastIndexOf(char8 c) {
+	public int LastIndexOf(char8 c) {
 		for (int32 i = this.mLength - 1; i >= 0; i--) {
 			if (this.mPtr[i] == c) { return i; }
 		}

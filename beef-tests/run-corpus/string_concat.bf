@@ -9,7 +9,7 @@ class Program {
 		String b = new String("World");
 		String c = a + b;          // "Hello, World" (len 12)
 		String d = c + '!';        // "Hello, World!" (len 13)
-		int32 r = (int32)d.Length() * 100 + d.CharAt(12);  // 1300 + 33 = 1333
+		int32 r = (int32)d.Length() * 100 + (int32)d.CharAt(12);  // 1300 + 33 = 1333
 		delete a;
 		delete b;
 		delete c;

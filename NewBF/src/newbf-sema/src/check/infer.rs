@@ -1005,8 +1005,10 @@ impl<'a, 'x> Checker<'a, 'x> {
                 return;
             }
             (Some(t), _) => {
-                self.known_type(t);
-                let want = self.ix.ty(t, &self.place);
+                let want = self.decltype(t).unwrap_or_else(|| {
+                    self.known_type(t);
+                    self.ix.ty(t, &self.place)
+                });
                 let v = init.map(|e| self.want(e, &want));
                 let mut val = Val::of(want);
                 if kind == LocalKind::Let {
@@ -1234,11 +1236,24 @@ impl<'a, 'x> Checker<'a, 'x> {
     }
 
     fn check(&mut self, v: &Val, to: &Ty, at: Span) {
-        if self.quiet > 0 || self.ix.converts(v, to, self.place.decl) != Tri::No {
+        if self.quiet > 0 || self.ix.converts(v, to, self.place.decl) != Tri::No && !self.any_to_prim(&v.ty, to) {
             return;
         }
         let message = self.no_conversion(v, to);
         self.refuse(at, message);
+    }
+
+    /// N41: a `T` that can be anything is no truth and no number.
+    fn any_to_prim(&self, from: &Ty, to: &Ty) -> bool {
+        let (Ty::Param(p), Ty::Prim(_)) = (from, to) else { return false };
+        // (`where bool : operator implicit T` is asked of `bool`.)
+        let free = |ws: &[newbf_parser::WhereClause], file: usize| ws.iter().all(|w| !w.span.text(self.ix.src(file)).contains("operator"));
+        let around = self.ix.chain(self.place.decl).all(|i| self.ix.decls[i].parts.iter().all(|p| free(&p.td.constraints, p.file)));
+        !self.method.nested
+            && self.place.gps.iter().any(|g| **g == **p)
+            && self.asked_of(p).is_empty()
+            && around
+            && matches!(self.of, Some(Member::Method { constraints, .. }) if free(constraints, self.place.file))
     }
 
     pub fn no_conversion(&self, v: &Val, to: &Ty) -> String {
@@ -1531,11 +1546,15 @@ impl<'a, 'x> Checker<'a, 'x> {
             }
             Expr::OffsetOf { .. } => Val { constant: true, ..Val::of(Ty::Prim(Prim::Int)) },
             Expr::SizeOf { ty, .. } => {
-                self.known_type(ty);
+                if self.decltype(ty).is_none() {
+                    self.known_type(ty);
+                }
                 Val { constant: true, ..Val::of(Ty::Prim(Prim::Int)) }
             }
             Expr::TypeOf { ty, .. } => {
-                self.known_type(ty);
+                if self.decltype(ty).is_none() {
+                    self.known_type(ty);
+                }
                 Val::of(self.ix.corlib_ty("Type"))
             }
             Expr::Block { stmts, value, span } => {
@@ -1839,6 +1858,14 @@ impl<'a, 'x> Checker<'a, 'x> {
         if v.k.is_some() && op != BinOp::BitAnd && between.contains('&') {
             v.k = None;
             v.constant = true;
+        }
+        // (Lowering has `n + c` as a number.)
+        if let (Ty::Prim(t), Ty::Prim(a)) = (&v.ty, &l.ty)
+            && t.is_char()
+            && a.is_int()
+            && let Some(t) = self.written(&v.ty)
+        {
+            self.wrap(Span { hi: rhs.span().hi, ..lhs.span() }, format!("(({t})("), "))");
         }
         v
     }
@@ -2449,6 +2476,16 @@ impl<'a, 'x> Checker<'a, 'x> {
         }
     }
 
+    /// N41: the type `decltype(e)` stands for, written in its place.
+    pub fn decltype(&mut self, t: &'a Type) -> Option<Ty> {
+        let Type::Computed { kind: newbf_parser::ComputedKind::Decltype, expr, span } = t else { return None };
+        let v = self.quietly(|c| c.expr(expr, &Ty::Unknown));
+        let w = self.written(&v.ty)?;
+        self.put(*span, w);
+        self.ix.decltypes.borrow_mut().insert((span.file.0, span.lo), v.ty.clone());
+        Some(v.ty)
+    }
+
     /// The `T` of `new T[n]`.
     fn elem_type(&mut self, e: &'a Expr) -> Ty {
         match e {
@@ -2697,6 +2734,9 @@ impl<'a, 'x> Checker<'a, 'x> {
             return self.member_val(&m);
         }
         let t = self.type_name(n);
+        if matches!(t, Some(Ty::Named(..))) {
+            self.in_sight(s, 0);
+        }
         self.write_self(s, t.as_ref());
         match t {
             Some(t) if matches!(t, Ty::Named(..)) && self.unalias(s, s, &t) => Val::of(Ty::Meta(Rc::new(t))),
@@ -2911,6 +2951,7 @@ impl<'a, 'x> Checker<'a, 'x> {
                 let t = self.type_name(self.text(*s));
                 self.write_self(*s, t.as_ref());
                 if let Some(t @ Ty::Named(..)) = &t {
+                    self.in_sight(*s, 0);
                     self.unalias(*s, *s, t);
                 }
                 t
@@ -2928,12 +2969,14 @@ impl<'a, 'x> Checker<'a, 'x> {
                 if !dotted(base, self.src, &mut path) {
                     return None;
                 }
+                let n = args.len();
                 let args: Vec<Ty> = args.iter().map(|a| self.ix.ty(a, &self.place)).collect();
                 let t = self.ix.generic_here(&path, args, &self.place);
                 if let Some(Ty::Named(id, args)) = &t {
                     self.met_by(*id, args, base.span());
                 }
                 if let (Some(t @ Ty::Named(..)), Expr::Ident(s)) = (&t, &**base) {
+                    self.in_sight(*s, n);
                     self.unalias(e.span(), *s, t);
                 }
                 t

@@ -74,14 +74,34 @@ impl<'a> Checker<'a, '_> {
         true
     }
 
+    /// N41: a type of another namespace is named with it, or after a `using`.
+    pub fn in_sight(&mut self, name: Span, arity: usize) {
+        let before = self.src[..name.lo as usize].trim_end();
+        if self.corlib_base() || before.ends_with("::") || self.quiet > 0 {
+            return;
+        }
+        let n = self.text(name);
+        if let Some(ns) = self.ix.out_of_sight(n, arity, &self.place) {
+            let m = format!("the type `{n}` is in the namespace `{ns}`: write `{ns}.{n}`, or `using {ns};`");
+            self.refuse(name, m);
+        }
+    }
+
     /// Every name in `t` is the name of some type.
     pub fn known_type(&mut self, t: &'a Type) {
         match t {
+            // (`List<decltype(n)>`)
+            Type::Computed { .. } => {
+                self.decltype(t);
+            }
             Type::Path { segments, span } => {
                 if matches!(self.ix.resolve(t, &self.place), Found::Nothing)
                     && let Some(s) = segments.last()
                 {
                     self.no_type(*span, s.name);
+                }
+                if let [one] = &segments[..] {
+                    self.in_sight(one.name, one.args.len());
                 }
                 if segments.iter().any(|s| !s.args.is_empty())
                     && let Ty::Named(id, args) = self.ix.ty(t, &self.place)

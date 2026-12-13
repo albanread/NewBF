@@ -10,6 +10,6 @@ class Program {
 		int32 len = (int32)s.Length();
 		char8 last = s.CharAt(5);     // '7' = 55
 		delete s;
-		return len * 256 + last;      // 6*256 + 55 = 1593
+		return len * 256 + (int32)last;      // 6*256 + 55 = 1593
 	}
 }

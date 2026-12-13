@@ -40,7 +40,7 @@ pub use undef_lint::{check_undefs, undef_operands};
 // seam, so the host only needs the *lifecycle* — set the mode, reset, report).
 pub use newbf_runtime::{
     AllocSiteRaw, GuardMode, LeakReport, format_site, install_crash_handler, live_count,
-    register_alloc_sites, report_leaks, reset as guard_reset, set_guard_mode,
+    register_alloc_sites, report_leaks, reset as guard_reset, set_fault_message, set_guard_mode,
 };
 
 /// MS-T7: register a JIT'd module's `__newbf_alloc_sites` table with the runtime

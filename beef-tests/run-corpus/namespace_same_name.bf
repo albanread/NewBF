@@ -30,7 +30,7 @@ namespace Main {
 	class Program {
 		public static int32 Main() {
 			int bad = 0;
-			if (UseA.Get() != 11) { bad |= 1; }
+			if (NsA.UseA.Get() != 11) { bad |= 1; }
 			if (UseB.Get() != 22) { bad |= 2; }
 			if (Foo.V() != 2) { bad |= 4; }
 			if (NsA.Foo.V() != 1 || NsB.Foo.V() != 2) { bad |= 8; }

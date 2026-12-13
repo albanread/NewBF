@@ -8,8 +8,8 @@
 class Program {
 	public static int32 Main() {
 		String s = new String("Hello");
-		int32 found = s.IndexOf('l');
-		int32 absent = s.IndexOf('z');
+		int32 found = (int32)s.IndexOf('l');
+		int32 absent = (int32)s.IndexOf('z');
 		int32 r = found * 10 + (absent + 1);
 		delete s;
 		return r;

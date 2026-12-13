@@ -137,6 +137,24 @@ pub fn eval_const(module: &IrModule, name: &str, ret: IrType) -> Result<i64, Eva
     Ok(extend_to_i64(raw, bits, signed))
 }
 
+/// N41: while this lives, a fault is an error of the `[Comptime]` method
+/// `name`, with its place, and not a crash of the compiler.
+pub(crate) struct FaultPlace;
+
+impl FaultPlace {
+    pub(crate) fn new(at: Option<&String>, name: &str) -> FaultPlace {
+        let at = at.map_or("<input>", |s| s.as_str());
+        newbf_llvm::set_fault_message(Some(format!("{at}: error: the [Comptime] method `{}` stopped", newbf_ir::user_name(name))));
+        FaultPlace
+    }
+}
+
+impl Drop for FaultPlace {
+    fn drop(&mut self) {
+        newbf_llvm::set_fault_message(None);
+    }
+}
+
 /// Mask `raw` to its low `bits` bits, then extend to a canonical `i64`:
 /// sign-extend if `signed`, else zero-extend. `bits` is in `1..=64`.
 ///

@@ -118,8 +118,12 @@ impl<'a> Index<'a> {
         if a == Prim::Bool || b == Prim::Bool {
             return Ty::Unknown;
         }
+        // N41: a character and a number are a character, on either side.
+        if a.is_char() != b.is_char() && (a.is_int() || b.is_int()) && matches!(op, BinOp::Add | BinOp::Sub) {
+            return if a.is_char() { l.ty.clone() } else { r.ty.clone() };
+        }
         if a.is_char() || b.is_char() {
-            return Ty::Unknown;
+            return if a.is_char() && b.is_char() && op == BinOp::Sub { Ty::Prim(Prim::I32) } else { Ty::Unknown };
         }
         let is_const = |v: &Val| v.k.is_some() || v.constant;
         if is_const(r) {

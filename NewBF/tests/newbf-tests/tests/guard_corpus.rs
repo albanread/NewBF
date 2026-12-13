@@ -321,3 +321,49 @@ fn an_ignored_error_stops_the_program() {
         assert!(text.contains(want), "case {which}: wanted `{want}`, got:\n{text}");
     }
 }
+
+/// N41: a `[Comptime]` method that faults is an error at its call.
+#[cfg(unix)]
+#[test]
+fn a_fault_at_compile_time_is_an_error_with_its_place() {
+    let src = std::fs::read_to_string(guard_corpus_dir().join("comptime_fault.bf")).expect("program");
+    for (k, (call, want)) in [
+        ("Good(1)", ""),
+        ("Fatal(2)", ""),
+        ("Fatal(3)", "a null pointer, or a fatal error"),
+        ("Null(1)", "a null pointer, or a fatal error"),
+        ("Divide(0)", "a null pointer, or a fatal error"),
+        ("Deep(1)", "a bad address, or calls without end"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let path = std::env::temp_dir().join(format!("newbf_ct_{}_{k}.bf", std::process::id()));
+        std::fs::write(&path, src.replace("int n = Good(1)", &format!("int n = {call}"))).expect("write");
+        let out = Command::new(env!("CARGO_BIN_EXE_guard_runner")).arg("run").arg(&path).output().expect("runs");
+        let _ = std::fs::remove_file(&path);
+        let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert_eq!(out.status.code(), Some(i32::from(!want.is_empty())), "{call} got:\n{text}");
+        if !want.is_empty() {
+            let name = call.split('(').next().unwrap_or("");
+            let msg = format!("_{k}.bf:14: error: the [Comptime] method `Program.{name}` stopped: {want}");
+            assert!(text.contains(&msg) && !text.contains("CRASH"), "{call}: wanted `{msg}`, got:\n{text}");
+        }
+    }
+}
+
+/// N41: a division by zero names its line on every machine (Arm gives 0).
+#[cfg(unix)]
+#[test]
+fn a_division_by_zero_stops_the_program_and_names_its_line() {
+    for (k, what) in ["return 10 / z;", "int8 k = 7; k %= (int8)z; return k;", "uint32 u = 7; return u / (uint32)z;", "double d = 1; return d / z > 5 ? 0 : 1;"].iter().enumerate() {
+        let path = std::env::temp_dir().join(format!("newbf_div_{}_{k}.bf", std::process::id()));
+        let src = format!("using System;\nclass Program {{\n\tstatic int F(int z) {{ {what} }}\n\tpublic static int32 Main() {{ return (int32)F(0); }}\n}}\n");
+        std::fs::write(&path, src).expect("write");
+        let out = Command::new(env!("CARGO_BIN_EXE_guard_runner")).arg("run").arg(&path).output().expect("runs");
+        let _ = std::fs::remove_file(&path);
+        let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert_eq!(out.status.success(), k == 3, "case {k} got:\n{text}");
+        assert!(k == 3 || text.contains(&format!("_{k}.bf:3: error: division by zero")), "case {k} got:\n{text}");
+    }
+}

@@ -53,8 +53,8 @@ class Program {
 
 		int total = a.Length() + b.Length();
 		int sum = 0;
-		for (int i = 0; i < a.Length(); i++) { sum = sum + a.CharAt(i); }
-		for (int i = 0; i < b.Length(); i++) { sum = sum + b.CharAt(i); }
+		for (int i = 0; i < a.Length(); i++) { sum = sum + (int)a.CharAt(i); }
+		for (int i = 0; i < b.Length(); i++) { sum = sum + (int)b.CharAt(i); }
 		int r = total * 1000 + sum;
 		delete a;
 		delete b;

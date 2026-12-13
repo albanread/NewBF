@@ -38,7 +38,7 @@ pub mod guard;
 #[cfg(windows)]
 pub use crash_dump::ensure_stack_overflow_reserve_this_thread;
 pub use crash_dump::{
-    install_crash_handler, newbf_install_crash_handler, note_free, note_memory_guard_installed,
+    install_crash_handler, newbf_install_crash_handler, set_fault_message, note_free, note_memory_guard_installed,
     update_guard_metrics,
 };
 

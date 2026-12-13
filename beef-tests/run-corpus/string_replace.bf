@@ -6,8 +6,8 @@
 class Program {
 	public static int32 Main() {
 		String s = new String("a.b.c.d");
-		int32 dots = s.Count('.');         // 3
-		int32 last = s.LastIndexOf('.');   // 5
+		int32 dots = (int32)s.Count('.');         // 3
+		int32 last = (int32)s.LastIndexOf('.');   // 5
 		s.Replace('.', '-');
 		if (s != "a-b-c-d") { delete s; return 1; }
 		int32 result = (int32)s.Length * 100 + dots * 10 + last;  // 735

@@ -178,7 +178,7 @@ class List<T> : IEnumerable<T> {
 	}
 
 	// Index of the first element equal to `value` (by ==), or -1 if absent.
-	public int32 IndexOf(T value) {
+	public int IndexOf(T value) {
 		for (int32 i = 0; i < this.mCount; i++) {
 			if (this.mItems[i] == value) { return i; }
 		}

@@ -19,8 +19,8 @@ class Program {
 		xs.Add(20);
 		xs.Add(30);
 
-		int32 idx20 = xs.IndexOf(20);
-		int32 absent = xs.IndexOf(99);
+		int32 idx20 = (int32)xs.IndexOf(20);
+		int32 absent = (int32)xs.IndexOf(99);
 		int32 r = idx20 * 1000 + (absent + 1) * 100;
 		if (xs.Contains(30)) { r = r + 10; }
 		if (xs.Contains(99)) { r = r + 1; }

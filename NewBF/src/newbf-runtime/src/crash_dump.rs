@@ -290,6 +290,51 @@ fn format_dump<const N: usize>(
 }
 
 /// Write the crash dump to stderr. Signal-safe: no heap, no locks.
+/// N41: what a fault from here on is, in place of a crash dump: the compiler
+/// runs a program's `[Comptime]` methods in its own process, and one that
+/// faults is an error in the program. `None` for an ordinary crash.
+pub fn set_fault_message(m: Option<String>) {
+    install_crash_handler();
+    let new = m.map_or(core::ptr::null_mut(), |m| Box::into_raw(Box::new(m)));
+    let old = FAULT_MESSAGE.swap(new, core::sync::atomic::Ordering::SeqCst);
+    if !old.is_null() {
+        // SAFETY: made by `Box::into_raw` above, and no longer reachable.
+        drop(unsafe { Box::from_raw(old) });
+    }
+}
+
+static FAULT_MESSAGE: core::sync::atomic::AtomicPtr<String> = core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+
+/// Ends the process with the message set, if one is. `why` says what the
+/// fault was.
+fn end_with_fault_message(why: &str) {
+    use core::fmt::Write as _;
+    let m = FAULT_MESSAGE.load(core::sync::atomic::Ordering::SeqCst);
+    if m.is_null() {
+        return;
+    }
+    let mut buf = StackBuf::<1024>::new();
+    // SAFETY: set by `set_fault_message`, which the faulting code is within.
+    let _ = writeln!(buf, "{}: {why}", unsafe { &*m });
+    write_bytes_to_stderr(buf.as_bytes());
+    #[cfg(unix)]
+    // SAFETY: ends the process at once, as a signal handler may.
+    unsafe {
+        libc::_exit(1)
+    };
+    #[cfg(not(unix))]
+    std::process::exit(1);
+}
+
+/// What a fault at `addr` was, for a `[Comptime]` method's error.
+fn why_fault(addr: usize) -> &'static str {
+    if addr < 0x10000 {
+        "a null pointer, or a fatal error (its message comes first)"
+    } else {
+        "a bad address, or calls without end"
+    }
+}
+
 fn write_crash_dump(exception_info: &str) {
     let mut buf = StackBuf::<4096>::new();
     format_dump(&mut buf, exception_info, guard_snapshot());
@@ -410,7 +455,7 @@ fn install_panic_hook() {
 
 #[cfg(unix)]
 mod posix {
-    use super::{StackBuf, write_crash_dump, write_fault_target};
+    use super::{StackBuf, end_with_fault_message, why_fault, write_crash_dump, write_fault_target};
     use std::sync::atomic::{AtomicBool, Ordering};
 
     const SIGNALS: [libc::c_int; 5] =
@@ -519,6 +564,11 @@ mod posix {
                 let a = if info.is_null() { 0 } else { (*info).si_addr() as usize };
                 (a, fault_pc(uc))
             };
+            end_with_fault_message(match sig {
+                libc::SIGSEGV | libc::SIGBUS => why_fault(addr),
+                libc::SIGFPE => "a division by zero",
+                _ => signal_name(sig),
+            });
             let _ = write!(ctx, "{} (signal {sig}) at pc {pc:#x}, address {addr:#018x}", signal_name(sig));
             if sig == libc::SIGSEGV || sig == libc::SIGBUS {
                 write_fault_target(&mut ctx, addr);
@@ -596,8 +646,10 @@ unsafe extern "system" fn unhandled_exception_filter(info: *mut ExceptionPointer
             // Access violation: name a use-after-free's allocation site.
             if code == 0xC000_0005 && unsafe { (*rec).number_parameters } >= 2 {
                 let data = unsafe { (*rec).exception_information[1] };
+                end_with_fault_message(why_fault(data));
                 write_fault_target(&mut ctx, data);
             }
+            end_with_fault_message(exception_code_name(code));
         }
     }
     write_crash_dump(ctx.as_str());

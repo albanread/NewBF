@@ -11546,8 +11546,11 @@ pub fn lower_program(files: &[SourceFile<'_>], _program: &Program) -> Module {
     // `Outer<int>.Cursor` from `Outer<float>.Cursor` (no line moves).
     let mut lifted: Vec<Option<(String, CompUnit)>> = files.iter().map(|_| None).collect();
     let user: Vec<(&str, &CompUnit)> = files.iter().map(|f| (f.src, f.unit)).collect();
-    for _ in 0..2 {
-        let edits = crate::nested_lift::lift_edits(&stage_inputs(&user, &lifted));
+    for k in 0..3 {
+        let edits = match k {
+            0 => crate::user_types::rooted_edits(&user),
+            _ => crate::nested_lift::lift_edits(&stage_inputs(&user, &lifted)),
+        };
         for (i, e) in edits.into_iter().enumerate().filter(|(_, e)| !e.is_empty()) {
             let src = crate::const_type::apply(lifted[i].as_ref().map_or(files[i].src, |(s, _)| s), e);
             let unit = parse_file(&src, files[i].file).0;
@@ -12419,6 +12422,7 @@ fn lower_all(all: &[SourceFile<'_>]) -> Module {
     for symbol in MIXIN_JOBS.with(|v| std::mem::take(&mut *v.borrow_mut())) {
         m.emit_jobs.push(EmitJob { owner_qual_name: MIXIN_JOB.to_string(), symbol });
     }
+    note_comptime_places(all, &mut m);
     m.value_types = VALUE_TYPES.with(|v| std::mem::take(&mut *v.borrow_mut()));
     // N10: an `undef` that reaches a value is a compile error, not a value
     // that happens to read right on one target. Only when lowering raised no
@@ -12486,6 +12490,32 @@ fn span_place(all: &[SourceFile], file: u32, lo: u32) -> Option<String> {
             let line = sf.src.get(..lo as usize).map_or(0, |p| p.matches('\n').count() + 1);
             format!("{}:{line}", if sf.name.is_empty() { "<input>" } else { sf.name })
         })
+}
+
+/// N41: see [`Module::comptime_calls`].
+fn note_comptime_places(all: &[SourceFile], m: &mut Module) {
+    if m.comptime.is_empty() && m.emit_jobs.is_empty() {
+        return;
+    }
+    let ct: HashSet<&str> = m.comptime.iter().map(|s| s.as_str()).chain(m.emit_jobs.iter().map(|j| j.symbol.as_str())).collect();
+    let (mut calls, mut places) = (Vec::new(), Vec::new());
+    for f in &m.funcs {
+        let here = ct.contains(f.name.as_str());
+        if here && let Some(p) = f.insts.iter().find_map(|i| i.span).and_then(|s| span_place(all, s.file.0, s.lo)) {
+            places.push((f.name.clone(), p));
+        }
+        for i in f.insts.iter().filter(|_| !here) {
+            if let newbf_ir::InstKind::Call { callee, .. } = &i.kind
+                && ct.contains(callee.name.as_str())
+                && let Some(s) = i.span
+                && let Some(p) = span_place(all, s.file.0, s.lo)
+            {
+                calls.push(((s.file.0, s.lo), p));
+            }
+        }
+    }
+    m.comptime_calls = calls.into_iter().collect();
+    m.comptime_places = places.into_iter().collect();
 }
 
 /// The places of the messages `diag_here` made.
@@ -22938,6 +22968,7 @@ impl<'a> Lowerer<'a> {
                 // Promote both operands to a common type so the IR op has
                 // matching, well-typed operands (LLVM requires it).
                 let ct = wanted_type(op, lt, rt, want, between.trim_start().starts_with('&'));
+                self.check_div(op, &r, rt, ct, lhs.span(), src);
                 let l = self.coerce(l, lt, ct);
                 let r = self.coerce(r, rt, ct);
                 (self.arith(op, l, r, ct), ct)
@@ -27208,6 +27239,7 @@ impl<'a> Lowerer<'a> {
             res
         } else {
             let v = self.coerce(rhs, rhs_ty, pty);
+            self.check_div(astbin, &v, pty, pty, base.span(), src);
             self.arith(astbin, cur, v, pty)
         };
         // Write it back through the setter.
@@ -32893,6 +32925,7 @@ impl<'a> Lowerer<'a> {
                 {
                     res
                 } else {
+                    self.check_div(astbin, &rhs, ty, ty, target.span(), src);
                     self.arith(astbin, cur, rhs, ty)
                 }
             }
@@ -33071,6 +33104,7 @@ impl<'a> Lowerer<'a> {
             self.diag_at(at, src, "this compound assignment has no operator for the property's type");
             return zero_of(ty);
         }
+        self.check_div(op, &v, ty, ty, at, src);
         self.arith(op, cur, v, ty)
     }
 

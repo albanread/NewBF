@@ -8,8 +8,8 @@
 class Program {
 	public static int32 Main() {
 		String s = new String("Hello, World");
-		int32 idx = s.IndexOf("World");
-		int32 miss = s.IndexOf("xyz");
+		int32 idx = (int32)s.IndexOf("World");
+		int32 miss = (int32)s.IndexOf("xyz");
 		String up = scope String(s);
 		up.ToUpper();
 		String lo = scope String(s);

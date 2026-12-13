@@ -48,7 +48,7 @@ pub(crate) struct Refusal {
 
 impl Refusal {
     pub fn text(&self) -> String {
-        format!("{}:{}: error: {}", self.file, self.line, self.message)
+        format!("{}:{}: error: {}", self.file, self.line, newbf_ir::user_name(&self.message))
     }
 }
 

@@ -45,6 +45,24 @@ impl Lowerer<'_> {
         self.fb.call("Runtime.CheckIndex", vec![i, n, place], IrType::Void);
     }
 
+    /// N41: the divisor of `a / r` and `a % r` in whole numbers: one machine
+    /// stops at a zero and another gives a number.
+    pub(super) fn check_div(&mut self, op: AstBin, r: &Value, rt: IrType, ct: IrType, at: Span, src: &str) {
+        if !matches!(op, AstBin::Div | AstBin::Mod) || !ct.is_int() || !rt.is_int() {
+            return;
+        }
+        match r {
+            Value::Const(Const::Int(0, _)) => self.diag_at(at, src, "division by zero"),
+            Value::Const(_) => {}
+            _ if self.checks(at) => {
+                let r = self.coerce(r.clone(), rt, IrType::I64);
+                let place = self.place_text(at, src);
+                self.fb.call("Runtime.CheckDivisor", vec![r, place], IrType::Void);
+            }
+            _ => {}
+        }
+    }
+
     /// The index `i` into the `T[]` whose first element is at `arr`.
     pub(super) fn check_array(&mut self, base: &Expr, arr: &Value, i: &Value, at: Span, src: &str) {
         if !self.checks(at) || !self.is_array_expr(base, src) {

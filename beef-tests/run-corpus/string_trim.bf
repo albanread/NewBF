@@ -16,7 +16,7 @@ class Program {
 		c.TrimEnd();
 		String d = scope String("\t\nok\r ");
 		d.Trim();
-		int32 r = a.Length() * 100 + b.Length() * 100 + c.Length() * 10 + d[0];
+		int32 r = (int32)(a.Length() * 100 + b.Length() * 100 + c.Length() * 10) + (int32)d[0];
 		if (b[0] != 'h' || c[2] != 'h' || a != "hi") { r = 1; }
 		return r;
 	}
