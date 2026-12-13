@@ -652,8 +652,15 @@ impl<'a> Index<'a> {
         };
         let at = self.place_in(owner, part);
         let mut out = String::new();
+        // N42: which of those that take a delegate (or a function) a lambda is
+        // for, only this pass can say: each has a name of its own.
+        let takes = params.iter().any(|p| matches!(self.ty(&p.ty, &at), Ty::Fn { .. }));
+        if takes && lowered && !params.iter().any(|p| matches!(p.modifier, Some((ParamModifier::Params, _)))) {
+            return Some("with a delegate".into());
+        }
         for p in params {
             match p.modifier {
+                Some((ParamModifier::This, _)) if takes => {}
                 Some((ParamModifier::This | ParamModifier::ThisRef | ParamModifier::Params, _)) => return None,
                 Some((k, _)) => out.push_str(&format!("{k:?} ")),
                 None => {}

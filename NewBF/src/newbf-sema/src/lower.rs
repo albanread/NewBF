@@ -3575,9 +3575,8 @@ fn iface_own_slots(
                 params: ps,
                 is_instance: true,
                 variadic,
-                // Interface slot methods are non-generic and dispatched via
-                // the vtable, not target-typed for inline-lambda args.
-                param_fn_sigs: Vec::new(),
+                // (N42: for a lambda among the arguments.)
+                param_fn_sigs: params.iter().map(|p| param_fn_sig(p, src, t, env)).collect(),
                 defaults: param_default_texts(params, src), ins: in_params(params), elems: param_elems(params, src, t, env), mutates: modifiers.iter().any(|(mo, _)| matches!(mo, Modifier::Mut)) };
             slots.push((nm, sig, default_sym));
         }
@@ -18779,7 +18778,7 @@ impl<'a> Lowerer<'a> {
                     // by `free_all_scopes` on `return`, never by `continue`.
                     let e_slot = self.fb.alloca(IrType::Ptr);
                     let e_val = if owned {
-                        self.emit_iface_dispatch(coll, iid, "GetEnumerator", Vec::new())
+                        self.emit_iface_dispatch(coll, iid, "GetEnumerator", Vec::new(), &[])
                             .map(|(v, _)| v)
                             .unwrap_or(Value::Const(Const::Null))
                     } else {
@@ -18809,7 +18808,7 @@ impl<'a> Lowerer<'a> {
                     self.switch(head);
                     let e = self.fb.load(e_slot.clone(), IrType::Ptr);
                     let r = self
-                        .emit_iface_dispatch(e, eiid, "GetNext", Vec::new())
+                        .emit_iface_dispatch(e, eiid, "GetNext", Vec::new(), &[])
                         .map(|(v, _)| v)
                         .unwrap_or_else(|| undef(rty));
                     self.fb.store(r_slot.clone(), r);
@@ -21738,7 +21737,7 @@ impl<'a> Lowerer<'a> {
                         && matches!(self.structs.kinds[id.0 as usize], StructKind::Interface)
                     {
                         let this_v = self.fb.load(slot, ty);
-                        if let Some(r) = self.emit_iface_dispatch(this_v, id, name, arg_vals.clone())
+                        if let Some(r) = self.emit_iface_dispatch(this_v, id, name, arg_vals.clone(), args)
                         {
                             return r;
                         }
@@ -21758,6 +21757,8 @@ impl<'a> Lowerer<'a> {
                         .or_else(|| self.outer_static_sig(name, &arg_tys));
                     if let Some(sig) = resolved {
                         let given = arg_vals.len();
+                        // N42: in a lambda's own body, too.
+                        self.record_inline_lambda_sigs(&sig.full_name, &sig.param_fn_sigs, args);
                         // Same-type call (incl. recursion). A `params T[]` callee
                         // packs the overflow args into a `T[]`; otherwise each arg
                         // coerces to its param type positionally.
@@ -28518,7 +28519,7 @@ impl<'a> Lowerer<'a> {
     /// interface's slot when `aid` is an interface, else directly.
     fn alloc_call(&mut self, alloc: Value, aid: StructId, name: &str, m: &MethodSig, args: Vec<(Value, IrType)>) -> Value {
         if is_interface(self.structs, aid)
-            && let Some((r, _)) = self.emit_iface_dispatch(alloc.clone(), aid, name, args.clone())
+            && let Some((r, _)) = self.emit_iface_dispatch(alloc.clone(), aid, name, args.clone(), &[])
         {
             return r;
         }
@@ -32040,6 +32041,7 @@ impl<'a> Lowerer<'a> {
         iface_id: StructId,
         mname: &str,
         arg_vals: Vec<(Value, IrType)>,
+        args: &[Expr],
     ) -> Option<(Value, IrType)> {
         debug_assert!(
             matches!(self.structs.kinds[iface_id.0 as usize], StructKind::Interface),
@@ -32052,6 +32054,7 @@ impl<'a> Lowerer<'a> {
         let slots = &self.structs.imethods[iface_id.0 as usize];
         let named: Vec<MethodSig> = slots.iter().filter(|(n, _)| n == mname).map(|(_, s)| s.clone()).collect();
         let sig = pick_overload_dflt(&named, &tys, true)?.clone();
+        self.record_inline_lambda_sigs(&sig.full_name, &sig.param_fn_sigs, args);
         let midx = slots.iter().position(|(n, s)| n == mname && s.params == sig.params && s.elems == sig.elems)?;
         let base_slot = self.structs.iface_slot_base[&iface_id];
         let slot = base_slot + midx;
@@ -32333,7 +32336,7 @@ impl<'a> Lowerer<'a> {
         let recv = self.struct_base(base, src);
         if let Some((body_ptr, owner_id)) = recv.clone()
             && matches!(self.structs.kinds[owner_id.0 as usize], StructKind::Interface)
-            && let Some(r) = self.emit_iface_dispatch(body_ptr, owner_id, mname, arg_vals.clone())
+            && let Some(r) = self.emit_iface_dispatch(body_ptr, owner_id, mname, arg_vals.clone(), args)
         {
             return r;
         }
@@ -32428,7 +32431,7 @@ impl<'a> Lowerer<'a> {
             } else {
                 body_ptr.clone()
             };
-            if let Some(r) = self.emit_iface_dispatch(obj.clone(), iface, mname, arg_vals.clone()) {
+            if let Some(r) = self.emit_iface_dispatch(obj.clone(), iface, mname, arg_vals.clone(), args) {
                 // N41: what a `mut` one changed is the struct's.
                 if is_value
                     && self.structs.imethods[iface.0 as usize].iter().any(|(n, s)| n == mname && s.mutates)

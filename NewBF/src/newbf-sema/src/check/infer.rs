@@ -106,6 +106,9 @@ pub(super) struct Checker<'a, 'x> {
     /// N42: the members of [`Index::hidden`] that generic code asks of a type
     /// parameter: the name, and the interface or class that its `where` names.
     pub vias: Vec<(String, String)>,
+    /// N42: set while a lambda is read to see whether a type suits it: the
+    /// members that no number has, met so far.
+    trial: Option<u32>,
 }
 
 /// An expression whose type this pass did not find.
@@ -187,6 +190,7 @@ impl<'a, 'x> Checker<'a, 'x> {
             ix,
             edits: Vec::new(),
             twin_edits: Vec::new(),
+            trial: None,
             open_twins: Default::default(),
             same_read: Default::default(),
             first: ix.files.iter().position(|f| f.user).unwrap_or(0),
@@ -1842,6 +1846,14 @@ impl<'a, 'x> Checker<'a, 'x> {
         if let Some(v) = self.enum_binary(op, lhs, rhs, &l, &r) {
             return v;
         }
+        // N42: an object and a number have no operator but a declared one.
+        if self.trial.is_some() {
+            let object = |t: &Ty| self.is_class(t) || matches!(t, Ty::Array(..));
+            let number = |t: &Ty| matches!(t, Ty::Prim(p) if !p.is_char());
+            if (object(&l.ty) && number(&r.ty) || number(&l.ty) && object(&r.ty)) && self.ix.symbol_gives(op.as_str(), &[&l.ty, &r.ty]).is_none() {
+                self.trial = self.trial.map(|n| n + 1);
+            }
+        }
         if compares {
             // Lowering knows the type of a name and of a field: beside
             // anything longer, `.Case` and `default` are written with theirs.
@@ -2973,7 +2985,12 @@ impl<'a, 'x> Checker<'a, 'x> {
                     }
                     _ => Val::unknown(),
                 },
-                None => Val::unknown(),
+                None => {
+                    self.trial = self.trial.map(|n| n + 1);
+                    let message = format!("`{}` has no member `{n}`", self.ix.show(&t));
+                    self.say(name, message, true);
+                    Val::unknown()
+                }
             },
             _ => Val::unknown(),
         }
@@ -3974,11 +3991,18 @@ impl<'a, 'x> Checker<'a, 'x> {
                     Expr::Named { value, .. } => value,
                     a => a,
                 };
-                let w = w.unwrap_or(Ty::Unknown);
+                let mut w = w.unwrap_or(Ty::Unknown);
+                if (last || self.before(v.span()).ends_with("=>")) && w.is_unknown() && fit.len() > 1 {
+                    w = self.suited(cands, &fit, args, k, v, &vals);
+                }
                 // (What a `T` or a `(K, V)` is has the types it has alone.)
                 self.plain_tuple = matches!(v, Expr::Tuple { .. })
                     && fit.iter().all(|&i| matches!(self.param_at(&cands[i], args, k), Some(t) if cands[i].gps.iter().any(|g| t.names(g))));
                 vals[k] = self.expr(v, &w);
+                // (`=> M` is read as `M`.)
+                if matches!(w, Ty::Fn { .. }) && vals[k].ty.is_unknown() && self.before(v.span()).ends_with("=>") {
+                    vals[k].ty = w.clone();
+                }
                 // `F(1, ?)`: nobody asks what comes out.
                 if matches!(a, Expr::Ident(s) if self.text(*s) == "?") {
                     self.put(a.span(), format!("let __newbf_out{}", a.span().lo));
@@ -3993,6 +4017,131 @@ impl<'a, 'x> Checker<'a, 'x> {
             }
         }
         vals
+    }
+
+    /// N42: what the lambda `e`, the argument `k` of a call, is, where the
+    /// overloads take delegates (or functions) of different types: the one it
+    /// compiles as, and of two that differ only in what they return the one
+    /// that returns what it gives.
+    fn suited(&mut self, cands: &[Cand<'a>], fit: &[usize], args: &'a [Expr], k: usize, e: &'a Expr, vals: &[Val]) -> Ty {
+        let core = crate::lower::lambda_core(e);
+        let arrow = self.before(e.span()).ends_with("=>");
+        let (names, body) = match core {
+            Expr::Lambda { params, body, .. } => (&params[..], Some(&**body)),
+            _ if arrow => (&[][..], None),
+            _ => return Ty::Unknown,
+        };
+        let mut tys: Vec<Ty> = Vec::new();
+        for &i in fit {
+            // (What the other arguments rule out.)
+            if (0..args.len()).any(|j| j != k && self.suits(&cands[i], args, vals, j) == Tri::No) {
+                continue;
+            }
+            match self.param_at(&cands[i], args, k) {
+                Some(t @ Ty::Fn { .. }) if cands[i].gps.is_empty() && !t.is_unknown() => {
+                    if matches!(&t, Ty::Fn { params, .. } if params.len() == names.len()) && !tys.contains(&t) {
+                        tys.push(t);
+                    }
+                }
+                Some(Ty::Param(_) | Ty::Unknown) | None => return Ty::Unknown,
+                Some(t) if t.is_unknown() || !cands[i].gps.is_empty() => return Ty::Unknown,
+                _ => {}
+            }
+        }
+        // `=> M`: by the parameters of `M`.
+        let named = match body {
+            Some(Stmt::Expr { expr, .. }) if names.is_empty() => Some(expr),
+            None => Some(e),
+            _ => None,
+        };
+        if let Some(of) = named.and_then(|e| self.params_named(e)) {
+            tys.clear();
+            for &i in fit {
+                if let Some(t @ Ty::Fn { .. }) = self.param_at(&cands[i], args, k)
+                    && matches!(&t, Ty::Fn { params, .. } if of.iter().any(|o| o[..] == params[..]))
+                    && !tys.contains(&t)
+                {
+                    tys.push(t);
+                }
+            }
+            return if tys.len() == 1 { tys.remove(0) } else { Ty::Unknown };
+        }
+        let Some(body) = body else { return Ty::Unknown };
+        if tys.len() < 2 {
+            return tys.pop().unwrap_or(Ty::Unknown);
+        }
+        let good: Vec<Ty> = tys.iter().filter(|t| self.tried(e, t).0).cloned().collect();
+        // (None: the first, for what is wrong with it.)
+        let Some(first) = good.first() else { return tys.swap_remove(0) };
+        if good.len() == 1 {
+            return first.clone();
+        }
+        let gives = |c: &mut Self, t: &Ty| {
+            let Ty::Fn { dlg, params, outs, .. } = t else { return None };
+            let open = Ty::Fn { dlg: *dlg, ret: Rc::new(Ty::Unknown), params: params.clone(), outs: outs.clone() };
+            match c.tried(e, &open).1 {
+                Ty::Fn { ret, .. } if !ret.is_unknown() => Some((*ret).clone()),
+                _ if !matches!(body, Stmt::Expr { .. }) && !body.span().text(c.src).contains("return ") => Some(Ty::Void),
+                _ => None,
+            }
+        };
+        let same: Vec<Ty> = good
+            .iter()
+            .filter(|t| {
+                let g = gives(self, t);
+                matches!(t, Ty::Fn { ret, .. } if g.as_ref() == Some(&**ret))
+            })
+            .cloned()
+            .collect();
+        if let [t] = &same[..] {
+            return t.clone();
+        }
+        let shown: Vec<String> = good.iter().map(|t| format!("`{}`", self.ix.show(t))).collect();
+        let cast = self.written(first).unwrap_or_else(|| self.ix.show(first));
+        self.refuse(e.span(), format!("ambiguous: this lambda may be a {}; say which it is, as in `F(({cast})(scope (x) => …))`, or give the method a variable of the type", shown.join(" or a ")));
+        Ty::Unknown
+    }
+
+    /// What the methods that `e` names, and does not call, take.
+    fn params_named(&mut self, e: &'a Expr) -> Option<Vec<Vec<Ty>>> {
+        let all: Vec<Mem<'a>> = match e {
+            Expr::Ident(s) if self.find_local(self.text(*s)).is_none() => self.bare_members(self.text(*s))?.0,
+            Expr::Member { base, name, conditional: false, .. } => {
+                let t = match self.quietly(|c| c.expr(base, &Ty::Unknown)).ty {
+                    Ty::Meta(t) => (*t).clone(),
+                    t => t,
+                };
+                self.ix.members(&t, self.text(*name)).0
+            }
+            _ => return None,
+        };
+        let of: Vec<Vec<Ty>> = all
+            .iter()
+            .filter_map(|m| match m.m {
+                Member::Method { params, generic_params, .. } if generic_params.is_empty() => Some(self.cand(m.clone(), params, None, &[]).tys),
+                _ => None,
+            })
+            .collect();
+        (!of.is_empty()).then_some(of)
+    }
+
+    /// Whether `e` can be read as a `t`, and what it is then. Nothing that is
+    /// found or written on the way stays.
+    fn tried(&mut self, e: &'a Expr, t: &Ty) -> (bool, Ty) {
+        let quiet = std::mem::replace(&mut self.quiet, 0);
+        let (out, edits, twins, fault) = (self.out.len(), self.edits.len(), self.twin_edits.len(), self.fault);
+        let open = self.open_twins.clone();
+        let seen = std::mem::take(&mut self.seen);
+        let read = self.same_read.clone();
+        let (untyped, trial) = (self.untyped.take(), self.trial.replace(0));
+        let v = self.expr(e, t);
+        let good = self.out.len() == out && self.trial == Some(0);
+        self.out.truncate(out);
+        self.edits.truncate(edits);
+        self.twin_edits.truncate(twins);
+        (self.fault, self.open_twins, self.seen, self.same_read) = (fault, open, seen, read);
+        (self.untyped, self.trial, self.quiet) = (untyped, trial.map(|n| n + u32::from(!good)), quiet);
+        (good, v.ty)
     }
 
     fn variadic(c: &Cand<'a>) -> bool {
@@ -4858,6 +5007,10 @@ impl<'a, 'x> Checker<'a, 'x> {
                     && self.meets(c, &vals) != Tri::No
             })
             .collect();
+        // (Of two that take delegates, the one whose type it is.)
+        let is = |i: &&usize| cands[**i].gps.is_empty() && cands[**i].tys.iter().zip(&vals).all(|(t, v)| *t == v.ty && !t.is_unknown());
+        let mut same = fits.iter().filter(is);
+        let fits = if let (Some(i), None) = (same.next(), same.next()) { vec![*i] } else { fits };
         let i = match fits[..] {
             [i] => i,
             [] => return Some(Val::unknown()),
@@ -4883,7 +5036,10 @@ impl<'a, 'x> Checker<'a, 'x> {
         // (Lowering does not see through a lambda to the type arguments.)
         let lambda = args.iter().any(|a| matches!(crate::lower::lambda_core(a), Expr::Lambda { .. }));
         let alone = alone && !(lambda && !c.gps.is_empty()) && targs.is_empty();
-        if alone && (c.gps.is_empty() || twin.is_none() && c.gps.iter().all(told)) {
+        if self.quiet == 0 && self.ix.same_names.contains(n) {
+            self.same_read.insert((self.place.file, name.lo));
+        }
+        if alone && twin.is_none() && (c.gps.is_empty() || c.gps.iter().all(told)) {
             return Some(ret);
         }
         let bound: Option<Vec<String>> =
@@ -4898,7 +5054,7 @@ impl<'a, 'x> Checker<'a, 'x> {
         let after = self.src.get(end as usize..).unwrap_or("");
         let open = after.len() - after.trim_start().len();
         let from_edit = self.edits.len();
-        let of = cands[i].mem.owner;
+        let of = twin.map_or(cands[i].mem.owner, |t| t.1);
         if let (Some(bound), Some(owner), true) = (bound, owner, after[open..].starts_with('(')) {
             let (from, to) = (base.span().hi, end + open as u32 + 1);
             let lines = "\n".repeat(self.src[from as usize..to as usize].matches('\n').count());
