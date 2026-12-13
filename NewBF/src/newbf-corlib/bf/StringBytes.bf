@@ -3,4 +3,15 @@
 // compiled with both.
 extension StringView {
 	public this(Span<uint8> data) { this.mPtr = (char8*)data.Ptr; this.mLength = data.Length; }
+	// N42: as upstream, where a view is a `Span<char8>`.
+	public static implicit operator Span<char8>(StringView view) { return .(view.mPtr, view.mLength); }
+}
+
+extension String {
+	public static implicit operator Span<char8>(String str)
+	{
+		if (str === null)
+			return .((char8*)null, 0);
+		return .(str.Ptr, str.Length);
+	}
 }

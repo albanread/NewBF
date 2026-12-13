@@ -32267,9 +32267,28 @@ impl<'a> Lowerer<'a> {
                 let none = self.fb.cmp(CmpPred::Eq, bv, Value::Const(Const::Null));
                 self.on_some(&plain, none, None, &mut |lw| lw.expr(&item, src))
             }
+            // N42: what a call gives, in a variable of its own.
             IrType::Ptr => {
-                self.diag_at(base.span(), src, "NewBF cannot index what this gives with `?[`: put it in a variable first");
-                (undef(IrType::I64), IrType::I64)
+                let elem = self.ptr_elem_of(base, src).or_else(|| self.value_ptr_elem(&bv));
+                let array = self.is_array_expr(base, src);
+                let name = format!("$at{}", self.next_defer);
+                self.next_defer += 1;
+                let slot = self.fb.alloca(IrType::Ptr);
+                self.fb.store(slot.clone(), bv.clone());
+                self.scopes.push(HashMap::default());
+                self.bind(&name, slot, IrType::Ptr, elem);
+                if array {
+                    self.array_locals.insert(name.clone());
+                }
+                let text = format!("{src}\n{name}");
+                let at = Span::new(base.span().file, src.len() as u32 + 1, text.len() as u32);
+                let held = Expr::Ident(at);
+                let item = Expr::Index { span: base.span(), base: Box::new(held.clone()), args: args.to_vec() };
+                let none = self.fb.cmp(CmpPred::Eq, bv, Value::Const(Const::Null));
+                let r = self.on_some(&held, none, None, &mut |lw| lw.expr(&item, &text));
+                self.scopes.pop();
+                self.array_locals.remove(&name);
+                r
             }
             _ => self.expr(&item, src),
         }
@@ -34629,6 +34648,19 @@ impl<'a> Lowerer<'a> {
     fn coerce(&mut self, v: Value, from: IrType, to: IrType) -> Value {
         if from == to {
             return v;
+        }
+        // N42: a text for a `Span<char8>`.
+        if let (Value::Const(Const::Str(text)), IrType::Struct(sid)) = (&v, to)
+            && self.span_elem(sid) == Some(IrType::U8)
+            && let (Some(p), Some(n)) = (field_pos(self.structs, sid, "mPtr"), field_pos(self.structs, sid, "mLength"))
+        {
+            let len = Value::int(text.len() as i128, IrType::I64);
+            let sp = self.fb.alloca(to);
+            for (i, x) in [(p, v.clone()), (n, len)] {
+                let at = self.fb.field_addr(sp.clone(), sid, i as u32);
+                self.fb.store(at, x);
+            }
+            return self.fb.load(sp, to);
         }
         // N38: no `Type` at all (a `Type` is a value here). N41: no function.
         if matches!(v, Value::Const(Const::Null))

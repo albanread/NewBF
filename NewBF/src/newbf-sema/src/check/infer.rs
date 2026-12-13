@@ -143,6 +143,8 @@ pub(super) struct Checker<'a, 'x> {
     /// N42: set while a lambda is read to see whether a type suits it: the
     /// members that no number has, met so far.
     trial: Option<u32>,
+    /// N42: where the method of the last `=> M` is named.
+    bound: Option<u32>,
     pub warnings: Vec<String>,
 }
 
@@ -226,6 +228,7 @@ impl<'a, 'x> Checker<'a, 'x> {
             edits: Vec::new(),
             twin_edits: Vec::new(),
             trial: None,
+            bound: None,
             warnings: Vec::new(),
             open_twins: Default::default(),
             same_read: Default::default(),
@@ -1370,7 +1373,14 @@ impl<'a, 'x> Checker<'a, 'x> {
     }
 
     fn check(&mut self, v: &Val, to: &Ty, at: Span) {
-        if self.quiet > 0 || self.ix.converts(v, to, self.place.decl) != Tri::No && !self.any_to_prim(&v.ty, to) {
+        if self.quiet > 0 {
+            return;
+        }
+        if self.ix.converts(v, to, self.place.decl) != Tri::No && !self.any_to_prim(&v.ty, to) {
+            // (A text is the `String` it is written as.)
+            if self.ix.is_corlib(to, "Span") && self.ix.is_corlib(&v.ty, "String") {
+                self.wrap(at, "(String)(".into(), ")");
+            }
             return;
         }
         let message = self.no_conversion(v, to);
@@ -1415,9 +1425,14 @@ impl<'a, 'x> Checker<'a, 'x> {
 
     /// The type of `e`, where a `want` is expected.
     pub fn expr(&mut self, e: &'a Expr, want: &Ty) -> Val {
-        let Some(log) = &self.untyped else { return self.typed(e, want) };
-        let before = log.len();
+        let before = self.untyped.as_ref().map_or(0, Vec::len);
         let v = self.typed(e, want);
+        if v.ty.is_unknown() && self.quiet == 0 && !matches!(want, Ty::Fn { .. }) {
+            self.not_called(e);
+        }
+        if self.untyped.is_none() {
+            return v;
+        }
         if matches!(v.ty, Ty::Unknown) && self.names_no_value(e) {
             return v;
         }
@@ -1433,6 +1448,38 @@ impl<'a, 'x> Checker<'a, 'x> {
             self.read += 1;
         }
         v
+    }
+
+    /// N42: a method of the program that is named and not called has no value
+    /// (`() => x.Size`, `let n = x.Size;`), unless `=> x.Size` binds it.
+    fn not_called(&mut self, e: &'a Expr) {
+        let (on, name) = match e {
+            Expr::Ident(s) if self.find_local(self.text(*s)).is_none() && self.type_name(self.text(*s)).is_none() => (None, *s),
+            Expr::Member { base, name, .. } => (Some(&**base), *name),
+            _ => return,
+        };
+        let before = self.before(e.span());
+        let arrow = before.strip_suffix("=>").is_some_and(|b| !b.trim_end().ends_with(')'));
+        if arrow || self.bound == Some(e.span().lo) || before.ends_with('&') {
+            return;
+        }
+        let n = self.text(name);
+        let (mems, t) = match on {
+            None => match self.bare_members(n) {
+                Some(m) => m,
+                None => return,
+            },
+            Some(b) => match self.quietly(|c| c.expr(b, &Ty::Unknown)).ty {
+                Ty::Meta(t) | Ty::Ptr(t) => (self.ix.members(&t, n).0, (*t).clone()),
+                t => (self.ix.members(&t, n).0, t),
+            },
+        };
+        let method = |m: &Mem<'a>| matches!(m.m, Member::Method { .. }) && self.ix.files[m.part.file].user;
+        if mems.is_empty() || !mems.iter().all(method) {
+            return;
+        }
+        let text = self.text(e.span());
+        self.refuse(name, format!("`{}` has no field or property `{n}`, but a method: `{text}(…)` calls it, and `=> {text}` makes a delegate of it", self.ix.show(&t)));
     }
 
     /// What `e`, before a `.`, is. (In `a?.b.c` the `.c` is of `b` itself:
@@ -1670,6 +1717,10 @@ impl<'a, 'x> Checker<'a, 'x> {
             }
             Expr::Generic { .. } => self.type_expr(e).map_or_else(Val::unknown, |t| Val::of(Ty::Meta(Rc::new(t)))),
             Expr::Cast { ty, operand, span } => {
+                // (`(.)=> M`, `(function int(int))=> M`.)
+                if self.before(operand.span()).ends_with("=>") && matches!(self.ix.ty(ty, &self.place), Ty::Fn { .. } | Ty::Unknown) {
+                    self.bound = Some(operand.span().lo);
+                }
                 let v = self.expr(operand, &Ty::Unknown);
                 self.known_type(ty);
                 // `(.)x`: as what is wanted.
@@ -1773,7 +1824,15 @@ impl<'a, 'x> Checker<'a, 'x> {
                 Val::of(Ty::Tuple(tys.into()))
             }
             Expr::Initializer { base, entries, .. } => self.initializer(base, entries, want),
-            Expr::Lambda { params, body, .. } => self.lambda(params, body, want),
+            Expr::Lambda { params, body, span } => {
+                // (`=> M` is no call, but the method itself.)
+                if self.text(*span).starts_with("=>")
+                    && let Stmt::Expr { expr, .. } = &**body
+                {
+                    self.bound = Some(expr.span().lo);
+                }
+                self.lambda(params, body, want)
+            }
             Expr::Named { value, .. } => self.expr(value, want),
             Expr::Error(_) => Val::unknown(),
         }
@@ -3283,6 +3342,9 @@ impl<'a, 'x> Checker<'a, 'x> {
                     return None;
                 }
                 let n = args.len();
+                for a in args {
+                    self.decltype(a);
+                }
                 let args: Vec<Ty> = args.iter().map(|a| self.ix.ty(a, &self.place)).collect();
                 let t = self.ix.generic_here(&path, args, &self.place);
                 if let Some(Ty::Named(id, args)) = &t {
@@ -3294,7 +3356,13 @@ impl<'a, 'x> Checker<'a, 'x> {
                 }
                 t
             }
-            Expr::Unary { op: UnOp::Deref, .. } => None,
+            // N42: `scope decltype(x)()`.
+            Expr::Call { callee, args, span } if matches!(&**callee, Expr::Ident(s) if self.text(*s) == "decltype") && args.len() == 1 => {
+                let v = self.quietly(|c| c.expr(&args[0], &Ty::Unknown));
+                let w = self.written(&v.ty)?;
+                self.put(*span, w);
+                Some(v.ty)
+            }
             _ => None,
         }
     }
@@ -3888,6 +3956,7 @@ impl<'a, 'x> Checker<'a, 'x> {
         {
             self.given_ty = Some(t.subst(&self.bind_targs(&cands[i], &vals)));
         }
+        self.name_texts(&cands, i, args, &vals);
         // Lowering goes by the types alone, not by what a constant fits.
         for (k, v) in vals.iter().enumerate() {
             let c = &cands[i];
@@ -5551,6 +5620,7 @@ impl<'a, 'x> Checker<'a, 'x> {
         if let Some(i) = chosen {
             // (Lowering does not tell `this(IEnumerator<T>)` from the others.)
             let iface = |t: &Ty| matches!(t, Ty::Named(i, _) if self.ix.decls[*i].is(TypeKind::Interface));
+            self.name_texts(&cands, i, args, &vals);
             if cands.iter().any(|c| c.tys.iter().any(iface)) {
                 for (k, a) in args.iter().enumerate() {
                     let Some(to) = self.param_at(&cands[i], args, k) else { continue };
@@ -5573,6 +5643,34 @@ impl<'a, 'x> Checker<'a, 'x> {
                 && let Some(mark) = self.ctor_twin(&m)
             {
                 self.before_paren(last.span().hi, format!(", (char32{mark})null"));
+            }
+        }
+    }
+
+    /// N42: a text given to a `Span<char8>` is the `String` it is written as.
+    /// Where another of `cands` takes a pointer, it is named as what the one
+    /// chosen takes: for lowering a text is a `char8*` before all else.
+    fn name_texts(&mut self, cands: &[Cand<'a>], i: usize, args: &'a [Expr], vals: &[Val]) {
+        let c = &cands[i];
+        for (k, v) in vals.iter().enumerate() {
+            if c.tys.get(k).is_some_and(|t| self.ix.is_corlib(t, "Span"))
+                && self.ix.is_corlib(&v.ty, "String")
+                && gives_literal(&args[k])
+                && !matches!(args[k], Expr::Str(_))
+            {
+                self.wrap(args[k].span(), "(String)(".into(), ")");
+            }
+            // (A text is a `char8*` there before it is anything else.)
+            if c.tys.len() == vals.len()
+                && gives_literal(&args[k])
+                && self.ix.is_corlib(&v.ty, "String")
+                && let Some(t @ Ty::Named(..)) = c.tys.get(k)
+                && (self.ix.is_corlib(t, "String") || self.ix.is_corlib(t, "StringView"))
+                && vals.len() > 1
+                && cands.iter().any(|o| o.tys.len() == c.tys.len() && matches!(o.tys[k], Ty::Ptr(_)))
+                && let Some(t) = self.written(t)
+            {
+                self.wrap(args[k].span(), format!("({t})("), ")");
             }
         }
     }
