@@ -3,7 +3,7 @@
 // Monomorphized per element type; the buffer is a raw T* indexed with T's
 // stride, so List<int32> steps by 4 bytes and List<int> by 8 — the element
 // type flows from the monomorph env into the typed-pointer machinery. v1
-// sizes each slot by sizeof(T) (N7: a value struct wider than 8 bytes
+// sizes each slot by strideof(T) (N7: a value struct wider than 8 bytes
 // overran the old fixed 8-byte slots); growth copies element-by-element through the typed pointer, so no
 // byte-level memcpy (and no sizeof) is needed for the copy.
 // N3: `List<T> : IEnumerable<T>` (the upstream relationship). Its own
@@ -21,19 +21,19 @@ class List<T> : IEnumerable<T> {
 
 	public this() {
 		this.mCap = 4;
-		this.mItems = Internal.Malloc(this.mCap * sizeof(T));
+		this.mItems = Internal.Malloc(this.mCap * strideof(T));
 		this.mCount = 0;
 	}
 	// N21: upstream's `List(int capacity)`: room for `capacity` items up front.
 	public this(int capacity) {
 		this.mCap = capacity < 1 ? 1 : capacity;
-		this.mItems = Internal.Malloc(this.mCap * sizeof(T));
+		this.mItems = Internal.Malloc(this.mCap * strideof(T));
 		this.mCount = 0;
 	}
 	// N40: upstream's: the items of an array or a span.
 	public this(Span<T> span) {
 		this.mCap = span.Length < 1 ? 1 : span.Length;
-		this.mItems = Internal.Malloc(this.mCap * sizeof(T));
+		this.mItems = Internal.Malloc(this.mCap * strideof(T));
 		this.mCount = span.Length;
 		for (int i = 0; i < span.Length; i++) { this.mItems[i] = span.Ptr[i]; }
 	}
@@ -225,7 +225,7 @@ class List<T> : IEnumerable<T> {
 	public void Sort() {
 		if (this.mCount < 2) { return; }
 		T* from = this.mItems;
-		T* to = (T*)Internal.Malloc(this.mCap * sizeof(T));
+		T* to = (T*)Internal.Malloc(this.mCap * strideof(T));
 		for (int width = 1; width < this.mCount; width *= 2) {
 			for (int lo = 0; lo < this.mCount; lo += width * 2) {
 				int mid = lo + width < this.mCount ? lo + width : this.mCount;
@@ -245,7 +245,7 @@ class List<T> : IEnumerable<T> {
 	public void Sort(delegate int(T a, T b) comp) {
 		if (this.mCount < 2) { return; }
 		T* from = this.mItems;
-		T* to = (T*)Internal.Malloc(this.mCap * sizeof(T));
+		T* to = (T*)Internal.Malloc(this.mCap * strideof(T));
 		for (int width = 1; width < this.mCount; width *= 2) {
 			for (int lo = 0; lo < this.mCount; lo += width * 2) {
 				int mid = lo + width < this.mCount ? lo + width : this.mCount;
@@ -265,7 +265,7 @@ class List<T> : IEnumerable<T> {
 
 	void Grow() {
 		int nc = this.mCap * 2;
-		T* nb = Internal.Malloc(nc * sizeof(T));
+		T* nb = Internal.Malloc(nc * strideof(T));
 		for (int i = 0; i < this.mCount; i++) {
 			nb[i] = this.mItems[i];
 		}

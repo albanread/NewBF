@@ -14,7 +14,7 @@ class Queue<T> {
 
 	void Alloc(int cap) {
 		mCap = cap;
-		mItems = Internal.Malloc(cap * sizeof(T));
+		mItems = Internal.Malloc(cap * strideof(T));
 	}
 
 	void Grow() {

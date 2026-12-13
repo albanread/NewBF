@@ -21,7 +21,7 @@ static class ArrayOps {
 	public static T* CArray<T>(T[] array) { return (T*)array; }
 	static void Copy<T>(T* from, int size, int at, T* to, int room, int length) {
 		Runtime.Assert(at >= 0 && length >= 0 && at + length <= size && length <= room, "CopyTo: no room");
-		Internal.MemMove(to, from + at, length * sizeof(T));
+		Internal.MemMove(to, from + at, length * strideof(T));
 	}
 	public static void CopyTo<T>(T[] array, Span<T> to) {
 		Copy<T>((T*)array, array.Count, 0, to.Ptr, to.Length, array.Count);

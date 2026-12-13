@@ -17368,6 +17368,13 @@ impl<'a> Lowerer<'a> {
                 // N37: or a `var b = a;` of one.
                 let copied = matches!(ty, None | Some(AstType::Var(_)))
                     && init.as_ref().is_some_and(|e| self.is_array_expr(e, src));
+                // N40: `let c = new int[2, 50];` as well.
+                let copied = copied
+                    || (matches!(ty, None | Some(AstType::Var(_)))
+                        && matches!(init, Some(Expr::Prefix { kw: PrefixKw::New | PrefixKw::Scope, operand, .. })
+                            if matches!(match &**operand { Expr::Call { callee, .. } | Expr::Initializer { base: callee, .. } => &**callee, e => e },
+                                Expr::Index { base, args, .. }
+                                    if (args.len() > 1 || matches!(args.first(), Some(Expr::Ident(s)) if s.text(src).trim() == ",")) && self.array_elem_ty(base, src).is_some())));
                 let raw = init.as_ref().is_some_and(|e| is_raw_alloc(e, src));
                 if matches!(ty, Some(AstType::Array { .. })) || (new_elem.is_some() && !raw) || copied {
                     self.array_locals.insert(name.text(src).to_string());

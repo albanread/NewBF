@@ -32,8 +32,8 @@ class Dictionary<K, V> {
 
 	void Alloc(int cap) {
 		this.mCap = cap;
-		this.mKeys = Internal.Malloc(cap * sizeof(K));
-		this.mValues = Internal.Malloc(cap * sizeof(V));
+		this.mKeys = Internal.Malloc(cap * strideof(K));
+		this.mValues = Internal.Malloc(cap * strideof(V));
 		this.mState = Internal.Malloc(cap * 4);
 		for (int i = 0; i < cap; i++) {
 			this.mState[i] = 0;

@@ -21,7 +21,7 @@ class HashSet<T> {
 
 	void Alloc(int cap) {
 		this.mCap = cap;
-		this.mItems = Internal.Malloc(cap * sizeof(T));
+		this.mItems = Internal.Malloc(cap * strideof(T));
 		this.mState = Internal.Malloc(cap * 4);
 		for (int i = 0; i < cap; i++) {
 			this.mState[i] = 0;

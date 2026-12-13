@@ -10,7 +10,7 @@ static class Array {
 	public static void Sort<T>(T[] array, delegate int(T a, T b) comp) {
 		int n = array.Count;
 		if (n < 2) { return; }
-		T* to = (T*)Internal.Malloc(n * sizeof(T));
+		T* to = (T*)Internal.Malloc(n * strideof(T));
 		for (int width = 1; width < n; width *= 2) {
 			for (int lo = 0; lo < n; lo += width * 2) {
 				int mid = lo + width < n ? lo + width : n;

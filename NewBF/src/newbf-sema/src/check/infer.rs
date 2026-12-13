@@ -2309,18 +2309,26 @@ impl<'a, 'x> Checker<'a, 'x> {
             }
             Expr::Call { callee, args, span } => {
                 // `new int[](1, 2)`, `new int[4](…)`
-                if let Expr::Index { base, args: dims, .. } = &**callee {
+                if let Expr::Index { base, args: dims, span: at } = &**callee {
                     let t = self.made_elem(base, want);
-                    for d in dims {
+                    // (`[,]` is one name, `,`.)
+                    let commas = dims.iter().all(|d| matches!(d, Expr::Ident(n) if self.text(*n).trim() == ","));
+                    let rank = if commas {
+                        let text = self.text(*at);
+                        text[text.rfind('[').unwrap_or(0)..].matches(',').count() + 1
+                    } else {
+                        dims.len()
+                    };
+                    for d in dims.iter().filter(|_| !commas) {
                         self.expr(d, &Ty::Unknown);
                     }
                     for a in args {
-                        if !t.is_unknown() && dims.len() < 2 { self.want_item(a, &t) } else { self.expr(a, &Ty::Unknown); };
+                        if !t.is_unknown() && rank < 2 { self.want_item(a, &t) } else { self.expr(a, &Ty::Unknown); };
                     }
                     if self.gives_ptr(callee) {
                         return Val::of(Ty::Ptr(Rc::new(t)));
                     }
-                    return if t.is_unknown() && !matches!(t, Ty::Param(_)) { Val::unknown() } else { Val::of(Ty::Array(Rc::new(t), dims.len().max(1) as u32)) };
+                    return if t.is_unknown() && !matches!(t, Ty::Param(_)) { Val::unknown() } else { Val::of(Ty::Array(Rc::new(t), rank.max(1) as u32)) };
                 }
                 let t = match &**callee {
                     Expr::DotIdent { name, .. } if self.text(*name) == "." => match want {
@@ -4704,6 +4712,31 @@ impl<'a, 'x> Checker<'a, 'x> {
         // its own: `String("…")`.)
         let known = (user || d.name == "Span" && self.ix.files[self.place.file].user) && !cands.is_empty();
         let chosen = self.resolve_call(&cands, args, &vals, known, d.name, span);
+        // `this(params T[] all)`: lowering is given the array.
+        if let Some(i) = chosen
+            && Self::variadic(&cands[i])
+            && let Some(last) = cands[i].tys.last()
+        {
+            let fixed = cands[i].params.len() - 1;
+            let elem = match last {
+                Ty::Array(e, 1) => Some(e.clone()),
+                Ty::Named(id, a) if self.ix.decls[*id].name == "Span" => a.first().map(|t| Rc::new(t.clone())),
+                _ => None,
+            };
+            if let Some(Expr::Prefix { kw: PrefixKw::Params, operand, span, .. }) = args.get(fixed) {
+                self.put(Span { hi: operand.span().lo, ..*span }, String::new());
+            } else if !(args.len() == fixed + 1 && (vals[fixed].ty == *last || matches!(vals[fixed].ty, Ty::Array(..))))
+                && let Some(t) = elem.and_then(|e| self.written(&e))
+            {
+                if args.len() > fixed {
+                    self.edit(args[fixed].span().lo, format!("scope {t}[]("));
+                    self.edit(args[args.len() - 1].span().hi, ")".into());
+                } else {
+                    let comma = if args.is_empty() { "" } else { ", " };
+                    self.edit(span.hi - 1, format!("{comma}scope {t}[0]"));
+                }
+            }
+        }
         if let Some(i) = chosen {
             // (Lowering does not tell `this(IEnumerator<T>)` from the others.)
             let iface = |t: &Ty| matches!(t, Ty::Named(i, _) if self.ix.decls[*i].is(TypeKind::Interface));
