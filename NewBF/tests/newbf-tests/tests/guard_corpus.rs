@@ -273,6 +273,13 @@ fn an_index_out_of_range_stops_the_program_and_names_its_line() {
         assert!(text.contains(&msg), "case {which}: wanted `{msg}`, got:\n{text}");
         assert!(!out.status.success(), "case {which} must stop");
     }
+    // More elements written than a count known only at run time has room for.
+    let path = dir.join(format!("newbf_index_{}_16.bf", std::process::id()));
+    std::fs::write(&path, src.replace("Test(0);", "Test(16);")).expect("write");
+    let out = Command::new(env!("CARGO_BIN_EXE_guard_runner")).arg("run").arg(&path).output().expect("runs");
+    let _ = std::fs::remove_file(&path);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("_16.bf:28: error: index 2 is out of range: the length is 2") && !out.status.success(), "case 16:\n{text}");
     // N40: the corlib's own, with or without the checks.
     for (which, msg) in [
         (12, "List.RemoveAt: no such index"),

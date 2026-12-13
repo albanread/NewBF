@@ -673,7 +673,7 @@ and `a ?? new .(3)` take the type of the other side (`joined_types.bf`).
 - **An unbraced `if` or loop** is a block: what is made by `scope` in it is gone
   after it (a warning says so, as upstream's does).
 - **Count of elements**: `int[3](1, 2)` and `int[2](1, 2, 3)` are refused, unless
-  `int[3](1, )` says that the rest are 0. `new T[n]*(a, b)` has room for `n`.
+  `int[3](1, )` says that the rest are 0. `new T[n]*(a, b)` has room for `n`. With the checks on, more elements than a run-time `n` has room for stop the program.
 - **A method that is named and not called** is refused, with a hint.
 - **The destructor of a delegate** (`new () => A() ~ B()`) runs when it is deleted.
 - **Warnings** go to the error output and stop nothing: a local named like

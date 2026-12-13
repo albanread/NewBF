@@ -81,6 +81,14 @@ impl Lowerer<'_> {
         }
     }
 
+    /// The last of `given` written elements, which stands at `at`, in a new
+    /// array of `count`.
+    pub(super) fn check_room(&mut self, given: usize, count: &Value, at: Span, src: &str) {
+        if self.checks(at) {
+            self.check_call(Value::int(given as i128 - 1, IrType::I64), count.clone(), at, src);
+        }
+    }
+
     /// The index `i` into a fixed-size array of `n`.
     pub(super) fn check_sized(&mut self, i: &Value, n: u64, at: Span, src: &str) {
         if let Value::Const(Const::Int(v, _)) = i

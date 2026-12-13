@@ -25,6 +25,7 @@ class Program {
 		case 13: List<int> l = scope .(); return l.PopBack();
 		case 14: StringView v = "hello"; return v.Substring(2, 37 + sIndex).Length;
 		case 15: String s = scope .("abc"); s.Remove(2, sIndex); return s.Length;
+		case 16: int[] a = scope int[sIndex - 1](1, 2, 3); return a.Count;
 		default: return 0;
 		}
 	}

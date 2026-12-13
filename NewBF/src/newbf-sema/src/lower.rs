@@ -30248,6 +30248,9 @@ impl<'a> Lowerer<'a> {
             } else if given < *n && !rest && end.starts_with(')') {
                 self.diag_at(last.span(), src, &format!("too few elements, {} more are expected: end with `, ?)` to leave the rest", n - given));
             }
+        } else if let Some(last) = values.last() {
+            // A count known only at run time has room for the last of them.
+            self.check_room(values.len(), count, last.span(), src);
         }
         values
     }
