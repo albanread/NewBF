@@ -278,6 +278,14 @@ impl<'ctx> Codegen<'ctx, '_> {
         }
     }
 
+    /// A struct that wants 16 bytes' alignment. It may still lie elsewhere: in
+    /// a `[Packed]` struct, or where a pointer of the program's says. x86-64
+    /// stops at an aligned move from such a place, so none is promised; the
+    /// unaligned move costs the same where the place is aligned.
+    fn over_aligned(&self, ty: BasicTypeEnum<'ctx>) -> bool {
+        ty.is_struct_type() && self.target_data.get_abi_alignment(&ty) >= 16
+    }
+
     fn int_type_of(&self, ty: IrType) -> IntType<'ctx> {
         let bits = match ty {
             IrType::Bool => return self.ctx.bool_type(),
@@ -1317,16 +1325,20 @@ impl<'ctx> Codegen<'ctx, '_> {
             ),
             InstKind::Load { ptr } => {
                 let p = self.as_ptr(self.value_of(ptr, results, llvm_fn)?);
-                Some(
-                    self.builder
-                        .build_load(self.basic_type_of(ty), p, "load")
-                        .unwrap(),
-                )
+                let of = self.basic_type_of(ty);
+                let v = self.builder.build_load(of, p, "load").unwrap();
+                if self.over_aligned(of) {
+                    v.as_instruction_value().unwrap().set_alignment(1).unwrap();
+                }
+                Some(v)
             }
             InstKind::Store { ptr, val } => {
                 let p = self.as_ptr(self.value_of(ptr, results, llvm_fn)?);
                 let v = self.value_of(val, results, llvm_fn)?;
-                self.builder.build_store(p, v).unwrap();
+                let st = self.builder.build_store(p, v).unwrap();
+                if self.over_aligned(v.get_type()) {
+                    st.set_alignment(1).unwrap();
+                }
                 None
             }
             InstKind::FieldAddr {

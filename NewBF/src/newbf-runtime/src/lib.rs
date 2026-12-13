@@ -64,7 +64,8 @@ pub use guard::{GuardMode, LeakReport, live_count, report_leaks, reset, set_guar
 // MS-T2's call sites depend on).
 
 /// Allocate `size` bytes. `type_id` / `site_id` are guard metadata
-/// (`StructId.0` for objects, `-1` for arrays/raw; the alloc-site index),
+/// (`StructId.0` for objects, `-1` for arrays/raw, `-2` for an array of
+/// 16-aligned elements; the alloc-site index),
 /// consumed by the stomp allocator in `Stomp` mode and ignored in `Thunk`
 /// mode. Returns a front-aligned base pointer, or null on failure / negative
 /// size.
@@ -78,8 +79,18 @@ pub extern "C" fn newbf_alloc(size: i64, type_id: i32, site_id: i32) -> *mut u8 
     if size < 0 {
         return core::ptr::null_mut();
     }
+    if type_id == ALIGNED_ARRAY {
+        let p = guard::route_alloc(size as usize + 8, -1, site_id as u32);
+        return if p.is_null() { p } else { p.wrapping_add(8) };
+    }
     guard::route_alloc(size as usize, type_id, site_id as u32)
 }
+
+/// The `type_id` of an array whose elements must lie at a multiple of 16: the
+/// 8-byte count stands before them, so the block begins at a multiple of 16
+/// plus 8. Every block of the allocators begins at a multiple of 16, so
+/// [`newbf_free`] knows such a one by its address.
+const ALIGNED_ARRAY: i32 = -2;
 
 /// Free a pointer previously returned by [`newbf_alloc`]. A null pointer is a
 /// no-op (matching `free(NULL)`). In `Stomp` mode the ledger maps the user
@@ -91,6 +102,7 @@ pub extern "C" fn newbf_alloc(size: i64, type_id: i32, site_id: i32) -> *mut u8 
 /// in the current guard mode and (in `Thunk` mode) not already freed.
 #[unsafe(no_mangle)]
 pub extern "C" fn newbf_free(ptr: *mut u8) {
+    let ptr = if ptr as usize % 16 == 8 { ptr.wrapping_sub(8) } else { ptr };
     guard::route_free(ptr);
 }
 

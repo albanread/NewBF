@@ -67,7 +67,10 @@ enum StructKind {
 #[derive(Clone, Copy)]
 enum AllocKind {
     Object(StructId),
-    Array { header_bytes: u32 },
+    /// `aligned`: the elements want 16 bytes (`[Align(16)]`), and the 8-byte
+    /// header would put them 8 off: `type_id = -2` asks `newbf_alloc` for a
+    /// block that begins 8 bytes before such a place.
+    Array { header_bytes: u32, aligned: bool },
     Raw,
 }
 
@@ -27944,13 +27947,13 @@ impl<'a> Lowerer<'a> {
         }
         let type_id = match kind {
             AllocKind::Object(id) => id.0 as i32,
-            AllocKind::Array { header_bytes } => {
+            AllocKind::Array { header_bytes, aligned } => {
                 // The header width is part of the array ABI contract; it is
                 // applied at the alloc/free call sites (not here — `newbf_alloc`
                 // is shape-agnostic and returns the base). Bind it so the field
                 // is read (documenting the contract) without altering behavior.
                 let _ = header_bytes;
-                -1
+                if aligned { -2 } else { -1 }
             }
             AllocKind::Raw => -1,
         };
@@ -28004,7 +28007,7 @@ impl<'a> Lowerer<'a> {
         let total = self
             .fb
             .bin(IrBin::Add, bytes, Value::int(8, IrType::I64), IrType::I64);
-        let block = self.heap_alloc(total, AllocKind::Array { header_bytes: 8 }, IrType::Ptr, site);
+        let block = self.heap_alloc(total, AllocKind::Array { header_bytes: 8, aligned: ty_layout(self.structs, elem).1 >= 16 }, IrType::Ptr, site);
         self.fb.store(block.clone(), count);
         self.fb
             .elem_addr(block, IrType::U8, Value::int(8, IrType::I64))
@@ -28085,7 +28088,7 @@ impl<'a> Lowerer<'a> {
                 } else {
                     let esz = self.size_of_ty(elem);
                     let bytes = self.fb.bin(IrBin::Mul, Value::int(n as i128, IrType::I64), esz, IrType::I64);
-                    let block = self.heap_alloc(bytes, AllocKind::Array { header_bytes: 0 }, IrType::Ptr, None);
+                    let block = self.heap_alloc(bytes, AllocKind::Array { header_bytes: 0, aligned: false }, IrType::Ptr, None);
                     let slot = self.fb.entry_null_slot();
                     self.fb.store(slot.clone(), block.clone());
                     if let Some((_, frame)) = self.scope_allocs.last_mut() {
@@ -28371,7 +28374,7 @@ impl<'a> Lowerer<'a> {
         let bytes = self.fb.bin(IrBin::Mul, total.clone(), esz, IrType::I64);
         let extra = Value::int(8 + 8 * dims.len() as i128, IrType::I64);
         let size = self.fb.bin(IrBin::Add, bytes.clone(), extra, IrType::I64);
-        let block = self.heap_alloc(size, AllocKind::Array { header_bytes: 8 }, IrType::Ptr, site);
+        let block = self.heap_alloc(size, AllocKind::Array { header_bytes: 8, aligned: ty_layout(self.structs, elem).1 >= 16 }, IrType::Ptr, site);
         self.fb.store(block.clone(), total);
         let elems = self.fb.elem_addr(block, IrType::U8, Value::int(8, IrType::I64));
         let end = self.fb.elem_addr(elems.clone(), IrType::U8, bytes);
