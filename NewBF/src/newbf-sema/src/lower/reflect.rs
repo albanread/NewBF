@@ -228,7 +228,7 @@ fn create_fn(structs: &StructTable, m: &mut Module, emitted: &HashSet<String>, i
         return None;
     }
     let name = format!("{}$create", structs.prefixes[i]);
-    let none = HashMap::default();
+    let none = super::MethodMap::default();
     let fb = FunctionBuilder::new(name.clone(), vec![IrParam { name: Some("room".to_string()), ty: IrType::Ptr }], IrType::Ptr);
     let mut lw = Lowerer::new(fb, IrType::Ptr, &none, structs, &[], None, "", &mut m.alloc_sites);
     let p = lw.create_object(id, Value::Param(0));

@@ -894,6 +894,34 @@ and `a ?? new .(3)` take the type of the other side (`joined_types.bf`).
   given to make its value (upstream's makes a `T` of its own). `OSVersion` says 5.0
   off Windows, as there.
 
+## Programs of several projects
+
+`newbf-driver run DIR` (and `compile`, `dump-…`) of a folder with a
+`BeefProj.toml` takes the files of its `src`, and those of each project that its
+`Dependencies` name (N46). A dependency is found by its `Path`, by the `Projects`
+of the workspace's `BeefSpace.toml`, or as a folder of its name beside this one.
+In a folder with a `BeefSpace.toml` alone, the `StartupProject` is meant. A folder
+with neither is one program, of every `.bf` in it, as before. Nothing else in
+those files is read yet (configurations, defines, the build's options).
+
+A project sees the members of its own files and of those it depends on, through
+any number of steps. So two that do not see each other may add a field, a
+property, a method or a constructor of one name to a class, struct or generic
+type of a third, and each means its own:
+
+```beef
+// Left                                       // Right
+extension Shape { public int32 mExtra = 10; } extension Shape { public int32 mExtra = 50; }
+```
+
+An object has both. Where a project sees two alike, the one of the project that
+depends on the other's is meant (`new int32 Area()`); where neither does, the use
+is an error. In a generic method a call with arguments of its `T` also sees what
+the projects of the type arguments see (upstream's rule), and the constructor
+that an extension adds is the one that its own project's classes run as their
+base's. The fields, `this { }` blocks and destructors of every project run, for
+everyone. `beef-tests/project-corpus/members` has all of it.
+
 ## Threads
 
 `using System.Threading;` (N41; `threads_basic.bf`, `threads_sync.bf`,
@@ -1373,7 +1401,10 @@ past the end stop a program only where the memory guard is on.
     pointer, in an instance where `T` is that;
   - a nested type by an alias of the type around it (`Outer<char8>.A.Inner`).
 
-  Members that two projects add to one type under one name are not told apart.
+- **Of several projects** (N46): a mixin, an operator or an indexer that two
+  projects add to one type with the same parameters, and two types of one name
+  in two projects, are errors, as is a generic method of which two projects
+  declare one each where only an instance tells which is meant.
 - **Upstream refuses them too**: `int* p = scope .(7)`, a tuple as a key of a `Dictionary` (a struct with
   `GetHashCode` can be one), and `break LABEL` of a block that is no loop or
   `switch`.

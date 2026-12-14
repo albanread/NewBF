@@ -36,7 +36,10 @@ mod bounds;
 mod defer;
 mod names;
 mod reflect;
+mod shared;
 mod vias;
+
+use shared::MethodMap;
 pub(crate) use vias::set_vias;
 pub use bounds::set_bounds_checks;
 
@@ -289,10 +292,12 @@ struct StructTable {
     /// `obj.Method()` and same-type bare calls. First declaration wins.
     /// Per-id method table, keyed by name → all same-name overloads. Resolution
     /// picks among them by argument type (see [`pick_overload`]).
-    methods: Vec<HashMap<String, Vec<MethodSig>>>,
+    methods: Vec<MethodMap>,
     /// N11: extension methods (`static R M(this T self, …)` / `this ref T`),
     /// by name: (signature, the receiver's value type, whether it is by ref).
     ext_methods: HashMap<String, Vec<(MethodSig, IrType, bool)>>,
+    /// N46: the project of each type, where shared.rs asks.
+    projects: HashMap<String, u16>,
     /// Per-id, per-field pointer element type (parallel to `defs[id].fields`):
     /// `Some` for a `T*` field, so `obj.field[i]` knows the element.
     field_elems: Vec<Vec<Option<IrType>>>,
@@ -1732,6 +1737,11 @@ fn gen_shapes_of(gmethods: &GenMethodDecls) -> HashMap<String, Vec<GenShape>> {
                             })?;
                             Some((pi, last.name.text(src).to_string(), pos))
                         }
+                        // N46: `(K, V) pair`.
+                        AstType::Tuple { elems, .. } => {
+                            let pos = elems.iter().position(|a| a.span().text(src).trim() == g)?;
+                            Some((pi, format!("({}", elems.len()), pos))
+                        }
                         _ => None,
                     })
                 })
@@ -2043,7 +2053,16 @@ fn infer_targs(
                     if g.variadic && *pi + 1 == g.arity && gname == "Span" {
                         return params_targ(args.get(*pi)?, src, t, env, lookup);
                     }
-                    iface_targ(t, infer_arg_ty(args.get(*pi)?, src, t, env, lookup)?, gname, *pos)
+                    let ty = infer_arg_ty(args.get(*pi)?, src, t, env, lookup)?;
+                    match (gname.strip_prefix('('), ty) {
+                        (Some(n), IrType::Struct(id)) => {
+                            let fields = &t.defs[id.0 as usize].fields;
+                            let is = n.parse() == Ok(fields.len()) && t.tuples.values().any(|i| *i == id);
+                            is.then(|| fields[*pos].ty)
+                        }
+                        (Some(_), _) => None,
+                        _ => iface_targ(t, ty, gname, *pos),
+                    }
                 }
             })
             .collect::<Vec<Option<IrType>>>();
@@ -2064,7 +2083,9 @@ fn infer_targs(
         return full.chain(short).find_map(told);
     }
     // N44: of several, one whose `where` clauses name what these are.
-    let all: Vec<(&GenShape, Vec<IrType>)> = full.chain(short).filter_map(|g| Some((g, told(g)?))).collect();
+    let mut all: Vec<(&GenShape, Vec<IrType>)> = full.chain(short).filter_map(|g| Some((g, told(g)?))).collect();
+    // (N46: `F((K, V) v)` is nearer to a tuple than `F(T v)`.)
+    all.sort_by_key(|(g, _)| !g.nested.iter().flatten().any(|n| n.1.starts_with('(')));
     let fits = all.iter().position(|(g, tys)| g.where_is.iter().all(|(i, n)| tys.get(*i).is_none_or(|ty| may_be_a(t, *ty, n))));
     all.into_iter().nth(fits.unwrap_or(0)).map(|(_, tys)| tys)
 }
@@ -2304,7 +2325,7 @@ fn register_func_struct(t: &mut StructTable) -> StructId {
     t.prefixes.push("$Func.".into());
     t.ctors.push(Vec::new());
     t.dtors.push(None);
-    t.methods.push(HashMap::default());
+    t.methods.push(MethodMap::default());
     t.field_elems.push(vec![None; nfields]);
     t.bases.push(None);
     t.virtuals.push(Vec::new());
@@ -2337,7 +2358,7 @@ fn register_mono(t: &mut StructTable, mangled: &str, kind: StructKind) -> Struct
     t.prefixes.push(format!("{mangled}."));
     t.ctors.push(Vec::new());
     t.dtors.push(None);
-    t.methods.push(HashMap::default());
+    t.methods.push(MethodMap::default());
     t.field_elems.push(Vec::new());
     t.bases.push(None);
     t.virtuals.push(Vec::new());
@@ -3473,7 +3494,7 @@ fn compose_inheritance(id: StructId, t: &mut StructTable, composed: &mut [bool])
     // Inherit methods (name-level) the derived doesn't override; an inherited
     // sig keeps the base's symbol + `this` type, called on a prefix-compatible
     // derived pointer.
-    for (name, sigs) in t.methods[b].clone() {
+    for (name, sigs) in (*t.methods[b]).clone() {
         t.methods[i].entry(name).or_insert(sigs);
     }
     if t.dtors[i].is_none() {
@@ -4331,7 +4352,7 @@ fn mint_struct_boxes(t: &mut StructTable) {
         ];
         t.field_elems[bid.0 as usize] = vec![None, None];
         t.iface_bases[bid.0 as usize] = ifaces;
-        let mut ms: HashMap<String, Vec<MethodSig>> = HashMap::default();
+        let mut ms: MethodMap = MethodMap::default();
         for (n, of) in &wanted {
             let Some(cands) = methods_up(t, *of, n) else { continue };
             let v: Vec<MethodSig> = cands
@@ -4497,7 +4518,7 @@ fn emit_box_texts(structs: &StructTable, m: &mut Module, string: StructId) -> Ha
         let at = if en { *ty } else { IrType::Ptr };
         let ps = vec![IrParam { name: None, ty: at }, IrParam { name: None, ty: IrType::Ref(string) }];
         let fb = FunctionBuilder::new(sym.clone(), ps, IrType::Void);
-        let none = HashMap::default();
+        let none = MethodMap::default();
         let mut lw = Lowerer::new(fb, IrType::Void, &none, structs, &[], None, "", &mut m.alloc_sites);
         let v = if en { Value::Param(0) } else { lw.fb.load(Value::Param(0), *ty) };
         let names = structs.tuple_boxes.borrow().get(key).cloned().unwrap_or_default();
@@ -5037,7 +5058,7 @@ fn mint_enum_boxes(t: &mut StructTable) {
             })
         };
         let mut ifaces = Vec::new();
-        let mut ms: HashMap<String, Vec<MethodSig>> = HashMap::default();
+        let mut ms: MethodMap = MethodMap::default();
         let bid = match t.val_boxes.get(&en) {
             Some(&b) => b,
             None => {
@@ -7102,7 +7123,7 @@ fn register_type_struct(td: &TypeDecl, prefix: &str, src: &str, t: &mut StructTa
             t.prefixes.push(new_prefix.clone());
             t.ctors.push(Vec::new());
             t.dtors.push(None);
-            t.methods.push(HashMap::default());
+            t.methods.push(MethodMap::default());
             t.field_elems.push(Vec::new());
             t.bases.push(None);
             t.virtuals.push(Vec::new());
@@ -7799,7 +7820,7 @@ fn register_payload_enum_type(td: &TypeDecl, src: &str, t: &mut StructTable, aga
             t.prefixes.push(format!("{enum_name}."));
             t.ctors.push(Vec::new());
             t.dtors.push(None);
-            t.methods.push(HashMap::default());
+            t.methods.push(MethodMap::default());
             t.field_elems.push(vec![None; nfields]);
             t.bases.push(None);
             t.virtuals.push(Vec::new());
@@ -13657,6 +13678,7 @@ fn lower_all(all: &[SourceFile<'_>]) -> Module {
     MIXIN_JOBS.with(|v| v.borrow_mut().clear());
     let t_ph = std::time::Instant::now();
     let mut structs = StructTable::build(all);
+    shared::gather(&mut structs, all);
     newbf_ir::phase_time("  lower: StructTable::build", t_ph);
     let t_ph = std::time::Instant::now();
     // Collect anonymous lambdas (paramless, target-typed) before lowering: each
@@ -13793,7 +13815,7 @@ fn lower_all(all: &[SourceFile<'_>]) -> Module {
     // monomorph on a generic owner (`List<int32>.Map<R>`) re-finds its decl
     // below. Mirrors the same augmentation in `StructTable::build` (step 4c-bis).
     index_gmethods_on_monos(&structs.monos, &generics, &gexts, &mut gmethods);
-    let empty: HashMap<String, Vec<MethodSig>> = HashMap::default();
+    let empty: MethodMap = MethodMap::default();
     for mono in &structs.gen_method_monos {
         // The number of the method's OWN type-parameters: the monomorph's `env`
         // is `owner-mono bindings ++ method bindings` (GM-B1), so for an owner
@@ -13875,7 +13897,7 @@ fn lower_all(all: &[SourceFile<'_>]) -> Module {
             };
             // For an instance monomorph, resolve `this.field` / bare sibling calls
             // through the owner's method table; otherwise no sibling scope.
-            let sigs: &HashMap<String, Vec<MethodSig>> = match (this_ty, mono.owner) {
+            let sigs: &MethodMap = match (this_ty, mono.owner) {
                 (Some(_), Some(oid)) => &structs.methods[oid.0 as usize],
                 _ => &empty,
             };
@@ -14047,7 +14069,7 @@ fn lower_all(all: &[SourceFile<'_>]) -> Module {
         progress = true;
         let mb = local_fn_body(body);
         let _sg = crate::scope::enter_body(sym);
-        let empty: HashMap<String, Vec<MethodSig>> = HashMap::default();
+        let empty: MethodMap = MethodMap::default();
         let caps = structs.local_fn_caps.borrow().get(sym).cloned().unwrap_or_default();
         let lname = structs
             .local_fn_syms
@@ -14115,7 +14137,7 @@ fn lower_all(all: &[SourceFile<'_>]) -> Module {
             None => structs.lambda_owner.get(&base).and_then(|o| structs.by_name.raw(o)).copied(),
         };
         let mb = local_fn_body(body);
-        let empty: HashMap<String, Vec<MethodSig>> = HashMap::default();
+        let empty: MethodMap = MethodMap::default();
         if let Some(func) = lower_method(
             isym.clone(),
             ret,
@@ -14165,7 +14187,7 @@ fn lower_all(all: &[SourceFile<'_>]) -> Module {
             .unwrap_or_default();
         LOCALFN_SETUP.with(|c| *c.borrow_mut() = Some((lname, vsym.clone(), ret, ptys, caps)));
         let mb = local_fn_body(body);
-        let empty: HashMap<String, Vec<MethodSig>> = HashMap::default();
+        let empty: MethodMap = MethodMap::default();
         if let Some(func) = lower_method(
             vsym.clone(),
             ret,
@@ -15382,6 +15404,8 @@ fn emit_method_ref_thunk(thunk: &MethodRefThunk) -> Function {
         ty: *t,
     }));
     let mut fb = FunctionBuilder::new(thunk.thunk_sym.clone(), ir_params, thunk.ret);
+    /// N46: which of the arguments last noted go into no narrower number.
+    static EXACT: RefCell<Vec<bool>> = const { RefCell::new(Vec::new()) };
     // For a bound ref, `$self` (Param 0) is the receiver and leads the call
     // (the method's `this`); for a static ref it is dropped. The explicit params
     // always start at `Param(1)` (after `$self`).
@@ -15817,9 +15841,11 @@ fn pending_kind<'a>(e: &'a Expr, src: &'a str) -> Option<PendingKind<'a>> {
 fn fn_text_arity(t: &str) -> Option<usize> {
     let rest = t.strip_prefix("delegate").or_else(|| t.strip_prefix("function"))?;
     if !rest.starts_with(char::is_whitespace) || !t.ends_with(')') {
+    let exact = EXACT.with(|e| e.take());
         return None;
     }
     let (mut deep, mut commas, mut start) = (0, 0, 0);
+    EXACT.with(|e| e.replace(exact));
     for (i, c) in t.char_indices() {
         match c {
             '(' | '<' | '[' => {
@@ -16126,7 +16152,8 @@ fn pick_overload_shapes<'s>(
         for (k, (f, s)) in formal[..fixed].iter().zip(arg_shapes).enumerate() {
             raw += match s {
                 ArgShape::Concrete(a) => {
-                    let n = type_affinity(*f, *a);
+                    let narrow = (f.is_int() && a.is_int() || f.is_float() && a.is_float()) && f.bit_width() < a.bit_width();
+                    let n = if narrow && EXACT.with(|e| e.borrow().get(k).copied().unwrap_or(false)) { 0 } else { type_affinity(*f, *a) };
                     cannot += i32::from(n == 0);
                     n
                 }
@@ -16185,7 +16212,10 @@ fn type_affinity(f: IrType, a: IrType) -> u32 {
         || (f.is_pointer() && a.is_pointer())
     {
         AFFINITY_STEP
-    } else if matches!(f, IrType::Struct(_)) || matches!(a, IrType::Struct(_)) || (f.is_float() && a.is_int()) {
+    } else if f.is_float() && a.is_int() {
+        // (N46: before an `Object`.)
+        2
+    } else if matches!(f, IrType::Struct(_)) || matches!(a, IrType::Struct(_)) {
         1
     } else {
         0
@@ -16435,21 +16465,21 @@ fn lower_type_at(
     let new_prefix = prefix;
     // The type's own method table (this-aware, built in the pre-pass) resolves
     // same-type bare calls; an empty map covers unregistered types (interfaces).
-    let empty: HashMap<String, Vec<MethodSig>> = HashMap::default();
-    let sigs: &HashMap<String, Vec<MethodSig>> = match owner_id {
+    let empty: MethodMap = MethodMap::default();
+    let sigs: &MethodMap = match owner_id {
         Some(id) => &structs.methods[id.0 as usize],
         None => &empty,
     };
     // N44: a plain enum's are its own.
-    let of_enum: HashMap<String, Vec<MethodSig>> = match owner_id {
+    let of_enum: MethodMap = match owner_id {
         None if matches!(td.kind, TypeKind::Enum | TypeKind::Extension) => {
-            let mut all: HashMap<String, Vec<MethodSig>> = HashMap::default();
+            let mut all: MethodMap = MethodMap::default();
             for m in structs.enum_methods.raw(&crate::scope::reg_name(td, src)).into_iter().flatten() {
                 all.entry(m.name.clone()).or_default().push(m.sig.clone());
             }
             all
         }
-        _ => HashMap::default(),
+        _ => MethodMap::default(),
     };
     let sigs = if of_enum.is_empty() { sigs } else { &of_enum };
     // N8: the non-constant instance field initializers, as one
@@ -16996,6 +17026,7 @@ fn lower_type_at(
                 // AST body via `lower_method` (sees `this` like any instance
                 // method); an auto accessor has no body, so we synthesize a
                 // trivial read/write of the backing field `{Name}$prop`. An
+    shared::instance(structs, env);
                 // indexer's bracket params (`this[i]`) are the accessor's explicit
                 // params — bound in the body just like a method's.
                 let nm = prop_nm(td, member, src);
@@ -17176,7 +17207,7 @@ fn lower_method(
     params: &[AstParam],
     body: &MethodBody,
     src: &str,
-    methods: &HashMap<String, Vec<MethodSig>>,
+    methods: &MethodMap,
     structs: &StructTable,
     this_ty: Option<IrType>,
     env: TyEnv,
@@ -17318,6 +17349,7 @@ fn lower_method(
     }
     if let Some(et) = MUT_THIS.with(|c| c.replace(None)) {
         // N12: a `mut` enum method's `this` is the caller's value in place.
+    shared::instance(structs, env);
         lw.this_slot = Some((Value::Param(0), et));
     } else if let Some(t) = this_ty {
         let slot = lw.fb.alloca(t);
@@ -17550,7 +17582,7 @@ fn emit_closure(
         },
     }));
     let fb = FunctionBuilder::new(name.to_string(), ir_params, ret);
-    let empty: HashMap<String, Vec<MethodSig>> = HashMap::default();
+    let empty: MethodMap = MethodMap::default();
     // MS-T7: closure bodies have no user source file name; their `new`s (if any)
     // are named `<$lambdaN> @ :line` — best-effort, and the line is `0` because we
     // pass no per-alloc span from inside a closure body's `new` lowering yet.
@@ -17695,7 +17727,7 @@ struct Lowerer<'a> {
     terminated: bool,
     /// Sibling methods (same type), for resolving bare-name calls. Each name
     /// maps to its overload set, discriminated by argument type at the call.
-    methods: &'a HashMap<String, Vec<MethodSig>>,
+    methods: &'a MethodMap,
     /// Value-struct layouts, for resolving `obj.field` and struct-typed locals.
     structs: &'a StructTable,
     /// Enclosing-loop target stack: `(continue_target, break_target,
@@ -17984,7 +18016,7 @@ impl<'a> Lowerer<'a> {
     fn new(
         fb: FunctionBuilder,
         ret_ty: IrType,
-        methods: &'a HashMap<String, Vec<MethodSig>>,
+        methods: &'a MethodMap,
         structs: &'a StructTable,
         env: TyEnv<'a>,
         cur_type: Option<StructId>,
@@ -20126,7 +20158,7 @@ impl<'a> Lowerer<'a> {
                     // `Current`, no `GetEnumerator`; e.g. a `TEnumerator`
                     // constrained to `IEnumerator<E>`) is driven in place,
                     // as upstream does. It is not the loop's: no Dispose.
-                    let is_enum = |m: &HashMap<String, Vec<MethodSig>>| {
+                    let is_enum = |m: &MethodMap| {
                         m.get("MoveNext").and_then(|c| pick_overload(c, &[], true)).is_some()
                             && m.get("get_Current").and_then(|c| pick_overload(c, &[], true)).is_some()
                     };
@@ -28297,6 +28329,25 @@ impl<'a> Lowerer<'a> {
         let Some(yield_expr) = trailing else {
             // A value was wanted but the block has no trailing yield (it ended in
             // a terminator handled above, or was empty). Dead/degenerate: yield a
+        // N46: in an instance of generic code the check did not choose: there a
+        // variable goes into no narrower number (`F(Object)` was beaten by
+        // `F(int8)` for an `int64`).
+        // (The checks write `F((T)(v))`.)
+        let variable = |mut a: &Expr| loop {
+            a = match a {
+                Expr::Paren { inner, .. } => inner,
+                Expr::Cast { ty, operand, .. } if self.env.iter().any(|(g, _)| g == ty.span().text(src)) => operand,
+                a => break matches!(a, Expr::Ident(n) if self.lookup(n.text(src)).is_some()),
+            };
+        };
+        let exact = !self.env.is_empty() && tys.iter().any(|t| t.is_int() || t.is_float());
+        EXACT.with(|e| {
+            let mut e = e.borrow_mut();
+            e.clear();
+            if exact {
+                e.extend(args.iter().map(variable));
+            }
+        });
             // default of the target type.
             let ty = target.unwrap_or(IrType::I64);
             return Some((undef(ty), ty));

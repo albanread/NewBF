@@ -192,6 +192,10 @@ pub(super) struct Checker<'a, 'x> {
     /// N42: where the method of the last `=> M` is named.
     bound: Option<u32>,
     pub warnings: Vec<String>,
+    /// N46: where a name has had its project's mark (shared.rs).
+    pub marked: crate::fxmap::HashSet<(usize, u32)>,
+    /// N46: reading `: [NoExtension]this()`.
+    own_only: bool,
 }
 
 /// An expression whose type this pass did not find.
@@ -314,6 +318,8 @@ impl<'a, 'x> Checker<'a, 'x> {
             trial: None,
             bound: None,
             warnings: Vec::new(),
+            marked: Default::default(),
+            own_only: false,
             open_twins: Default::default(),
             same_read: Default::default(),
             first: ix.files.iter().position(|f| f.user).unwrap_or(0),
@@ -351,6 +357,10 @@ impl<'a, 'x> Checker<'a, 'x> {
     /// whatever a type given for `T` has of that name beside it.
     fn via(&mut self, p: &str, name: Span) {
         let n = self.text(name);
+        if self.quiet == 0 && self.ix.is_shared(n) {
+            let mems = self.asked_members(p, n);
+            self.mark_asked(&mems, name);
+        }
         if self.quiet > 0 || !self.ix.hidden.contains(n) {
             return;
         }
@@ -429,6 +439,10 @@ impl<'a, 'x> Checker<'a, 'x> {
             }
             self.edits.push(super::Edit { file, at, order, over: 0, text });
         }
+    }
+
+    pub(super) fn edit_at(&mut self, at: u32, text: String) {
+        self.edit(at, text);
     }
 
     /// Put `text` in the place of `e`.
@@ -828,6 +842,7 @@ impl<'a, 'x> Checker<'a, 'x> {
         if let Some((id, part)) = found {
             let was = std::mem::replace(&mut self.place, self.ix.place_in(id, part));
             self.type_rules(id, part);
+            self.mark_no_ctor(id, part);
             for m in &td.members {
                 self.member(m, id);
                 if let Member::Constructor { modifiers, span, .. } = m
@@ -853,6 +868,8 @@ impl<'a, 'x> Checker<'a, 'x> {
         self.outs.clear();
         self.fault = None;
         self.of = Some(m);
+        self.mark_declared(m, id);
+        self.mark_base_ctor(m, id);
         let mods = modifiers(m);
         let is_static = has(mods, Modifier::Static);
         let is_mut = has(mods, Modifier::Mut);
@@ -3588,6 +3605,7 @@ impl<'a, 'x> Checker<'a, 'x> {
         if let Some(v) = self.enum_binary(op, lhs, rhs, &l, &r) {
             return v;
         }
+        self.unseen_operator(op.as_str(), lhs, rhs, &l.ty, &r.ty);
         // N43: `state == "open"`, where an operator of the enum makes one.
         if compares && op != BinOp::Compare {
             for (e, v, o) in [(rhs, &r, &l), (lhs, &l, &r)] {
@@ -6668,6 +6686,10 @@ impl<'a, 'x> Checker<'a, 'x> {
                 }
             }
         }
+        if self.mark_seen(&cands, &vals, name) {
+            let first = cands[0].ret.clone();
+            return if cands.iter().all(|c| c.ret == first && c.gps.is_empty()) { Val::of(first) } else { Val::unknown() };
+        }
         let chosen = self.resolve_call(&cands, args, &vals, known, n, span);
         let opaque = if chosen.is_none() { self.opaque(&cands, args, &vals) } else { None };
         let chosen = chosen.or(opaque.as_ref().map(|o| o.0));
@@ -9421,7 +9443,11 @@ impl<'a, 'x> Checker<'a, 'x> {
     fn construct(&mut self, t: &Ty, args: &'a [Expr], span: Span) {
         let Ty::Named(id, targs) = t else { return self.args(args) };
         let d = &self.ix.decls[*id];
+        // (What is looked up here has the type's own alone.)
+        let root = std::mem::take(&mut self.own_only).then(|| self.ix.project(d.parts[0]));
+        let was = root.map(|p| self.ix.from.replace(p));
         let mems = self.ix.own(*id, targs, "$ctor");
+        was.map(|p| self.ix.from.set(p));
         let mems: Vec<Mem<'a>> =
             mems.into_iter().filter(|m| !has(modifiers(m.m), Modifier::Static) && !self.is_init_block(m)).collect();
         let user = self.ix.files[d.file].user;
@@ -9500,6 +9526,7 @@ impl<'a, 'x> Checker<'a, 'x> {
         {
             let m = cands[i].mem.clone();
             self.accessible(&m, span, t);
+            self.mark_ctor(&m, args, span);
             if let Some(last) = args.last()
                 && let Some(mark) = self.ctor_twin(&m)
             {
@@ -9571,7 +9598,7 @@ impl<'a, 'x> Checker<'a, 'x> {
     }
 
     /// Put `text` before the `)` that follows the byte `at`.
-    fn before_paren(&mut self, at: u32, text: String) {
+    pub(super) fn before_paren(&mut self, at: u32, text: String) {
         let after = self.src.get(at as usize..).unwrap_or("");
         if let Some(i) = after.find(|c: char| !c.is_whitespace())
             && after[i..].starts_with(')')
@@ -9626,7 +9653,7 @@ impl<'a, 'x> Checker<'a, 'x> {
     }
 
     /// `this { … }`, which every constructor runs first.
-    fn is_init_block(&self, m: &Mem<'a>) -> bool {
+    pub(super) fn is_init_block(&self, m: &Mem<'a>) -> bool {
         let Member::Constructor { params, body: MethodBody::Block(b), .. } = m.m else { return false };
         params.is_empty() && self.ix.src(m.part.file).get(..b.span().lo as usize).is_some_and(|s| s.trim_end().ends_with("this") || s.trim_end().ends_with('='))
     }
@@ -9644,6 +9671,7 @@ impl<'a, 'x> Checker<'a, 'x> {
             return self.args(args);
         }
         self.chaining = true;
+        self.own_only = matches!(**callee, Expr::This(_)) && self.before(*span).ends_with(']') && self.before(*span).rsplit('[').next().is_some_and(|a| a.contains("NoExtension"));
         self.construct(&t, args, *span);
         self.chaining = false;
     }

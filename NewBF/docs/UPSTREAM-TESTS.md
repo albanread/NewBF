@@ -1,4 +1,4 @@
-**Totals: 68/79 files compiled; 184/189 `[Test]` methods passed** (the total counts only files that compiled).
+**Totals: 68/79 files compiled; 188/189 `[Test]` methods passed** (the total counts only files that compiled).
 
 | file | compiled? | passed / total | first diagnostic |
 |---|---|---|---|
@@ -23,7 +23,7 @@
 | Enums.bf | yes | 4 / 4 |  |
 | Expressions.bf | yes | 2 / 2 |  |
 | ExtensionMethods.bf | yes | 1 / 1 |  |
-| Extensions.bf | yes | 4 / 6 |  |
+| Extensions.bf | yes | 6 / 6 |  |
 | FileHandles.bf | yes | 0 / 0 |  |
 | Floats.bf | yes | 16 / 16 |  |
 | FuncRefs.bf | yes | 5 / 5 |  |
@@ -45,7 +45,7 @@
 | MathIntrinsics.bf | yes | 3 / 3 |  |
 | MemoryIntrinsics.bf | yes | 1 / 1 |  |
 | MethodCalls.bf | yes | 1 / 1 |  |
-| MethodSelection.bf | yes | 1 / 2 |  |
+| MethodSelection.bf | yes | 2 / 2 |  |
 | Mixins.bf | yes | 2 / 2 |  |
 | NullConditional.bf | yes | 3 / 3 |  |
 | Nullable.bf | yes | 3 / 3 |  |
@@ -80,4 +80,4 @@
 | UsingStatic.bf | yes | 0 / 0 |  |
 | VarArgs.bf | no | 0 / 0 | VarArgs.bf:80: error: 'SPrintF' takes '...', which NewBF can call only where it is a C function ('VarArgs' is not here yet; 'params' takes any number) |
 | Virtuals.bf | yes | 2 / 2 |  |
-| TestsB | yes | 0 / 1 |  |
+| TestsB | yes | 1 / 1 |  |

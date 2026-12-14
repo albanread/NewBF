@@ -73,6 +73,7 @@ impl<'a> Checker<'a, '_> {
                 return;
             }
         }
+        self.mark_use(m, name);
         if self.can_use(m, through) || self.is_friend(name) {
             return;
         }

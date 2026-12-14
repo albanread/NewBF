@@ -41,7 +41,7 @@ pub const USER_MARK: &str = "__nbuser";
 /// N36: `text` as the program wrote its names: without [`USER_MARK`]s.
 pub fn user_name(text: &str) -> std::borrow::Cow<'_, str> {
     let mut out = std::borrow::Cow::Borrowed(text);
-    for mark in [USER_MARK, TWIN_MARK, VIA_MARK, ROOT_MARK] {
+    for mark in [USER_MARK, TWIN_MARK, VIA_MARK, ROOT_MARK, PROJECT_MARK, SEEN_MARK] {
         if out.contains(mark) {
             let mut s = String::with_capacity(out.len());
             for (i, part) in out.split(mark).enumerate() {
@@ -62,6 +62,12 @@ pub const VIA_MARK: &str = "__nbvia";
 /// N42: between the name of a member that an extension hides and the number of
 /// the declaration it is in.
 pub const ROOT_MARK: &str = "__nbroot";
+/// N46: between a member's name and the number of the project that declares it,
+/// where several projects give one type a member of that name.
+pub const PROJECT_MARK: &str = "__nbproject";
+/// N46: and, where only the instance of a generic method tells which is called,
+/// the number of the project that calls.
+pub const SEEN_MARK: &str = "__nbseen";
 pub use print::{format_function, format_ir, format_reflection};
 pub use ty::{IrType, StructId};
 

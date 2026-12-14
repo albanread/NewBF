@@ -386,6 +386,8 @@ pub(super) struct Index<'a> {
     /// them are in one another (eval.rs).
     pub steps: std::cell::Cell<u32>,
     pub calls: std::cell::Cell<u32>,
+    /// N46: see shared.rs.
+    pub(super) shared: super::shared::Shared<'a>,
     /// Member positions by name, for each type met.
     members: std::cell::RefCell<HashMap<usize, Rc<HashMap<&'a str, Vec<(usize, usize)>>>>>,
 }
@@ -593,6 +595,7 @@ impl<'a> Index<'a> {
                 self.decls[i].parts.push(part);
             }
         }
+        self.find_shared();
         self.find_same();
         self.find_hidden();
     }
@@ -831,10 +834,9 @@ impl<'a> Index<'a> {
     /// N43: the type declared before `id`, with its name and in its place.
     pub fn twin_of(&self, id: usize) -> Option<usize> {
         let d = &self.decls[id];
-        let project = |i: usize| self.files[self.decls[i].file].project;
         self.by_name.get(d.name)?.iter().copied().take_while(|&i| i < id).find(|&i| {
             let o = &self.decls[i];
-            o.td().is_some() && self.files[o.file].user && o.ns == d.ns && o.outer == d.outer && o.gps.len() == d.gps.len() && project(i) == project(id)
+            o.td().is_some() && self.files[o.file].user && o.ns == d.ns && o.outer == d.outer && o.gps.len() == d.gps.len()
         })
     }
 
@@ -1368,7 +1370,7 @@ impl<'a> Index<'a> {
         let Some(at) = self.own_members(id).get(name).cloned() else { return Vec::new() };
         let d = &self.decls[id];
         let from = self.from.get();
-        at.into_iter()
+        let mut all: Vec<Mem<'a>> = at.into_iter()
             .filter(|(pi, _)| from == 0 || crate::projects::sees(from, self.files[d.parts[*pi].file].project))
             .map(|(pi, mi)| {
                 let part = d.parts[pi];
@@ -1380,7 +1382,11 @@ impl<'a> Index<'a> {
                 }
                 Mem { m: &td.members[mi], owner: id, part, map }
             })
-            .collect()
+            .collect();
+        if from != 0 && all.len() > 1 && self.is_shared(name) {
+            self.nearest(&mut all);
+        }
+        all
     }
 
     /// N44: the fields of a struct, its bases' first, and whether each has a

@@ -1,0 +1,5 @@
+FileVersion = 1
+Projects = {App = {Path = "App"}, Base = {Path = "Base"}, Left = {Path = "Left"}, Right = {Path = "Right"}}
+
+[Workspace]
+StartupProject = "App"
