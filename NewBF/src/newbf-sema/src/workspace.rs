@@ -214,6 +214,11 @@ fn pairs(text: &str) -> Vec<(String, String)> {
     parts.iter().filter_map(|p| p.split_once('=')).map(|(k, v)| (k.trim().trim_matches('"').to_string(), v.trim().to_string())).collect()
 }
 
+/// Whether a file of this name is Beef: `Name.bf`, or with RISC OS's type.
+pub fn is_beef(name: &str) -> bool {
+    name.ends_with(".bf") || name.ends_with(",a8d")
+}
+
 /// The `.bf` files under `dir`, in the order of their names; those too that
 /// RISC OS's type of a Beef file is written after (`Name,a8d`, `Name.bf,a8d`).
 pub fn bf_files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -222,7 +227,7 @@ pub fn bf_files(dir: &Path, out: &mut Vec<PathBuf>) {
     for p in all {
         if p.is_dir() {
             bf_files(&p, out);
-        } else if p.to_str().is_some_and(|n| n.ends_with(".bf") || n.ends_with(",a8d")) {
+        } else if p.to_str().is_some_and(is_beef) {
             out.push(p);
         }
     }

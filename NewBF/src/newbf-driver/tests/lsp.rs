@@ -396,6 +396,12 @@ fn a_file_that_is_not_on_the_disc_yet() {
     let new = uri(&c.dir.join("P/src/New.bf"));
     c.open(&new, "class New { public static int Two() => 2; }");
     c.faults(&a, |f, _| f.is_empty());
+    // (With RISC OS's type for its name's end, too.)
+    c.change(&a, 2, vec![map([("text", "class A { int mX = New.Two() + Newer.Three(); }".into())])]);
+    c.faults(&a, |f, _| !f.is_empty());
+    let newer = uri(&c.dir.join("P/src/Newer,a8d"));
+    c.open(&newer, "class Newer { public static int Three() => 3; }");
+    c.faults(&a, |f, _| f.is_empty());
 }
 
 #[test]

@@ -59,7 +59,7 @@ pub use intern::{Interner, Symbol};
 pub use lower::{MIXIN_JOB, clear_mixin_texts, lower_program, set_bounds_checks, set_mixin_text};
 pub use places::with_columns;
 pub use projects::set_projects;
-pub use workspace::{Workspace, bf_files};
+pub use workspace::{Workspace, bf_files, is_beef};
 pub use mixin_fold::COMPUTED as MIXIN_GENERATOR;
 pub use model::{
     AccessorDef, AttrRef, BodyKind, DefGraph, DelegateSig, EnumCaseDef, FieldDef, MemberDef,

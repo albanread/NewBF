@@ -301,7 +301,7 @@ impl Store {
                 // A file that the editor has and the disc not yet.
                 let src = dir.join("src");
                 let src = real(if src.is_dir() { &src } else { dir });
-                let mut new: Vec<&String> = self.docs.keys().filter(|n| Path::new(n).starts_with(&src) && !now.names.contains(n) && !Path::new(n).exists() && n.ends_with(".bf")).collect();
+                let mut new: Vec<&String> = self.docs.keys().filter(|n| Path::new(n).starts_with(&src) && !now.names.contains(n) && !Path::new(n).exists() && newbf_sema::is_beef(n)).collect();
                 new.sort();
                 let of = now.names.iter().position(|n| Path::new(n).starts_with(&src)).map_or(1, |i| now.of[i]);
                 for n in new {
