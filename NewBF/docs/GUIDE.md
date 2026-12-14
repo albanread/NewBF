@@ -91,6 +91,60 @@ there such a method ends the caller.
 `half_written` (in `tests/newbf-tests`) cuts the programs of a folder at many
 points, takes single tokens out, and checks what is left.
 
+## An editor's server
+
+`newbf-driver lsp` is a language server (N48): it speaks the Language Server
+Protocol over its standard input and output, and nothing else is needed. It ends
+with the editor (`exit`, or the end of its input). In Rust it is
+`newbf_lsp::serve()`. It knows nothing of any one editor.
+
+**The program** of a file is what `run` would take: where the folder that the
+editor opened has a `BeefSpace.toml`, its `StartupProject` with all that this
+depends on, if the file is of it; else the project around the file; else the file
+alone. `NEWBF_LIBS` is read as above. A file that is open is what the editor has
+of it, not what the disc has.
+
+| asked for | given |
+|---|---|
+| `publishDiagnostics` | mistakes, and warnings with them (those of the checks of memory too), for every file of the program; an empty list where they are gone |
+| `hover` | what it is, as it is declared, with its type; the value of a constant; the `///` before it |
+| `definition`, `declaration` | where it is declared: the corlib's too |
+| `references`, `documentHighlight` | through the whole program: overrides and what implements them belong together |
+| `completion`, `completionItem/resolve` | what can be written there, at most 200 |
+| `signatureHelp` | all the overloads, the one that is meant, and the parameter |
+| `documentSymbol`, `workspace/symbol` | a tree (or a flat list), and a search by parts of names |
+| `prepareRename`, `rename` | every place, or an error that says why not |
+| `semanticTokens/full` | what each name is |
+| `codeAction` | `using X;` for a type that needs it; the members that a base or an interface asks for; the cases that a `switch` leaves out |
+
+- **What an editor has to know.** Positions are in UTF-16 units. Changes may be
+  ranges or the whole text. `.` asks for a completion; `(` and `,` for a
+  signature, `)` again while one is shown. Letters need no trigger: an editor asks
+  at the first, and again while `isIncomplete` is set. `rename` gives versions
+  (`documentChanges`) if the editor says that it knows them.
+- **Mistakes come in two steps.** What the checker sees comes at once; what only
+  the making of the program shows comes from a second process a little later (names
+  in a method that nothing has are of these). The `[Comptime]` methods of a program are run only when a file
+  is opened or saved, in that process, for 10 s at most.
+- **The corlib** is in the compiler. The file that a definition is in is written,
+  read-only, when it is asked for: to `newbf/corlib-…` in `$XDG_CACHE_HOME`, or in
+  `~/.cache`. `NEWBF_CORLIB_DIR` names a folder that has the files already.
+- **Completion** goes by parts: `gh` finds `GetHashCode`, `dstr` finds
+  `DrawString`. Nothing that could not be written there (a private member, an
+  instance's on a type) is offered, and nothing is where the type is not known.
+- **A rename is refused** where it cannot be right: for a name of the corlib or one
+  that overrides it, `Main`, a namespace, what the language calls by its name
+  (`GetEnumerator`), one that would then mean another, and where it is not known
+  of some place which name it has. A name that a program has in a string, or asks
+  for by reflection or as the text of an enum's case, stays as it is.
+- **Names that it does not know**: those in text that `#if` leaves out, members
+  that a `[Comptime]` method writes, and in generic code the members of a type that
+  no constraint tells. It says nothing of them.
+
+`editor_check` (in `tests/newbf-tests`) asks all this of every program of a folder:
+each name for its declaration, names changed one at a time with the program run
+after it, and completions in half-written programs.
+
 ## What works
 
 **Console, strings, formatting** (`hello_console.bf`, `string_interp.bf`,

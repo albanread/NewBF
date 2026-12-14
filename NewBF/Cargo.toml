@@ -6,6 +6,7 @@ members = [
     "src/newbf-parser",
     "src/newbf-sema",
     "src/newbf-comptime",
+    "src/newbf-lsp",
     "src/newbf-ir",
     "src/newbf-llvm",
     "src/newbf-loader",
@@ -63,3 +64,4 @@ newbf-loader   = { path = "src/newbf-loader" }
 newbf-runtime  = { path = "src/newbf-runtime" }
 newbf-winapi   = { path = "src/newbf-winapi" }
 newbf-corlib   = { path = "src/newbf-corlib" }
+newbf-lsp      = { path = "src/newbf-lsp" }

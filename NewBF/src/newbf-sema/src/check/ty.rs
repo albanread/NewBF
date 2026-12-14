@@ -390,6 +390,8 @@ pub(super) struct Index<'a> {
     pub calls: std::cell::Cell<u32>,
     /// N46: see shared.rs.
     pub(super) shared: super::shared::Shared<'a>,
+    /// N48: what an editor asks, where one does (ask/).
+    pub(super) log: Option<Box<super::ask::Log>>,
     /// Member positions by name, for each type met.
     members: std::cell::RefCell<HashMap<usize, Rc<HashMap<&'a str, Vec<(usize, usize)>>>>>,
 }
@@ -460,6 +462,7 @@ impl<'a> Index<'a> {
             match it {
                 Item::Namespace { path, body, .. } => {
                     let full = join(&ns, path.span().text(src));
+                    self.saw_space(file, path.span(), &full);
                     match body {
                         Some(b) => self.items(b, &full, file),
                         None => ns = full.into(),
@@ -540,6 +543,8 @@ impl<'a> Index<'a> {
         for m in &td.members {
             match m {
                 Member::Nested(n) => self.type_decl(n, ns, id, file),
+                // (nested_lift.rs has given them names where a program is compiled.)
+                Member::Field { ty: Type::Anonymous(n), .. } | Member::Property { ty: Type::Anonymous(n), .. } if self.log.is_some() => self.type_decl(n, ns, id, file),
                 Member::TypeAlias { name, generic_params, target, .. } => {
                     self.push(name.text(src), ns, id, file, DeclKind::Alias(target), generic_params);
                 }
@@ -989,7 +994,7 @@ impl<'a> Index<'a> {
 
     /// A delegate has the type parameters of the types it is declared in, and
     /// is named without them there.
-    fn is_delegate(&self, id: usize) -> bool {
+    pub(super) fn is_delegate(&self, id: usize) -> bool {
         matches!(self.decls[id].kind, DeclKind::Delegate { .. })
     }
 
@@ -1104,17 +1109,26 @@ impl<'a> Index<'a> {
                 // length outermost.
                 let (mut of, mut dims) = (t, Vec::new());
                 while let Type::Sized { inner, size, .. } = of {
+                    self.saw_const(size, at);
                     dims.push(self.const_int(size, at, &|_| None, 0).and_then(|n| n.try_into().ok()));
                     of = inner;
                 }
                 return Found::Ty(dims.into_iter().fold((*sub(of)).clone(), |t, n| Ty::Sized(Rc::new(t), n)));
             }
             Type::Tuple { elems, names, .. } => {
+                if self.log.is_some() {
+                    self.saw_parts(elems.iter().zip(names.iter().copied()), at, true);
+                }
                 let name = |i: usize| names.get(i).copied().flatten().map(|s| Rc::from(s.text(src)));
                 Ty::Tuple(elems.iter().enumerate().map(|(i, e)| (name(i), (*sub(e)).clone())).collect())
             }
             Type::Function { is_delegate, return_ty, params, .. } => Ty::Fn {
-                dlg: *is_delegate,
+                dlg: {
+                    if self.log.is_some() {
+                        self.saw_parts(params.iter().map(|p| (p, None)), at, false);
+                    }
+                    *is_delegate
+                },
                 ret: sub(return_ty),
                 // (A `ref` parameter is not told apart here.)
                 params: params.iter().map(|p| if self.by_ref(p, src) { Ty::Unknown } else { (*sub(p)).clone() }).collect(),
@@ -1133,7 +1147,12 @@ impl<'a> Index<'a> {
                     None => self.given_by_default(expr, src),
                 };
             }
+            Type::Anonymous(td) if self.log.is_some() => match self.decls.iter().position(|d| d.parts.iter().any(|p| std::ptr::eq(p.td, &**td))) {
+                Some(id) => Ty::Named(id, [].into()),
+                None => return Found::Maybe,
+            },
             Type::ConstArg { value, .. } => match self.const_int(value, at, &|_| None, 0) {
+                _ if self.saw_const(value, at) => return Found::Maybe,
                 Some(n) => Ty::Const(n),
                 None => return Found::Maybe,
             },
@@ -1185,6 +1204,9 @@ impl<'a> Index<'a> {
         };
         let Some(last) = segments.last() else { return Found::Maybe };
         let name = last.name.text(src);
+        if self.log.is_some() {
+            self.saw_written(segments, &args, at);
+        }
         if let [one] = segments {
             if one.args.is_empty() {
                 if at.gps.contains(&name) || self.chain(at.decl).any(|i| self.decls[i].gps.contains(&name)) {
@@ -1256,7 +1278,7 @@ impl<'a> Index<'a> {
     /// The type that `Ns.Sub.Type` begins with, and at which name: one whose
     /// namespace is all that stands before it, from the namespaces around or
     /// from the top.
-    fn in_namespace(&self, names: &[&str], arity: &dyn Fn(usize) -> usize, at: &Place<'a>) -> Option<(usize, usize)> {
+    pub(super) fn in_namespace(&self, names: &[&str], arity: &dyn Fn(usize) -> usize, at: &Place<'a>) -> Option<(usize, usize)> {
         (1..names.len()).rev().find_map(|k| {
             let ids = self.by_name.get(names[k])?;
             let ns = names[..k].join(".");
@@ -1551,7 +1573,11 @@ impl<'a> Index<'a> {
         for id in self.chain(at.decl) {
             let args: Vec<Ty> = self.decls[id].gps.iter().map(|g| Ty::Param((*g).into())).collect();
             let t = self.named(id, args);
-            let (m, _) = self.members(&t, n);
+            let (mut m, _) = self.members(&t, n);
+            // (What an interface has of those it is made of.)
+            if m.is_empty() && self.log.is_some() && self.decls[id].is(TypeKind::Interface) {
+                m = self.methods(&t, n);
+            }
             if !m.is_empty() {
                 return Some((m, t));
             }

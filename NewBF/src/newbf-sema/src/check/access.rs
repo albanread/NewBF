@@ -362,6 +362,7 @@ impl<'a> Checker<'a, '_> {
         if missing.is_empty() || names.is_empty() {
             return;
         }
+        self.left_cases(span, &missing);
         let list = missing.iter().take(4).map(|m| format!("`.{m}`")).collect::<Vec<_>>().join(", ");
         let more = if missing.len() > 4 { format!(" and {} more", missing.len() - 4) } else { String::new() };
         let t = self.ix.show(on);

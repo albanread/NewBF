@@ -17,6 +17,7 @@ newbf-parser.workspace = true
 newbf-sema.workspace = true
 newbf-comptime.workspace = true
 newbf-llvm.workspace = true
+newbf-lsp.workspace = true
 
 [dev-dependencies]
 newbf-lexer.workspace = true

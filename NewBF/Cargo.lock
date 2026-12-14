@@ -320,6 +320,7 @@ dependencies = [
  "newbf-ir",
  "newbf-lexer",
  "newbf-llvm",
+ "newbf-lsp",
  "newbf-parser",
  "newbf-runtime",
  "newbf-sema",
@@ -356,6 +357,16 @@ dependencies = [
 [[package]]
 name = "newbf-loader"
 version = "0.0.1"
+
+[[package]]
+name = "newbf-lsp"
+version = "0.0.1"
+dependencies = [
+ "newbf-comptime",
+ "newbf-lexer",
+ "newbf-runtime",
+ "newbf-sema",
+]
 
 [[package]]
 name = "newbf-parser"
@@ -395,6 +406,7 @@ dependencies = [
  "newbf-ir",
  "newbf-lexer",
  "newbf-llvm",
+ "newbf-lsp",
  "newbf-parser",
  "newbf-sema",
  "newbf-winapi",

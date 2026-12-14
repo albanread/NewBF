@@ -57,6 +57,9 @@ enum Command {
         #[arg(long, hide = true)]
         here: bool,
     },
+    /// Serve an editor that speaks the Language Server Protocol, on the standard
+    /// input and output (N48; `docs/GUIDE.md` has what it can and needs).
+    Lsp,
     /// Start the REPL (the JIT). Lands in phase 3.
     Repl,
     /// Dump the token stream for a .bf file (the lexer phase report).
@@ -152,6 +155,7 @@ fn main() {
             run(&input)
         }
         Some(Command::Check { input, here }) => check(&input, here),
+        Some(Command::Lsp) => std::process::exit(newbf_lsp::serve()),
         Some(Command::Repl) => {
             eprintln!("repl: not yet implemented (SPRINTS.md phase 3)");
         }

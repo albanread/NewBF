@@ -27,7 +27,7 @@ mod emit;
 mod eval;
 mod fold;
 
-pub use check::{Mistake, check, ended};
+pub use check::{Mistake, check, check_as, ended};
 pub use emit::{
     run_emission, run_emission_with, EmitConfig, EmitOutcome, DEFAULT_MAX_EMIT_BYTES,
     DEFAULT_MAX_EMIT_ROUNDS, __newbf_ct_emit,

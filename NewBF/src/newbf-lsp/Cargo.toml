@@ -1,0 +1,15 @@
+[package]
+name = "newbf-lsp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "NewBF: the language server, for any editor that speaks the Language Server Protocol."
+
+[dependencies]
+newbf-lexer.workspace = true
+newbf-sema.workspace = true
+newbf-comptime.workspace = true
+newbf-runtime.workspace = true
+
+[lints]
+workspace = true
