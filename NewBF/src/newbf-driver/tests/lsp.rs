@@ -992,3 +992,55 @@ fn a_using_that_is_missing() {
     assert_eq!(fix("Thing mT")[0].0, "using Far.Off;");
     assert!(fix("String mS").is_empty());
 }
+
+#[test]
+fn what_a_type_and_a_switch_leave_out() {
+    let src = "using System;
+interface I<T>
+{
+	int Cmp(T o, ref int b);
+	int P { get; set; }
+	void Def() { }
+}
+abstract class Q
+{
+	public abstract int Ab(String s);
+	protected abstract void Ac();
+	public abstract float R { get; }
+}
+class W : Q, I<int>
+{
+	public int mA;
+}
+class V : Q { }
+enum E { case A; case B; case C(int n); }
+class Program
+{
+	static int32 Main()
+	{
+		E e = .A;
+		switch (e)
+		{
+		case .A: break;
+		}
+		return 0;
+	}
+}
+";
+    let fixed = |src: &str, at: &str| {
+        let mut c = Client::with(src);
+        let p = position(src, src.find(at).unwrap());
+        let a = c.ask("textDocument/codeAction", map([("textDocument", doc(URI)), ("range", map([("start", p.clone()), ("end", p)]))])).unwrap();
+        assert_eq!(a.list().len(), 1, "at `{at}`");
+        edited(src, a.list()[0].at("edit").at("changes").at(URI))
+    };
+    let one = fixed(src, "W : Q");
+    let has = "\tpublic int mA;\n\tpublic override int Ab(String s) => default;\n\tprotected override void Ac() { }\n\tpublic override float R { get => default; }\n\tpublic int Cmp(int o, ref int b) => default;\n\tpublic int P { get => default; set { } }\n}\n";
+    assert!(one.contains(has), "{one}");
+    let two = fixed(&one, "V : Q");
+    assert!(two.contains("class V : Q {\n\tpublic override int Ab"), "{two}");
+    let three = fixed(&two, "switch (e)");
+    assert!(three.contains("\t\tcase .A: break;\n\t\tcase .B:\n\t\tcase .C:\n\t\t}\n"), "{three}");
+    let mut c = Client::with(&three);
+    assert_eq!(c.faults_of(1), Vec::<String>::new(), "{three}");
+}

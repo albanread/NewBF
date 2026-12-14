@@ -225,6 +225,54 @@ impl<'a> Checker<'a, '_> {
         first
     }
 
+    /// The type named at `at` has not what `m` asks for.
+    pub(in crate::check) fn left_member(&self, at: Span, m: Mem<'a>, face: bool) {
+        let Some(log) = &self.ix.log else { return };
+        let Some(id) = self.place.decl else { return };
+        let Some(td) = self.ix.decls[id].parts.iter().filter(|p| p.file == self.place.file).map(|p| p.td).find(|t| t.name.lo == at.lo) else { return };
+        let (src, end) = (self.src, td.span.hi.saturating_sub(1));
+        let Some(at) = self.ix.at_of(self.place.file, self.text(at)) else { return };
+        if !src[end as usize..].starts_with('}') {
+            return;
+        }
+        let told = self.ix.told_member(&m).text;
+        let text = told.split(' ').filter(|w| !matches!(*w, "abstract" | "public")).collect::<Vec<_>>().join(" ");
+        let text = if let Member::Property { accessors, .. } = m.m {
+            let one = |a: &newbf_parser::Accessor| if a.kind.as_str() == "get" { "get => default; ".to_string() } else { format!("{} {{ }} ", a.kind.as_str()) };
+            format!("{} {{ {}}}", text[..text.rfind(" {").unwrap_or(text.len())].trim_end(), accessors.iter().map(one).collect::<String>())
+        } else if matches!(m.m, Member::Method { return_ty, .. } if self.ix.src(m.part.file)[return_ty.span().lo as usize..].starts_with("void")) {
+            format!("{text} {{ }}")
+        } else {
+            format!("{text} => default;")
+        };
+        let how = match () {
+            _ if face => "public ",
+            _ if text.starts_with("protected ") => "override ",
+            _ => "public override ",
+        };
+        // (`protected override`: in the order that one writes them in.)
+        let text = match text.strip_prefix("protected ") {
+            Some(t) if !face => format!("protected {how}{t}"),
+            _ => format!("{how}{text}"),
+        };
+        let left = super::Left { at, end, text, case: false };
+        let mut all = log.left.borrow_mut();
+        if !all.contains(&left) {
+            all.push(left);
+        }
+    }
+
+    /// The `switch` has no arm for these.
+    pub(in crate::check) fn left_cases(&self, s: Span, names: &[&str]) {
+        let Some(log) = &self.ix.log else { return };
+        let end = s.hi.saturating_sub(1);
+        let Some(at) = self.ix.at_of(self.place.file, self.text(Span { hi: s.lo + 6, ..s })) else { return };
+        if self.quiet > 0 || !self.src[end as usize..].starts_with('}') {
+            return;
+        }
+        log.left.borrow_mut().extend(names.iter().map(|n| super::Left { at, end, text: format!(".{n}"), case: true }));
+    }
+
     /// The last name that was declared is a `what`.
     pub(in crate::check) fn bound_is(&mut self, what: What) {
         let Some(log) = &self.ix.log else { return };

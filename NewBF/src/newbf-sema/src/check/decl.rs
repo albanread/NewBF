@@ -882,6 +882,7 @@ impl<'a> Checker<'a, '_> {
             let Ty::Named(id, args) = &t else { break };
             let d = &self.ix.decls[*id];
             let name = d.name;
+            let map: Vec<(&str, Ty)> = d.gps.iter().copied().zip(args.iter().cloned()).collect();
             // (What an extension overrides in its own type comes first.)
             for (p, abstracts) in d.parts.iter().map(|p| (p, false)).chain(d.parts.iter().map(|p| (p, true))) {
                 let src = self.ix.src(p.file);
@@ -899,6 +900,7 @@ impl<'a> Checker<'a, '_> {
                             for a in accessors {
                                 let key = (format!("{n} {}", a.kind.as_str()), 0);
                                 if abs && depth > 0 && !seen.contains(&key) {
+                                    self.left_member(at, Mem { m, owner: *id, part: *p, map: map.clone() }, false);
                                     self.refuse(at, format!("`{}` leaves out `{name}.{n}`, which is abstract", self.ix.show(me), name = d.name));
                                 }
                                 seen.push(key);
@@ -911,6 +913,7 @@ impl<'a> Checker<'a, '_> {
                     if has(mods, Modifier::Abstract) {
                         if depth > 0 && !seen.contains(&key) {
                             let n = &key.0;
+                            self.left_member(at, Mem { m, owner: *id, part: *p, map: map.clone() }, false);
                             self.refuse(at, format!("`{}` leaves out `{name}.{n}()`, which is abstract", self.ix.show(me)));
                         }
                     }
@@ -920,7 +923,6 @@ impl<'a> Checker<'a, '_> {
             if self.ix.bases(*id).iter().any(Option::is_none) {
                 break;
             }
-            let map: Vec<(&str, Ty)> = d.gps.iter().copied().zip(args.iter().cloned()).collect();
             match self.ix.base_class(*id) {
                 Some(b) if b != t => t = b.subst(&map),
                 _ => break,
@@ -980,7 +982,7 @@ impl<'a> Checker<'a, '_> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn has_member(&mut self, me: &Ty, iface: &Ty, m: &'a Member, part: Part<'a>, map: &[(&str, Ty)], at: Span, is_abstract: bool) {
+    fn has_member(&mut self, me: &Ty, iface: &Ty, m: &'a Member, part: Part<'a>, map: &[(&'a str, Ty)], at: Span, is_abstract: bool) {
         let src = self.ix.src(part.file);
         let mods = modifiers(m);
         let (n, arity) = match m {
@@ -1081,6 +1083,10 @@ impl<'a> Checker<'a, '_> {
             None => "; the one it has takes other parameters".to_string(),
         };
         let me = self.ix.show(me);
+        if close.is_empty() {
+            let Ty::Named(iid, _) = iface else { return };
+            self.left_member(at, Mem { m, owner: *iid, part, map: map.to_vec() }, true);
+        }
         self.refuse(at, format!("`{me}` does not implement `{i}.{n}{call}`{close}"));
     }
 

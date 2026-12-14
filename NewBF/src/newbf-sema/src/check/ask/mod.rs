@@ -177,6 +177,7 @@ pub(super) struct Log {
     calls: RefCell<Option<(u8, Calls)>>,
     /// When it is to have an answer.
     until: std::cell::Cell<Option<std::time::Instant>>,
+    left: RefCell<Vec<Left>>,
     /// Where each namespace is declared first.
     spaces: RefCell<HashMap<String, At>>,
 }
@@ -191,9 +192,22 @@ pub struct Program<'t> {
     pub needs: &'t [Vec<u16>],
 }
 
+/// What a type or a `switch` has to have and has not.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Left {
+    /// The type's name, or the `switch`.
+    pub at: At,
+    /// The `}` that it goes before.
+    pub end: u32,
+    /// `.B`, or `public int F() => default;`
+    pub text: String,
+    pub case: bool,
+}
+
 /// What a whole reading found.
 pub struct Reading {
     pub faults: Vec<Fault>,
+    pub left: Vec<Left>,
     /// The names in each of the program's own files, in their order.
     pub names: Vec<Vec<Ref>>,
 }
@@ -247,7 +261,7 @@ impl<'t> Program<'t> {
         let endless = super::cycles::cycles(&ix);
         if !endless.is_empty() {
             faults.extend(endless.iter().filter_map(|r| self.fault(r)));
-            return Reading { faults: self.settled(faults), names: self.names(&ix) };
+            return Reading { faults: self.settled(faults), left: Vec::new(), names: self.names(&ix) };
         }
         if let Some(log) = &ix.log {
             log.until.set(Some(std::time::Instant::now() + 5 * LIMIT));
@@ -275,7 +289,8 @@ impl<'t> Program<'t> {
                 faults.push(Fault { file: (first + i) as u32, lo: d.span.lo, message: d.message, warning: true, memory: true });
             }
         }
-        Reading { faults: self.settled(faults), names: self.names(&ix) }
+        let left = ix.log.as_ref().map_or(Vec::new(), |l| l.left.take());
+        Reading { faults: self.settled(faults), left, names: self.names(&ix) }
     }
 
     fn fault(&self, r: &super::Refusal) -> Option<Fault> {

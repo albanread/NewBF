@@ -351,6 +351,40 @@ impl Server {
         map([("data", out.into())])
     }
 
+    /// Writes what the type or the `switch` at `h` leaves out.
+    fn left_out(&self, h: &Here) -> Option<Json> {
+        let f = h.file();
+        let src = &f.text.src;
+        let me = h.snap.ask(|p| p.number(h.file));
+        let left: Vec<_> = h.snap.reading().left.iter().filter(|l| l.at.file == me && l.at.lo <= h.at && h.at <= l.at.hi).collect();
+        let first = left.first()?;
+        let nl = if src.contains("\r\n") { "\r\n" } else { "\n" };
+        let end = first.end as usize;
+        let line = src[..end].rfind('\n').map_or(0, |i| i + 1);
+        let before = &src[line..end];
+        let alone = before.trim().is_empty();
+        let start = &src[line..][..src[line..].len() - src[line..].trim_start_matches([' ', '\t']).len()];
+        let step = if src.contains("\n\t") || !src.contains("\n    ") { "\t" } else { "    " };
+        let step = if first.case { "" } else { step };
+        let mut text = String::new();
+        if !alone {
+            text += nl;
+        }
+        for l in &left {
+            let one = if l.case { format!("case {}:", l.text) } else { l.text.clone() };
+            text += &format!("{start}{step}{one}{nl}");
+        }
+        if !alone {
+            text += start;
+        }
+        let (from, to) = if alone { (line, line) } else { (line + before.trim_end().len(), end) };
+        let edit = map([("range", f.range(from as u32, to as u32)), ("newText", text.into())]);
+        let edits = Json::Map(vec![(self.store.uri(&f.text.name), vec![edit].into())]);
+        let title = if first.case { "Write the cases that are missing" } else { "Write the members that are missing" };
+        Some(map([("title", title.into()), ("kind", "quickfix".into()), ("edit", map([("changes", edits)]))]))
+    }
+
+    /// What can be put right: what is left out, and
     /// `using X;` for a type that is there and is not seen.
     fn actions(&mut self, params: &Json) -> Json {
         let here = map([("textDocument", params.at("textDocument").clone()), ("position", params.at("range").at("start").clone())]);
@@ -359,6 +393,9 @@ impl Server {
         let src = &f.text.src;
         let Some((lo, hi)) = newbf_sema::ask::word_at(src, h.at) else { return Json::List(Vec::new()) };
         let word = &src[lo as usize..hi as usize];
+        if let Some(a) = self.left_out(&h) {
+            return vec![a].into();
+        }
         let (read, me) = (h.snap.reading(), h.snap.ask(|p| p.number(h.file)));
         let wrong = read.faults.iter().any(|f| f.file == me && f.lo == lo && !f.warning);
         if src[..lo as usize].trim_end().ends_with('.') {

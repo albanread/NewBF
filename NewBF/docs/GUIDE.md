@@ -115,7 +115,7 @@ of it, not what the disc has.
 | `documentSymbol`, `workspace/symbol` | a tree (or a flat list), and a search by parts of names |
 | `prepareRename`, `rename` | every place, or an error that says why not |
 | `semanticTokens/full` | what each name is |
-| `codeAction` | `using X;` for a type that needs it |
+| `codeAction` | `using X;` for a type that needs it; the members that a base or an interface asks for; the cases that a `switch` leaves out |
 
 - **What an editor has to know.** Positions are in UTF-16 units. Changes may be
   ranges or the whole text. `.` asks for a completion; `(` and `,` for a
