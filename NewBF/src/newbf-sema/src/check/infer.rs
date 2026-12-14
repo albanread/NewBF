@@ -126,8 +126,9 @@ pub(super) struct Checker<'a, 'x> {
     pub locals: Vec<Local<'a>>,
     /// Reading `: this(…)` or `: base(…)`.
     pub chaining: bool,
-    /// The `out` parameters of the method.
-    pub outs: Vec<&'a str>,
+    /// The `out` parameters of the method, and whether what they hold refers
+    /// to something (an object, a pointer, an array).
+    pub outs: Vec<(&'a str, bool)>,
     /// N43: the fields that a struct's constructor has to give a value, and
     /// the names of its parameters.
     pub fields: (Vec<&'a str>, Vec<&'a str>),
@@ -135,6 +136,9 @@ pub(super) struct Checker<'a, 'x> {
     /// The tuple read next is a variable's whole value: its constants have the
     /// types they have alone.
     plain_tuple: bool,
+    /// N43: the `a - b` read next is a variable's whole value, and nothing
+    /// says of what type that is.
+    alone: bool,
     any_values: bool,
     pub quiet: u32,
     /// Above zero: in the arguments of a `[Friend]` call, which it is for too.
@@ -288,6 +292,7 @@ impl<'a, 'x> Checker<'a, 'x> {
             note_all: false,
             rounds: 0,
             plain_tuple: false,
+            alone: false,
             any_values: false,
             untyped: None,
             read: 0,
@@ -521,9 +526,10 @@ impl<'a, 'x> Checker<'a, 'x> {
         }
         if let Ty::Prim(p) = t
             && p.is_int()
-            && p.size() < 8
             && !p.is_char()
             && let Expr::Binary { op, .. } = core(e)
+            // (N43: an `int64` is what `u - 1` of a `uint32 u` gives.)
+            && (p.size() < 8 || *p == Prim::I64 && *op == BinOp::Sub)
             && matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod | BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor)
         {
             self.wrap(e.span(), format!("(({})(", p.name()), "))");
@@ -1005,6 +1011,11 @@ impl<'a, 'x> Checker<'a, 'x> {
         !self.ix.methods(&this, n).is_empty() || self.ix.members(&this, n).0.iter().any(|m| matches!(m.m, Member::Property { .. }))
     }
 
+    /// Whether a `t` refers to what it holds: an object, a pointer, an array.
+    pub fn refers(&self, t: &Ty) -> bool {
+        matches!(t, Ty::Ptr(_) | Ty::Array(..)) || self.is_class(t)
+    }
+
     fn params(&mut self, params: &'a [Param], fixed: bool) {
         for p in params {
             self.known_type(&p.ty);
@@ -1013,10 +1024,11 @@ impl<'a, 'x> Checker<'a, 'x> {
             if let Some((ParamModifier::Mut, at)) = p.modifier {
                 self.put(at, "ref".into());
             }
-            if fixed && matches!(p.modifier, Some((ParamModifier::Out, _))) {
-                self.outs.push(self.text(n));
-            }
             let ty = self.param_ty(p);
+            if fixed && matches!(p.modifier, Some((ParamModifier::Out, _))) {
+                let refers = self.refers(&ty);
+                self.outs.push((self.text(n), refers));
+            }
             let by_ref = matches!(
                 p.modifier,
                 Some((ParamModifier::Ref | ParamModifier::Out | ParamModifier::Mut | ParamModifier::ThisRef, _))
@@ -1458,6 +1470,7 @@ impl<'a, 'x> Checker<'a, 'x> {
             }
             (None, Some(e)) => {
                 self.plain_tuple = matches!(e, Expr::Tuple { .. });
+                self.alone = matches!(e, Expr::Binary { op: BinOp::Sub, .. });
                 let v = self.expr(e, &Ty::Unknown);
                 // `let t = (n, s);`: the tuple's type, which is written nowhere.
                 if matches!(e, Expr::Tuple { .. }) && self.quiet == 0 && !v.ty.is_unknown()
@@ -2202,6 +2215,39 @@ impl<'a, 'x> Checker<'a, 'x> {
 
     /// A number, a character or a text.
     #[inline(never)]
+    /// N43: `4U` is a `uint`, `4L` an `int64`, `4UL` a `uint64`, `2f` a
+    /// `float` and `2d` a `double`; and any whole one is of the type wanted
+    /// that holds it.
+    fn suffixed(&mut self, s: Span, t: &str, want: &Ty) -> Val {
+        let n = t.trim_end_matches(['u', 'U', 'l', 'L']);
+        let end = &t[n.len()..];
+        if end.is_empty() {
+            return Val::of(Ty::Prim(if t.ends_with(['f', 'F']) { Prim::F32 } else { Prim::F64 }));
+        }
+        let k = crate::lower::parse_int(n);
+        let p = match end.to_ascii_uppercase().as_str() {
+            "U" => Prim::UInt,
+            "L" if k <= i64::MAX as i128 => Prim::I64,
+            "L" | "UL" | "LU" => Prim::U64,
+            _ => return Val::unknown(),
+        };
+        if end.contains('l') {
+            self.refuse(s, format!("`{t}` is written with a large `L`: `{}`", t.replace('l', "L")));
+        } else if k > if p == Prim::UInt { u32::MAX as i128 } else if end == "L" { i64::MAX as i128 + 1 } else { u64::MAX as i128 } {
+            let of = if p == Prim::UInt { "32 bits, which is what `U` takes: write `UL`" } else { "64 bits" };
+            self.refuse(s, format!("the value `{t}` does not fit in {of}"));
+        }
+        let ty = match want {
+            Ty::Prim(w) if w.is_int() && w.holds(k) => want.clone(),
+            // (Lowering reads no suffix.)
+            _ => {
+                self.put(s, format!("(({}){n})", self.ix.show(&Ty::Prim(p))));
+                Ty::Prim(p)
+            }
+        };
+        Val { ty, k: Some(k), constant: false, untyped: false, lit: false }
+    }
+
     fn literal(&mut self, e: &'a Expr, want: &Ty) -> Val {
         match e {
             Expr::Int(s) => {
@@ -2209,7 +2255,7 @@ impl<'a, 'x> Checker<'a, 'x> {
                 let hex = t.starts_with("0x") || t.starts_with("0X");
                 let typed = t.ends_with(['u', 'U', 'l', 'L']) || !hex && t.ends_with(['f', 'F', 'd', 'D']);
                 if typed {
-                    return Val::unknown();
+                    return self.suffixed(*s, t, want);
                 }
                 let k = crate::lower::parse_int(t);
                 let digits = t.trim_start_matches("0x").trim_start_matches("0X").trim_start_matches("0b").trim_start_matches("0o");
@@ -2702,8 +2748,21 @@ impl<'a, 'x> Checker<'a, 'x> {
                     self.unary_for(if op == UnOp::BitNot { "~" } else { "-" }, &v.ty, operand.span());
                     return Val::unknown();
                 }
+                // N43: `uint32 m = ~8` and `m &= ~8`: the 8 is a `uint32`
+                // first, as upstream.
+                if let Ty::Prim(w) = want
+                    && op == UnOp::BitNot
+                    && w.is_int()
+                    && w.size() < 8
+                    && v.k.is_some_and(|k| w.holds(k))
+                    && (v.untyped || v.ty == *want)
+                {
+                    let k = v.k.map(|k| if w.is_signed() { !k } else { !k & ((1 << (w.size() * 8)) - 1) });
+                    return Val { ty: want.clone(), k, constant: false, untyped: false, lit: false };
+                }
                 let k = v.k.map(|k| match op {
                     UnOp::Neg => -k,
+                    UnOp::BitNot if !p.is_signed() => !k & ((1i128 << (p.size() * 8)) - 1),
                     UnOp::BitNot => !k,
                     _ => k,
                 });
@@ -2727,6 +2786,7 @@ impl<'a, 'x> Checker<'a, 'x> {
 
     fn binary(&mut self, op: BinOp, lhs: &'a Expr, rhs: &'a Expr, want: &Ty) -> Val {
         let bool_ty = Ty::Prim(Prim::Bool);
+        let alone = std::mem::take(&mut self.alone);
         match op {
             BinOp::And | BinOp::Or => {
                 self.cond(lhs);
@@ -2882,6 +2942,8 @@ impl<'a, 'x> Checker<'a, 'x> {
         }
         let compares = matches!(op, BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge | BinOp::Eq | BinOp::Ne | BinOp::Compare);
         let side = if compares { &Ty::Unknown } else { want };
+        let less = |e: &Expr| matches!(crate::lower::lambda_core(e), Expr::Binary { op: BinOp::Sub, .. });
+        self.alone = compares && less(lhs);
         let l = self.expr(lhs, side);
         // N43: `v < .One(3)`, `v + .Unit` of a struct or class.
         if let Some(n) = dot_name(rhs)
@@ -2895,6 +2957,7 @@ impl<'a, 'x> Checker<'a, 'x> {
         // (N42: `a | .B`, where nothing says what is wanted.)
         let by_left = compares || want.is_unknown() && matches!(rhs, Expr::DotIdent { .. });
         // (Any character may be compared with one of 8 bits.)
+        self.alone = compares && l.ty.is_unknown() && less(rhs);
         let r = match rhs {
             Expr::Char(_) if compares => self.expr(rhs, &Ty::Unknown),
             _ => self.expr(rhs, &if by_left { l.ty.clone() } else { want.clone() }),
@@ -2972,6 +3035,10 @@ impl<'a, 'x> Checker<'a, 'x> {
             let t = self.ix.binary(op, &l, &r, &Ty::Unknown, self.place.decl);
             // (A comparison by lanes gives a vector.)
             let both_prims = matches!((&l.ty, &r.ty), (Ty::Prim(_), Ty::Prim(_)));
+            if both_prims {
+                self.settle(lhs, &l);
+                self.settle(rhs, &r);
+            }
             return if both_prims && op != BinOp::Compare {
                 Val::of(bool_ty)
             } else if both_prims {
@@ -2992,7 +3059,14 @@ impl<'a, 'x> Checker<'a, 'x> {
             return if matches!(v.ty, Ty::Prim(_)) { Val::of(Ty::Nullable(Rc::new(v.ty))) } else { Val::unknown() };
         }
         self.shifts(op, &l.ty, &r, rhs.span());
-        let mut v = self.ix.binary(op, &l, &r, want, self.place.decl);
+        if matches!(op, BinOp::Div | BinOp::Mod | BinOp::Shr) {
+            self.settle(lhs, &l);
+            if op != BinOp::Shr {
+                self.settle(rhs, &r);
+            }
+        }
+        let wanted = if alone && want.is_unknown() { &Ty::Void } else { want };
+        let mut v = self.ix.binary(op, &l, &r, wanted, self.place.decl);
         // `&*`, `&+`, `&-` go round; their value is not worked out.
         let between = self.src.get(lhs.span().hi as usize..rhs.span().lo as usize).unwrap_or("");
         if v.k.is_some() && op != BinOp::BitAnd && between.contains('&') {
@@ -3018,6 +3092,41 @@ impl<'a, 'x> Checker<'a, 'x> {
             self.wrap(Span { hi: rhs.span().hi, ..lhs.span() }, format!("(({t})("), "))");
         }
         v
+    }
+
+    /// N43: `(u + 1) == 0` of a `uint32 u`, `1UL << 63 >> 1`: lowering works
+    /// out what has a plain number in it as an `int`, which this makes the type
+    /// that it has, where more than its low bits count.
+    fn settle(&mut self, e: &'a Expr, v: &Val) {
+        fn core<'e>(mut e: &'e Expr) -> &'e Expr {
+            while let Expr::Paren { inner, .. } = e {
+                e = inner;
+            }
+            e
+        }
+        fn loose(e: &Expr) -> bool {
+            match core(e) {
+                Expr::Binary { op: BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Shl | BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor, lhs, rhs, .. } => {
+                    [lhs, rhs].iter().any(|e| matches!(core(e), Expr::Int(_)) || loose(e))
+                }
+                Expr::Unary { op: UnOp::Neg | UnOp::BitNot, operand, .. } => matches!(core(operand), Expr::Int(_)) || loose(operand),
+                _ => false,
+            }
+        }
+        // (A constant that does not fit stays the number it is.)
+        let fits = |p: Prim| v.k.map_or(!v.constant, |k| p.holds(k));
+        if self.quiet == 0
+            && let Ty::Prim(p) = v.ty
+            && p.is_int()
+            && loose(e)
+        {
+            let high = v.k.is_some_and(|k| k > i64::MAX as i128 && k <= u64::MAX as i128);
+            if v.untyped && high {
+                self.wrap(e.span(), "(uint64)(".into(), ")");
+            } else if !v.untyped && (p.size() < 8 || !p.is_signed()) && fits(p) {
+                self.wrap(e.span(), format!("({})(", self.ix.show(&v.ty)), ")");
+            }
+        }
     }
 
     /// `-d` where the enum of `d` declares `operator -`.
@@ -3330,7 +3439,9 @@ impl<'a, 'x> Checker<'a, 'x> {
                 [c] => c.tys.get(k).cloned().unwrap_or(Ty::Unknown),
                 _ => Ty::Unknown,
             };
-            if let Expr::Call { callee, .. } = a
+            // (And `d[.() { mX = 3 }]`.)
+            let made = if let Expr::Initializer { base, .. } = a { &**base } else { a };
+            if let Expr::Call { callee, .. } = made
                 && let Expr::DotIdent { name, span } = &**callee
                 && self.text(*name) == "."
                 && let Ty::Named(id, _) = &want
@@ -4384,7 +4495,7 @@ impl<'a, 'x> Checker<'a, 'x> {
     }
 
     /// The flow of a body inside the method's: `outs` are its own.
-    fn flow_inner(&mut self, body: &'a Stmt, must_return: bool, outs: Vec<&'a str>) {
+    fn flow_inner(&mut self, body: &'a Stmt, must_return: bool, outs: Vec<(&'a str, bool)>) {
         let was = std::mem::replace(&mut self.outs, outs);
         self.flow(body, must_return);
         self.outs = was;

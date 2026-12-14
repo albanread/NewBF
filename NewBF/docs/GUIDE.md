@@ -1145,6 +1145,16 @@ _;`; `text[1...3]`, `text[^1]`; `Vec v = .(1, 2) + .(3, 4);`.
 - *Numbers.* `int64` is a type of its own, apart from `int`; so are `uint64`
   and `uint`, characters and enums, as type arguments and in overloads
   (`overload_same_number.bf`). A literal takes the smallest overload it fits.
+  `4U` is a `uint`, `4L` an `int64`, `4UL` a `uint64`, `2f` a `float` and
+  `2d` a `double`; where another whole type is wanted that holds it, it is
+  that (`n43_suffixes.bf`). So `uint32 m = ~8;` and `m &= ~8;` are right.
+  `u + 1` of a `uint8` or `uint32` goes round where nothing wider is wanted;
+  `let d = u - 1;` is an `int16` or an `int64`, as upstream has it
+  (`n43_unary_consts.bf`).
+- *Before a value.* A variable is not read before it has a value, and nothing
+  is written through it: `Node n; n.mV = 1;` and `int[] a; a[0] = 1;` are
+  refused, and a struct or an `int[2]` may be filled in part by part. A
+  lambda without `[&]` copies what it reads, which has its value by then.
 - *Null-conditional.* `a?.x` of a value type is a `T?`, so `int n = a?.x;`
   is an error and `a?.x ?? 0` is right. `a?.b.c` stops at a null `a`; `a` is
   evaluated once (`null_conditional_chains.bf`). `??` on what is never null

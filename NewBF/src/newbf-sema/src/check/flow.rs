@@ -36,6 +36,8 @@ struct Var<'a> {
     touched: bool,
     /// It has its value for good, as upstream has it.
     done: bool,
+    /// It refers to what it holds: an object, a pointer, an array.
+    refers: bool,
 }
 
 /// Which variables are older than the branch or the loop being read: those
@@ -112,10 +114,15 @@ impl<'a> Checker<'a, '_> {
         let (fields, params) = std::mem::take(&mut self.fields);
         let mut f = Flow {
             c: self,
-            vars: outs.iter().chain(&fields).map(|o| Var { name: o, at: body.span(), reported: false, touched: false, done: false }).collect(),
+            vars: outs
+                .iter()
+                .copied()
+                .chain(fields.iter().map(|f| (*f, false)))
+                .map(|(name, refers)| Var { name, at: body.span(), reported: false, touched: false, done: false, refers })
+                .collect(),
             scope: (fields.iter().enumerate().map(|(i, f)| (*f, Some(n + i))))
                 .chain(params.into_iter().map(|p| (p, None)))
-                .chain(outs.iter().enumerate().map(|(i, o)| (*o, Some(i))))
+                .chain(outs.iter().enumerate().map(|(i, o)| (o.0, Some(i))))
                 .collect(),
             consts: Vec::new(),
             outs: n,
@@ -278,8 +285,10 @@ impl<'a> Flow<'a, '_, '_, '_> {
                     }
                     (Some(t), None) if self.needs_value(t) => {
                         let id = self.vars.len();
-                        self.vars.push(Var { name: text, at: *name, reported: false, touched: false, done: false });
+                        self.vars.push(Var { name: text, at: *name, reported: false, touched: false, done: false, refers: false });
                         self.scope.push((text, Some(id)));
+                        let held = self.c.ix.ty(t, &self.c.place);
+                        self.vars[id].refers = self.c.refers(&held);
                         self.objects.retain(|o| *o != text);
                         if self.c.is_class(&self.c.ix.ty(t, &self.c.place)) {
                             self.objects.push(text);
@@ -583,6 +592,16 @@ impl<'a> Flow<'a, '_, '_, '_> {
             Expr::This(_) => self.filled(),
             Expr::Member { base, name, .. } if matches!(**base, Expr::This(_)) && !self.fields.is_empty() => self.set_own(self.c.text(*name)),
             Expr::Paren { inner, .. } => self.target(inner),
+            // `n.x = 1` and `a[0] = 1` through a reference write to what it
+            // refers to, so it needs its value first.
+            Expr::Member { base, .. } | Expr::Index { base, .. } if self.referred(base).is_some() => {
+                if let Expr::Index { args, .. } = e {
+                    args.iter().for_each(|a| self.expr(a));
+                }
+                if let Some(s) = self.referred(base) {
+                    self.read_as(s, true);
+                }
+            }
             // A struct filled in field by field: as if all at once.
             Expr::Member { base, .. } => self.target(base),
             Expr::Index { base, args, .. } => {
@@ -594,6 +613,21 @@ impl<'a> Flow<'a, '_, '_, '_> {
         }
     }
 
+    /// The variable that `e` is, or is a part of, where that is a class's, a
+    /// pointer or an array.
+    fn referred(&self, e: &'a Expr) -> Option<Span> {
+        match e {
+            Expr::Ident(s) => {
+                let n = self.text(*s);
+                let id = self.scope.iter().rev().find(|(m, _)| *m == n)?.1?;
+                self.vars[id].refers.then_some(*s)
+            }
+            Expr::Paren { inner, .. } => self.referred(inner),
+            Expr::Member { base, .. } | Expr::Index { base, .. } => self.referred(base),
+            _ => None,
+        }
+    }
+
     /// N43: what the right side of an `&&` or a `||` declared (the names from
     /// `n` on) has no value where that side was not read. (Upstream refuses
     /// to declare anything there.)
@@ -601,7 +635,7 @@ impl<'a> Flow<'a, '_, '_, '_> {
         let Some(at) = at else { return };
         for (name, id) in &mut self.scope[n..] {
             let id = *id.get_or_insert_with(|| {
-                self.vars.push(Var { name, at: self.ret_at, reported: false, touched: false, done: false });
+                self.vars.push(Var { name, at: self.ret_at, reported: false, touched: false, done: false, refers: false });
                 self.vars.len() - 1
             });
             if !at.contains(&id) {
@@ -852,7 +886,7 @@ impl<'a> Flow<'a, '_, '_, '_> {
                 }
             }
             // It runs later, or elsewhere.
-            Expr::Lambda { .. } => {}
+            Expr::Lambda { span, params, body } => self.lambda(*span, params, body),
             Expr::Interp { parts, .. } => {
                 for p in parts {
                     if let InterpPart::Hole(h) = p {
@@ -872,6 +906,37 @@ impl<'a> Flow<'a, '_, '_, '_> {
     /// Whether the name is a variable that holds an object.
     fn is_object(&self, s: Span) -> bool {
         self.objects.contains(&self.text(s))
+    }
+
+    /// N43: a lambda copies the variables that it reads where it is made, so
+    /// they have their values by then. (One with a `[&]` before it refers to
+    /// them, and may come first.)
+    fn lambda(&mut self, span: Span, params: &'a [Span], body: &'a Stmt) {
+        let src = self.c.src;
+        let listed = src.get(..span.lo as usize).is_none_or(|b| b.trim_end().ends_with(']'));
+        let head = self.text(span).split("=>").next().unwrap_or("").trim_start();
+        if listed || head.starts_with('[') || params.is_empty() && !matches!(head.trim_end(), "" | "()") {
+            return;
+        }
+        let Some(at) = self.at.clone() else { return };
+        let fields = std::mem::replace(&mut self.fields, 0..0);
+        let outs = std::mem::take(&mut self.outs);
+        let exits = std::mem::take(&mut self.exits);
+        let switches = std::mem::take(&mut self.switches);
+        let deferred = self.deferred.take();
+        let marks: Vec<(bool, bool)> = self.vars.iter().map(|v| (v.touched, v.done)).collect();
+        let ret_at = self.ret_at;
+        self.at = Some(at.iter().copied().filter(|v| !fields.contains(v)).collect());
+        let n = self.scope.len();
+        params.iter().for_each(|p| self.declare(self.c.text(*p)));
+        self.within(|f| f.stmt(body));
+        self.scope.truncate(n);
+        for (v, (touched, done)) in self.vars.iter_mut().zip(marks) {
+            (v.touched, v.done) = (touched, done);
+        }
+        self.ret_at = ret_at;
+        (self.fields, self.outs, self.exits) = (fields, outs, exits);
+        (self.switches, self.deferred, self.at) = (switches, deferred, Some(at));
     }
 
     /// What is after `new`: a type, with arguments.

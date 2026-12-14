@@ -11930,7 +11930,20 @@ fn is_literal_init(e: &Expr) -> bool {
         // converts to, which `const_field_init` cannot give the global (it
         // stayed null).
         Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Char(_) | Expr::Null(_) => true,
-        Expr::Unary { operand, .. } | Expr::Paren { inner: operand, .. } => is_literal_init(operand),
+        Expr::Paren { inner, .. } => is_literal_init(inner),
+        // N43: what `const_field_literal` works out (`~5` was 0).
+        Expr::Unary { op, operand, .. } => {
+            let mut e = &**operand;
+            while let Expr::Paren { inner, .. } = e {
+                e = inner;
+            }
+            match op {
+                UnOp::Neg | UnOp::Pos => matches!(e, Expr::Int(_) | Expr::Float(_)),
+                UnOp::BitNot => matches!(e, Expr::Int(_)),
+                UnOp::Not => matches!(e, Expr::Bool(_)),
+                _ => false,
+            }
+        }
         _ => false,
     }
 }
@@ -38448,15 +38461,28 @@ fn const_field_literal(init: &Expr, fty: IrType, src: &str) -> Option<Const> {
         Expr::Char(s) => Some(Const::Int(decode_char_literal(s.text(src)), fty)),
         Expr::Null(_) => Some(Const::Null),
         Expr::Paren { inner, .. } => const_field_literal(inner, fty, src),
-        Expr::Unary {
-            op: UnOp::Neg,
-            operand,
-            ..
-        } => match &**operand {
-            Expr::Int(s) => Some(Const::Int(-parse_int(s.text(src)), fty)),
-            Expr::Float(s) => Some(Const::Float(-parse_float(s.text(src)), fty)),
-            _ => None,
-        },
+        Expr::Unary { op, operand, .. } => {
+            let mut e = &**operand;
+            while let Expr::Paren { inner, .. } = e {
+                e = inner;
+            }
+            match (op, e) {
+                (UnOp::Neg, Expr::Int(s)) => Some(Const::Int(-parse_int(s.text(src)), fty)),
+                (UnOp::Neg, Expr::Float(s)) => Some(Const::Float(-parse_float(s.text(src)), fty)),
+                (UnOp::Pos, Expr::Int(_) | Expr::Float(_)) => const_field_literal(e, fty, src),
+                (UnOp::Not, Expr::Bool(s)) => Some(Const::Bool(s.text(src) != "true")),
+                // (The number is of the field's type first, as upstream.)
+                (UnOp::BitNot, Expr::Int(s)) => {
+                    let k = !parse_int(s.text(src));
+                    let k = match fty {
+                        IrType::Int { bits, signed: false } => k & ((1i128 << bits) - 1),
+                        _ => k,
+                    };
+                    Some(Const::Int(k, fty))
+                }
+                _ => None,
+            }
+        }
         _ => None,
     }
 }

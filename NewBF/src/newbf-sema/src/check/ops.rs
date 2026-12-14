@@ -86,6 +86,12 @@ impl<'a> Index<'a> {
 
     #[allow(clippy::too_many_arguments)]
     fn prims(&self, op: BinOp, l: &Val, a: Prim, r: &Val, b: Prim, want: &Ty, within: Option<usize>) -> Ty {
+        // N43: the 1 of `u - 1` is of the type of `u`. (Where an `Object` is
+        // wanted upstream has a `uint8` of it.)
+        let b = match r.k {
+            Some(k) if op == BinOp::Sub && *want == Ty::Void && r.untyped && !l.untyped && a.is_int() && a.holds(k) => a,
+            _ => b,
+        };
         if matches!(op, BinOp::Shl | BinOp::Shr) {
             // (A number alone is shifted as what is wanted.)
             return match want {
@@ -111,6 +117,8 @@ impl<'a> Index<'a> {
                 }
                 let signed_wanted = match want {
                     Ty::Prim(w) => w.is_signed() || a.is_char(),
+                    // (Nothing is wanted.)
+                    Ty::Void => true,
                     // (What was expected is not always known here.)
                     _ => return Ty::Unknown,
                 };
@@ -137,16 +145,17 @@ impl<'a> Index<'a> {
             return if a.is_char() && b.is_char() && op == BinOp::Sub { Ty::Prim(Prim::I32) } else { Ty::Unknown };
         }
         let is_const = |v: &Val| v.k.is_some() || v.constant;
-        if is_const(r) {
-            match self.converts(r, &l.ty, within) {
-                Tri::Yes => return l.ty.clone(),
+        // (A number alone takes the other's type, before all else.)
+        if l.untyped && !r.untyped {
+            match self.converts(l, &r.ty, within) {
+                Tri::Yes => return r.ty.clone(),
                 Tri::Maybe => return Ty::Unknown,
                 Tri::No => {}
             }
         }
-        if l.untyped {
-            match self.converts(l, &r.ty, within) {
-                Tri::Yes => return r.ty.clone(),
+        if is_const(r) {
+            match self.converts(r, &l.ty, within) {
+                Tri::Yes => return l.ty.clone(),
                 Tri::Maybe => return Ty::Unknown,
                 Tri::No => {}
             }
