@@ -15515,6 +15515,29 @@ fn pending_kind<'a>(e: &'a Expr, src: &'a str) -> Option<PendingKind<'a>> {
     }
 }
 
+/// N45: how many parameters the type `delegate int(int a, (int, int) b)` has.
+fn fn_text_arity(t: &str) -> Option<usize> {
+    let rest = t.strip_prefix("delegate").or_else(|| t.strip_prefix("function"))?;
+    if !rest.starts_with(char::is_whitespace) || !t.ends_with(')') {
+        return None;
+    }
+    let (mut deep, mut commas, mut start) = (0, 0, 0);
+    for (i, c) in t.char_indices() {
+        match c {
+            '(' | '<' | '[' => {
+                if deep == 0 && c == '(' {
+                    (start, commas) = (i, 0);
+                }
+                deep += 1;
+            }
+            ')' | '>' | ']' => deep -= 1,
+            ',' if deep == 1 => commas += 1,
+            _ => {}
+        }
+    }
+    Some(if t[start + 1..t.len() - 1].trim().is_empty() { 0 } else { commas + 1 })
+}
+
 /// The text of a parameter's type, for `param_enum_tys`. (N41: of `Button.Kind`
 /// beside a `Lst.Kind`, the name that enum has here.)
 fn param_ty_text(ty: &AstType, src: &str) -> String {
@@ -17498,6 +17521,9 @@ struct Lowerer<'a> {
     frees_boxes: bool,
     box_slots: Vec<Value>,
     made_boxes: Vec<Value>,
+    /// N45: the method that a call with named arguments means, and the first
+    /// argument of that call as it is made then.
+    named_pin: Option<(Span, String)>,
     /// N37: the type the binary expression at that place is wanted as.
     want: Option<(Span, IrType)>,
     /// N37: the type arguments the generic call at hand is written with.
@@ -17715,6 +17741,7 @@ impl<'a> Lowerer<'a> {
             frees_boxes: false,
             box_slots: Vec::new(),
             made_boxes: Vec::new(),
+            named_pin: None,
             want: None,
             written_targs: None,
             cast_name: None,
@@ -27026,14 +27053,15 @@ impl<'a> Lowerer<'a> {
         // `.Err → default` (zeroed `T`). Without this it falls through to
         // `Expr::Ident("default")` → `undef(I64)` (garbage when coerced).
         if is_default_expr(e, src) {
-            // N42: `int? n = default(int)` is 0 and not null.
-            if nullable_inner(self.structs, target).is_some()
-                && let Some(t) = self.default_of(e, src)
-                && t != target
-            {
-                return Some((self.coerce(zero_of(t), t, target), target));
+            let of = matches!(e, Expr::Call { .. }).then(|| self.default_of(e, src)).flatten().filter(|t| *t != target);
+            match of {
+                // N42: `int? n = default(int)` is 0 and not null.
+                Some(t) if nullable_inner(self.structs, target).is_some() => return Some((self.coerce(zero_of(t), t, target), target)),
+                // N45: `Object o = default(int)` is a boxed 0, and a struct
+                // made by an operator is made of it.
+                Some(t) if !matches!(t, IrType::Ref(_) | IrType::Ptr) && matches!(target, IrType::Ref(_) | IrType::Struct(_)) => {}
+                _ => return Some((zero_of(target), target)),
             }
-            return Some((zero_of(target), target));
         }
         // N11: `.(a, b, …)` for a fixed-size array `T[N]`: the elements in
         // order (each target-typed to `T`), the rest zero.
@@ -28116,7 +28144,7 @@ impl<'a> Lowerer<'a> {
 
     /// N38: before an overload is chosen for `args`: what each that is an
     /// address points at.
-    fn note_arg_elems(&self, args: &[Expr], tys: Vec<IrType>, src: &str) {
+    fn note_arg_elems(&mut self, args: &[Expr], tys: Vec<IrType>, src: &str) {
         self.note_pin(args, src);
         let elems = args
             .iter()
@@ -28133,15 +28161,29 @@ impl<'a> Lowerer<'a> {
     }
 
     /// N44: the methods that the check means with `/*@F:int[]|*/` before `args`.
-    fn note_pin(&self, args: &[Expr], src: &str) {
+    fn note_pin(&mut self, args: &[Expr], src: &str) {
+        // N45: the call that `lower_named_call` made.
+        if let Some(a) = args.first()
+            && let Some((_, name)) = self.named_pin.take_if(|(at, _)| *at == a.span())
+        {
+            PINNED.with(|p| p.replace(vec![name]));
+            return;
+        }
         let pin = args
             .first()
-            .and_then(|a| src[..a.span().lo as usize].strip_suffix("*/"))
+            .map(|a| src[..a.span().lo as usize].trim_end())
+            .and_then(|s| s.strip_suffix("=>").unwrap_or(s).trim_end().strip_suffix("*/"))
             .and_then(|s| s.rsplit_once("/*@"))
             .filter(|(_, pin)| !pin.contains("*/"));
         let names = pin.and_then(|(_, pin)| pin.split_once(':')).map(|(name, pin)| {
             let n = pin.matches('|').count();
-            let is = |tys: &Vec<String>| tys.len() == n && pin.split('|').zip(tys.iter()).all(|(a, b)| a == b);
+            // (N45: `~2~Pick` is the delegate or `function` `Pick` of two
+            // parameters, which may stand here as what it is.)
+            let same = |a: &str, b: &str| match a.strip_prefix('~').and_then(|a| a.split_once('~')) {
+                Some((k, name)) => name == b || fn_text_arity(b).is_some_and(|n| k.parse() == Ok(n)),
+                None => a == b,
+            };
+            let is = |tys: &Vec<String>| tys.len() == n && pin.split('|').zip(tys.iter()).all(|(a, b)| same(a, b));
             let called = |of: &str| match of.rfind(name) {
                 Some(at) if name.starts_with('$') => of[at + name.len()..].starts_with(|c: char| c.is_ascii_digit()),
                 Some(at) => of[..at].ends_with('.') && (of.len() == at + name.len() || of[at + name.len()..].starts_with(['$', '_'])),
@@ -28454,7 +28496,10 @@ impl<'a> Lowerer<'a> {
             });
             ok.then_some(at)
         };
-        let Some((sig, at)) = cands.iter().find_map(|s| Some((s.clone(), place(s)?))) else {
+        // (N45: the one that the check found, where it says so.)
+        self.note_pin(args, src);
+        let one = pinned(cands).filter(|s| place(s).is_some());
+        let Some((sig, at)) = one.into_iter().chain(cands.iter()).find_map(|s| Some((s.clone(), place(s)?))) else {
             self.diag_at(*span, src, "no method or constructor takes these named arguments");
             return (undef(IrType::I64), IrType::I64);
         };
@@ -28511,7 +28556,13 @@ impl<'a> Lowerer<'a> {
             callee: callee.clone(),
             args: new_args.into_iter().take(last).flatten().collect(),
         };
+        if let Expr::Call { args, .. } = &call
+            && let Some(a) = args.first()
+        {
+            self.named_pin = Some((a.span(), sig.full_name.clone()));
+        }
         let r = lower(self, &call);
+        self.named_pin = None;
         self.scopes.pop();
         r
     }
@@ -30196,7 +30247,7 @@ impl<'a> Lowerer<'a> {
         // N35: a lambda argument takes its parameter types from the
         // constructor's delegate parameter.
         self.prime_ctor_lambdas(id, args, src);
-        let vals: Vec<(Value, IrType)> = args.iter().map(|a| self.this_struct(a).unwrap_or_else(|| self.expr(a, src))).collect();
+        let vals: Vec<(Value, IrType)> = args.iter().map(|a| self.this_struct(a).unwrap_or_else(|| self.arg_value(a, src))).collect();
         let tys: Vec<IrType> = vals.iter().map(|(_, t)| *t).collect();
         self.note_arg_elems(args, tys.clone(), src);
         let ctor = self.structs.ctor_for_tys(id, &tys).or_else(|| {
@@ -30288,7 +30339,7 @@ impl<'a> Lowerer<'a> {
             return;
         }
         self.prime_ctor_lambdas(target, args, src);
-        let arg_vals: Vec<(Value, IrType)> = args.iter().map(|a| self.this_struct(a).unwrap_or_else(|| self.expr(a, src))).collect();
+        let arg_vals: Vec<(Value, IrType)> = args.iter().map(|a| self.this_struct(a).unwrap_or_else(|| self.arg_value(a, src))).collect();
         let arg_tys: Vec<IrType> = arg_vals.iter().map(|(_, t)| *t).collect();
         self.note_arg_elems(args, arg_tys.clone(), src);
         let this = self.fb.load(this_slot, this_ty);
@@ -30502,7 +30553,7 @@ impl<'a> Lowerer<'a> {
         args: &[Expr],
         src: &str,
     ) -> Option<(Value, IrType)> {
-        let arg_vals: Vec<(Value, IrType)> = args.iter().map(|a| self.this_struct(a).unwrap_or_else(|| self.expr(a, src))).collect();
+        let arg_vals: Vec<(Value, IrType)> = args.iter().map(|a| self.this_struct(a).unwrap_or_else(|| self.arg_value(a, src))).collect();
         self.try_indexer_get_vals(base, arg_vals, src)
     }
 

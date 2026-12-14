@@ -148,7 +148,8 @@ impl<'a> Index<'a> {
                     Ty::Prim(Prim::C8) | Ty::Unknown => Yes,
                     _ => No,
                 },
-                Ty::Fn { .. } if **inner == Ty::Void => Yes,
+                // (A `function`: a delegate is an object, and no pointer.)
+                Ty::Fn { dlg: false, .. } if **inner == Ty::Void => Yes,
                 Ty::Prim(_) => No,
                 Ty::Sized(..) => Maybe,
                 Ty::Named(..) if name(from) == "String" && **inner == Ty::Prim(Prim::C8) => Yes,
@@ -158,32 +159,64 @@ impl<'a> Index<'a> {
             Ty::Array(a, _) => match from {
                 Ty::Null => Yes,
                 Ty::Array(b, _) if a.is_unknown() || b.is_unknown() => Maybe,
-                Ty::Array(..) | Ty::Prim(_) | Ty::Ptr(_) => No,
+                Ty::Array(..) | Ty::Prim(_) | Ty::Ptr(_) | Ty::Fn { .. } => No,
                 Ty::Named(..) if ops => self.by_operator(v, to, false),
                 Ty::Sized(..) | Ty::Tuple(_) | Ty::Nullable(_) | Ty::Named(..) => No,
                 _ => Maybe,
             },
             Ty::Sized(..) => match from {
-                Ty::Prim(_) | Ty::Ptr(_) => No,
+                Ty::Prim(_) | Ty::Ptr(_) | Ty::Null | Ty::Array(..) | Ty::Nullable(_) | Ty::Fn { .. } => No,
+                // (`int[2][3] n = .((1, 2, 3), …)`)
+                Ty::Tuple(_) => Maybe,
+                // (A text's characters, in a `char8[3]` alone.)
+                _ if v.lit => if matches!(to, Ty::Sized(t, _) if matches!(**t, Ty::Prim(p) if p.is_char()) || t.is_unknown()) { Maybe } else { No },
                 Ty::Sized(_, Some(n)) if matches!(to, Ty::Sized(_, Some(m)) if n != m) => No,
+                Ty::Named(..) => if ops { self.by_operator(v, to, false) } else { No },
                 _ => Maybe,
             },
             Ty::Tuple(a) => match from {
                 Ty::Tuple(b) if a.len() != b.len() => No,
-                Ty::Tuple(_) => Maybe,
+                // N45: `(1, "ab")` is no `(int, int)`.
+                Ty::Tuple(b) => {
+                    let one = |(a, b): (&(_, Ty), &(_, Ty))| self.conv(&Val { constant: true, ..Val::of(b.1.clone()) }, &a.1, within, ops) == No;
+                    if a.iter().zip(b.iter()).any(one) { No } else { Maybe }
+                }
                 Ty::Named(..) if ops => self.by_operator(v, to, false),
-                Ty::Named(..) | Ty::Prim(_) | Ty::Ptr(_) | Ty::Array(..) => No,
-                _ => Maybe,
+                _ => No,
             },
             Ty::Fn { .. } => match from {
                 Ty::Prim(_) | Ty::Array(..) | Ty::Tuple(_) => No,
                 _ if v.lit => No,
-                // A delegate is an object, a `function` a code address.
-                Ty::Fn { dlg, .. } if matches!(to, Ty::Fn { dlg: d, .. } if d != dlg) => No,
-                _ => Maybe,
+                // A delegate is an object, a `function` a code address; and one is
+                // another only where they take and give the same.
+                Ty::Fn { .. } if self.apart(from, to) => No,
+                Ty::Null | Ty::Fn { .. } => Maybe,
+                // (A pointer is one by a cast.)
+                Ty::Named(..) if ops => self.by_operator(v, to, false),
+                _ => No,
             },
             Ty::Named(id, args) => self.to_named(v, to, *id, args, within, ops),
             _ => Maybe,
+        }
+    }
+
+    /// N45: whether the types are two for sure.
+    pub fn apart(&self, a: &Ty, b: &Ty) -> bool {
+        match (a, b) {
+            (Ty::Unknown | Ty::Param(_) | Ty::Meta(_) | Ty::Event(_), _) | (_, Ty::Unknown | Ty::Param(_) | Ty::Meta(_) | Ty::Event(_)) => false,
+            (Ty::Named(i, x), Ty::Named(j, y)) => i != j || x.iter().zip(y.iter()).any(|(a, b)| self.apart(a, b)),
+            (Ty::Ptr(a), Ty::Ptr(b)) | (Ty::Nullable(a), Ty::Nullable(b)) => self.apart(a, b),
+            (Ty::Array(a, n), Ty::Array(b, m)) => n != m || self.apart(a, b),
+            (Ty::Sized(a, n), Ty::Sized(b, m)) => matches!((n, m), (Some(n), Some(m)) if n != m) || self.apart(a, b),
+            (Ty::Tuple(a), Ty::Tuple(b)) => a.len() != b.len() || a.iter().zip(b.iter()).any(|(a, b)| self.apart(&a.1, &b.1)),
+            (Ty::Fn { dlg: d, ret: r, params: p, .. }, Ty::Fn { dlg: e, ret: s, params: q, .. }) => {
+                // (`function int(A this)` goes to a `function int(B this)`.)
+                let this = |k: usize, a: &Ty, b: &Ty| {
+                    k == 0 && !d && matches!((a, b), (Ty::Named(i, _), Ty::Named(j, _)) if self.derives(*j, *i) != No)
+                };
+                d != e || p.len() != q.len() || self.apart(r, s) || p.iter().zip(q.iter()).enumerate().any(|(k, (a, b))| !this(k, a, b) && self.apart(a, b))
+            }
+            _ => a != b,
         }
     }
 
@@ -307,7 +340,7 @@ impl<'a> Index<'a> {
                 return Yes;
             }
             if d.is(TypeKind::Interface) {
-                return Maybe;
+                return if matches!(from, Ty::Named(f, _) if self.derives(*f, id) == No) { No } else { Maybe };
             }
             return if ops { self.by_operator(v, to, false) } else { No };
         }
@@ -337,6 +370,20 @@ impl<'a> Index<'a> {
             && !self.number_lists(*p, id, args)
         {
             return No;
+        }
+        // N45: a `Type` is made by `typeof` and the like only. And a delegate is
+        // a `Delegate`, a `function` a `Function`.
+        if corlib && d.name == "Type" && !matches!(from, Ty::Named(f, _) if self.derives(*f, id) != No) {
+            return No;
+        }
+        if let Ty::Fn { dlg, .. } = from {
+            return if corlib && d.name == if *dlg { "Delegate" } else { "Function" } {
+                Maybe
+            } else if ops {
+                self.by_operator(v, to, false)
+            } else {
+                No
+            };
         }
         // The types the corlib builds in.
         if corlib
@@ -393,7 +440,7 @@ impl<'a> Index<'a> {
             }
             Ty::Prim(p) => {
                 if self.is_typed_prim(id) {
-                    if within == Some(id) || v.constant && v.k.is_none() {
+                    if within == Some(id) || v.constant && v.k.is_none() && p.is_int() {
                         return Maybe;
                     }
                     if (p.is_int() || p.is_char()) && v.k == Some(0) {
@@ -408,7 +455,13 @@ impl<'a> Index<'a> {
             Ty::Array(..) if d.name == "IEnumerator" && !self.files[d.file].user => No,
             // (N44: no array is one of a program's; the corlib's arrays list some.)
             Ty::Array(..) if d.is(TypeKind::Interface) && self.files[d.file].user => No,
-            Ty::Array(..) | Ty::Ptr(_) if d.is(TypeKind::Interface) => Maybe,
+            Ty::Array(..) if d.is(TypeKind::Interface) => Maybe,
+            // (A pointer to a struct goes in a box as the struct does.)
+            Ty::Ptr(of) if d.is(TypeKind::Interface) => match &**of {
+                Ty::Named(f, _) if self.decls[*f].is_value() => self.derives(*f, id),
+                of if of.is_unknown() => Maybe,
+                _ => No,
+            },
             Ty::Array(..) | Ty::Ptr(_) | Ty::Tuple(_) | Ty::Nullable(_) | Ty::Sized(..) => {
                 if ops { self.by_operator(v, to, false) } else { No }
             }
@@ -488,6 +541,9 @@ impl<'a> Index<'a> {
         if self.is_corlib(&v.ty, "Object") {
             return Maybe;
         }
+        if matches!(v.ty, Ty::Prim(_) | Ty::Tuple(_) | Ty::Fn { .. }) && self.is_corlib(to, "Type") {
+            return No;
+        }
         match (&v.ty, to) {
             (Ty::Named(a, _), Ty::Named(b, _)) => {
                 let (da, db) = (&self.decls[*a], &self.decls[*b]);
@@ -510,6 +566,11 @@ impl<'a> Index<'a> {
                 if self.by_operator(v, to, true) != No { Maybe } else { No }
             }
             (Ty::Tuple(_), Ty::Prim(_) | Ty::Ptr(_) | Ty::Array(..)) => No,
+            (Ty::Ptr(t), Ty::Array(..)) if **t != Ty::Void => No,
+            // N45: no number is a `bool`, nor a `bool` a number.
+            (Ty::Prim(a), Ty::Prim(b)) if (*a == Prim::Bool) != (*b == Prim::Bool) => No,
+            (Ty::Prim(_), Ty::Array(..) | Ty::Fn { .. } | Ty::Tuple(_) | Ty::Sized(..)) => No,
+            (Ty::Prim(_), Ty::Named(b, _)) if self.decls[*b].is(TypeKind::Interface) => No,
             (Ty::Tuple(_), Ty::Named(b, _)) if self.decls[*b].is(TypeKind::Class) && !self.is_corlib(to, "Object") => {
                 if self.by_operator(v, to, true) != No { Maybe } else { No }
             }
