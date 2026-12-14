@@ -797,6 +797,46 @@ and `a ?? new .(3)` take the type of the other side (`joined_types.bf`).
 - Habits of other languages (`throw`, `try`, `foreach`, `goto`, `lock`, `{1, 2}`,
   `int a[3]`, `object`) are answered with the Beef form.
 
+## Rules that N45 made upstream's
+
+- **Which overload** (`n45_overload_values.bf`, `n45_closer.bf`). An argument by
+  name, `(.)x`, `new .(…)`, a tuple, a lambda and `=> M` go to the overload they
+  fit; where more than one is as good it is an error. In a generic method
+  `F(v)` of a `T v` is the `F(int)` in the instance where `T` is `int`, and the
+  `F<T>(T)` in the others.
+- **A constant as a type argument**: `F<N>(N n) where N : const int` is called
+  as `F(100)` or with a `const`, and goes before an `F(int)`;
+  `F<T, N>(T[N] a)` takes both from an `int[3]` (`n45_where_methods.bf`).
+- **A method's own `where`**: `void Close(T x) where T : IDisposable` in a
+  generic type is there for the types that have the interface.
+- **Values that fit** (`n45_choices.bf`, the refused ones in
+  `refuse-corpus/n45_values.bf`). The sides of `?:` and `??`, an index, an
+  operand, a case and what a lambda gives are converted as any other value is,
+  or refused at their line. A number returned as an `Object` is refused, as its
+  box is gone when the method ends; one kept in a field is a warning, as there.
+  `new box n` is right for both.
+- **An enum** may have constructors (`Shape(3)`, `Shape s = .(3)`; `this` is
+  assigned in them) and stored static properties (`n45_forms.bf`).
+- **`Compiler.Mixin`** (`n45_mixin_text.bf`) also works in a lambda, and with a
+  constant of the method in its text: `Compiler.Mixin(scope $"b += {c};")`.
+- **`(1, 2, )`** as an array leaves the rest zero; `(1, 2)` for an `int[3]` is an
+  error.
+- **Tuples**: `let (a, (b, c)) = t`, `(a, (b, _)) = t`, `(1, "ab").1.Length`.
+- **Objects made in place** (`n45_append_objects.bf`): `append T(args)` in a
+  constructor with `[AllowAppend]`, `delete:append`, `type.CreateObject(alloc)`,
+  allocators that are structs, and `[Align(n)]` on a field (`n45_structs.bf`).
+- **Interfaces** (`n45_interfaces.bf`): static methods, called by the
+  interface's name or that of a `T`, and generic methods, which each class
+  answers with its own. A generic method cannot be `virtual`, `abstract` or
+  `override` (an error).
+- **A pointer in an `Object`** (`n45_pointer_objects.bf`): `Object o = p` keeps
+  the pointer and its type; `(int*)o` gives it back and stops the program where
+  the object holds none. As an interface of the struct it points to, calls go
+  to that struct. Its hash is the address.
+- **Reflection** (`n45_reflect_places.bf`): `Variant.CreateReference`,
+  `CreateOwned`, `FieldInfo.GetValueReference`; a field or a method takes its
+  object, and each argument, as an object, a pointer or a `Variant`.
+
 ## Rules that N44 made upstream's
 
 - **No value yet**: a local function, a lambda and a local mixin are read where
@@ -953,7 +993,7 @@ storage of the object format and no atomic helper of the C library is used.
 **Aggregate statics** (N21, `static_aggregate.bf`): a `static` struct or
 fixed-size array field (`static int[8] sArr = .(1, 2);`, `static Pt sP;`)
 is a zero-initialized module global, read, written and indexed in place.
-`static int[?] …` (length from the initializer) is not supported yet.
+`static int[?] sArr = .(1, 2, 3);` takes its length from what is written.
 
 **Custom allocators** (N22, `custom_allocator.bf`). `new:alloc T()` asks
 `alloc` for the object's memory: its `AllocObject(TypeInstance type, int
@@ -979,8 +1019,9 @@ Since N23 an allocator held as an interface (`IRawAllocator a`,
 `Alloc`/`Free` (`iface_allocator.bf`). A qualifier that is no allocator, an
 allocator with no method for the allocation (an array `new:alloc T[n]`), or
 a `delete:alloc` with no `Free(void*)` is an error: NewBF never falls back
-to the default heap. Not yet: mixin allocators (`new:ScopedAlloc! T()`, an
-error) and `[Align]`.
+to the default heap. A mixin that gives the memory (`new:ScopedAlloc! T()`) and
+an allocator that is a struct will do, too. `new` gives memory on a multiple of
+16, so a field with `[Align(32)]` is on one of 32 only where the allocator's is.
 
 Since N24 the corlib has `Span<T>` (a pointer and a length; built from
 `.(ptr, n)` or a `T[]`), and `foreach` runs over a fixed-size array or a
@@ -1318,21 +1359,22 @@ past the end stop a program only where the memory guard is on.
 - **`=> M` of an instance method** is decided for a local's initializer and
   for a method argument. `mut S this` in a `function` type is taken as a
   copy, like `S this`.
-- **`Object`** (N36): a pointer or an array does not go into one (an
-  error). `Variant` (N38) has `Create`, `Get<T>`, `VariantType`, `GetBoxed` and
-  `Dispose`.
-- **Refused or not found, though valid** (each tried at the end of N44):
-  - of an enum: `GetHashCode` where a case has values, a generic method of one
-    whose cases have none, a constructor, `static int P { get; set; }`;
-  - of an interface: its static methods by its name (`IA.F()`);
+- **`Object`**: an array does not go into one (an error; it has no header here).
+- **Refused or not found, though valid** (each tried at the end of N45):
+  - a generic method of an enum whose cases have no values; `new E(5)` of an
+    enum's own constructor (`E(5)` and `.(5)` work);
   - `x++` of an enum's own operator as a value, where `x` calls something;
-  - an array or a pointer in an `Object`; Beef's own methods that end in `...`;
-  - `let (a, (b, c)) = …`; `(1, "ab").1.Length`; `int* p = scope .(7)`;
-  - `List.Find`;
-  - a generic type used with both arrays and pointers that prints its `T`.
+  - an `Object` in a `(int, Object)?` or a `Result` of a tuple, from `(1, "a")`;
+  - an array in an `Object`; Beef's own methods that end in `...`;
+  - a tuple in a tuple taken apart by a `for`: `for (let (a, (b, c)) in l)`;
+  - a generic type or method used with both arrays and pointers that prints its
+    `T`;
+  - `F(v)` of a `T v` beside an `F` for a tuple, a `List<T>`, an array or a
+    pointer, in an instance where `T` is that;
+  - a nested type by an alias of the type around it (`Outer<char8>.A.Inner`).
 
   Members that two projects add to one type under one name are not told apart.
-- **Upstream refuses them too**: a tuple as a key of a `Dictionary` (a struct with
+- **Upstream refuses them too**: `int* p = scope .(7)`, a tuple as a key of a `Dictionary` (a struct with
   `GetHashCode` can be one), and `break LABEL` of a block that is no loop or
   `switch`.
 - **`case let i as int`** is an error that says so (it compiled before N40 and

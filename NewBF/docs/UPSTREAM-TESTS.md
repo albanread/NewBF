@@ -1,14 +1,14 @@
-**Totals: 64/79 files compiled; 169/173 `[Test]` methods passed** (the total counts only files that compiled).
+**Totals: 68/79 files compiled; 184/189 `[Test]` methods passed** (the total counts only files that compiled).
 
 | file | compiled? | passed / total | first diagnostic |
 |---|---|---|---|
 | Aliases.bf | yes | 2 / 2 |  |
 | Anonymous.bf | yes | 1 / 1 |  |
 | Append.bf | yes | 0 / 0 |  |
-| AppendDebugInfo.bf | no | 0 / 0 | AppendDebugInfo.bf:76: error: the type 'ObjAllocator' does not exist |
+| AppendDebugInfo.bf | yes | 3 / 3 |  |
 | Arrays.bf | yes | 1 / 1 |  |
 | Bitfields.bf | yes | 1 / 1 |  |
-| Boxing.bf | no | 0 / 0 | Boxing.bf:99: error: NewBF cannot box a pointer or an array into an 'Object' (in 'Boxing.TestPtr') |
+| Boxing.bf | yes | 2 / 3 |  |
 | Cascades.bf | yes | 1 / 1 |  |
 | Comptime.bf | no | 0 / 0 | Comptime.bf:314: error: 'Compiler' has no method 'ReadText' |
 | ConstEval.bf | no | 0 / 0 | ConstEval.bf:134: error: 'Compiler' has no member 'IsComptime' |
@@ -29,12 +29,12 @@
 | FuncRefs.bf | yes | 5 / 5 |  |
 | Functions.bf | yes | 7 / 7 |  |
 | Generics.bf | no | 0 / 0 | Generics.bf:511: error: 'List<float>' has no method 'Sum' |
-| Generics2.bf | no | 0 / 0 | Generics2.bf:185: error: 'Compiler' has no method 'Mixin' |
+| Generics2.bf | no | 0 / 0 | Generics2.bf:239: error: 'BigNum<const 3>' is not a value: a type, or a method that is not called (in 'Generics2.TestBasics') |
 | Globals.bf | yes | 6 / 6 |  |
 | Helper.bf | yes | 0 / 0 |  |
 | Indexers.bf | yes | 1 / 1 |  |
 | Initializers.bf | yes | 1 / 1 |  |
-| Interfaces.bf | no | 0 / 0 | Interfaces.bf:220: error: cannot infer the type arguments of generic method 'GetVal' from these arguments; write them explicitly ('GetVal<…>(…)') (in 'IFaceD.Ge |
+| Interfaces.bf | yes | 3 / 3 |  |
 | Interop.bf | no | 0 / 0 | Interop.bf:458: error: no method 'MethodA2' matching these arguments on 'sa0' (in 'Interop.TestBasics') |
 | Ints.bf | yes | 10 / 10 |  |
 | LambdaCaptureMarking.bf | yes | 4 / 4 |  |
@@ -57,7 +57,7 @@
 | Precedence.bf | yes | 1 / 1 |  |
 | Program.bf | yes | 0 / 0 |  |
 | Properties.bf | yes | 1 / 1 |  |
-| Reflection.bf | no | 0 / 0 | Reflection.bf:420: error: 'Object' is a class, so it is made with 'new' or 'scope': write 'scope .()' |
+| Reflection.bf | no | 0 / 0 | Reflection.bf:292: error: cannot resolve 'defaultType = defaultType.UnderlyingType': NewBF found no member, method or value for it (in 'Reflection.ClassF') |
 | Reflection2.bf | no | 0 / 0 | Reflection2.bf:15: error: 'Type' has no member 'UnderlyingType' |
 | ReflectionInvoke.bf | yes | 6 / 6 |  |
 | ScopeStackMark.bf | yes | 1 / 1 |  |
@@ -67,7 +67,7 @@
 | Spaceship.bf | yes | 1 / 1 |  |
 | Strings.bf | yes | 1 / 1 |  |
 | StructInit.bf | yes | 0 / 0 |  |
-| Structs.bf | no | 0 / 0 | Structs.bf:353: error: cannot infer the type arguments of generic method 'Test' from these arguments; write them explicitly ('Test<…>(…)') (in 'Structs.TestStri |
+| Structs.bf | yes | 7 / 7 |  |
 | Switches.bf | yes | 2 / 2 |  |
 | Threads.bf | yes | 2 / 2 |  |
 | TrackedAlloc.bf | yes | 0 / 0 |  |
