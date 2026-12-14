@@ -127,11 +127,11 @@ namespace Program
             "5 2\n" +
             "int 41\n" +
             "int 7\n" +
-            "StringView Robert\n" +
+            "System.StringView Robert\n" +
             "int 7\n" +
             "int 8\n" +
             "int32 4\n" +
-            "StringView word\n" +
+            "System.StringView word\n" +
             "a1 b2 2 y\n" +
             "8 16\n" +
             "the\n" +

@@ -60,6 +60,10 @@ that's expensive to re-derive and invisible in a diff.
 - [2026-12-13-42](2026-12-13-42.md) — N42: hidden members, order of fields,
   overloads of lambdas and literals, mixins' scopes, names in conditions and
   patterns, const parameters inferred, `DateTime`, `Environment`, Linq.
+- [2026-12-14-44](2026-12-14-44.md) — N44: what has no value yet in local
+  functions, constants without room, overloads of enums' and interfaces'
+  methods, enums and numbers as interfaces, types nested in generic ones, C's
+  `...`, `Guid`, `Lazy`, `StringStream`.
 - [2026-12-11-20](2026-12-11-20.md) — N20: get-only auto-properties set in
   constructors, virtual properties and indexers, struct inheritance,
   constructor chains (were dropped), `[Union]` layouts, upstream `sizeof`/

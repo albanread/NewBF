@@ -113,6 +113,8 @@ struct Parser<'a> {
     /// FIELD's destructor, not an allocation destructor.
     in_field_init: bool,
     /// N39: reading the type after `is` or `as`.
+    /// N44: in `<const 8>`, where `>>` is no shift.
+    in_const_arg: bool,
     after_is: bool,
     /// N12: a trailing `mut` was seen after the last method's signature.
     saw_trailing_mut: Option<Span>,
@@ -164,6 +166,7 @@ impl<'a> Parser<'a> {
             primary_params: None,
             in_field_init: false,
             after_is: false,
+            in_const_arg: false,
             saw_trailing_mut: None,
             in_cases: false,
             trivia,
@@ -346,7 +349,7 @@ impl<'a> Parser<'a> {
                 break;
             };
             let bp = op.precedence();
-            if bp < min_bp {
+            if bp < min_bp || (op == BinOp::Shr && self.in_const_arg) {
                 break;
             }
             if not_case {
@@ -446,6 +449,11 @@ impl<'a> Parser<'a> {
     /// empty `Error` init) and whose other elements are values. `None`
     /// (nothing consumed) when no element declares a name.
     fn try_tuple_pattern(&mut self) -> Option<Expr> {
+        // N44: without a comma it is none, and reading what is in the
+        // parentheses twice, at each depth, takes for ever at sixteen.
+        if !self.has_comma_inside() {
+            return None;
+        }
         let save = self.save();
         let lo = self.start();
         self.bump(); // (
@@ -477,6 +485,21 @@ impl<'a> Parser<'a> {
             return None;
         }
         Some(Expr::Tuple { span: self.finish(lo), elems })
+    }
+
+    /// Whether a comma stands right in the parentheses that begin here.
+    fn has_comma_inside(&self) -> bool {
+        let mut depth = 0usize;
+        for t in &self.toks[self.pos..] {
+            match t.kind {
+                TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace => depth += 1,
+                TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace if depth <= 1 => return false,
+                TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace => depth -= 1,
+                TokenKind::Comma if depth == 1 => return true,
+                _ => {}
+            }
+        }
+        false
     }
 
     fn unary(&mut self) -> Expr {
@@ -1376,7 +1399,12 @@ impl<'a> Parser<'a> {
                 Expr::Ident(span)
             }
             TokenKind::Keyword(k) => self.primary_keyword(k, span),
-            TokenKind::LParen => self.paren_or_cast(),
+            TokenKind::LParen => {
+                let was = std::mem::take(&mut self.in_const_arg);
+                let e = self.paren_or_cast();
+                self.in_const_arg = was;
+                e
+            }
             // Lambda capture clause: `[&] (a,b) => …`, `[=] => …`,
             // `[x, &y] z => …`; or an attributed block `[IgnoreErrors] { … }`.
             // The bracket clause is consumed and dropped; what follows is a
@@ -1601,7 +1629,7 @@ impl<'a> Parser<'a> {
         // N38: `a && (let v = maybe)`, `(V v = e)`: as `if (let v = maybe)`.
         {
             let esave = self.save();
-            if let inner @ Expr::CondDecl { .. } = self.cond_expr()
+            if let Some(inner @ Expr::CondDecl { .. }) = self.try_cond_decl()
                 && self.at(TokenKind::RParen)
                 && self.diagnostics.len() == esave.diag_len
             {
@@ -1676,6 +1704,10 @@ impl<'a> Parser<'a> {
     /// are member-access / arithmetic, not casts. Only unambiguous unary
     /// starts qualify.
     fn can_start_unary(k: TokenKind) -> bool {
+        // (N44: `(a) as T`, `(a) is T`, `(a) case .B`.)
+        if let TokenKind::Keyword(Keyword::As | Keyword::Is | Keyword::Case | Keyword::In | Keyword::Else | Keyword::When) = k {
+            return false;
+        }
         matches!(
             k,
             TokenKind::Int
@@ -2429,6 +2461,14 @@ impl<'a> Parser<'a> {
     /// (the binding is dropped for now). `var x = …` already parses via the
     /// `var`/`let` binding primary, so this targets the typed form.
     fn cond_expr(&mut self) -> Expr {
+        match self.try_cond_decl() {
+            Some(e) => e,
+            None => self.expr(),
+        }
+    }
+
+    /// `let v = maybe`, `V v = e`; `None`, and nothing consumed, otherwise.
+    fn try_cond_decl(&mut self) -> Option<Expr> {
         let save = self.save();
         let lo = self.start();
         // N28: `if (let v = maybe)` / `if (var o = obj)`.
@@ -2440,7 +2480,7 @@ impl<'a> Parser<'a> {
             let name = self.bump().span;
             self.bump(); // =
             let init = self.expr();
-            return self.cond_decl(lo, None, name, init);
+            return Some(self.cond_decl(lo, None, name, init));
         }
         if self.at(TokenKind::Ident) {
             let ty = self.ty();
@@ -2451,11 +2491,11 @@ impl<'a> Parser<'a> {
                 let name = self.bump().span; // name
                 self.bump(); // =
                 let init = self.expr();
-                return self.cond_decl(lo, Some(ty), name, init);
+                return Some(self.cond_decl(lo, Some(ty), name, init));
             }
             self.restore(save);
         }
-        self.expr()
+        None
     }
 
     /// N40: `let d = o as Dog && d.mAge > 3` is `(let d = o as Dog) && …`.
@@ -3340,7 +3380,10 @@ impl<'a> Parser<'a> {
                     // Parse the const value at a precedence above comparison
                     // (binding power 6) so `>` closes the generic list rather
                     // than being read as greater-than: `<const TSize + 100>`.
+                    // (N44: the `>>` of `List<Fixed<const 8>>` closes both.)
+                    let was = std::mem::replace(&mut self.in_const_arg, true);
                     let value = Box::new(self.binary(6));
+                    self.in_const_arg = was;
                     Type::ConstArg {
                         span: self.finish(arg_lo),
                         value,
@@ -5203,6 +5246,7 @@ impl<'a> Parser<'a> {
             primary_params: None,
             in_field_init: false,
             after_is: false,
+            in_const_arg: false,
             saw_trailing_mut: None,
             in_cases: false,
             trivia: Vec::new(),

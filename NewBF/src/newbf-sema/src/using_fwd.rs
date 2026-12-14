@@ -687,7 +687,7 @@ fn type_edits(td: &TypeDecl, src: &str, fi: usize, prefix: &str, fwd: &mut Fwd, 
     }
 }
 
-fn is_plain_enum(td: &TypeDecl) -> bool {
+pub(crate) fn is_plain_enum(td: &TypeDecl) -> bool {
     td.kind == TypeKind::Enum
         && td.generic_params.is_empty()
         && !td.members.iter().any(|m| matches!(m, Member::EnumCase { payload, .. } if !payload.is_empty()))
@@ -706,18 +706,25 @@ fn enum_getters(td: &TypeDecl, src: &str, extends: bool) -> String {
         if !index_params.is_empty() {
             continue;
         }
-        let Some(g) = accessors.iter().find(|a| a.kind == AccessorKind::Get) else { continue };
-        let body = match &g.body {
-            MethodBody::Expr(e) => format!("=> {};", e.span().text(src)),
-            MethodBody::Block(b) => b.span().text(src).to_string(),
-            MethodBody::None => continue,
-        };
-        if body.contains("//") {
-            continue;
+        for a in accessors {
+            let body = match &a.body {
+                MethodBody::Expr(e) => format!("=> {};", e.span().text(src)),
+                MethodBody::Block(b) => b.span().text(src).to_string(),
+                MethodBody::None => continue,
+            };
+            if body.contains("//") {
+                continue;
+            }
+            let st = if has_mod(modifiers, Modifier::Static) { "static " } else { "" };
+            let body = body.replace('\n', " ");
+            let (ty, name) = (ty.span().text(src), name.text(src));
+            // N44: and `set`.
+            let change = if has_mod(&a.modifiers, Modifier::Mut) || has_mod(modifiers, Modifier::Mut) { "mut " } else { "" };
+            out.push_str(&match a.kind {
+                AccessorKind::Get => format!(" public {st}{ty} get_{name}() {change}{body}"),
+                AccessorKind::Set => format!(" public {st}void set_{name}({ty} value) {change}{body}"),
+            });
         }
-        let st = if has_mod(modifiers, Modifier::Static) { "static " } else { "" };
-        let body = body.replace('\n', " ");
-        out.push_str(&format!(" public {st}{} get_{}() {body}", ty.span().text(src), name.text(src)));
     }
     out
 }

@@ -34,7 +34,7 @@ class Program
             "K[,] 8 False True False True False False False False False\n" +
             "int[2][3] 48 False False True False False False False False False\n" +
             "True True True False True (int a, Col b) \n" +
-            "function int(K, int*) delegate void(String) char8** int*[3] \n" +
+            "function int(K, int*) delegate void(System.String) char8** int*[3] \n" +
             "int int* int[] True (int, int[]) \n" +
             "Col Col* Col[] False (Col, Col[]) \n" +
             "K K* K[] False (K, K[]) \n" +

@@ -222,6 +222,12 @@ fn run_corpus_dir() -> PathBuf {
 /// "an AOT program prints what its JIT run printed" gate, on every host.
 #[test]
 fn aot_matches_jit_across_run_corpus() {
+    // The compiler runs on a program's main thread, which has 8 MB where a
+    // test's has 2: `n44_deep.bf` nests forty calls.
+    std::thread::Builder::new().stack_size(8 << 20).spawn(parity).unwrap().join().unwrap();
+}
+
+fn parity() {
     let dir = run_corpus_dir();
     let mut paths: Vec<PathBuf> = std::fs::read_dir(&dir)
         .unwrap_or_else(|e| panic!("read {}: {e}", dir.display()))

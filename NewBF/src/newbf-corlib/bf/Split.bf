@@ -112,3 +112,15 @@ struct StringSplitEnumerator : IEnumerator<StringView> {
 	}
 	public void Dispose() { }
 }
+
+extension String {
+	/// N44: of what a `Split` gives.
+	public void Join(StringView separator, StringSplitEnumerator values) {
+		var values;
+		for (bool more = values.MoveNext(), first = true; more; more = values.MoveNext()) {
+			if (!first) { this.Append(separator); }
+			first = false;
+			this.Append(values.Current);
+		}
+	}
+}

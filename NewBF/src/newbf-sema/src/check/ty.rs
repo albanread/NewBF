@@ -139,7 +139,19 @@ impl Prim {
         }
     }
 
-    /// Whether the number `n` has room in it.
+    /// Whether the whole number `n` is one of its values.
+    pub fn has_room(self, n: i128) -> bool {
+        let (lo, hi) = self.ends();
+        self.is_float() || self == Prim::Bool || n >= lo && n <= hi
+    }
+
+    /// The least and the greatest whole number of it.
+    pub fn ends(self) -> (i128, i128) {
+        let bits = self.size() * 8;
+        if self.is_signed() { (-(1i128 << (bits - 1)), (1i128 << (bits - 1)) - 1) } else { (0, (1i128 << bits) - 1) }
+    }
+
+    /// Whether the number `n` has room in it, where one is wanted.
     pub fn holds(self, n: i128) -> bool {
         if !self.is_int() {
             return self.is_float() || n == 0 && self.is_char();
@@ -1371,6 +1383,46 @@ impl<'a> Index<'a> {
             .collect()
     }
 
+    /// N44: the fields of a struct, its bases' first, and whether each has a
+    /// value to be given. (An extension's are cleared for it, a union's lie on
+    /// one another; `None` for what is no struct or not known.)
+    pub fn fields_of(&self, t: &Ty) -> Option<Vec<(&'a str, Ty, bool)>> {
+        let (Ty::Named(id, args), true) = (t, !t.is_unknown()) else { return None };
+        let d = &self.decls[*id];
+        let td = d.td().filter(|td| td.kind == TypeKind::Struct)?;
+        let part = *d.parts.first()?;
+        let src = self.files[part.file].src;
+        if attr_named(&td.attributes, src, "Union") {
+            return None;
+        }
+        let map: Vec<(&str, Ty)> = d.gps.iter().copied().zip(args.iter().cloned()).collect();
+        let mut out = match self.base_class(*id) {
+            Some(b) => self.fields_of(&b.subst(&map))?,
+            None => Vec::new(),
+        };
+        let at = self.place_in(*id, part);
+        for p in &d.parts {
+            let ext = p.td.kind == TypeKind::Extension;
+            for m in &p.td.members {
+                if let Member::Field { modifiers, name, ty, .. } = m
+                    && !has(modifiers, Modifier::Static)
+                    && !has(modifiers, Modifier::Const)
+                {
+                    let place = if ext { self.place_in(*id, *p) } else { at.clone() };
+                    let ty = self.ty(ty, &place).subst(&map);
+                    let holds = !ext
+                        && match &ty {
+                            Ty::Void | Ty::Unknown | Ty::Sized(..) => false,
+                            Ty::Named(i, _) if self.decls[*i].is(TypeKind::Struct) => self.fields_of(&ty).is_none_or(|f| !f.is_empty()),
+                            _ => true,
+                        };
+                    out.push((name.text(self.files[p.file].src), ty, holds));
+                }
+            }
+        }
+        Some(out)
+    }
+
     /// `m`, which the type `id` declares.
     pub fn mem_of(&self, m: &'a Member, id: usize) -> Option<Mem<'a>> {
         let part = *self.decls[id].parts.iter().find(|p| p.td.members.iter().any(|x| std::ptr::eq(x, m)))?;
@@ -1402,6 +1454,46 @@ impl<'a> Index<'a> {
 
     /// Every method called `name` a value of type `t` has: those of `t`, its
     /// bases, and the interfaces it is declared with.
+    /// N44: where what the class or struct `t` itself has of the name is all
+    /// an interface's (`void I.F()`): which interface's, and the base that has
+    /// another, if one has.
+    pub fn own_of_face(&self, t: &Ty, name: &str) -> Option<(String, Option<Ty>)> {
+        let mut face = None;
+        let mut at = t.clone();
+        for _ in 0..40 {
+            let Ty::Named(id, args) = &at else { break };
+            let found = self.own(*id, args, name);
+            if !found.is_empty() {
+                let of = |m: &Mem| {
+                    let file = &self.files[m.part.file];
+                    match m.m {
+                        _ if !file.user => None,
+                        Member::Method { explicit_iface: Some(f), .. } | Member::Property { explicit_iface: Some(f), .. } => {
+                            let f = f.span().text(file.src);
+                            Some(f.strip_suffix(name).and_then(|f| f.strip_suffix('.')).unwrap_or(f))
+                        }
+                        // (A static method copied from an interface.)
+                        Member::Method { span, .. } => {
+                            let before = file.src[..span.lo as usize].trim_end().strip_suffix("*/")?;
+                            before.rsplit_once(crate::iface_ext::COPIED).map(|(_, f)| f).filter(|f| !f.contains("*/"))
+                        }
+                        _ => None,
+                    }
+                };
+                match found.iter().map(of).collect::<Option<Vec<_>>>() {
+                    Some(f) => face = face.or(f.first().map(|f| f.to_string())),
+                    None => return face.map(|f| (f, Some(at.clone()))),
+                }
+            }
+            let map: Vec<(&str, Ty)> = self.decls[*id].gps.iter().copied().zip(args.iter().cloned()).collect();
+            match self.base_class(*id) {
+                Some(b) => at = b.subst(&map),
+                None => break,
+            }
+        }
+        face.map(|f| (f, None))
+    }
+
     pub fn methods(&self, t: &Ty, name: &str) -> Vec<Mem<'a>> {
         let mut out: Vec<Mem<'a>> = Vec::new();
         let mut todo = vec![t.clone()];

@@ -58,7 +58,7 @@ namespace P8
 	class C { public int mN; public this(int a) { mN = 1; } public this(int64 a) { mN = 2; } }
 	class D : C { public this(int64 a) : base(a) { } public this(int a) : base(a) { } public this(uint8 c) : this((int64)c) { mN += 5; } }
 	class Program {
-		public static int RunAll() { int64 x = 3; let a = scope D(x); let b = scope D(4); let c = scope D((uint8)1); return a.mN == 2 && b.mN == 1 && c.mN == 7 ? 0 : 1; } }
+		public static int RunAll() { int64 x = 3; let a = scope D(x); let b = scope D((int)4); let c = scope D((uint8)1); let d = scope D(4); return a.mN == 2 && b.mN == 1 && c.mN == 7 && d.mN == 7 ? 0 : 1; } }
 }
 
 namespace P9

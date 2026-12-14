@@ -441,7 +441,7 @@ holding a `typeof`) builds the attribute written on `T`, named members
 included, as `Result<A>.Ok`, or `.Err`; `HasCustomAttribute<A>()` is a
 constant; `if (var a = result)` binds a `Result`'s `Ok` payload; corlib
 types report `System.`/`System.Collections.` in `GetFullName`; a `Type`
-formats as its name (`reflect_attr_fold.bf`). `a..<b` and `a...b` outside
+formats as its whole name (N44; `reflect_attr_fold.bf`). `a..<b` and `a...b` outside
 a `for` are corlib `Range`/`ClosedRange` values with `Contains`, `Length`,
 `Start`, `End`, `Reversed` and `ToString` (`range_values.bf`; a program's
 own `Range` type shadows corlib's). `s == .(1, 2)` builds the struct as
@@ -797,6 +797,58 @@ and `a ?? new .(3)` take the type of the other side (`joined_types.bf`).
 - Habits of other languages (`throw`, `try`, `foreach`, `goto`, `lock`, `{1, 2}`,
   `int a[3]`, `object`) are answered with the Beef form.
 
+## Rules that N44 made upstream's
+
+- **No value yet**: a local function, a lambda and a local mixin are read where
+  they are first called: what they read must have its value by then, and what
+  they set is set from there on. A struct has its value once each of its fields
+  has (`n44_unset_filled.bf`).
+- **Constants** that have no room in their type (`cU16 + 1`,
+  `int32.MaxValue + 1L`) are refused; `&+` goes round. So is arithmetic between a
+  number with a sign and one without, where neither holds the other
+  (`uint64 + int`): write a cast.
+- **`int32` worked out for a `double`** is worked out in its own type, and for an
+  `int` as an `int` (`n44_numbers.bf`).
+- **The last `;` of a block** is needed too.
+- **What only an interface has a body for** is asked of the interface, not of the
+  class: `((IShape)c).F()`, or behind a constraint. An interface has no fields
+  and no constructors. In an interface's own static bodies a bare `Get(n)` or
+  `Step` is each type's own, also one written `IFace.Get` (`n44_face_statics.bf`).
+- **Enums without values** go wherever an interface that they list is wanted,
+  boxed and in generic code (`n44_enum_faces.bf`). Their methods may be overloaded,
+  take lambdas and arguments by name (`n44_owners.bf`: each call went to the first
+  of them), and their properties may be set (`n44_enum_property.bf`). An enum's own
+  conversion to a class or a struct is heard.
+- **Numbers as interfaces**: `IFormattable f = 5`, `IEquatable<int>` behind a
+  constraint, and what an `extension int : IMine` adds (`n44_number_faces.bf`).
+- **Types nested in generic ones**: `Outer<int>.Inner<float>`, and `Inner<float>`
+  from within (`n44_nested_generic.bf`). `T()` in generic code makes a value.
+- **A type is shown by its whole name**: `Console.Write(typeof(T))`, and an object
+  without a `ToString`, give `System.Collections.List<int>`; `GetName` gives
+  `List`.
+- **Which overload**: by what an array or a pointer is of, by `Span` beside an
+  interface, by `where` (`n44_overloads.bf`). `D(4)` where the constructors take
+  a `uint8` and a `double` takes the `uint8` one. An indexer or an operator that
+  differs from another only by what its array or pointer is of is refused.
+- **Once**: what stands before a `.` is evaluated once (`n44_once.bf`: `F().Abs`
+  of a number ran `F` three times).
+- **`c ? a : b`**, with nothing wanted, is of the first one's type if the second
+  converts to it, else of the second's; `null` of a `T?` stays null in
+  `c ? n : 5` (it was 0; `n44_types_met.bf`).
+- **`(int?)obj`** is null, or the value in the box (`n44_unbox_nullable.bf`).
+- **C functions that end in `...`** can be called: a small number goes as an
+  `int32`, a `float` as a `double`, a `String` as its text. **A `String` where a
+  `char8*` is wanted** is its text with a 0 behind it, and no longer the address
+  of the object (`n44_c_rest.bf`, `n44_text_pointer.bf`).
+- **Forms** (`n44_forms.bf`): `uint8 c = .Parse("7")`, a local function that is
+  one of several as a value, a mixin's arguments by name (evaluated in the order
+  of its parameters).
+- **In the library** (`n44_library.bf`): `Guid`, `Lazy<T>`, `StringStream`,
+  `Console.In`, `Environment.OSVersion`, `String.Join` of a `Split`,
+  `String.Concat`, `Runtime.NotImplemented`. `Lazy` calls the delegate it is
+  given to make its value (upstream's makes a `T` of its own). `OSVersion` says 5.0
+  off Windows, as there.
+
 ## Threads
 
 `using System.Threading;` (N41; `threads_basic.bf`, `threads_sync.bf`,
@@ -877,6 +929,7 @@ the ROSLIN table.
 - `newbf_clock_ticks`, `newbf_clock_offset` — runtime time of day and the local zone (DateTime.bf)
 - `newbf_path_move`, `newbf_path_time` — runtime renaming and the time of a file (FileMore.bf, FileTime.bf)
 - `newbf_path_kind`, `newbf_path_delete`, `newbf_known_path`, `newbf_program_arg`, `newbf_process_id` — runtime paths and the program's arguments (IO.bf, ProgramArgs.bf)
+- `newbf_random_64` — runtime random bits (Guid.bf)
 - `newbf_tick_micros`, `newbf_sleep_ms` — runtime clock (Diagnostics.bf, Random.bf, Threading.bf)
 - `newbf_thread_new`, `newbf_thread_run`, `newbf_thread_join`, `newbf_thread_alive`, `newbf_thread_id`, `newbf_thread_background`, `newbf_thread_release`, `newbf_thread_yield` — runtime threads (Threading.bf)
 - `newbf_monitor_new`, `newbf_monitor_enter`, `newbf_monitor_exit`, `newbf_monitor_release` — runtime monitors (Threading.bf)
@@ -1256,22 +1309,24 @@ past the end stop a program only where the memory guard is on.
 - **Local functions** whose body names a local of their own block must be
   declared before the first call reaches them (directly or through a
   sibling): otherwise that local would not exist yet, and NewBF reports an
-  error. A local function cannot be taken as a value when its name is
-  overloaded.
+  error.
 - **`=> M` of an instance method** is decided for a local's initializer and
   for a method argument. `mut S this` in a `function` type is taken as a
   copy, like `S this`.
 - **`Object`** (N36): a pointer or an array does not go into one (an
   error). `Variant` (N38) has `Create`, `Get<T>`, `VariantType`, `GetBoxed` and
   `Dispose`.
-- **Refused or not found, though valid** (each tried at the end of N43): `x++` of
-  an enum's own operator as a value, where `x` calls something; an enum's
-  conversion to a class (`String s = colour`); a generic type used with both arrays
-  and pointers that prints its `T`; a generic type nested in a generic one
-  (`Outer<int>.Inner<float>`); overloaded local functions as a value; a C function
-  with `...`; a generic method with `where T : Span<U>` beside another of its
-  name; anonymous types. Members that two projects add to one type under one name
-  are not told apart.
+- **Refused or not found, though valid** (each tried at the end of N44):
+  - of an enum: `GetHashCode` where a case has values, a generic method of one
+    whose cases have none, a constructor, `static int P { get; set; }`;
+  - of an interface: its static methods by its name (`IA.F()`);
+  - `x++` of an enum's own operator as a value, where `x` calls something;
+  - an array or a pointer in an `Object`; Beef's own methods that end in `...`;
+  - `let (a, (b, c)) = …`; `(1, "ab").1.Length`; `int* p = scope .(7)`;
+  - `List.Find`;
+  - a generic type used with both arrays and pointers that prints its `T`.
+
+  Members that two projects add to one type under one name are not told apart.
 - **Upstream refuses them too**: a tuple as a key of a `Dictionary` (a struct with
   `GetHashCode` can be one), and `break LABEL` of a block that is no loop or
   `switch`.
@@ -1305,7 +1360,6 @@ past the end stop a program only where the memory guard is on.
   `Pool`.
 - **A member named like a type** (`Tank Tank { get; set; }`; N36): in
   `Tank.x` the name is the member's unless `x` is a static of the type.
-- **Anonymous struct types** are not supported.
 - **A call to an unknown name is an error**, also on Windows. Declare a C
   function with `[LinkName("sym")] static extern …` (see "C symbols the
   corlib links").

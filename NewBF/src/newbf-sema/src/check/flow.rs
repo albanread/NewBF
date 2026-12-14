@@ -38,6 +38,20 @@ struct Var<'a> {
     done: bool,
     /// It refers to what it holds: an object, a pointer, an array.
     refers: bool,
+    /// N44: the fields of a struct, each a variable of its own: it has its
+    /// value once they all have. Only those without any are in [`Unset`].
+    parts: Vec<(&'a str, usize)>,
+    /// The variable that it is a part of, or itself.
+    whole: usize,
+}
+
+/// A local function or mixin.
+struct Inner<'a> {
+    name: &'a str,
+    params: &'a [newbf_parser::Param],
+    body: &'a Stmt,
+    mixin: bool,
+    read: bool,
 }
 
 /// Which variables are older than the branch or the loop being read: those
@@ -74,6 +88,16 @@ struct Flow<'a, 'c, 'i, 'x> {
     deferred: Option<usize>,
     /// Which of `exits` are those of a `switch`.
     switches: Vec<usize>,
+    /// N44: the local functions in scope. Each is read once: where it is first
+    /// called, or where its block ends.
+    inner: Vec<Inner<'a>>,
+    /// Reading a lambda or a local function: what it gave a value, of the
+    /// variables that are older than it (`.0`: how many there are).
+    given: Option<(usize, Vec<usize>)>,
+    /// Reading a local function: those that it calls, to be read after it.
+    calls: Option<Vec<usize>>,
+    /// Reading a local mixin where it is called.
+    mixing: bool,
     _x: std::marker::PhantomData<&'x ()>,
 }
 
@@ -114,13 +138,8 @@ impl<'a> Checker<'a, '_> {
         let (fields, params) = std::mem::take(&mut self.fields);
         let mut f = Flow {
             c: self,
-            vars: outs
-                .iter()
-                .copied()
-                .chain(fields.iter().map(|f| (*f, false)))
-                .map(|(name, refers)| Var { name, at: body.span(), reported: false, touched: false, done: false, refers })
-                .collect(),
-            scope: (fields.iter().enumerate().map(|(i, f)| (*f, Some(n + i))))
+            vars: Vec::new(),
+            scope: (fields.iter().enumerate().map(|(i, f)| (f.0, Some(n + i))))
                 .chain(params.into_iter().map(|p| (p, None)))
                 .chain(outs.iter().enumerate().map(|(i, o)| (o.0, Some(i))))
                 .collect(),
@@ -128,15 +147,26 @@ impl<'a> Checker<'a, '_> {
             outs: n,
             fields: n..n + fields.len(),
             ret_at: body.span(),
-            at: Some((0..n + fields.len()).collect()),
+            at: Some(Vec::new()),
             exits: Vec::new(),
             region: Region { from: None, inner_else: false },
             objects: Vec::new(),
             in_if: false,
             deferred: None,
             switches: Vec::new(),
+            inner: Vec::new(),
+            given: None,
+            calls: None,
+            mixing: false,
             _x: std::marker::PhantomData,
         };
+        for (name, ty) in outs.iter().chain(&fields) {
+            f.var(name, body.span(), ty);
+        }
+        for (i, (_, ty)) in outs.iter().chain(&fields).enumerate() {
+            f.parts(i, ty, 0);
+            f.unset(i);
+        }
         f.stmt(body);
         let ends = f.at.is_some();
         let hi = body.span().hi.saturating_sub(1);
@@ -157,6 +187,73 @@ impl<'a> Flow<'a, '_, '_, '_> {
         self.c.text(s)
     }
 
+    fn var(&mut self, name: &'a str, at: Span, ty: &Ty) -> usize {
+        let id = self.vars.len();
+        let refers = self.c.refers(ty);
+        self.vars.push(Var { name, at, reported: false, touched: false, done: false, refers, parts: Vec::new(), whole: id });
+        id
+    }
+
+    /// The fields of the variable `id`, if it is a struct's.
+    fn parts(&mut self, id: usize, ty: &Ty, deep: u32) {
+        let Some(fields) = self.c.ix.fields_of(ty).filter(|f| deep < 4 && f.len() <= 64) else { return };
+        for (name, ty, holds) in fields {
+            let part = self.var(name, self.vars[id].at, &ty);
+            self.vars[part].whole = self.vars[id].whole;
+            self.vars[id].parts.push((name, part));
+            if !holds {
+                // (Nothing to give it: it is never without.)
+                self.vars[part].done = true;
+            }
+            self.parts(part, &ty, deep + 1);
+        }
+    }
+
+    /// What `id` is made of: itself, where it has no parts.
+    fn leaves_of(&self, id: usize, out: &mut Vec<usize>) {
+        match &self.vars[id].parts[..] {
+            [] => out.push(id),
+            parts => parts.iter().for_each(|p| self.leaves_of(p.1, out)),
+        }
+    }
+
+    /// It has no value yet.
+    fn unset(&mut self, id: usize) {
+        let mut all = Vec::new();
+        self.leaves_of(id, &mut all);
+        all.retain(|v| !self.vars[*v].done);
+        if let Some(at) = &mut self.at {
+            at.extend(all);
+        }
+    }
+
+    /// Whether some of it has no value here.
+    fn is_unset(&self, id: usize) -> bool {
+        let Some(at) = &self.at else { return false };
+        let mut all = Vec::new();
+        self.leaves_of(id, &mut all);
+        all.iter().any(|v| at.contains(v) && !self.vars[*v].done)
+    }
+
+    /// The variable, or the field of one, that `e` names.
+    fn path(&self, e: &Expr) -> Option<usize> {
+        match e {
+            Expr::Ident(s) => {
+                let n = self.text(*s);
+                self.scope.iter().rev().find(|(m, _)| *m == n)?.1
+            }
+            Expr::Paren { inner, .. } => self.path(inner),
+            Expr::Member { base, name, .. } => {
+                let n = self.text(*name);
+                if let Expr::This(_) = **base {
+                    return self.fields.clone().find(|&v| self.vars[v].name == n);
+                }
+                self.vars[self.path(base)?].parts.iter().find(|p| p.0 == n).map(|p| p.1)
+            }
+            _ => None,
+        }
+    }
+
     fn declare(&mut self, name: &'a str) {
         self.scope.push((name, None));
     }
@@ -164,11 +261,24 @@ impl<'a> Flow<'a, '_, '_, '_> {
     fn set(&mut self, name: &str) {
         let id = self.scope.iter().rev().find(|(n, _)| *n == name).and_then(|(_, v)| *v);
         let Some(id) = id else { return };
+        self.give(id);
+    }
+
+    /// The variable `id` has a value from here on.
+    fn give(&mut self, id: usize) {
+        let mut all = Vec::new();
+        self.leaves_of(id, &mut all);
+        if let Some((n, given)) = &mut self.given {
+            given.extend(all.iter().copied().filter(|v| v < n));
+        }
         if let Some(at) = &mut self.at {
-            at.retain(|v| *v != id);
+            at.retain(|v| !all.contains(v));
         }
         self.vars[id].touched = true;
-        self.vars[id].done |= self.region.inner_else && self.region.from.is_some_and(|f| id >= f);
+        for v in all {
+            self.vars[v].touched = true;
+            self.vars[v].done |= self.region.inner_else && self.region.from.is_some_and(|f| v >= f);
+        }
     }
 
     /// In a branch or a loop of its own.
@@ -187,29 +297,45 @@ impl<'a> Flow<'a, '_, '_, '_> {
     /// `part`: only a member of what it holds is read.
     fn read_as(&mut self, s: Span, part: bool) {
         let n = self.text(s);
-        let Some(id) = self.scope.iter().rev().find(|(m, _)| *m == n).and_then(|(_, v)| *v) else { return };
-        let v = &self.vars[id];
-        if v.done || part && v.touched || self.fields.contains(&id) {
+        let Some(id) = self.scope.iter().rev().find(|(m, _)| *m == n).and_then(|(_, v)| *v) else {
+            return self.read_inner(n, None);
+        };
+        self.read_id(id, s, part);
+    }
+
+    fn read_id(&mut self, id: usize, s: Span, part: bool) {
+        let whole = self.vars[id].whole;
+        if part && self.vars[id].touched || self.fields.contains(&whole) || self.vars[whole].reported {
             return;
         }
-        if self.at.as_ref().is_some_and(|a| a.contains(&id)) && !v.reported {
-            self.vars[id].reported = true;
-            let v = &self.vars[id];
-            let (name, _) = (v.name, v.at);
-            self.c.refuse(s, format!("`{name}` is read before it has a value"));
+        let mut all = Vec::new();
+        self.leaves_of(id, &mut all);
+        let Some(at) = &self.at else { return };
+        let without = |v: &usize| {
+            at.contains(v) && !self.vars[*v].done && !self.given.as_ref().is_some_and(|g| g.1.contains(v))
+        };
+        if !all.iter().any(without) {
+            return;
         }
+        let name = self.text(s);
+        let message = if all.iter().all(without) {
+            format!("`{name}` is read before it has a value")
+        } else {
+            let left: Vec<String> = all.iter().filter(|v| without(v)).map(|&v| format!("`{}`", self.vars[v].name)).collect();
+            format!("`{name}` is read before all of it has a value: {} has none", left.join(", "))
+        };
+        self.vars[whole].reported = true;
+        self.c.refuse(s, message);
     }
 
     /// The method is left here: each `out` parameter has a value.
     fn leaves(&mut self) {
-        let Some(at) = &self.at else { return };
-        if let Some(&v) = at.iter().find(|&&v| v < self.outs && !self.vars[v].reported && !self.vars[v].done) {
+        if let Some(v) = (0..self.outs).find(|&v| !self.vars[v].reported && self.is_unset(v)) {
             self.vars[v].reported = true;
             let n = self.vars[v].name;
             self.c.refuse(self.ret_at, format!("the method can end here without a value for the `out` parameter `{n}`"));
         }
-        let Some(at) = &self.at else { return };
-        let left: Vec<usize> = at.iter().copied().filter(|v| self.fields.contains(v) && !self.vars[*v].reported).collect();
+        let left: Vec<usize> = self.fields.clone().filter(|&v| !self.vars[v].reported && self.is_unset(v)).collect();
         if !left.is_empty() {
             let names: Vec<String> = left.iter().map(|&v| format!("`{}`", self.vars[v].name)).collect();
             left.iter().for_each(|&v| self.vars[v].reported = true);
@@ -223,7 +349,7 @@ impl<'a> Flow<'a, '_, '_, '_> {
         if let Some(at) = &mut self.at
             && !self.fields.is_empty()
         {
-            at.retain(|v| !self.fields.contains(v));
+            at.retain(|v| !self.fields.contains(&self.vars[*v].whole));
         }
     }
 
@@ -231,9 +357,7 @@ impl<'a> Flow<'a, '_, '_, '_> {
     /// likes).
     fn set_own(&mut self, name: &'a str) {
         if let Some(v) = self.fields.clone().find(|&v| self.vars[v].name == name) {
-            if let Some(at) = &mut self.at {
-                at.retain(|x| *x != v);
-            }
+            self.give(v);
         } else if self.c.own_method(name) {
             self.filled();
         }
@@ -246,9 +370,93 @@ impl<'a> Flow<'a, '_, '_, '_> {
     }
 
     fn block(&mut self, stmts: &'a [Stmt]) {
+        let n = self.inner.len();
+        for s in stmts {
+            let (Stmt::LocalFunction { name, params, body, .. } | Stmt::MixinDecl { name, params, body, .. }) = s else { continue };
+            let mixin = matches!(s, Stmt::MixinDecl { .. });
+            self.inner.push(Inner { name: self.text(*name), params, body, mixin, read: false });
+        }
         for s in stmts {
             self.stmt(s);
         }
+        // What nobody called is read here, as upstream does.
+        for i in n..self.inner.len() {
+            if !self.inner[i].mixin {
+                self.inner_body(i);
+            }
+        }
+        self.inner.truncate(n);
+    }
+
+    /// The local function `name` is called with `args` arguments, or named.
+    fn read_inner(&mut self, name: &str, args: Option<usize>) {
+        let at = |f: &Inner<'a>| !f.mixin && f.name == name;
+        // (Two of one name in one block or in two: which is meant is not known
+        // here, where the number of parameters does not say it.)
+        let takes = |f: &Inner<'a>| args.is_none_or(|n| n == f.params.len());
+        let mut of = self.inner.iter().enumerate().filter(|(_, f)| at(f));
+        let i = match (of.next(), of.next()) {
+            (Some((i, _)), None) => i,
+            (Some(_), Some(_)) => {
+                let mut of = self.inner.iter().enumerate().filter(|(_, f)| at(f) && takes(f));
+                match (of.next(), of.next()) {
+                    (Some((i, _)), None) => i,
+                    _ => return,
+                }
+            }
+            _ => return,
+        };
+        match &mut self.calls {
+            Some(calls) => calls.push(i),
+            None => self.inner_body(i),
+        }
+    }
+
+    /// N44: a local function refers to the variables around it, and those that
+    /// it reads have their values where it is first called. What it gives a
+    /// value has none after it, for upstream (`GetLocalMethodInstance`).
+    fn inner_body(&mut self, i: usize) {
+        if std::mem::replace(&mut self.inner[i].read, true) {
+            return;
+        }
+        let (params, body) = (self.inner[i].params, self.inner[i].body);
+        let calls = self.calls.replace(Vec::new());
+        let at = self.at.clone();
+        self.apart(params.iter().map(|p| p.name.map(|n| self.text(n))).collect(), body);
+        self.at = at;
+        let called = std::mem::replace(&mut self.calls, calls).unwrap_or_default();
+        for c in called {
+            if c < self.inner.len() {
+                self.inner_body(c);
+            }
+        }
+    }
+
+    /// Read a body that runs elsewhere: with `names`, and with the variables
+    /// around it as they are here. Gives those that it gives a value.
+    fn apart(&mut self, names: Vec<Option<&'a str>>, body: &'a Stmt) -> Vec<usize> {
+        let Some(at) = self.at.clone() else { return Vec::new() };
+        let fields = std::mem::replace(&mut self.fields, 0..0);
+        let outs = std::mem::take(&mut self.outs);
+        let exits = std::mem::take(&mut self.exits);
+        let switches = std::mem::take(&mut self.switches);
+        let deferred = self.deferred.take();
+        let marks: Vec<(bool, bool)> = self.vars.iter().map(|v| (v.touched, v.done)).collect();
+        let ret_at = self.ret_at;
+        let given = self.given.replace((self.vars.len(), Vec::new()));
+        self.at = Some(at.iter().copied().filter(|v| !fields.contains(&self.vars[*v].whole)).collect());
+        let (n, inner) = (self.scope.len(), self.inner.len());
+        names.into_iter().flatten().for_each(|p| self.declare(p));
+        self.within(|f| f.stmt(body));
+        self.scope.truncate(n);
+        self.inner.truncate(inner);
+        for (v, (touched, done)) in self.vars.iter_mut().zip(marks) {
+            (v.touched, v.done) = (touched, done);
+        }
+        self.ret_at = ret_at;
+        (self.fields, self.outs, self.exits) = (fields, outs, exits);
+        (self.switches, self.deferred, self.at) = (switches, deferred, Some(at));
+        std::mem::replace(&mut self.given, given).map_or(Vec::new(), |g| g.1)
     }
 
     fn stmt(&mut self, s: &'a Stmt) {
@@ -284,18 +492,15 @@ impl<'a> Flow<'a, '_, '_, '_> {
                         }
                     }
                     (Some(t), None) if self.needs_value(t) => {
-                        let id = self.vars.len();
-                        self.vars.push(Var { name: text, at: *name, reported: false, touched: false, done: false, refers: false });
-                        self.scope.push((text, Some(id)));
                         let held = self.c.ix.ty(t, &self.c.place);
-                        self.vars[id].refers = self.c.refers(&held);
+                        let id = self.var(text, *name, &held);
+                        self.parts(id, &held, 0);
+                        self.scope.push((text, Some(id)));
                         self.objects.retain(|o| *o != text);
-                        if self.c.is_class(&self.c.ix.ty(t, &self.c.place)) {
+                        if self.c.is_class(&held) {
                             self.objects.push(text);
                         }
-                        if let Some(at) = &mut self.at {
-                            at.push(id);
-                        }
+                        self.unset(id);
                     }
                     _ => self.declare(text),
                 }
@@ -440,7 +645,7 @@ impl<'a> Flow<'a, '_, '_, '_> {
     /// N43: a `break` or a `continue` has a loop around it to leave.
     fn jumps(&mut self, at: Span, word: &str, label: Option<&str>) {
         // (A mixin's is of the loop that it is put into.)
-        if self.c.in_mixin() {
+        if self.c.in_mixin() || self.mixing {
             return;
         }
         let to = match label {
@@ -598,8 +803,13 @@ impl<'a> Flow<'a, '_, '_, '_> {
                 if let Expr::Index { args, .. } = e {
                     args.iter().for_each(|a| self.expr(a));
                 }
-                if let Some(s) = self.referred(base) {
-                    self.read_as(s, true);
+                if let Some((id, s)) = self.referred(base) {
+                    self.read_id(id, s, true);
+                }
+            }
+            e if matches!(e, Expr::Member { .. }) && self.path(e).is_some() => {
+                if let Some(id) = self.path(e) {
+                    self.give(id);
                 }
             }
             // A struct filled in field by field: as if all at once.
@@ -615,13 +825,11 @@ impl<'a> Flow<'a, '_, '_, '_> {
 
     /// The variable that `e` is, or is a part of, where that is a class's, a
     /// pointer or an array.
-    fn referred(&self, e: &'a Expr) -> Option<Span> {
+    fn referred(&self, e: &'a Expr) -> Option<(usize, Span)> {
+        if let Some(id) = self.path(e) {
+            return self.vars[id].refers.then(|| (id, e.span()));
+        }
         match e {
-            Expr::Ident(s) => {
-                let n = self.text(*s);
-                let id = self.scope.iter().rev().find(|(m, _)| *m == n)?.1?;
-                self.vars[id].refers.then_some(*s)
-            }
             Expr::Paren { inner, .. } => self.referred(inner),
             Expr::Member { base, .. } | Expr::Index { base, .. } => self.referred(base),
             _ => None,
@@ -635,8 +843,9 @@ impl<'a> Flow<'a, '_, '_, '_> {
         let Some(at) = at else { return };
         for (name, id) in &mut self.scope[n..] {
             let id = *id.get_or_insert_with(|| {
-                self.vars.push(Var { name, at: self.ret_at, reported: false, touched: false, done: false, refers: false });
-                self.vars.len() - 1
+                let n = self.vars.len();
+                self.vars.push(Var { name, at: self.ret_at, reported: false, touched: false, done: false, refers: false, parts: Vec::new(), whole: n });
+                n
             });
             if !at.contains(&id) {
                 at.push(id);
@@ -800,8 +1009,10 @@ impl<'a> Flow<'a, '_, '_, '_> {
                     self.filled();
                 }
                 match &**callee {
-                    // A method's name, unless it is a variable.
+                    // N44: the body of a local function, after its arguments.
+                    Expr::Ident(s) if self.scope.iter().rev().any(|(m, v)| *m == self.text(*s) && v.is_none()) && self.inner.iter().any(|f| f.name == self.text(*s)) => {}
                     Expr::Generic { .. } => {}
+                    // A method's name, unless it is a variable.
                     // `s.this(…)`
                     Expr::Member { base, name, .. } if self.text(*name) == "this" => self.target(base),
                     Expr::Member { base, .. } => self.receiver(base),
@@ -818,6 +1029,13 @@ impl<'a> Flow<'a, '_, '_, '_> {
                     Expr::Member { name, .. } => self.text(*name),
                     _ => "",
                 };
+                if let Expr::Ident(_) = &**callee {
+                    self.read_inner(n, Some(args.len()));
+                } else if let Expr::Generic { base, .. } = &**callee
+                    && let Expr::Ident(s) = &**base
+                {
+                    self.read_inner(self.c.text(*s), Some(args.len()));
+                }
                 if self.c.ix.no_return.contains(n) {
                     self.at = None;
                 }
@@ -836,6 +1054,17 @@ impl<'a> Flow<'a, '_, '_, '_> {
                     Expr::Member { name, .. } => self.text(*name),
                     _ => "",
                 };
+                // N44: a local one is put in here, with all that it names.
+                let of = self.inner.iter().rposition(|f| f.mixin && !f.read && f.name == n);
+                if let Some(i) = of {
+                    let (params, body) = (self.inner[i].params, self.inner[i].body);
+                    let mixing = std::mem::replace(&mut self.mixing, true);
+                    self.inner[i].read = true;
+                    let given = self.apart(params.iter().map(|p| p.name.map(|n| self.text(n))).collect(), body);
+                    self.inner[i].read = false;
+                    self.mixing = mixing;
+                    given.into_iter().for_each(|id| self.give(id));
+                }
                 if self.c.ix.leaving_mixins.contains(n) {
                     self.at = None;
                 }
@@ -846,6 +1075,11 @@ impl<'a> Flow<'a, '_, '_, '_> {
             }
             Expr::This(_) => self.filled(),
             Expr::Member { base, .. } => match &**base {
+                _ if self.path(e).is_some() => {
+                    if let Some(id) = self.path(e) {
+                        self.read_id(id, e.span(), false);
+                    }
+                }
                 Expr::This(_) => {}
                 // Upstream does not look at the object a member is read of.
                 Expr::Ident(s) if self.is_object(*s) => self.read_as(*s, true),
@@ -908,35 +1142,18 @@ impl<'a> Flow<'a, '_, '_, '_> {
         self.objects.contains(&self.text(s))
     }
 
-    /// N43: a lambda copies the variables that it reads where it is made, so
-    /// they have their values by then. (One with a `[&]` before it refers to
-    /// them, and may come first.)
+    /// N43: the variables that a lambda reads have their values where it is
+    /// made. N44: also those that one with a `[&]` before it refers to.
     fn lambda(&mut self, span: Span, params: &'a [Span], body: &'a Stmt) {
-        let src = self.c.src;
-        let listed = src.get(..span.lo as usize).is_none_or(|b| b.trim_end().ends_with(']'));
         let head = self.text(span).split("=>").next().unwrap_or("").trim_start();
-        if listed || head.starts_with('[') || params.is_empty() && !matches!(head.trim_end(), "" | "()") {
+        if !head.starts_with('[') && params.is_empty() && !matches!(head.trim_end(), "" | "()") {
             return;
         }
-        let Some(at) = self.at.clone() else { return };
-        let fields = std::mem::replace(&mut self.fields, 0..0);
-        let outs = std::mem::take(&mut self.outs);
-        let exits = std::mem::take(&mut self.exits);
-        let switches = std::mem::take(&mut self.switches);
-        let deferred = self.deferred.take();
-        let marks: Vec<(bool, bool)> = self.vars.iter().map(|v| (v.touched, v.done)).collect();
-        let ret_at = self.ret_at;
-        self.at = Some(at.iter().copied().filter(|v| !fields.contains(v)).collect());
-        let n = self.scope.len();
-        params.iter().for_each(|p| self.declare(self.c.text(*p)));
-        self.within(|f| f.stmt(body));
-        self.scope.truncate(n);
-        for (v, (touched, done)) in self.vars.iter_mut().zip(marks) {
-            (v.touched, v.done) = (touched, done);
+        // (What it gives a value has it from here on, for upstream: it takes
+        // the lambda as called.)
+        for id in self.apart(params.iter().map(|p| Some(self.c.text(*p))).collect(), body) {
+            self.give(id);
         }
-        self.ret_at = ret_at;
-        (self.fields, self.outs, self.exits) = (fields, outs, exits);
-        (self.switches, self.deferred, self.at) = (switches, deferred, Some(at));
     }
 
     /// What is after `new`: a type, with arguments.

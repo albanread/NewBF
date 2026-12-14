@@ -45,12 +45,26 @@ struct Type {
 	// N38: what Reflect.bf asks about the type; null when nothing is told.
 	void* mQuery;
 
-	// The type's simple name (a NUL-terminated `char8*` into .rodata). Compare
-	// it with `Internal.StrEq` (a char8*-vs-char8* compare), not String.Equals.
-	public char8* GetName() { return this.mName; }
-	// N40: upstream's: appended to `strBuffer`.
-	public void GetName(String strBuffer) { strBuffer.Append(this.mName); }
-	// N31: a Type formats as its simple name (`{obj.GetType()}`).
+	// The type's simple name (a NUL-terminated `char8*` into .rodata): what is
+	// behind the last `.` of its whole name, `mName` (N44), which is not in a
+	// `<…>`. Compare it with `Internal.StrEq` (a char8*-vs-char8* compare), not
+	// String.Equals.
+	public char8* GetName() {
+		char8* at = this.mName;
+		if (at == null) { return at; }
+		int depth = 0;
+		for (char8* p = at; *p != 0; p++) {
+			if (*p == '<' || *p == '(') { depth++; }
+			else if (*p == '>' || *p == ')') { depth--; }
+			else if (*p == '.' && depth == 0) { at = p + 1; }
+		}
+		return at;
+	}
+	// N40: upstream's: appended to `strBuffer` (N44: without its arguments).
+	public void GetName(String strBuffer) {
+		for (char8* p = GetName(); *p != 0 && *p != '<'; p++) { strBuffer.Append(*p); }
+	}
+	// N44: a Type formats as its whole name, as upstream's (`{obj.GetType()}`).
 	public void ToString(String str) { str.Append(this.mName); }
 	// The object instance size in bytes (the backend's `get_size`).
 	public int32 GetSize() { return this.mSize; }

@@ -9,6 +9,10 @@
 //! from `Outer<args>` (with those). A nested type that names no parameter of
 //! the generic type is left alone: it is one type.
 //!
+//! N44: and the generic ones (`class Inner<U>`), as `Inner<T, U>`: the
+//! outer type's parameters come first. Lifting is done twice, so that one in
+//! one of those has all three; [`DONE`] says which have been lifted.
+//!
 //! **Decided:** generic types are found by simple name and number of
 //! parameters, so a lifted type whose name and number another one has is
 //! called `Outer__Cursor`.
@@ -23,10 +27,35 @@ use crate::const_type::{each_type, generic_args, is_const_where};
 
 type Edits = Vec<(usize, usize, String)>;
 
+/// Behind the `<` of a generic type that has its outer type's parameters.
+const DONE: &str = "/*with its outer type's*/";
+
+thread_local! {
+    /// What a lifted type is called, its own name, and how many of its
+    /// parameters are the outer type's.
+    static LIFTED: std::cell::RefCell<HashMap<String, (String, usize)>> = std::cell::RefCell::default();
+}
+
+/// `Outer.Inner` with `args`, as it was written: `Outer<int>.Inner<float>`.
+pub(crate) fn shown(name: &str, args: &[String]) -> Option<String> {
+    let (outer, last) = name.rsplit_once('.')?;
+    let (inner, n) = LIFTED.with(|l| l.borrow().get(last).cloned())?;
+    let (of, own) = args.split_at_checked(n)?;
+    let list = |a: &[String]| if a.is_empty() { String::new() } else { format!("<{}>", a.join(", ")) };
+    let outer = shown(outer, of).unwrap_or_else(|| format!("{outer}{}", list(of)));
+    Some(format!("{outer}.{inner}{}", list(own)))
+}
+
+pub(crate) fn forget() {
+    LIFTED.with(|l| l.borrow_mut().clear());
+}
+
 struct Lift {
     outer: String,
     arity: usize,
     inner: String,
+    /// How many parameters it has of its own.
+    own: usize,
     /// The name the generic type gets.
     name: String,
 }
@@ -42,7 +71,13 @@ pub(crate) fn lift_edits(inputs: &[(&str, &CompUnit)]) -> Vec<Edits> {
     for (src, unit) in inputs {
         let mut delegates = Vec::new();
         delegates_of(&unit.items, &mut delegates);
-        each_type(&unit.items, &mut |td| find(td, src, &delegates, &mut lifts));
+        // (Those that are lifted now: what is in them has its turn after.)
+        let mut now: HashSet<u32> = HashSet::default();
+        each_type(&unit.items, &mut |td| {
+            if !now.contains(&td.name.lo) {
+                find(td, src, &delegates, &mut lifts, &mut now);
+            }
+        });
     }
     if lifts.is_empty() {
         return out;
@@ -57,13 +92,14 @@ pub(crate) fn lift_edits(inputs: &[(&str, &CompUnit)]) -> Vec<Edits> {
         });
     }
     for l in &lifts {
-        *taken.entry((l.inner.clone(), l.arity)).or_default() += 1;
+        *taken.entry((l.inner.clone(), l.arity + l.own)).or_default() += 1;
     }
     for l in &mut lifts {
-        if taken[&(l.inner.clone(), l.arity)] > 1 {
+        if taken[&(l.inner.clone(), l.arity + l.own)] > 1 {
             l.name = format!("{}__{}", l.outer, l.inner);
         }
     }
+    LIFTED.with(|m| m.borrow_mut().extend(lifts.iter().map(|l| (l.name.clone(), (l.inner.clone(), l.arity)))));
     for (fi, (src, unit)) in inputs.iter().enumerate() {
         if lifts.iter().any(|l| src.contains(&l.outer)) {
             file_edits(src, unit, &lifts, &mut out[fi]);
@@ -85,7 +121,7 @@ fn delegates_of(items: &[Item], out: &mut Vec<(Span, Span)>) {
 
 /// The nested types of `td` to lift: those that name a parameter of `td`, or
 /// another type that is lifted.
-fn find(td: &TypeDecl, src: &str, delegates: &[(Span, Span)], lifts: &mut Vec<Lift>) {
+fn find(td: &TypeDecl, src: &str, delegates: &[(Span, Span)], lifts: &mut Vec<Lift>, now: &mut HashSet<u32>) {
     if td.generic_params.is_empty() || td.kind == TypeKind::Extension {
         return;
     }
@@ -93,7 +129,7 @@ fn find(td: &TypeDecl, src: &str, delegates: &[(Span, Span)], lifts: &mut Vec<Li
         .members
         .iter()
         .filter_map(|m| match m {
-            Member::Nested(n) if n.generic_params.is_empty() && n.kind != TypeKind::Extension => Some((n, words(n.span.text(src)))),
+            Member::Nested(n) if n.kind != TypeKind::Extension && !src[n.name.hi as usize..].starts_with(&format!("<{DONE}")) => Some((n, words(n.span.text(src)))),
             _ => None,
         })
         .collect();
@@ -117,7 +153,7 @@ fn find(td: &TypeDecl, src: &str, delegates: &[(Span, Span)], lifts: &mut Vec<Li
         let before = on.len();
         for (i, (n, ws)) in nested.iter().enumerate() {
             // A plain enum has no field of a parameter's type to keep.
-            let lift = if n.kind == TypeKind::Enum {
+            let lift = if n.kind == TypeKind::Enum && n.generic_params.is_empty() {
                 ws.iter().any(|w| on.contains(w) || *w == "SelfOuter") && n.span.text(src).contains('(')
             } else {
                 // N42: (every other: its statics are the instance's own)
@@ -134,11 +170,13 @@ fn find(td: &TypeDecl, src: &str, delegates: &[(Span, Span)], lifts: &mut Vec<Li
     }
     for ((n, _), _) in nested.iter().zip(&hit).filter(|(_, h)| **h) {
         let inner = n.name.text(src).to_string();
+        now.insert(n.name.lo);
         lifts.push(Lift {
             outer: td.name.text(src).to_string(),
             arity: td.generic_params.len(),
             name: inner.clone(),
             inner,
+            own: n.generic_params.len(),
         });
     }
 }
@@ -245,7 +283,7 @@ fn file_edits(src: &str, unit: &CompUnit, lifts: &[Lift], out: &mut Edits) {
                 if let Member::Nested(n) = m {
                     decls.insert(n.name.lo as usize);
                     // N43: a constant is one in the type of its own as well.
-                    if lifts.iter().any(|l| l.outer == name && l.arity == args.len() && l.inner == n.name.text(src))
+                    if lifts.iter().any(|l| l.outer == name && l.arity == args.len() && l.inner == n.name.text(src) && l.own == n.generic_params.len())
                         && let consts = const_wheres(td, src)
                         && !consts.is_empty()
                         && let Some(open) = toks.iter().find(|t| t.span.lo > n.name.hi && t.kind == TokenKind::LBrace)
@@ -278,25 +316,32 @@ fn file_edits(src: &str, unit: &CompUnit, lifts: &[Lift], out: &mut Edits) {
             && let Some((args, end)) = generic_args(&toks, i + 1)
             && let Some(d) = toks.iter().position(|t| t.span.lo as usize >= end)
             && toks[d].kind == TokenKind::Dot
-            && let Some(l) = lifts.iter().find(|l| l.outer == word && l.arity == args.len() && l.inner == text(d + 1))
+            && let own = own_args(&toks, d + 2)
+            && let Some(l) = lifts.iter().find(|l| l.outer == word && l.arity == args.len() && l.inner == text(d + 1) && l.own == own)
         {
             out.push((lo, hi, l.name.clone()));
-            out.push((end, toks[d + 1].span.hi as usize, String::new()));
+            if own > 0 {
+                out.push((end - 1, toks[d + 2].span.hi as usize, ", ".into()));
+            } else {
+                out.push((end, toks[d + 1].span.hi as usize, String::new()));
+            }
             continue;
         }
+        let own = own_args(&toks, i + 1);
         // A bare `Cursor`, or `Outer.Cursor` inside `Outer`.
         let dotted = i > 0 && matches!(toks[i - 1].kind, TokenKind::Dot | TokenKind::QuestionDot | TokenKind::DotDot);
         let Some((scope, l)) = scopes.iter().rev().filter(|s| s.0 <= lo && hi <= s.1).find_map(|s| {
-            let l = lifts.iter().find(|l| l.outer == s.2 && l.arity == s.3 && l.inner == word)?;
+            let l = lifts.iter().find(|l| l.outer == s.2 && l.arity == s.3 && l.inner == word && l.own == own)?;
             Some((s, l))
         }) else {
             continue;
         };
         if decls.contains(&lo) {
-            out.push((lo, hi, format!("{}<{}>", l.name, scope.4)));
-            continue;
-        }
-        if toks[i + 1].kind == TokenKind::Lt && generic_args(&toks, i + 1).is_some() {
+            out.push((lo, hi, l.name.clone()));
+            match own {
+                0 => out.push((hi, hi, format!("<{DONE}{}>", scope.4))),
+                _ => out.push((hi, toks[i + 1].span.hi as usize, format!("<{DONE}{}, ", scope.4))),
+            }
             continue;
         }
         // The name of a member or a variable (`Cursor Cursor;`).
@@ -314,6 +359,20 @@ fn file_edits(src: &str, unit: &CompUnit, lifts: &[Lift], out: &mut Edits) {
                 continue;
             }
         }
-        out.push((lo, hi, format!("{}<{}>", l.name, scope.4)));
+        match own {
+            0 => out.push((lo, hi, format!("{}<{}>", l.name, scope.4))),
+            _ => {
+                out.push((lo, hi, l.name.clone()));
+                out.push((hi, toks[i + 1].span.hi as usize, format!("<{}, ", scope.4)));
+            }
+        }
+    }
+}
+
+/// How many type arguments (or parameters) are written at `toks[at]`.
+fn own_args(toks: &[Token], at: usize) -> usize {
+    match toks.get(at).map(|t| t.kind) {
+        Some(TokenKind::Lt) => generic_args(toks, at).map_or(0, |a| a.0.len()),
+        _ => 0,
     }
 }

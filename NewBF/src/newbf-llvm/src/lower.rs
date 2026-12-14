@@ -321,14 +321,19 @@ impl<'ctx> Codegen<'ctx, '_> {
     }
 
     fn fn_type(&self, params: &[Param], ret: IrType) -> FunctionType<'ctx> {
+        // N44: C's `...` is a last parameter of no type.
+        let (params, rest) = match params.split_last() {
+            Some((p, before)) if p.ty == IrType::Void => (before, true),
+            _ => (params, false),
+        };
         let ptys: Vec<BasicMetadataTypeEnum<'ctx>> = params
             .iter()
             .map(|p| self.basic_type_of(p.ty).into())
             .collect();
         if ret == IrType::Void {
-            self.ctx.void_type().fn_type(&ptys, false)
+            self.ctx.void_type().fn_type(&ptys, rest)
         } else {
-            self.basic_type_of(ret).fn_type(&ptys, false)
+            self.basic_type_of(ret).fn_type(&ptys, rest)
         }
     }
 

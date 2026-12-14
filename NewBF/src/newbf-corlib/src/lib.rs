@@ -33,6 +33,7 @@ pub fn prelude() -> &'static [(&'static str, &'static str)] {
         ("FormatObjects.bf", include_str!("../bf/FormatObjects.bf")),
         // N41: IFormattable.
         ("FormatOwn.bf", include_str!("../bf/FormatOwn.bf")),
+        ("Equatable.bf", include_str!("../bf/Equatable.bf")),
         // System.Reflection.FieldInfo — a reflected field's metadata (RF-T6). A
         // value `struct` whose layout mirrors the emitted `%struct.FieldInfo`.
         // `Type.mFields` is `FieldInfo*`, so it must register BEFORE `Type.bf`.
@@ -98,6 +99,13 @@ pub fn prelude() -> &'static [(&'static str, &'static str)] {
         ("FileMore.bf", include_str!("../bf/FileMore.bf")),
         ("FileTime.bf", include_str!("../bf/FileTime.bf")),
         ("MemoryStream.bf", include_str!("../bf/MemoryStream.bf")),
+        // N44.
+        ("StringStream.bf", include_str!("../bf/StringStream.bf")),
+        ("ConsoleIn.bf", include_str!("../bf/ConsoleIn.bf")),
+        ("OperatingSystem.bf", include_str!("../bf/OperatingSystem.bf")),
+        ("Guid.bf", include_str!("../bf/Guid.bf")),
+        ("Lazy.bf", include_str!("../bf/Lazy.bf")),
+        ("RuntimeMore.bf", include_str!("../bf/RuntimeMore.bf")),
         ("TimeSpan.bf", include_str!("../bf/TimeSpan.bf")),
         // N42: the time of day; the environment's variables.
         ("DateTime.bf", include_str!("../bf/DateTime.bf")),
@@ -168,12 +176,13 @@ pub fn left_out_unless(file: &str) -> Option<&'static [&'static str]> {
         "FormatObjects.bf" => &["params"],
         "FormatMore.bf" | "CharText.bf" => &[],
         "FormatOwn.bf" => &["IFormattable", ":Q}", "DateTime"],
+        "Equatable.bf" => &["IEquatable"],
         "Random.bf" => &["Random", "gRand"],
         "Diagnostics.bf" => &["Debug", "Stopwatch", ".Elapsed.", ".Elapsed)", ".Elapsed;", ".Elapsed,", ".Elapsed ", ".Elapsed}"],
-        "Threading.bf" => &["Thread", "Monitor", "WaitEvent"],
+        "Threading.bf" => &["Thread", "Monitor", "WaitEvent", "Lazy"],
         "Interlocked.bf" => &["Interlocked", "Volatile"],
         "IO.bf" => &[
-            "File", "Directory", "Stream", "Path", "Environment", "Encoding", "WriteAllLines", "HasExtension", "IsDirectorySeparatorChar",
+            "Console.In", "File", "Directory", "Stream", "Path", "Environment", "Encoding", "WriteAllLines", "HasExtension", "IsDirectorySeparatorChar",
         ],
         "FileMore.bf" => &[
             "File.ReadAll(", "File.WriteAll(", "WriteAllLines", "File.Move", "File.Copy", "Directory.Move", "StreamReader", "GetRelativePath",
@@ -181,6 +190,12 @@ pub fn left_out_unless(file: &str) -> Option<&'static [&'static str]> {
         ],
         "FileTime.bf" => &["GetLastWriteTime"],
         "MemoryStream.bf" => &["MemoryStream"],
+        "StringStream.bf" => &["StringStream"],
+        "ConsoleIn.bf" => &["Console.In"],
+        "OperatingSystem.bf" => &["OSVersion", "OperatingSystem", "PlatformID"],
+        "Guid.bf" => &["Guid"],
+        "Lazy.bf" => &["Lazy"],
+        "RuntimeMore.bf" => &["NotImplemented"],
         "TimeSpan.bf" => &[
             "TimeSpan", "DateTime", "DayOfWeek", "GetLastWriteTime", ".Elapsed.", ".Elapsed)", ".Elapsed;", ".Elapsed,", ".Elapsed ", ".Elapsed}",
         ],
@@ -198,18 +213,18 @@ pub fn left_out_unless(file: &str) -> Option<&'static [&'static str]> {
         "Array.bf" => &["Array."],
         // (IO.bf and EnumNames.bf use it.)
         "Split.bf" => &[
-            "Split", "Enum.Parse", "File", "Directory", "Stream", "Path", "Environment", "Encoding", "WriteAllLines", "HasExtension",
+            "Split", "Enum.Parse", "Guid", "Console.In", "File", "Directory", "Stream", "Path", "Environment", "Encoding", "WriteAllLines", "HasExtension",
             "IsDirectorySeparatorChar",
         ],
         "ArrayMore.bf" => &[".CopyTo(", ".IndexOf", ".Contains", ".SetAll(", ".CArray("],
         "Pool.bf" | "Handle.bf" => &["Pool", "Handle"],
         "HashSet.bf" => &["HashSet"],
-        "IDisposable.bf" => &["IDisposable", "Monitor", "Thread", "WaitEvent"],
+        "IDisposable.bf" => &["IDisposable", "Monitor", "Thread", "WaitEvent", "Lazy"],
         "Queue.bf" => &["Queue"],
         "TextEscape.bf" => &["Escape(", "Unescape("],
-        "Version.bf" => &["Version"],
+        "Version.bf" => &["Version", "OperatingSystem"],
         "ICollection.bf" => &["ICollection"],
-        "ParseAs.bf" => &["IParseable"],
+        "ParseAs.bf" => &["IParseable", "Guid"],
         "HashCode.bf" => &["HashCode."],
         "ConsoleColor.bf" => &["ConsoleColor", "ForegroundColor", "BackgroundColor", "ResetColor", "Console.Clear"],
         "BitConverter.bf" => &["BitConverter"],
@@ -217,7 +232,7 @@ pub fn left_out_unless(file: &str) -> Option<&'static [&'static str]> {
         "Probe.bf" => &["Probe"],
         "Option.bf" => &["Option"],
         "TextMore.bf" => &["CopyTo", "Slice(", 
-            "PadLeft", "PadRight", ".Join(", "IsWhiteSpace", "IsNullOrWhiteSpace", "IndexOfAny", "DecodedChars", "Quote",
+            "PadLeft", "PadRight", ".Join(", "IsWhiteSpace", "IsNullOrWhiteSpace", ".Concat(", "IndexOfAny", "DecodedChars", "Quote",
             "UTF8Enumerator", "char32", "RemoveFrom", "RemoveToEnd", ".Adjust(", "EndPtr", ".IsNull",
             "TrueString", "FalseString", "IFormattable", ":Q}", "DateTime",
         ],
@@ -281,7 +296,7 @@ pub const LIST_OWN: &[&str] = &["First", "Last", "Reverse", "Map", "Filter", "Fo
 
 /// N43: files of the prelude that count as the program's own for the list
 /// below: what they name is there where they are.
-pub const NAMING: &[&str] = &["FileMore.bf", "FileTime.bf", "ParseAs.bf"];
+pub const NAMING: &[&str] = &["FileMore.bf", "FileTime.bf", "ParseAs.bf", "StringStream.bf", "ConsoleIn.bf", "OperatingSystem.bf", "Guid.bf", "Lazy.bf"];
 
 /// N38: methods of the prelude that neither it nor the compiler calls. A
 /// program whose text has none of these names is compiled without them: most

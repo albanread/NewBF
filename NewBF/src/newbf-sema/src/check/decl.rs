@@ -674,6 +674,7 @@ impl<'a> Checker<'a, '_> {
         self.hide_roots(id, part);
         self.declared_twice(id, part);
         self.methods_twice(part);
+        self.pointers_apart(part);
         self.type_twice(id, part);
         let was = self.place.decl;
         for b in &td.bases {
@@ -705,6 +706,14 @@ impl<'a> Checker<'a, '_> {
     fn declared_twice(&mut self, id: usize, part: Part<'a>) {
         let mut seen: crate::fxmap::HashSet<&'a str> = Default::default();
         for m in &part.td.members {
+            // N44: (they were taken, and what was read of them was anything.)
+            if part.td.kind == TypeKind::Interface {
+                match m {
+                    Member::Field { name, .. } => self.refuse(*name, "an interface has no fields: make it a property".to_string()),
+                    Member::Constructor { span, .. } => self.refuse(*span, "an interface has no constructors".to_string()),
+                    _ => {}
+                }
+            }
             let (what, name) = match m {
                 Member::Field { name, .. } => ("field", name),
                 Member::Property { name, explicit_iface: None, index_params, .. } if index_params.is_empty() => ("property", name),
@@ -728,6 +737,31 @@ impl<'a> Checker<'a, '_> {
                 let at = format!("{}:{}", f.name, crate::lower::line_of(f.src, o.m.span()));
                 self.refuse(*name, format!("a field named `{n}` has already been declared in `{}`, at {at}", self.ix.decls[id].name));
             }
+        }
+    }
+
+    /// N44: two indexers, or two operators of one symbol, that differ only in
+    /// what a pointer or an array is of: lowering does not tell them apart.
+    fn pointers_apart(&mut self, part: Part<'a>) {
+        let mut seen: Vec<(String, Vec<Ty>, Span)> = Vec::new();
+        for m in &part.td.members {
+            let (name, params) = match m {
+                Member::Method { name, params, .. } if self.text(*name).starts_with("operator") => (*name, params),
+                Member::Property { name, index_params, .. } if !index_params.is_empty() => (*name, index_params),
+                _ => continue,
+            };
+            let n: String = self.text(name).split_whitespace().collect();
+            if n.strip_prefix("operator").is_some_and(|r| r.starts_with(char::is_alphabetic)) {
+                continue;
+            }
+            let tys: Vec<Ty> = params.iter().map(|p| self.ix.ty(&p.ty, &self.place)).collect();
+            let like = |a: &Ty, b: &Ty| a == b || matches!((a, b), (Ty::Ptr(_) | Ty::Array(..), Ty::Ptr(_) | Ty::Array(..)));
+            if let Some((_, _, first)) = seen.iter().find(|(k, t, _)| *k == n && *t != tys && t.len() == tys.len() && t.iter().zip(&tys).all(|(a, b)| like(a, b))) {
+                let line = crate::lower::line_of(self.src, *first);
+                let what = if n == "this" { "indexer" } else { "operator" };
+                self.refuse(name, format!("NewBF does not tell this {what} from the one at line {line}: they differ only in what a pointer or an array is of"));
+            }
+            seen.push((n, tys, name));
         }
     }
 

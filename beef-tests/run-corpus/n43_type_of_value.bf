@@ -67,7 +67,7 @@ class Program
 		Say(o.GetType());
 		Say(typeof(List<(int, bool)>));
 		Console.WriteLine(sText);
-		if (sText != "(int a, float b) List<(int, bool)> ") return 4;
+		if (sText != "(int a, float b) List ") return 4;
 		return p.GetType() == typeof(Pt) && t.GetType() != typeof(Pt) ? 42 : 5;
 	}
 }

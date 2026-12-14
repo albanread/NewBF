@@ -337,6 +337,14 @@ class String {
 		this.mPtr[this.mLength] = (char8)0;
 		return this.mPtr;
 	}
+	// N44: what a `String` is where a `char8*` is wanted.
+	public static char8* CharsOf(String s) {
+		if (s == null) { return null; }
+		if (s.mCapacity == 0) { return s.mPtr; }
+		if (s.mLength >= s.mCapacity) { s.Grow(); }
+		s.mPtr[s.mLength] = (char8)0;
+		return s.mPtr;
+	}
 	public int IndexOf(char8 c, int start) { return StringView(this).IndexOf(c, start); }
 	public int IndexOf(StringView find, int start) { return StringView(this).IndexOf(find, start, false); }
 	public int IndexOf(StringView find, bool ignoreCase) { return StringView(this).IndexOf(find, 0, ignoreCase); }

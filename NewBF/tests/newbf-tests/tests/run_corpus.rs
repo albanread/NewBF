@@ -76,6 +76,12 @@ fn run_named(src: &str, name: &str) -> i32 {
 
 #[test]
 fn run_corpus_programs_produce_expected_values() {
+    // The compiler runs on a program's main thread, which has 8 MB where a
+    // test's has 2: `n44_deep.bf` nests forty calls.
+    std::thread::Builder::new().stack_size(8 << 20).spawn(whole_corpus).unwrap().join().unwrap();
+}
+
+fn whole_corpus() {
     // MS-T3: run the whole value corpus under the **Stomp** memory guard. The
     // guard's MODE/ledger atomics live in THIS host's `newbf-runtime`; JIT'd
     // Beef code's `newbf_alloc`/`newbf_free` (resolved via the MS-T0 absolute-

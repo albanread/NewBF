@@ -10,7 +10,7 @@
 use newbf_parser::{CompUnit, Expr, Item, Member, MethodBody, Modifier, TypeDecl, TypeKind};
 
 use crate::const_type::each_type;
-use crate::lower::{for_each_stmt_expr, walk_exprs};
+use crate::lower::{for_each_stmt_expr, for_each_stmt_expr_deep, walk_exprs};
 
 type Edits = Vec<(usize, usize, String)>;
 
@@ -75,6 +75,9 @@ fn words(text: &str) -> Vec<newbf_lexer::Span> {
     all.into_iter().map(|t| t.span).collect()
 }
 
+/// What is written before a method copied from the interface named after it.
+pub(crate) const COPIED: &str = "/*copied of ";
+
 /// N42: `interface IParsable { static Self Read(); static Self Two() =>
 /// Read(); }`: a static method with a body is each implementing type's own,
 /// for `Self` and the interface's other statics are that type's. It is written
@@ -97,7 +100,15 @@ pub(crate) fn static_default_edits(inputs: &[(&str, &CompUnit)]) -> Vec<Edits> {
     let defaults = |td: &TypeDecl| {
         td.members.iter().any(|m| matches!(m, Member::Method { modifiers, body, .. } if has(modifiers, Modifier::Static) && !matches!(body, MethodBody::None)))
     };
-    if !ifaces.iter().any(|(_, td)| td.generic_params.is_empty() && defaults(td)) {
+    // (N44: and of a plain enum, which is a number here, also the others.)
+    let enums = inputs.iter().any(|(src, unit)| {
+        let mut has = false;
+        if src.contains("enum ") {
+            each_type(&unit.items, &mut |td| has |= !td.bases.is_empty() && crate::using_fwd::is_plain_enum(td));
+        }
+        has
+    });
+    if !enums && !ifaces.iter().any(|(_, td)| td.generic_params.is_empty() && defaults(td)) {
         return out;
     }
     let named = |ty: &newbf_parser::Type, src: &str| -> Option<(usize, &TypeDecl)> {
@@ -112,7 +123,9 @@ pub(crate) fn static_default_edits(inputs: &[(&str, &CompUnit)]) -> Vec<Edits> {
     let statics: std::collections::HashSet<&str> = (ifaces.iter())
         .flat_map(|(fi, td)| td.members.iter().map(move |m| (*fi, m)))
         .filter_map(|(fi, m)| match m {
-            Member::Method { modifiers, name, .. } if has(modifiers, Modifier::Static) => Some(name.text(inputs[fi].0)),
+            Member::Method { modifiers, name, .. } | Member::Property { modifiers, name, .. } if has(modifiers, Modifier::Static) => {
+                Some(name.text(inputs[fi].0))
+            }
             _ => None,
         })
         .collect();
@@ -165,9 +178,11 @@ pub(crate) fn static_default_edits(inputs: &[(&str, &CompUnit)]) -> Vec<Edits> {
             let mut said: Vec<(&str, usize)> = (td.members.iter())
                 .filter_map(|m| match m {
                     Member::Method { name, params, .. } => Some((name.text(src), params.len())),
+                    Member::Property { name, .. } => Some((name.text(src), usize::MAX)),
                     _ => None,
                 })
                 .collect();
+            let plain = crate::using_fwd::is_plain_enum(td);
             for (ifi, it) in of {
                 let isrc = inputs[ifi].0;
                 let inner: Vec<&str> = (it.members.iter())
@@ -178,9 +193,15 @@ pub(crate) fn static_default_edits(inputs: &[(&str, &CompUnit)]) -> Vec<Edits> {
                     })
                     .collect();
                 for m in &it.members {
-                    let Member::Method { modifiers, span, name, params, body, .. } = m else { continue };
-                    let key = (name.text(isrc), params.len());
-                    if !has(modifiers, Modifier::Static) || matches!(body, MethodBody::None) || said.contains(&key) {
+                    let (modifiers, span, name, count, body) = match m {
+                        Member::Method { modifiers, span, name, params, body, .. } => (modifiers, span, name, params.len(), !matches!(body, MethodBody::None)),
+                        Member::Property { modifiers, span, name, accessors, .. } if plain => {
+                            (modifiers, span, name, usize::MAX, accessors.iter().all(|a| !matches!(a.body, MethodBody::None)))
+                        }
+                        _ => continue,
+                    };
+                    let key = (name.text(isrc), count);
+                    if !plain && !has(modifiers, Modifier::Static) || !body || said.contains(&key) {
                         continue;
                     }
                     said.push(key);
@@ -193,6 +214,8 @@ pub(crate) fn static_default_edits(inputs: &[(&str, &CompUnit)]) -> Vec<Edits> {
                     }
                     let text = crate::const_type::apply(text, edits);
                     let seen = [Modifier::Public, Modifier::Private, Modifier::Protected, Modifier::Internal].iter().any(|m| has(modifiers, *m));
+                    // (N44: the checks are told whose it is.)
+                    add += &format!(" {COPIED}{}*/", it.name.text(isrc));
                     add += if seen { " " } else { " public " };
                     add += &(if text.contains("//") { format!("{text}\n") } else { text.replace('\n', " ") });
                 }
@@ -317,6 +340,81 @@ pub(crate) fn prim_ext_edits(inputs: &[(&str, &CompUnit)]) -> Vec<Edits> {
                         MethodBody::Block(s) => for_each_stmt_expr(s, &mut |e| walk_exprs(e, &mut this)),
                         MethodBody::None => {}
                     }
+                }
+            }
+        });
+    }
+    out
+}
+
+/// N44: `Sub!(b: 3, a: 10)` is `Sub!(10, 3)`: the arguments of a mixin in the
+/// order of its parameters, with the values of those left out between them.
+pub(crate) fn named_mixin_edits(inputs: &[(&str, &CompUnit)]) -> Vec<Edits> {
+    let mut out: Vec<Edits> = vec![Vec::new(); inputs.len()];
+    // (A `name:` behind a `!(`, to begin with.)
+    let may = |src: &str| src.match_indices("!(").any(|(i, _)| src[i..].lines().next().is_some_and(|l| l.contains(": ") || l.contains(":")));
+    if !inputs.iter().any(|(src, _)| may(src)) {
+        return out;
+    }
+    let mut mixins: Vec<(&str, &[newbf_parser::Param], &str)> = Vec::new();
+    for (src, unit) in inputs.iter().filter(|(src, _)| src.contains("mixin ")) {
+        each_type(&unit.items, &mut |td| {
+            for m in &td.members {
+                if let Member::Mixin { name, params, .. } = m {
+                    mixins.push((name.text(src), params, src));
+                }
+            }
+        });
+    }
+    for (fi, (src, unit)) in inputs.iter().enumerate().filter(|(_, (src, _))| may(src)) {
+        let edits = &mut out[fi];
+        let mut look = |e: &Expr| {
+            let Expr::MixinCall { callee, args, .. } = e else { return true };
+            let (Some(first), Some(last)) = (args.first(), args.last()) else { return true };
+            if !args.iter().any(|a| matches!(a, Expr::Named { .. })) {
+                return true;
+            }
+            let name = match &**callee {
+                Expr::Ident(n) => n,
+                Expr::Member { name, .. } => name,
+                _ => return true,
+            };
+            for (_, params, of) in mixins.iter().filter(|m| m.0 == name.text(src)) {
+                let mut at: Vec<Option<&str>> = vec![None; params.len()];
+                let mut next = 0;
+                let ok = args.iter().all(|a| {
+                    let value = match a {
+                        Expr::Named { name, value, .. } => {
+                            let Some(k) = params.iter().position(|p| p.name.is_some_and(|n| n.text(of) == name.text(src))) else { return false };
+                            next = k;
+                            &**value
+                        }
+                        a => a,
+                    };
+                    next += 1;
+                    at.get_mut(next - 1).is_some_and(|p| p.replace(value.span().text(src)).is_none())
+                });
+                let all: Option<Vec<&str>> = at.iter().zip(*params).map(|(a, p)| a.or(p.default.as_ref().map(|d| d.span().text(of)))).collect();
+                if let (true, Some(all)) = (ok, all) {
+                    let (lo, hi) = (first.span().lo as usize, last.span().hi as usize);
+                    let lines = src[lo..hi].matches('\n').count() - all.iter().map(|a| a.matches('\n').count()).sum::<usize>().min(src[lo..hi].matches('\n').count());
+                    edits.push((lo, hi, format!("{}{}", all.join(", "), "\n".repeat(lines))));
+                    return false;
+                }
+            }
+            true
+        };
+        each_type(&unit.items, &mut |td| {
+            for m in &td.members {
+                let mut of = |b: &MethodBody| match b {
+                    MethodBody::Expr(e) => walk_exprs(e, &mut look),
+                    MethodBody::Block(s) => for_each_stmt_expr_deep(s, &mut |e| walk_exprs(e, &mut look)),
+                    MethodBody::None => {}
+                };
+                match m {
+                    Member::Method { body, .. } | Member::Constructor { body, .. } | Member::Destructor { body, .. } | Member::Mixin { body, .. } => of(body),
+                    Member::Property { accessors, .. } => accessors.iter().for_each(|a| of(&a.body)),
+                    _ => {}
                 }
             }
         });

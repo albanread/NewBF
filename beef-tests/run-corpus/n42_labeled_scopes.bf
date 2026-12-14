@@ -62,7 +62,7 @@ class Program
             "g ~X1 ~X1 ~X2 i i ~X2 ~X1 \n" +
             "3 ~X3 \n" +
             "Col char8 int* Col[] X IShape void Green Col Blue Col c char8 7 uint8 Blue Col \n" +
-            "Col Green Col Green Col String a String a String int 3 int 3 int char8 x char8 x char8 \n" +
+            "Col Green Col Green Col System.String a System.String a System.String int 3 int 3 int char8 x char8 x char8 \n" +
             "int[] int[] int[] int[] True False\n");
     }
 }

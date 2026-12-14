@@ -600,8 +600,19 @@ fn const_value(toks: &[Token], src: &str) -> Option<String> {
     }
     let words: Vec<&str> = toks.iter().map(text).collect();
     let mut at = 0;
-    let v = sum(&words, &mut at)?;
+    let v = shift(&words, &mut at)?;
     (at == words.len()).then(|| v.to_string())
+}
+
+/// N44: `1 << 4`, `16 >> 2`, whose sides are sums.
+fn shift(w: &[&str], at: &mut usize) -> Option<i64> {
+    let mut v = sum(w, at)?;
+    while let Some(op @ (&"<<" | &">>")) = w.get(*at) {
+        *at += 1;
+        let r = u32::try_from(sum(w, at)?).ok().filter(|r| *r < 63)?;
+        v = if *op == ">>" { v >> r } else { v.checked_mul(1 << r)? };
+    }
+    Some(v)
 }
 
 fn sum(w: &[&str], at: &mut usize) -> Option<i64> {
@@ -635,7 +646,7 @@ fn unary(w: &[&str], at: &mut usize) -> Option<i64> {
         "-" => unary(w, at)?.checked_neg(),
         "+" => unary(w, at),
         "(" => {
-            let v = sum(w, at)?;
+            let v = shift(w, at)?;
             (*w.get(*at)? == ")").then(|| *at += 1)?;
             Some(v)
         }
