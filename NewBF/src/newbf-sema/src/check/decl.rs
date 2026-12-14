@@ -706,6 +706,14 @@ impl<'a> Checker<'a, '_> {
     fn declared_twice(&mut self, id: usize, part: Part<'a>) {
         let mut seen: crate::fxmap::HashSet<&'a str> = Default::default();
         for m in &part.td.members {
+            // N44: (they were taken, and what was read of them was anything.)
+            if part.td.kind == TypeKind::Interface {
+                match m {
+                    Member::Field { name, .. } => self.refuse(*name, "an interface has no fields: make it a property".to_string()),
+                    Member::Constructor { span, .. } => self.refuse(*span, "an interface has no constructors".to_string()),
+                    _ => {}
+                }
+            }
             let (what, name) = match m {
                 Member::Field { name, .. } => ("field", name),
                 Member::Property { name, explicit_iface: None, index_params, .. } if index_params.is_empty() => ("property", name),

@@ -28392,6 +28392,11 @@ impl<'a> Lowerer<'a> {
                     _ => chain(owner, n),
                 }
             }
+            // (N44: `Pair<int>(b: 1, a: 2)`.)
+            g @ Expr::Generic { .. } => match self.generic_type_base(g, src) {
+                Some(id) => self.structs.ctors[id.0 as usize].clone(),
+                None => Vec::new(),
+            },
             _ => Vec::new(),
         }
     }
@@ -37119,6 +37124,11 @@ impl<'a> Lowerer<'a> {
                 .cloned()
         };
         match strip_parens(target) {
+            Expr::Member { base, name, conditional: false, .. } if let Some(en) = self.enum_named(base, src) => {
+                let n = name.text(src);
+                let of = self.structs.enum_methods.get(&en)?.iter();
+                of.clone().find(|m| m.is_static && m.name.strip_prefix(acc).is_some_and(|r| r.strip_prefix('_') == Some(n))).map(|m| m.sig.clone())
+            }
             Expr::Member { base, name, conditional: false, .. } if self.names_type_path(base, src) => {
                 pick(qualified_gen_owner(base, src, self.env, self.structs)?, name.text(src))
             }
@@ -37161,8 +37171,74 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// N44: `e.X = v` of a plain enum's value.
+    fn assign_enum_prop(&mut self, op: AssignOp, target: &Expr, value: &Expr, src: &str) -> Option<(Value, IrType)> {
+        let given = |lw: &mut Self, pty: IrType| {
+            let (v, t) = lw.lower_arg_targeted(pty, value, src).unwrap_or_else(|| lw.expr(value, src));
+            lw.coerce(v, t, pty)
+        };
+        self.change_enum_prop(op, target, src, given).map(|(_, v, t)| (v, t))
+    }
+
+    /// What it was (`cur` of `op=`), what it is now, and the type of both.
+    fn change_enum_prop(
+        &mut self,
+        op: AssignOp,
+        target: &Expr,
+        src: &str,
+        given: impl FnOnce(&mut Self, IrType) -> Value,
+    ) -> Option<(Value, Value, IrType)> {
+        let Expr::Member { base, name, conditional: false, .. } = strip_parens(target) else { return None };
+        if self.structs.enum_methods.is_empty() || self.enum_named(base, src).is_some() {
+            return None;
+        }
+        let en = self.enum_of_expr(base, src)?;
+        let of = |acc: &str| {
+            let n = format!("{acc}_{}", name.text(src));
+            self.structs.enum_methods.get(&en)?.iter().find(|m| m.name == n && !m.is_static).cloned()
+        };
+        let (set, get) = (of("set")?, of("get"));
+        let astbin = compound_op(op);
+        if astbin.is_none() && !matches!(op, AssignOp::Assign) {
+            return None;
+        }
+        let et = self.structs.enum_ty(&en);
+        let place = self.lvalue(base, src).map(|p| p.0);
+        let place = match place {
+            Some(p) => p,
+            None => {
+                let (v, t) = self.expr(base, src);
+                let v = self.coerce(v, t, et);
+                let slot = self.fb.alloca(et);
+                self.fb.store(slot.clone(), v);
+                slot
+            }
+        };
+        let this = |lw: &mut Self, m: &EnumMethod| if m.is_mut { place.clone() } else { lw.fb.load(place.clone(), et) };
+        let cur = match (astbin, &get) {
+            (None, _) => None,
+            (Some(_), None) => return None,
+            (Some(_), Some(g)) => {
+                let t = this(self, g);
+                Some(self.fb.call(g.sym.clone(), vec![t], g.ret))
+            }
+        };
+        let pty = set.params[0];
+        let v = given(self, pty);
+        let v = match (astbin, cur.clone()) {
+            (Some(b), Some(cur)) => self.prop_combine(b, cur, v, pty, target.span(), src),
+            _ => v,
+        };
+        let t = this(self, &set);
+        self.fb.call(set.sym, vec![t, v.clone()], IrType::Void);
+        Some((cur.unwrap_or_else(|| v.clone()), v, pty))
+    }
+
     /// N35: `X = v`, `X op= v` of a static property: its accessors.
     fn assign_static_prop(&mut self, op: AssignOp, target: &Expr, value: &Expr, src: &str) -> Option<(Value, IrType)> {
+        if let Some(r) = self.assign_enum_prop(op, target, value, src) {
+            return Some(r);
+        }
         let setter = self.static_accessor(target, "set", src)?;
         if matches!(target, Expr::Ident(s) if self.bare_member(s.text(src)).is_some()) {
             return None;
@@ -37300,6 +37376,11 @@ impl<'a> Lowerer<'a> {
                     return (if pre { next } else { cur }, ty);
                 }
             }
+        }
+        // N44: and of a plain enum's value.
+        let one = |_: &mut Self, t: IrType| if t.is_float() { Value::float(delta as f64, t) } else { Value::int(delta, t) };
+        if let Some((cur, next, t)) = self.change_enum_prop(AssignOp::Add, operand, src, one) {
+            return (if pre { next } else { cur }, t);
         }
         // N35: `X++` of a static property.
         if self.lvalue(operand, src).is_none()
