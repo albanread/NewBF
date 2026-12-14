@@ -271,6 +271,12 @@ class StreamReader {
 		if (this.mOwnsStream) { delete this.mStream; }
 		this.mStream = null;
 	}
+	/// N43: frees the stream, whoever owns it, as upstream's does.
+	public void Dispose() {
+		delete this.mStream;
+		this.mStream = null;
+		this.Close();
+	}
 
 	// Refill the buffer when it is used up; false at end of file.
 	bool Fill() {

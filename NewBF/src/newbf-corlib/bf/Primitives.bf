@@ -317,7 +317,11 @@ struct Float {
 	public static bool IsNaN(float self) { return self != self; }
 	public static bool IsInfinity(float self) { return self == PositiveInfinity || self == NegativeInfinity; }
 	public static bool IsFinite(float self) { return !(self != self) && !(self == PositiveInfinity || self == NegativeInfinity); }
-	public static bool IsNegative(float self) { return BitConverter.Convert<float, int32>(self) < 0; }
+	// N43: false of -0.0f, which `double`'s says is negative: as upstream.
+	public static bool IsNegative(float self) { return self < 0; }
+	public static bool IsPositiveInfinity(float self) { return self == PositiveInfinity; }
+	public static bool IsNegativeInfinity(float self) { return self == NegativeInfinity; }
+	public static bool IsSubnormal(float self) { return self != 0 && self < 1.17549435E-38f && self > -1.17549435E-38f; }
 	public static void ToString(float self, String outStr) { NumberFormat.FormatFloat(outStr, (double)self, 32, ""); }
 	public static void ToString(float self, String outStr, String format) { NumberFormat.FormatFloat(outStr, (double)self, 32, format); }
 	public static void ToString(float self, String outStr, String format, IFormatProvider provider) { NumberFormat.FormatFloat(outStr, (double)self, 32, format); }
@@ -342,6 +346,9 @@ struct Double {
 	public static bool IsInfinity(double self) { return self == PositiveInfinity || self == NegativeInfinity; }
 	public static bool IsFinite(double self) { return !(self != self) && !(self == PositiveInfinity || self == NegativeInfinity); }
 	public static bool IsNegative(double self) { return BitConverter.Convert<double, int64>(self) < 0; }
+	public static bool IsPositiveInfinity(double self) { return self == PositiveInfinity; }
+	public static bool IsNegativeInfinity(double self) { return self == NegativeInfinity; }
+	public static bool IsSubnormal(double self) { return self != 0 && self < 2.2250738585072014E-308 && self > -2.2250738585072014E-308; }
 	public static void ToString(double self, String outStr) { NumberFormat.FormatFloat(outStr, (double)self, 64, ""); }
 	public static void ToString(double self, String outStr, String format) { NumberFormat.FormatFloat(outStr, (double)self, 64, format); }
 	public static void ToString(double self, String outStr, String format, IFormatProvider provider) { NumberFormat.FormatFloat(outStr, (double)self, 64, format); }

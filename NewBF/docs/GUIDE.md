@@ -301,7 +301,9 @@ a concrete tuple type (`generic_tuple_return.bf`).
 
 **Control flow**: `switch` with `case .X(let v) when …`, `if (x case
 .Some(let v))`, `foreach` over arrays, ranges, `List` and your own
-enumerators, `yield` iterators (`lazy_*`, `yield_*`), local functions.
+enumerators, `yield` iterators (`lazy_*`, `yield_*`), local functions. `yield`
+is ours, not upstream's: only in a method that returns a `List<T>`, and each
+value must be a `T` (N43).
 
 **N25 additions**: pointer arithmetic, `*p`, `p[i]`, `p++`/`--p` step by
 elements wherever the pointer comes from: a getter (`list.Ptr + i`), a call
@@ -1267,9 +1269,9 @@ past the end stop a program only where the memory guard is on.
   conversion to a class (`String s = colour`); a generic type used with both arrays
   and pointers that prints its `T`; a generic type nested in a generic one
   (`Outer<int>.Inner<float>`); overloaded local functions as a value; a C function
-  with `...`; `where T : Span<U>` as the only place that says what `U` is;
-  anonymous types. Members that two projects add to one type under one name are
-  not told apart.
+  with `...`; a generic method with `where T : Span<U>` beside another of its
+  name; anonymous types. Members that two projects add to one type under one name
+  are not told apart.
 - **Upstream refuses them too**: a tuple as a key of a `Dictionary` (a struct with
   `GetHashCode` can be one), and `break LABEL` of a block that is no loop or
   `switch`.

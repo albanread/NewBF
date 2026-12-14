@@ -294,7 +294,7 @@ pub const UNUSED_METHODS: &[&str] = &[
     "GetFileName", "GetFileNameWithoutExtension", "GetFiles", "GetFullPath", "GetMethodCount", "GetOffset",
     "GetParamCount", "GetParamName", "GetProcessId", "GetSize", "GetStrArg", "GetSymbol", "GetTempPath",
     "GetTimestamp", "GetTotalAllocSize", "GetTypeId", "GetValueOrDefault", "IgnoreError", "IsControl", "IsFinite", "IsInfinity",
-    "IsLetterOrDigit", "IsLower", "IsNaN", "IsNegative", "IsNullOrEmpty", "IsNumber", "IsUpper",
+    "IsLetterOrDigit", "IsLower", "IsNaN", "IsNegative", "IsNegativeInfinity", "IsNullOrEmpty", "IsNumber", "IsPositiveInfinity", "IsSubnormal", "IsUpper",
     "Last", "Load", "Map", "MoveMask", "Parse", "PopBack", "PopFront", "RSqrt", "ReadLine",
     "ReadToEnd", "RemoveAtFast", "RemoveFast", "RemoveFromEnd", "RemoveFromStart", "RemoveRange", "Reset", "Restart", "Reverse", "Select", "Sign",
     "Sleep", "Slice", "Sort", "Split", "StartNew", "Stop", "Store", "StrEq", "ToArray", "ToRawData", "Trim",

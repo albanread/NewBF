@@ -25,7 +25,8 @@ class Program
 		if (!float.NaN.IsNaN) return 10;
 		if (!(1.0f).IsFinite || float.NaN.IsFinite) return 11;
 		if (!double.NegativeInfinity.IsInfinity) return 12;
-		if (!mz.IsNegative || (0.0f).IsNegative) return 13;
+		// (N43: a float's is `this < 0`, upstream's; a double's reads the sign.)
+		if (mz.IsNegative || !(-dz).IsNegative || (0.0f).IsNegative || !(-1.0f).IsNegative) return 13;
 		if (Math.FusedMultiplyAdd(float.PositiveInfinity, 0.0f, 1.0f).IsNaN == false) return 14;
 		return 42;
 	}
