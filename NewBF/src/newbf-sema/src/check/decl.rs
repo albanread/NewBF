@@ -768,6 +768,19 @@ impl<'a> Checker<'a, '_> {
     /// N43: two methods of one name in one body that take the same: lowering
     /// had the first of them.
     fn methods_twice(&mut self, part: Part<'a>) {
+        // N45: one slot cannot hold each type's copy. (Such a method ran
+        // without a table, or had no body to run.)
+        for m in &part.td.members {
+            if let Member::Method { name, generic_params, modifiers: mods, .. } = m
+                && !generic_params.is_empty()
+                && part.td.kind != TypeKind::Interface
+                && let Some((k, at)) = mods.iter().find(|(m, _)| matches!(m, Modifier::Virtual | Modifier::Abstract | Modifier::Override))
+            {
+                let k = format!("{k:?}").to_lowercase();
+                let message = format!("`{}` is generic, so it cannot be `{k}`: no slot holds a method for each type", self.text(*name));
+                self.refuse(*at, message);
+            }
+        }
         type Told = (String, Vec<(Option<newbf_parser::ParamModifier>, Ty)>);
         let mut seen: crate::fxmap::HashMap<String, Vec<(Told, Span)>> = Default::default();
         for m in &part.td.members {

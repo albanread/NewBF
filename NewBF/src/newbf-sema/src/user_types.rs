@@ -675,7 +675,7 @@ mod tests {
         for (body, want) in [
             ("static Object F(int i) => i; public static int32 Main() { return F(1) == null ? 1 : 0; }", "boxed for this method only"),
             ("static Object F(int i) { return i; } public static int32 Main() { return F(1) == null ? 1 : 0; }", "boxed for this method only"),
-            ("public static int32 Main() { int i = 1; int* p = &i; Object o = p; return o == null ? 1 : 0; }", "cannot box a pointer"),
+            ("public static int32 Main() { int[] p = scope int[2]; Object o = p; return o == null ? 1 : 0; }", "cannot box a pointer"),
             ("public static int32 Main() { Object o = 1; return o is int[] ? 1 : 0; }", "cannot test an `Object`"),
             ("struct P { public int x; } class C { public P Pos { get; set; } } public static int32 Main() { let c = scope C(); c.Pos.x = 4; return 0; }", "returned by value"),
             ("class C { } public static int32 Main() { C c = scope C(); String s = c; return s == null ? 1 : 0; }", "cannot convert `Program.C` to `String`"),

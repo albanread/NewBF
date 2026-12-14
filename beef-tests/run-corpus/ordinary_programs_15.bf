@@ -50,7 +50,7 @@ namespace P9
 
 namespace P10
 {
-	interface IVisitor<T> { T Num(int v); T Add(Ex a, Ex b); } abstract class Ex { public abstract T Go<T, V>(V v) where V : IVisitor<T>; } class Program { public static int RunAll() { return 0; } }
+	interface IVisitor<T> { T Num(int v); T Add(Ex a, Ex b); } abstract class Ex { public T Go<T, V>(V v) where V : IVisitor<T> => v.Num(1); } class Program { public static int RunAll() { return 0; } }
 }
 
 namespace P11
