@@ -1852,8 +1852,8 @@ impl<'a, 'x> Checker<'a, 'x> {
         if self.ix.converts(v, to, self.place.decl) != Tri::No && !self.any_to_prim(&v.ty, to) {
             // N43: the operator of an enum that is a number below. (Lowering
             // finds it at a cast, and where such an enum is an argument.)
-            if self.ix.own_enum(&v.ty) && matches!(to, Ty::Prim(_)) && self.ix.converted_by(v, to) {
-                self.wrap(at, format!("({})(", self.ix.show(to)), ")");
+            if let Some(w) = self.by_enum(v, to) {
+                self.wrap(at, format!("({w})("), ")");
             } else if let Some(by) = self.enum_made(v, to, false) {
                 self.wrap(at, format!("{by}("), ")");
             }
@@ -1879,12 +1879,21 @@ impl<'a, 'x> Checker<'a, 'x> {
             if self.by_ref_arg(&args[k]) || matches!(args[k], Expr::Named { .. }) {
                 continue;
             }
-            if matches!(t, Ty::Prim(_)) && self.ix.own_enum(&v.ty) && self.ix.converted_by(v, t) {
-                self.wrap(args[k].span(), format!("({})(", self.ix.show(t)), ")");
+            if let Some(w) = self.by_enum(v, t) {
+                self.wrap(args[k].span(), format!("({w})("), ")");
             } else if let Some(by) = self.enum_made(v, t, false) {
                 self.wrap(args[k].span(), format!("{by}("), ")");
             }
         }
+    }
+
+    /// N44: `to`, where an operator of `v`'s enum makes one (N43: a number).
+    fn by_enum(&self, v: &Val, to: &Ty) -> Option<String> {
+        let one = matches!(to, Ty::Prim(_)) || matches!(to, Ty::Named(i, _) if !self.ix.decls[*i].is(TypeKind::Interface));
+        if !one || *to == v.ty || !self.ix.own_enum(&v.ty) || self.ix.is_corlib(to, "Object") || !self.ix.converted_by(v, to) {
+            return None;
+        }
+        self.written(to)
     }
 
     /// N43: the method that the operator is which makes the enum `to` of `v`.
@@ -4690,6 +4699,15 @@ impl<'a, 'x> Checker<'a, 'x> {
             Ty::Nullable(t) => t,
             t => t,
         };
+        // N44: `int x = .MaxValue;`
+        if let Ty::Prim(p) = want
+            && let Some(m) = self.ix.members(&self.ix.corlib_ty(p.struct_name()), self.text(name)).0.first().cloned()
+            && matches!(m.m, Member::Field { .. } | Member::Property { .. })
+            && let Some(of) = self.written(want)
+        {
+            self.edit(name.lo - 1, of);
+            return self.member_val(&m);
+        }
         let Ty::Named(id, _) = want else {
             if matches!(want, Ty::Prim(_) | Ty::Tuple(_) | Ty::Array(..) | Ty::Ptr(_)) && self.text(name) != "." {
                 let message = format!("`{}` has no `.{}`", self.ix.show(want), self.text(name));
@@ -5870,7 +5888,12 @@ impl<'a, 'x> Checker<'a, 'x> {
                     }
                     return Val::unknown();
                 }
-                if !matches!(want, Ty::Named(..)) {
+                // N44: `uint8 c = .Parse("7");`
+                let holder = match &want {
+                    Ty::Prim(p) => self.ix.corlib_ty(p.struct_name()),
+                    t => t.clone(),
+                };
+                if !matches!(holder, Ty::Named(..)) {
                     self.args(args);
                     return Val::unknown();
                 }
@@ -5878,13 +5901,13 @@ impl<'a, 'x> Checker<'a, 'x> {
                     self.say_enum(core.span(), *name, &want);
                     return self.case_of(*name, &want, n, args);
                 }
-                if let Ty::Named(id, _) = want
-                    && self.ix.members(&want, n).0.is_empty()
+                if let Ty::Named(id, _) = holder
+                    && self.ix.members(&holder, n).0.is_empty()
                 {
                     self.no_dot(*name, id, &want);
                 }
                 // N43: `Set s = .Of(1, 2)`: called by the type's name.
-                let m = self.ix.methods(&want, n);
+                let m = self.ix.methods(&holder, n);
                 if !m.is_empty()
                     && m.iter().all(|m| has(modifiers(m.m), Modifier::Static))
                     && let Some(t) = self.written(&want)

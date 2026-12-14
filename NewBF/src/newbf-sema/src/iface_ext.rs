@@ -10,7 +10,7 @@
 use newbf_parser::{CompUnit, Expr, Item, Member, MethodBody, Modifier, TypeDecl, TypeKind};
 
 use crate::const_type::each_type;
-use crate::lower::{for_each_stmt_expr, walk_exprs};
+use crate::lower::{for_each_stmt_expr, for_each_stmt_expr_deep, walk_exprs};
 
 type Edits = Vec<(usize, usize, String)>;
 
@@ -338,6 +338,81 @@ pub(crate) fn prim_ext_edits(inputs: &[(&str, &CompUnit)]) -> Vec<Edits> {
                         MethodBody::Block(s) => for_each_stmt_expr(s, &mut |e| walk_exprs(e, &mut this)),
                         MethodBody::None => {}
                     }
+                }
+            }
+        });
+    }
+    out
+}
+
+/// N44: `Sub!(b: 3, a: 10)` is `Sub!(10, 3)`: the arguments of a mixin in the
+/// order of its parameters, with the values of those left out between them.
+pub(crate) fn named_mixin_edits(inputs: &[(&str, &CompUnit)]) -> Vec<Edits> {
+    let mut out: Vec<Edits> = vec![Vec::new(); inputs.len()];
+    // (A `name:` behind a `!(`, to begin with.)
+    let may = |src: &str| src.match_indices("!(").any(|(i, _)| src[i..].lines().next().is_some_and(|l| l.contains(": ") || l.contains(":")));
+    if !inputs.iter().any(|(src, _)| may(src)) {
+        return out;
+    }
+    let mut mixins: Vec<(&str, &[newbf_parser::Param], &str)> = Vec::new();
+    for (src, unit) in inputs.iter().filter(|(src, _)| src.contains("mixin ")) {
+        each_type(&unit.items, &mut |td| {
+            for m in &td.members {
+                if let Member::Mixin { name, params, .. } = m {
+                    mixins.push((name.text(src), params, src));
+                }
+            }
+        });
+    }
+    for (fi, (src, unit)) in inputs.iter().enumerate().filter(|(_, (src, _))| may(src)) {
+        let edits = &mut out[fi];
+        let mut look = |e: &Expr| {
+            let Expr::MixinCall { callee, args, .. } = e else { return true };
+            let (Some(first), Some(last)) = (args.first(), args.last()) else { return true };
+            if !args.iter().any(|a| matches!(a, Expr::Named { .. })) {
+                return true;
+            }
+            let name = match &**callee {
+                Expr::Ident(n) => n,
+                Expr::Member { name, .. } => name,
+                _ => return true,
+            };
+            for (_, params, of) in mixins.iter().filter(|m| m.0 == name.text(src)) {
+                let mut at: Vec<Option<&str>> = vec![None; params.len()];
+                let mut next = 0;
+                let ok = args.iter().all(|a| {
+                    let value = match a {
+                        Expr::Named { name, value, .. } => {
+                            let Some(k) = params.iter().position(|p| p.name.is_some_and(|n| n.text(of) == name.text(src))) else { return false };
+                            next = k;
+                            &**value
+                        }
+                        a => a,
+                    };
+                    next += 1;
+                    at.get_mut(next - 1).is_some_and(|p| p.replace(value.span().text(src)).is_none())
+                });
+                let all: Option<Vec<&str>> = at.iter().zip(*params).map(|(a, p)| a.or(p.default.as_ref().map(|d| d.span().text(of)))).collect();
+                if let (true, Some(all)) = (ok, all) {
+                    let (lo, hi) = (first.span().lo as usize, last.span().hi as usize);
+                    let lines = src[lo..hi].matches('\n').count() - all.iter().map(|a| a.matches('\n').count()).sum::<usize>().min(src[lo..hi].matches('\n').count());
+                    edits.push((lo, hi, format!("{}{}", all.join(", "), "\n".repeat(lines))));
+                    return false;
+                }
+            }
+            true
+        };
+        each_type(&unit.items, &mut |td| {
+            for m in &td.members {
+                let mut of = |b: &MethodBody| match b {
+                    MethodBody::Expr(e) => walk_exprs(e, &mut look),
+                    MethodBody::Block(s) => for_each_stmt_expr_deep(s, &mut |e| walk_exprs(e, &mut look)),
+                    MethodBody::None => {}
+                };
+                match m {
+                    Member::Method { body, .. } | Member::Constructor { body, .. } | Member::Destructor { body, .. } | Member::Mixin { body, .. } => of(body),
+                    Member::Property { accessors, .. } => accessors.iter().for_each(|a| of(&a.body)),
+                    _ => {}
                 }
             }
         });

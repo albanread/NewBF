@@ -1559,6 +1559,9 @@ struct GenShape {
     /// IEnumerable<TSource>`): `(that type parameter's index, generic type
     /// name, argument position)`. Read from that parameter's inferred type.
     where_from: Vec<Option<(usize, String, usize)>>,
+    /// N44: the type parameters that a `where` clause makes a type with a
+    /// name (`where T : Span<U>`), by number, with that name.
+    where_is: Vec<(usize, String)>,
     /// N17: the type parameters' names, and per parameter of a `function`/
     /// `delegate` type its parameter type texts and whether it is a delegate
     /// (so `=> M` passed there is decided by that type).
@@ -1706,7 +1709,19 @@ fn gen_shapes_of(gmethods: &GenMethodDecls) -> HashMap<String, Vec<GenShape>> {
                     })
                 })
                 .collect();
+            let where_is = constraints
+                .iter()
+                .flat_map(|wc| wc.constraints.iter().map(move |c| (wc, c)))
+                .filter_map(|(wc, c)| match c {
+                    AstType::Path { segments, .. } => {
+                        let owner = generic_params.iter().position(|o| o.name.text(src) == wc.name.text(src))?;
+                        Some((owner, segments.last()?.name.text(src).to_string()))
+                    }
+                    _ => None,
+                })
+                .collect();
             out.entry(name.clone()).or_default().push(GenShape {
+                where_is,
                 variadic: params.last().is_some_and(|p| matches!(p.modifier, Some((ParamModifier::Params, _)))),
                 arity: params.len(),
                 required: params.iter().position(|p| p.default.is_some()).unwrap_or(params.len()),
@@ -1911,7 +1926,7 @@ fn infer_targs(
     let shapes = t.gen_shapes.get(name)?;
     let full = shapes.iter().filter(|g| g.arity == args.len() || (g.variadic && args.len() + 1 >= g.arity));
     let short = shapes.iter().filter(|g| !g.variadic && (g.required..g.arity).contains(&args.len()));
-    full.chain(short).find_map(|g| {
+    let told = |g: &GenShape| {
         let tys = g.from
             .iter()
             .enumerate()
@@ -1960,7 +1975,37 @@ fn infer_targs(
                 })
             })
             .collect::<Option<Vec<IrType>>>()
-    })
+    };
+    if shapes.len() < 2 {
+        return full.chain(short).find_map(told);
+    }
+    // N44: of several, one whose `where` clauses name what these are.
+    let all: Vec<(&GenShape, Vec<IrType>)> = full.chain(short).filter_map(|g| Some((g, told(g)?))).collect();
+    let fits = all.iter().position(|(g, tys)| g.where_is.iter().all(|(i, n)| tys.get(*i).is_none_or(|ty| may_be_a(t, *ty, n))));
+    all.into_iter().nth(fits.unwrap_or(0)).map(|(_, tys)| tys)
+}
+
+/// N44: no when `ty` is surely no `name`: that is a class or a struct, and
+/// neither the type nor one of its bases.
+fn may_be_a(t: &StructTable, ty: IrType, name: &str) -> bool {
+    let of = |d: &str| d == name || d.strip_prefix(name).is_some_and(|r| r.starts_with('$'));
+    if t.aliases.contains_key(name) || t.alias_tpls.contains_key(name) {
+        return true;
+    }
+    let known = (0..t.defs.len()).filter(|&i| of(&t.defs[i].name)).map(|i| &t.kinds[i]).collect::<Vec<_>>();
+    if known.iter().any(|k| matches!(k, StructKind::Interface)) {
+        return true;
+    }
+    if known.is_empty() {
+        // (A generic type with no instance: this is none. By the names that
+        // such have, an interface or a type parameter may be meant.)
+        let c: Vec<char> = name.chars().take(2).collect();
+        return !matches!(c[..], [a, b] if a.is_uppercase() && !(matches!(a, 'I' | 'T') && b.is_uppercase()));
+    }
+    match ty.plain() {
+        IrType::Ref(id) | IrType::Struct(id) => std::iter::successors(Some(id), |i| t.bases[i.0 as usize]).any(|i| of(&t.defs[i.0 as usize].name)),
+        _ => false,
+    }
 }
 
 /// N21/N23: type argument `pos` of generic type `gname` as `ty` instantiates
@@ -9083,7 +9128,7 @@ fn collect_lambdas_in_body<'a>(
 /// N16: [`for_each_stmt_expr`], and also every expression of the local
 /// functions the statement declares (at any depth). The mixin gates use it: a
 /// local function spliced with its mixin must pass the same checks.
-fn for_each_stmt_expr_deep<'a>(stmt: &'a Stmt, f: &mut dyn FnMut(&'a Expr)) {
+pub(crate) fn for_each_stmt_expr_deep<'a>(stmt: &'a Stmt, f: &mut dyn FnMut(&'a Expr)) {
     for_each_stmt_expr(stmt, f);
     let mut bodies: Vec<&'a Stmt> = Vec::new();
     local_fn_bodies(stmt, &mut bodies);
@@ -12663,7 +12708,7 @@ pub fn lower_program(files: &[SourceFile<'_>], _program: &Program) -> Module {
     crate::nested_lift::forget();
     let mut lifted: Vec<Option<(String, CompUnit)>> = files.iter().map(|_| None).collect();
     let user: Vec<(&str, &CompUnit)> = files.iter().map(|f| (f.src, f.unit)).collect();
-    for k in 0..4 {
+    for k in 0..5 {
         let edits = match k {
             0 => {
                 let mut edits = crate::user_types::rooted_edits(&user);
@@ -12671,6 +12716,7 @@ pub fn lower_program(files: &[SourceFile<'_>], _program: &Program) -> Module {
                 edits
             }
             1 => crate::iface_ext::static_default_edits(&stage_inputs(&user, &lifted)),
+            2 => crate::iface_ext::named_mixin_edits(&stage_inputs(&user, &lifted)),
             _ => crate::nested_lift::lift_edits(&stage_inputs(&user, &lifted)),
         };
         for (i, e) in edits.into_iter().enumerate().filter(|(_, e)| !e.is_empty()) {
@@ -13305,6 +13351,12 @@ fn lower_all(all: &[SourceFile<'_>]) -> Module {
             // N39: noted for a call that takes an ordinary overload.
             && constraints.iter().all(|w| {
                 mono.env.iter().find(|(n, _)| n == w.name.text(mdecl_src)).is_none_or(|&(_, arg)| {
+                    // (N44: nor is a struct a class.)
+                    let other = |c: &AstType| matches!(c, AstType::Path { segments, .. }
+                        if segments.last().is_some_and(|s| !may_be_a(&structs, arg, s.name.text(mdecl_src))));
+                    if matches!(arg, IrType::Struct(_)) && w.constraints.iter().any(other) {
+                        return false;
+                    }
                     !matches!(arg, IrType::Ref(_)) || w.constraints.iter().all(|c| iface_bound_is_met(c, mdecl_src, &mono.env, arg, &structs))
                 })
             })
@@ -21089,9 +21141,17 @@ impl<'a> Lowerer<'a> {
     /// leave it, and the declaring block frees it).
     fn local_fn_ref(&mut self, name: Span, src: &str) -> Option<(Value, IrType)> {
         let n = name.text(src);
-        let (sym, _, _, slot) = self.local_fns.get(n).cloned()?;
-        if self.lf_by_name.get(n).is_some_and(|c| c.len() > 1) {
-            self.diag_at(name, src, &format!("`{n}` names overloaded local functions; cannot take one as a value"));
+        let (mut sym, _, _, mut slot) = self.local_fns.get(n).cloned()?;
+        if let Some(c) = self.lf_by_name.get(n).filter(|c| c.len() > 1) {
+            // N44: the one with the parameters that are wanted.
+            let want = self.want_fn.as_ref().filter(|w| w.0 == name).map(|w| &w.1).or_else(|| self.fn_targets.get(&name));
+            let plain = |ps: &[IrType]| ps.iter().map(|p| p.plain()).collect::<Vec<_>>();
+            match c.iter().find(|c| want.is_some_and(|w| plain(&c.2) == plain(w))) {
+                Some(c) => (sym, slot) = (c.0.clone(), c.3.clone()),
+                None => {
+                    self.diag_at(name, src, &format!("`{n}` names several local functions, and nothing here says which: no one of them has the parameters that are wanted, or these are not known"));
+                }
+            }
         }
         self.note_local_fn_call(&sym);
         let env = self.local_fn_env(slot);
@@ -21450,6 +21510,9 @@ impl<'a> Lowerer<'a> {
             if let Some((_, ptys)) = sigs.next()
                 && sigs.all(|(_, p)| p == ptys)
             {
+                if let Some(n) = method_name_in(a) {
+                    self.fn_targets.insert(n, ptys.clone());
+                }
                 self.fn_targets.insert(a.span(), ptys);
             }
         }
@@ -33544,9 +33607,14 @@ impl<'a> Lowerer<'a> {
         }
         if !self.fn_targets.is_empty()
             && let Some(ptys) = self.fn_targets.remove(&a.span())
-            && let Some(r) = self.fn_targeted(&ptys, None, false, a, src)
         {
-            return r;
+            if let Some(r) = self.fn_targeted(&ptys, None, false, a, src) {
+                return r;
+            }
+            // (`local_fn_ref` asks for it.)
+            if method_name_in(a) == Some(a.span()) {
+                self.fn_targets.insert(a.span(), ptys);
+            }
         }
         if let Some(v) = self.this_struct(a) {
             return v;
@@ -33669,10 +33737,13 @@ impl<'a> Lowerer<'a> {
     /// (which target-types a call-arg lambda from the callee param sig). A no-op
     /// when the return type isn't a function type (`ret_fn_sig` is `None`) or `e`
     /// isn't a collected lambda. Idempotent (same key → same value).
-    fn record_return_lambda_sig(&self, e: &Expr) {
+    fn record_return_lambda_sig(&mut self, e: &Expr) {
         let Some((ret, ptys)) = self.ret_fn_sig.clone() else {
             return;
         };
+        if let Some(n) = method_name_in(e) {
+            self.fn_targets.insert(n, ptys.clone());
+        }
         // Look through `(x => …)` and `new`/`scope` of a lambda.
         if let Expr::Lambda { span, .. } = lambda_core(e)
             && let Some(sym) = self.lambda_sym(span)
