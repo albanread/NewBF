@@ -21533,7 +21533,8 @@ impl<'a> Lowerer<'a> {
                 self.lookup(n).is_none()
                     && (self.local_fns.contains_key(n)
                         || (self.bare_member(n).is_none()
-                            && std::iter::successors(self.cur_type, |t| self.outer_type(*t)).any(|t| has(Some(t), n))))
+                            && (std::iter::successors(self.cur_type, |t| self.outer_type(*t)).any(|t| has(Some(t), n))
+                                || !self.globals_with(n).is_empty())))
             }
             Expr::Member { base, name, conditional: false, .. } => {
                 let n = name.text(src);
@@ -23393,6 +23394,7 @@ impl<'a> Lowerer<'a> {
                             self.note_overload(e, *s, src);
                             self.bare_method_ref(s.text(src))
                         })
+                        .or_else(|| self.global_method_ref(s.text(src)))
                         .or_else(|| self.instance_method_ref(*s, src))
                         .or_else(|| self.own_enum_case(s.text(src)))
                     {
@@ -29148,6 +29150,22 @@ impl<'a> Lowerer<'a> {
         None
     }
 
+    /// N43: `=> Twice` of a `static { … }` block's or a `using static` type's.
+    fn global_method_ref(&mut self, name: &str) -> Option<(Value, IrType)> {
+        self.globals_with(name).into_iter().find_map(|id| self.static_method_ref(id, name))
+    }
+
+    /// The types with a method `name` that is called without naming them.
+    fn globals_with(&self, name: &str) -> Vec<StructId> {
+        self.structs
+            .using_statics
+            .iter()
+            .filter(|(file, _)| *file == self.file_name || file == "*")
+            .filter_map(|(_, p)| self.structs.prefixes.iter().position(|q| q == p).map(|i| StructId(i as u32)))
+            .filter(|i| self.structs.methods[i.0 as usize].contains_key(name))
+            .collect()
+    }
+
     fn static_method_ref(&mut self, id: StructId, name: &str) -> Option<(Value, IrType)> {
         {
             // N27: an overloaded name (`=> Math.Pow`) takes the overload whose
@@ -33626,7 +33644,7 @@ impl<'a> Lowerer<'a> {
     /// returned.
     fn check_box_escape(&self, v: &Value, at: Span, src: &str) {
         if self.made_boxes.contains(v) {
-            self.diag_at(at, src, "the value is boxed for this method only, so it cannot be returned as an object: `new box` gives one that can");
+            self.diag_at(at, src, "the value is boxed for this method only, so it cannot be returned as an object or an interface: `new box` gives one that can");
         }
     }
 
@@ -36745,6 +36763,7 @@ impl<'a> Lowerer<'a> {
             self.fb.store(hdr, vd);
             let vp = self.fb.field_addr(b.clone(), bid, 1);
             self.fb.store(vp, val);
+            self.made_boxes.push(b.clone());
             return b;
         }
         // N38: what upstream refuses without a cast and cannot be right: a

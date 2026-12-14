@@ -118,7 +118,7 @@ class NumberFormat {
 	public static int32 ParseStyled(StringView s, NumberStyles style, bool allowNeg, out uint64 v, out bool neg) {
 		v = 0;
 		neg = false;
-		bool hex = ((int)style & 0x200) != 0;
+		bool hex = ((int)style & 0x600) != 0;
 		int i = 0;
 		int n = s.Length;
 		while (i < n && (s[i] == ' ' || s[i] == '\t')) { i = i + 1; }

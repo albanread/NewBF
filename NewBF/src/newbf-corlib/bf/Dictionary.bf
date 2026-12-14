@@ -92,6 +92,7 @@ class Dictionary<K, V> {
 	}
 
 	public int Count { get { return this.mCount; } }
+	public bool IsEmpty { get { return this.mCount == 0; } }
 
 	public bool TryAdd(K key, V value) {
 		if (this.Find(key) >= 0) { return false; }

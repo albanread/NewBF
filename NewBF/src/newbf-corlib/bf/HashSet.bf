@@ -75,6 +75,40 @@ class HashSet<T> {
 	}
 
 	public int Count { get { return this.mCount; } }
+	public bool IsEmpty { get { return this.mCount == 0; } }
+
+	// N43: where `item` is, or where it now stands.
+	public bool TryAdd(T item, out T* entryPtr) {
+		bool added = this.Add(item);
+		entryPtr = &this.mItems[this.Find(item)];
+		return added;
+	}
+	public Result<T> GetAndRemove(T item) {
+		int i = this.Find(item);
+		if (i < 0) { return .Err; }
+		this.mState[i] = 2;
+		this.mCount = this.mCount - 1;
+		return .Ok(this.mItems[i]);
+	}
+	/// Takes out those that `match`, and says how many they were.
+	public int32 RemoveWhere(delegate bool(T item) match) {
+		int32 gone = 0;
+		for (int i = 0; i < this.mCap; i++) {
+			if (this.mState[i] == 1 && match(this.mItems[i])) {
+				this.mState[i] = 2;
+				this.mCount = this.mCount - 1;
+				gone++;
+			}
+		}
+		return gone;
+	}
+	public void CopyTo(T[] array) { this.CopyTo(array, 0); }
+	public void CopyTo(T[] array, int32 arrayIndex) {
+		int to = arrayIndex;
+		for (int i = 0; i < this.mCap; i++) {
+			if (this.mState[i] == 1) { array[to] = this.mItems[i]; to++; }
+		}
+	}
 
 	// N40: by a value of another type that has the same hash and compares
 	// with `T` (a `StringView` for a `String`).

@@ -140,6 +140,9 @@ pub fn prelude() -> &'static [(&'static str, &'static str)] {
         // N39: `Array.Sort(arr, …)`.
         ("Array.bf", include_str!("../bf/Array.bf")),
         ("Split.bf", include_str!("../bf/Split.bf")),
+        ("TextEscape.bf", include_str!("../bf/TextEscape.bf")),
+        ("Version.bf", include_str!("../bf/Version.bf")),
+        ("BitConverter.bf", include_str!("../bf/BitConverter.bf")),
         ("ArrayMore.bf", include_str!("../bf/ArrayMore.bf")),
         ("BumpAllocator.bf", include_str!("../bf/BumpAllocator.bf")),
         ("Diagnostics.bf", include_str!("../bf/Diagnostics.bf")),
@@ -198,6 +201,9 @@ pub fn left_out_unless(file: &str) -> Option<&'static [&'static str]> {
         "HashSet.bf" => &["HashSet"],
         "IDisposable.bf" => &["IDisposable", "Monitor", "Thread", "WaitEvent"],
         "Queue.bf" => &["Queue"],
+        "TextEscape.bf" => &["Escape(", "Unescape("],
+        "Version.bf" => &["Version"],
+        "BitConverter.bf" => &["BitConverter"],
         "SplitList.bf" => &["SplitList"],
         "Probe.bf" => &["Probe"],
         "Option.bf" => &["Option"],
@@ -213,7 +219,7 @@ pub fn left_out_unless(file: &str) -> Option<&'static [&'static str]> {
             "SetAll", "BinarySearch", "ClearAndDeleteItems", "GrowUnin", "GrowUnit", ".Insert(", "RemoveRangeFast", ".Set(",
         ],
         "ListFrom.bf" => &[".Split(", ".Keys", ".Values", "Enumerator"],
-        "DictionaryMore.bf" => &["GetValue", "ContainsValue", "GetAndRemove", "TryGet("],
+        "DictionaryMore.bf" => &["GetValue", "ContainsValue", "GetAndRemove", "TryGet(", "TryGetRef("],
         "DictionaryAlt.bf" => &["KeyAlt", "ValueAlt", "GetAlt", "RefAlt", "RemoveAlt", "TryAddAlt"],
         "EnumNames.bf" => &["Enum.Parse"],
         "MathMore.bf" => &[

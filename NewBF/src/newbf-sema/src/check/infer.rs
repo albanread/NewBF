@@ -145,6 +145,8 @@ pub(super) struct Checker<'a, 'x> {
     given_ty: Option<Ty>,
     /// N43: what is noted now is a generic method's receiver.
     note_all: bool,
+    /// N43: how many loops of the method are around.
+    rounds: u32,
     /// The expressions without a type, where someone asks for them, and how
     /// many expressions were read.
     pub untyped: Option<Vec<Untyped>>,
@@ -284,6 +286,7 @@ impl<'a, 'x> Checker<'a, 'x> {
             hidden: Default::default(),
             given_ty: None,
             note_all: false,
+            rounds: 0,
             plain_tuple: false,
             any_values: false,
             untyped: None,
@@ -777,7 +780,8 @@ impl<'a, 'x> Checker<'a, 'x> {
                     if matches!(e, Expr::Paren { .. }) || is_static && d.outer.is_some() && !d.gps.is_empty() {
                         self.note_lambda(e, &want);
                     }
-                    self.want(e, &want);
+                    let v = self.want(e, &want);
+                    self.boxed_away(&v, &want, e);
                 }
                 self.field_dtor(dtor, &want, is_static);
             }
@@ -1120,11 +1124,11 @@ impl<'a, 'x> Checker<'a, 'x> {
             Stmt::While { cond, body, .. } => {
                 let n = self.locals.len();
                 self.cond(cond);
-                self.embedded(body);
+                self.round(body);
                 self.locals.truncate(n);
             }
             Stmt::DoWhile { body, cond, .. } => {
-                self.embedded(body);
+                self.round(body);
                 // (`do { … }` alone has an empty name for its condition.)
                 if !matches!(cond, Expr::Ident(s) if self.text(*s).is_empty()) {
                     self.cond(cond);
@@ -1141,7 +1145,7 @@ impl<'a, 'x> Checker<'a, 'x> {
                 for u in update.iter().chain(update_extra) {
                     self.expr(u, &Ty::Unknown);
                 }
-                self.embedded(body);
+                self.round(body);
                 self.locals.truncate(n);
             }
             Stmt::ForEach { .. } => self.for_each(s),
@@ -1258,7 +1262,7 @@ impl<'a, 'x> Checker<'a, 'x> {
                 let ty = if ty.is_some() { want } else { elem };
                 self.bind(text, Val::of(ty), kind);
             }
-            self.embedded(body);
+            self.round(body);
             self.locals.truncate(n);
     }
 
@@ -1348,6 +1352,12 @@ impl<'a, 'x> Checker<'a, 'x> {
 
     /// The statement of an `if` or a loop. N42: without braces it is a scope
     /// all the same, and what waits for its end does not wait.
+    fn round(&mut self, s: &'a Stmt) {
+        self.rounds += 1;
+        self.embedded(s);
+        self.rounds -= 1;
+    }
+
     fn embedded(&mut self, s: &'a Stmt) {
         let plain = |sp: Span, word: &str| {
             let after = self.text(sp).trim_start().strip_prefix(word).map(str::trim_start);
@@ -2057,6 +2067,11 @@ impl<'a, 'x> Checker<'a, 'x> {
             }
             Expr::Member { base, name, conditional, .. } => {
                 let b = self.base_expr(base);
+                // N43: `=> sEvent.Invoke` is `=> sEvent`.
+                if matches!(b.ty, Ty::Event(_)) && self.text(*name) == "Invoke" {
+                    self.put(Span { lo: base.span().hi, ..*name }, String::new());
+                    return Val::unknown();
+                }
                 if let Some(v) = self.split_field(e, base, *name, &b.ty) {
                     return v;
                 }
@@ -3086,6 +3101,18 @@ impl<'a, 'x> Checker<'a, 'x> {
                 }
                 // `a = b = 0`: still the constant, for `a`.
                 let v = self.want(value, &t.ty);
+                let field = match target {
+                    Expr::Ident(s) => self.find_local(self.text(*s)).is_none(),
+                    Expr::Member { base, .. } => match &**base {
+                        // (A struct of the method's own goes with it.)
+                        Expr::Ident(s) => self.find_local(self.text(*s)).is_none_or(|l| self.is_class(&l.val.ty)),
+                        _ => true,
+                    },
+                    _ => false,
+                };
+                if field {
+                    self.boxed_away(&v, &t.ty, value);
+                }
                 let number = matches!(t.ty, Ty::Prim(_));
                 return Val { k: v.k.filter(|_| number), constant: v.constant, ..Val::of(t.ty) };
             }
@@ -3176,6 +3203,21 @@ impl<'a, 'x> Checker<'a, 'x> {
             _ => {}
         }
         Val::of(t.ty)
+    }
+
+    /// N43: `mShape = Square();` of an `IShape mShape`: the box is gone when
+    /// the method returns, and the field is not. (Upstream says nothing.)
+    fn boxed_away(&mut self, v: &Val, to: &Ty, value: &Expr) {
+        let boxes = self.ix.is_corlib(to, "Object") || matches!(to, Ty::Named(i, _) if self.ix.decls[*i].is(TypeKind::Interface));
+        let of_value = match &v.ty {
+            Ty::Prim(_) => true,
+            Ty::Named(i, _) => self.ix.decls[*i].is_value(),
+            _ => false,
+        };
+        if boxes && of_value && !matches!(value, Expr::Prefix { .. }) {
+            let (t, e) = (self.ix.show(&v.ty), self.text(value.span()).to_string());
+            self.warn_at(value.span().lo, &format!("the `{t}` is boxed for this method only, and what it is put in stays: write `new box {e}`, and delete it"));
+        }
     }
 
     /// Whether `e` is the name a declaration gives (`let x` in an argument).
@@ -5033,6 +5075,22 @@ impl<'a, 'x> Checker<'a, 'x> {
                     };
                     return of.map_or_else(Val::unknown, Val::of);
                 }
+                // N43: `GetType()` for `this.GetType()`: every type has it.
+                if matches!(n, "GetType" | "ToString" | "GetHashCode")
+                    && !self.method.is_static
+                    && self.find_local(n).is_none()
+                    && self.bare_members(n).is_none_or(|m| m.0.is_empty())
+                    && let Some(d) = self.place.decl
+                    && !self.ix.decls[d].is(TypeKind::Interface)
+                {
+                    self.put(*s, format!("this.{n}"));
+                    self.args(args);
+                    return Val::of(match n {
+                        "GetType" => self.ix.corlib_ty("Type"),
+                        "ToString" => Ty::Unknown,
+                        _ => Ty::Prim(Prim::Int),
+                    });
+                }
                 if let Some(l) = self.find_local(n) {
                     // (One of several local functions goes by its arguments.)
                     let alike = self.locals.iter().filter(|l| l.name == n).count();
@@ -5483,6 +5541,18 @@ impl<'a, 'x> Checker<'a, 'x> {
             }
         }
         self.name_printed(&cands, chosen, args, &vals, name);
+        // N43: `all.Add(Square())` in a loop: there is one box for every round.
+        if let Some(i) = chosen
+            && self.rounds > 0
+            && matches!(n, "Add" | "Insert" | "AddFront" | "Enqueue")
+            && !self.ix.files[cands[i].mem.part.file].user
+        {
+            for (k, a) in args.iter().enumerate() {
+                if let Some(to) = cands[i].tys.get(k).cloned() {
+                    self.boxed_away(&vals[k], &to, a);
+                }
+            }
+        }
         if let Some(i) = chosen
             && targs.is_empty()
             && self.quiet == 0

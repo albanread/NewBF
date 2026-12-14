@@ -1,0 +1,17 @@
+// N43: a struct that a method returns as an interface is boxed for that method
+// only: what came back was gone (a `for` over it did nothing).
+using System;
+using System.Collections;
+
+interface IShape { int Sides(); }
+struct Square : IShape { public int Sides() => 4; }
+
+class Program
+{
+	static IEnumerator<int> Each(List<int> l) => l.GetEnumerator(); // refuse: `new box` gives one that can
+	static IShape Make() { return Square(); } // refuse: the value is boxed for this method only
+	static IShape Kept() { return new box Square(); }
+	static Object Number() => 5; // refuse: cannot be returned as an object or an interface
+
+	static int Main() => 42;
+}

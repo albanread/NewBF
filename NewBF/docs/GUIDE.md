@@ -737,6 +737,18 @@ and `a ?? new .(3)` take the type of the other side (`joined_types.bf`).
   `Span<char8>`, a `char8*`, parts of these, or several texts
   (`scope String("a", "b")`); of anything else it is refused. A constructor that a
   program adds to a class of the corlib needs no `: this()`.
+- **An extension of a type with constants** (`extension Ring<T, N>` of
+  `class Ring<T, N> where N : const int`) is part of every one of its copies; a
+  method of a `static { }` block may be given as a delegate; `GetType()`,
+  `ToString(s)` and `GetHashCode()` need no `this.` (`n43_more_forms.bf`).
+- **In the library** (`n43_library.bf`): `Version`, `BitConverter`,
+  `String.Escape`/`Unescape`, `HashSet.RemoveWhere`, `TryAdd`, `GetAndRemove`,
+  `Queue.Front`/`Back`, `Dictionary.TryGetRef`, and all of `NumberStyles`.
+- **Boxes**: a struct or a number given as an interface or an `Object` is boxed
+  for the method at hand. A method that returns such a box is refused, as there
+  (`IEnumerator<int> Each() => mList.GetEnumerator();`: write `new box`, and the
+  caller deletes it); one that puts it in a field, or a loop that adds it to a
+  list, gets a warning.
 - **`nameof(x)`** wants something that is there.
 - **Characters** take no part in `*`, `/`, `%`, `<<`, nor floats in `&`, `|`, `^`.
 - **Names**: a type that two `using`s name is ambiguous; `Ns.Type` works from any
@@ -967,7 +979,7 @@ calls through a vtable, an interface, a `function` and a delegate (N38,
 **Events** (N23, `event_add_invoker.bf`): `e.Add(f)` and `e.Remove(f)` are
 `e += f` and `e -= f`. `=> obj`, with `obj` an object whose class has an
 `Invoke()` method, binds a delegate to `obj.Invoke`, and an event is passed as a delegate the same
-way (`DoIt(=> sEvt)`). Not yet: `=> sEvt.Invoke`.
+way (`DoIt(=> sEvt)` or `=> sEvt.Invoke`).
 
 **Text of values** (N37, `cross_enums.bf`, `number_formats.bf`): `{}` and
 `$"{v}"` of an enum give its case's name (its number when no case has it),

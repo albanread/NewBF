@@ -85,7 +85,7 @@ namespace P16
 
 namespace P17
 {
-	class Program { static IEnumerator<int> Get(List<int> l) { return l.GetEnumerator(); } public static int RunAll() { return 0; } }
+	class Program { static IEnumerator<int> Get(List<int> l) { return new box l.GetEnumerator(); } public static int RunAll() { return 0; } }
 }
 
 namespace P18

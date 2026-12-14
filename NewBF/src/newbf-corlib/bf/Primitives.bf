@@ -374,10 +374,20 @@ enum NumberStyles {
 	case AllowLeadingWhite = 1;
 	case AllowTrailingWhite = 2;
 	case AllowLeadingSign = 4;
+	case AllowTrailingSign = 8;
+	case AllowParentheses = 0x10;
+	case AllowDecimalPoint = 0x20;
+	case AllowThousands = 0x40;
+	case AllowExponent = 0x80;
+	case AllowCurrencySymbol = 0x100;
 	case AllowHexSpecifier = 0x200;
+	case Hex = 0x400;
 	case Integer = 7;
 	case Number = 0x6F;
-	case HexNumber = 0x203;
+	case Float = 0xA7;
+	case Currency = 0x17F;
+	case Any = 0x1FF;
+	case HexNumber = 0x603;
 }
 
 enum ParseError {

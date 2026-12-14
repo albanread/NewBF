@@ -22,6 +22,14 @@ extension Dictionary<K, V> {
 		}
 		return .Err;
 	}
+	public bool TryGetRef(K key, out K* matchKey, out V* value) {
+		for (int i = this.NextSlot(-1); this.HasSlot(i); i = this.NextSlot(i)) {
+			if (this.mKeys[i] == key) { matchKey = this.mKeys + i; value = this.mValues + i; return true; }
+		}
+		matchKey = null;
+		value = null;
+		return false;
+	}
 	public bool TryGet(K key, out K matchKey, out V value) {
 		for (int i = this.NextSlot(-1); this.HasSlot(i); i = this.NextSlot(i)) {
 			if (this.mKeys[i] == key) { matchKey = this.mKeys[i]; value = this.mValues[i]; return true; }
