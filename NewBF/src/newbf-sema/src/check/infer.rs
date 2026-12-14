@@ -5002,6 +5002,9 @@ impl<'a, 'x> Checker<'a, 'x> {
         };
         match &t {
             Ty::Named(..) => {
+                if self.face_only(name, base, &t) {
+                    return Val::unknown();
+                }
                 let (m, _) = self.ix.members(&t, n);
                 // (A property may share its name with a method, as the corlib's
                 // `Length` does.)
@@ -5369,6 +5372,37 @@ impl<'a, 'x> Checker<'a, 'x> {
         Val::of(g.gives.subst(&map))
     }
 
+    /// N44: refuses `c.F` where only an interface has a body for `F`, or where
+    /// the `F` of `c` is an `I.F`: upstream finds neither but by the
+    /// interface. (Where a base has an `F` as well, that is meant.)
+    fn face_only(&mut self, name: Span, base: &Expr, t: &Ty) -> bool {
+        let n = self.text(name);
+        let Ty::Named(i, _) = t else { return false };
+        if self.quiet > 0 || self.ix.decls[*i].is(TypeKind::Interface) || !self.known_bases(t) {
+            return false;
+        }
+        let face = match self.ix.own_of_face(t, n) {
+            Some((_, Some(b))) => {
+                if let Some(b) = self.written(&b) {
+                    self.wrap(base.span(), format!("(({b})("), "))");
+                }
+                return false;
+            }
+            Some((face, None)) => face,
+            None if self.ix.members(t, n).0.is_empty() => {
+                let all = self.ix.methods(t, n);
+                let ours = |m: &Mem| self.ix.decls[m.owner].is(TypeKind::Interface) && self.ix.files[self.ix.decls[m.owner].file].user;
+                if all.is_empty() || !all.iter().all(ours) {
+                    return false;
+                }
+                self.ix.decls[all[0].owner].name.to_string()
+            }
+            None => return false,
+        };
+        self.refuse(name, format!("`{}` has no `{n}` of its own: it is `{face}`'s, so it is asked of a `{face}`", self.ix.show(t)));
+        true
+    }
+
     fn call_gives(&mut self, span: Span, callee: &'a Expr, args: &'a [Expr], want: &Ty) -> Val {
         // `F<int, ?>(x)` and `F<int...>(x)` leave some to the arguments.
         let mut open = false;
@@ -5475,6 +5509,11 @@ impl<'a, 'x> Checker<'a, 'x> {
                         }
                         // (A base that is not known may have others.)
                         known &= self.known_bases(&on);
+                        if known && self.quiet == 0 && let Some((face, None)) = self.ix.own_of_face(&on, n) {
+                            self.refuse(*s, format!("`{}` has no `{n}` of its own: it is `{face}`'s, so it is asked of a `{face}`", self.ix.show(&on)));
+                            self.args(args);
+                            return Val::unknown();
+                        }
                         let all = self.ix.methods(&on, n);
                         let m = if all.len() > m.len() { all } else { m };
                         (*s, self.as_cands(m, &targs))
@@ -5728,6 +5767,9 @@ impl<'a, 'x> Checker<'a, 'x> {
                 if m.is_empty() && through_type {
                     // `Outer.Struct(…)`
                     self.args(args);
+                    if self.face_only(*name, base, &t) {
+                        return Val::unknown();
+                    }
                     return match self.type_expr(callee) {
                         Some(t) if matches!(&t, Ty::Named(i, _) if self.ix.decls[*i].is_value()) => Val::of(t),
                         _ => {
@@ -5740,6 +5782,10 @@ impl<'a, 'x> Checker<'a, 'x> {
                 known &= self.known_bases(&t);
                 // A base's overloads, and the interfaces', count too.
                 let all = self.ix.methods(&t, n);
+                if !conditional && known && self.face_only(*name, base, &t) {
+                    self.args(args);
+                    return Val::unknown();
+                }
                 if all.len() > m.len() {
                     m = all;
                 }

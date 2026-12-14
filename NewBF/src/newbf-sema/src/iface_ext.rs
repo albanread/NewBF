@@ -75,6 +75,9 @@ fn words(text: &str) -> Vec<newbf_lexer::Span> {
     all.into_iter().map(|t| t.span).collect()
 }
 
+/// What is written before a method copied from the interface named after it.
+pub(crate) const COPIED: &str = "/*copied of ";
+
 /// N42: `interface IParsable { static Self Read(); static Self Two() =>
 /// Read(); }`: a static method with a body is each implementing type's own,
 /// for `Self` and the interface's other statics are that type's. It is written
@@ -193,6 +196,8 @@ pub(crate) fn static_default_edits(inputs: &[(&str, &CompUnit)]) -> Vec<Edits> {
                     }
                     let text = crate::const_type::apply(text, edits);
                     let seen = [Modifier::Public, Modifier::Private, Modifier::Protected, Modifier::Internal].iter().any(|m| has(modifiers, *m));
+                    // (N44: the checks are told whose it is.)
+                    add += &format!(" {COPIED}{}*/", it.name.text(isrc));
                     add += if seen { " " } else { " public " };
                     add += &(if text.contains("//") { format!("{text}\n") } else { text.replace('\n', " ") });
                 }

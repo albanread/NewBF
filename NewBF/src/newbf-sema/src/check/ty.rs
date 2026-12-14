@@ -1454,6 +1454,46 @@ impl<'a> Index<'a> {
 
     /// Every method called `name` a value of type `t` has: those of `t`, its
     /// bases, and the interfaces it is declared with.
+    /// N44: where what the class or struct `t` itself has of the name is all
+    /// an interface's (`void I.F()`): which interface's, and the base that has
+    /// another, if one has.
+    pub fn own_of_face(&self, t: &Ty, name: &str) -> Option<(String, Option<Ty>)> {
+        let mut face = None;
+        let mut at = t.clone();
+        for _ in 0..40 {
+            let Ty::Named(id, args) = &at else { break };
+            let found = self.own(*id, args, name);
+            if !found.is_empty() {
+                let of = |m: &Mem| {
+                    let file = &self.files[m.part.file];
+                    match m.m {
+                        _ if !file.user => None,
+                        Member::Method { explicit_iface: Some(f), .. } | Member::Property { explicit_iface: Some(f), .. } => {
+                            let f = f.span().text(file.src);
+                            Some(f.strip_suffix(name).and_then(|f| f.strip_suffix('.')).unwrap_or(f))
+                        }
+                        // (A static method copied from an interface.)
+                        Member::Method { span, .. } => {
+                            let before = file.src[..span.lo as usize].trim_end().strip_suffix("*/")?;
+                            before.rsplit_once(crate::iface_ext::COPIED).map(|(_, f)| f).filter(|f| !f.contains("*/"))
+                        }
+                        _ => None,
+                    }
+                };
+                match found.iter().map(of).collect::<Option<Vec<_>>>() {
+                    Some(f) => face = face.or(f.first().map(|f| f.to_string())),
+                    None => return face.map(|f| (f, Some(at.clone()))),
+                }
+            }
+            let map: Vec<(&str, Ty)> = self.decls[*id].gps.iter().copied().zip(args.iter().cloned()).collect();
+            match self.base_class(*id) {
+                Some(b) => at = b.subst(&map),
+                None => break,
+            }
+        }
+        face.map(|f| (f, None))
+    }
+
     pub fn methods(&self, t: &Ty, name: &str) -> Vec<Mem<'a>> {
         let mut out: Vec<Mem<'a>> = Vec::new();
         let mut todo = vec![t.clone()];

@@ -18583,6 +18583,7 @@ impl<'a> Lowerer<'a> {
         let mut hoisted: HashSet<Span> = HashSet::default();
         let mut block_locals: HashSet<&str> = HashSet::default();
         let not_word = |c: char| !(c.is_alphanumeric() || c == '_');
+        let own_fns = stmts.iter().any(|s| matches!(s, Stmt::LocalFunction { .. }));
         {
             for st in stmts {
                 if let Stmt::Locals { decls, .. } = st {
@@ -18595,7 +18596,9 @@ impl<'a> Lowerer<'a> {
             }
             for d in stmts {
                 if let Stmt::Local { span, name, .. } = d {
-                    if span.text(src).trim_start().starts_with("const ") {
+                    // (N44: only where one of those is: before it the name
+                    // means what it meant outside.)
+                    if own_fns && span.text(src).trim_start().starts_with("const ") {
                         self.stmt(d, src);
                         hoisted.insert(*span);
                     } else {
@@ -18605,7 +18608,7 @@ impl<'a> Lowerer<'a> {
                 }
                 // N42: `F(let a, out int b);`
                 if let Stmt::Expr { expr: at, .. } | Stmt::If { cond: at, .. } = d
-                    && stmts.iter().any(|s| matches!(s, Stmt::LocalFunction { .. }))
+                    && own_fns
                 {
                     let words: Vec<&str> = at.span().text(src).split(not_word).filter(|w| !w.is_empty()).collect();
                     block_locals.extend(words.windows(2).filter(|w| matches!(w[0], "let" | "var")).map(|w| w[1]));
