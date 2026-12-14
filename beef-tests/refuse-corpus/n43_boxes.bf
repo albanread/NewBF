@@ -20,7 +20,6 @@ class Program
 		IShape a = scope box Square();
 		IShape b = scope box 5; // refuse: cannot convert `int` to `IShape`
 		IShape c = scope box Point(); // refuse: cannot convert `Point` to `IShape`
-		IShape d = scope box Kind.A; // refuse: `Kind` cannot be boxed as `IShape` in NewBF yet
 		return 42;
 	}
 }

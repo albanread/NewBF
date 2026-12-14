@@ -100,7 +100,15 @@ pub(crate) fn static_default_edits(inputs: &[(&str, &CompUnit)]) -> Vec<Edits> {
     let defaults = |td: &TypeDecl| {
         td.members.iter().any(|m| matches!(m, Member::Method { modifiers, body, .. } if has(modifiers, Modifier::Static) && !matches!(body, MethodBody::None)))
     };
-    if !ifaces.iter().any(|(_, td)| td.generic_params.is_empty() && defaults(td)) {
+    // (N44: and of a plain enum, which is a number here, also the others.)
+    let enums = inputs.iter().any(|(src, unit)| {
+        let mut has = false;
+        if src.contains("enum ") {
+            each_type(&unit.items, &mut |td| has |= !td.bases.is_empty() && crate::using_fwd::is_plain_enum(td));
+        }
+        has
+    });
+    if !enums && !ifaces.iter().any(|(_, td)| td.generic_params.is_empty() && defaults(td)) {
         return out;
     }
     let named = |ty: &newbf_parser::Type, src: &str| -> Option<(usize, &TypeDecl)> {
@@ -168,9 +176,11 @@ pub(crate) fn static_default_edits(inputs: &[(&str, &CompUnit)]) -> Vec<Edits> {
             let mut said: Vec<(&str, usize)> = (td.members.iter())
                 .filter_map(|m| match m {
                     Member::Method { name, params, .. } => Some((name.text(src), params.len())),
+                    Member::Property { name, .. } => Some((name.text(src), usize::MAX)),
                     _ => None,
                 })
                 .collect();
+            let plain = crate::using_fwd::is_plain_enum(td);
             for (ifi, it) in of {
                 let isrc = inputs[ifi].0;
                 let inner: Vec<&str> = (it.members.iter())
@@ -181,9 +191,15 @@ pub(crate) fn static_default_edits(inputs: &[(&str, &CompUnit)]) -> Vec<Edits> {
                     })
                     .collect();
                 for m in &it.members {
-                    let Member::Method { modifiers, span, name, params, body, .. } = m else { continue };
-                    let key = (name.text(isrc), params.len());
-                    if !has(modifiers, Modifier::Static) || matches!(body, MethodBody::None) || said.contains(&key) {
+                    let (modifiers, span, name, count, body) = match m {
+                        Member::Method { modifiers, span, name, params, body, .. } => (modifiers, span, name, params.len(), !matches!(body, MethodBody::None)),
+                        Member::Property { modifiers, span, name, accessors, .. } if plain => {
+                            (modifiers, span, name, usize::MAX, accessors.iter().all(|a| !matches!(a.body, MethodBody::None)))
+                        }
+                        _ => continue,
+                    };
+                    let key = (name.text(isrc), count);
+                    if !plain && !has(modifiers, Modifier::Static) || !body || said.contains(&key) {
                         continue;
                     }
                     said.push(key);

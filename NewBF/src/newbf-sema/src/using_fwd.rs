@@ -687,7 +687,7 @@ fn type_edits(td: &TypeDecl, src: &str, fi: usize, prefix: &str, fwd: &mut Fwd, 
     }
 }
 
-fn is_plain_enum(td: &TypeDecl) -> bool {
+pub(crate) fn is_plain_enum(td: &TypeDecl) -> bool {
     td.kind == TypeKind::Enum
         && td.generic_params.is_empty()
         && !td.members.iter().any(|m| matches!(m, Member::EnumCase { payload, .. } if !payload.is_empty()))

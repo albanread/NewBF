@@ -3842,7 +3842,7 @@ impl<'a, 'x> Checker<'a, 'x> {
                     let (t, w) = (self.ix.show(&v.ty), self.ix.show(want));
                     if no && self.ix.files[self.ix.decls[*i].file].user {
                         self.refuse(operand.span(), format!("cannot convert `{t}` to `{w}`"));
-                    } else if no || matches!(&v.ty, Ty::Prim(_)) || matches!(&v.ty, Ty::Named(f, _) if self.ix.decls[*f].is(TypeKind::Enum) && !self.ix.has_payload(*f)) {
+                    } else if no || matches!(&v.ty, Ty::Prim(_)) {
                         self.refuse(operand.span(), format!("`{t}` cannot be boxed as `{w}` in NewBF yet"));
                     }
                 }
@@ -4762,6 +4762,20 @@ impl<'a, 'x> Checker<'a, 'x> {
         self.locals.iter().rev().find(|l| l.name == name)
     }
 
+    /// N44: an instance method of an enum whose cases have no values: its
+    /// `this` is a number to lowering, which finds no `F()` by itself.
+    fn in_plain_enum(&self) -> bool {
+        !self.method.is_static && self.place.decl.is_some_and(|d| self.ix.decls[d].is(TypeKind::Enum) && self.ix.is_typed_prim(d))
+    }
+
+    /// There, the member `m` read at `s` by its bare name is written with the
+    /// `this.` that it has.
+    fn this_of_enum(&mut self, m: &Mem<'a>, s: Span) {
+        if self.in_plain_enum() && Some(m.owner) == self.place.decl && matches!(m.m, Member::Method { .. } | Member::Property { .. }) && !has(modifiers(m.m), Modifier::Static) {
+            self.edit(s.lo, "this.".into());
+        }
+    }
+
     fn name(&mut self, s: Span) -> Val {
         let n = self.text(s);
         if n == "?" {
@@ -4778,7 +4792,12 @@ impl<'a, 'x> Checker<'a, 'x> {
             }
             return v;
         }
+        if n == "Underlying" && self.in_plain_enum() && self.bare_member(n).is_none() {
+            self.edit(s.lo, "this.".into());
+            return Val::unknown();
+        }
         if let Some((m, t)) = self.bare_member(n) {
+            self.this_of_enum(&m, s);
             if matches!(m.m, Member::Field { .. } | Member::Property { .. }) {
                 self.accessible(&m, s, &t);
                 if self.only_mut(&m) {
@@ -5506,6 +5525,9 @@ impl<'a, 'x> Checker<'a, 'x> {
                         if let Some(Member::Field { .. } | Member::Property { .. }) = m.first().map(|m| m.m) {
                             let t = self.member_ty(&m[0]);
                             return self.call_value(core, &t, args);
+                        }
+                        if let Some(m) = m.first() {
+                            self.this_of_enum(&m.clone(), *s);
                         }
                         // (A base that is not known may have others.)
                         known &= self.known_bases(&on);
@@ -6862,6 +6884,19 @@ impl<'a, 'x> Checker<'a, 'x> {
         let i = self.resolved(cands, args, vals, known, name, span)?;
         if self.quiet == 0 {
             self.by_place(&cands[i], args, name);
+            // N44: beside an `F(int)`, lowering takes an enum for its number.
+            if cands.len() > 1 && cands[i].gps.is_empty() {
+                for (k, a) in args.iter().enumerate() {
+                    if let (Some(to @ Ty::Named(f, _)), Some(Val { ty: Ty::Named(e, _), .. })) = (cands[i].tys.get(k), vals.get(k))
+                        && self.ix.decls[*f].is(TypeKind::Interface)
+                        && self.ix.decls[*e].is(TypeKind::Enum)
+                        && self.ix.is_typed_prim(*e)
+                        && let Some(w) = self.written(to)
+                    {
+                        self.wrap(a.span(), format!("(({w})("), "))");
+                    }
+                }
+            }
         }
         Some(i)
     }
