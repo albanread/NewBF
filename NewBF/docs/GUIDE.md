@@ -757,6 +757,16 @@ and `a ?? new .(3)` take the type of the other side (`joined_types.bf`).
 - **Characters** (`n43_wide_chars.bf`): `'é'` is a `char16` and `'😀'` a
   `char32`, as there, and print as themselves (they printed as numbers);
   `StartsWith`, `EndsWith`, `Insert` and the padding of a `String` take them.
+- **Dictionaries and sets keep their order** (`n43_map_order.bf`): the entries
+  come in the order they were added, and one added after a `Remove` takes its
+  place, as there (they came in the order of their hashes).
+- **`x.GetType()`** (`n43_type_of_value.bf`) of a struct, a number, a tuple, an
+  array or a generic's `T` is its declared type (a struct's was rubbish); a
+  tuple in an `Object` is shown as `(int a, float b)`.
+- **Lengths by a call** (`n43_const_calls.bf`): `int[Pow(2, 3)]` and a constant
+  that a call gives, where the static method is the program's and uses whole
+  numbers, `bool`, `if`, loops and calls alone. Another is refused (it was a
+  pointer).
 - **In the library** (`n43_library.bf`): `Version`, `BitConverter`,
   `String.Escape`/`Unescape`, `HashSet.RemoveWhere`, `TryAdd`, `GetAndRemove`,
   `Queue.Front`/`Back`, `Dictionary.TryGetRef`, and all of `NumberStyles`.

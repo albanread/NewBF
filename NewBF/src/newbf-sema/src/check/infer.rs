@@ -571,6 +571,24 @@ impl<'a, 'x> Checker<'a, 'x> {
         }
     }
 
+    /// `x.GetType()` of an `x` that has no type with it, a `t`: it is that of
+    /// its declaration.
+    fn type_of(&mut self, x: &'a Expr, name: Span, call: Span, t: &Ty) -> Val {
+        if let Some(w) = self.written(t)
+            && self.quiet == 0
+        {
+            if matches!(t, Ty::Param(_)) {
+                // (Of an object, its own; else what `T` is.)
+                self.put(Span { lo: name.lo, ..call }, format!("__GetType(typeof({w}))"));
+            } else if only_reads(x) {
+                self.put(call, format!("typeof({w})"));
+            } else if matches!(t, Ty::Prim(_) | Ty::Named(..)) {
+                self.wrap(x.span(), format!("((Object)({w})("), "))");
+            }
+        }
+        Val::of(self.ix.corlib_ty("Type"))
+    }
+
     /// `t` as the code here can write it.
     pub fn written(&self, t: &Ty) -> Option<String> {
         let list = |a: &[Ty]| a.iter().map(|t| self.written(t)).collect::<Option<Vec<_>>>().map(|v| v.join(", "));
@@ -2406,6 +2424,10 @@ impl<'a, 'x> Checker<'a, 'x> {
                 && let Some(by) = self.enum_made(&v, &t, true)
             {
                 self.wrap(operand.span(), format!("({by}("), "))");
+            }
+            // (It would be read as an object.)
+            if (matches!(v.ty, Ty::Array(..)) || matches!(&v.ty, Ty::Ptr(of) if **of != Ty::Void)) && self.ix.is_corlib(&t, "Object") {
+                self.refuse(*span, "NewBF cannot box a pointer or an array into an `Object`".into());
             }
             let number = matches!(&t, Ty::Prim(_));
             let k = match &t {
@@ -5277,6 +5299,14 @@ impl<'a, 'x> Checker<'a, 'x> {
                     }
                     t => t.clone(),
                 };
+                if n == "GetType"
+                    && args.is_empty()
+                    && !through_type
+                    && !*conditional
+                    && matches!(t, Ty::Prim(_) | Ty::Tuple(_) | Ty::Array(..) | Ty::Fn { .. } | Ty::Param(_))
+                {
+                    return self.type_of(base, *name, span, &t);
+                }
                 let t = match t {
                     Ty::Prim(p) => {
                         known = false;
@@ -5567,18 +5597,10 @@ impl<'a, 'x> Checker<'a, 'x> {
             cands.retain(|c| !self.only_asked(&on, &c.mem));
         }
         if n == "GetType" && args.is_empty() && cands.iter().all(|c| !self.ix.files[c.mem.part.file].user) {
-            // A number has no type with it: it is that of its declaration.
-            let number = match &on {
-                Ty::Prim(_) => true,
-                Ty::Named(i, _) => self.ix.decls[*i].is(TypeKind::Enum) && !self.ix.has_payload(*i),
-                _ => false,
-            };
-            if number
-                && self.quiet == 0
-                && matches!(core, Expr::Member { base, .. } if matches!(**base, Expr::Ident(_) | Expr::Member { .. }))
-                && let Some(t) = self.written(&on)
+            if matches!(&on, Ty::Named(i, _) if self.ix.decls[*i].is(TypeKind::Enum) && !self.ix.has_payload(*i))
+                && let Expr::Member { base, name, .. } = core
             {
-                self.put(span, format!("typeof({t})"));
+                return self.type_of(base, *name, span, &on);
             }
             // (Lowering finds an object's type, and an interface's value is one.)
             if matches!(&on, Ty::Named(i, _) if self.ix.decls[*i].is(TypeKind::Interface))
@@ -7954,5 +7976,16 @@ impl<'a> Index<'a> {
 
     pub fn named_path(&self, path: &[&str], at: &Place<'a>) -> Option<Ty> {
         self.generic_here(path, Vec::new(), at)
+    }
+}
+
+/// Whether `e` does nothing but give a value.
+fn only_reads(e: &Expr) -> bool {
+    match e {
+        Expr::Ident(_) | Expr::This(_) | Expr::Int(_) | Expr::Float(_) | Expr::Char(_) | Expr::Bool(_) => true,
+        Expr::Member { base, .. } => only_reads(base),
+        Expr::Paren { inner, .. } => only_reads(inner),
+        Expr::Binary { lhs, rhs, .. } => only_reads(lhs) && only_reads(rhs),
+        _ => false,
     }
 }

@@ -13,27 +13,22 @@ extension Dictionary<K, V> {
 	}
 	/// Takes the key out, and gives it and its value.
 	public Result<(K key, V value)> GetAndRemove(K key) {
-		for (int i = this.NextSlot(-1); this.HasSlot(i); i = this.NextSlot(i)) {
-			if (this.mKeys[i] == key) {
-				(K key, V value) pair = (this.mKeys[i], this.mValues[i]);
-				this.RemoveSlot(i);
-				return .Ok(pair);
-			}
-		}
-		return .Err;
+		int i = this.Find(key);
+		if (i < 0) { return .Err; }
+		(K key, V value) pair = (this.mKeys[i], this.mValues[i]);
+		this.RemoveSlot(i);
+		return .Ok(pair);
 	}
 	public bool TryGetRef(K key, out K* matchKey, out V* value) {
-		for (int i = this.NextSlot(-1); this.HasSlot(i); i = this.NextSlot(i)) {
-			if (this.mKeys[i] == key) { matchKey = this.mKeys + i; value = this.mValues + i; return true; }
-		}
+		int i = this.Find(key);
+		if (i >= 0) { matchKey = this.mKeys + i; value = this.mValues + i; return true; }
 		matchKey = null;
 		value = null;
 		return false;
 	}
 	public bool TryGet(K key, out K matchKey, out V value) {
-		for (int i = this.NextSlot(-1); this.HasSlot(i); i = this.NextSlot(i)) {
-			if (this.mKeys[i] == key) { matchKey = this.mKeys[i]; value = this.mValues[i]; return true; }
-		}
+		int i = this.Find(key);
+		if (i >= 0) { matchKey = this.mKeys[i]; value = this.mValues[i]; return true; }
 		matchKey = default;
 		value = default;
 		return false;

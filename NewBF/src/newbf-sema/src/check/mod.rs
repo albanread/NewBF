@@ -25,6 +25,7 @@ mod access;
 mod conv;
 mod cycles;
 mod decl;
+mod eval;
 mod flow;
 mod infer;
 mod ops;

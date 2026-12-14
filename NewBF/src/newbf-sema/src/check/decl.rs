@@ -208,7 +208,20 @@ impl<'a> Checker<'a, '_> {
                 if self.const_int(size).is_some_and(|n| n < 0) {
                     self.refuse(size.span(), "an array cannot have less than no elements".into());
                 }
+                let told = self.out.len();
                 self.only_constant(size, "the size of a fixed-size array");
+                // (Lowering made a pointer of it.)
+                let mut open = self.text(size.span()) == "?";
+                crate::lower::walk_exprs(size, &mut |x| {
+                    let Expr::Ident(s) = x else { return true };
+                    let n = self.text(*s);
+                    open |= self.place.gps.contains(&n) || self.ix.chain(self.place.decl).any(|i| self.ix.decls[i].gps.contains(&n));
+                    true
+                });
+                if told == self.out.len() && !open && self.const_int(size).is_none() {
+                    let n = self.text(size.span());
+                    self.refuse(size.span(), format!("the size of a fixed-size array: NewBF cannot work out what `{n}` is before the program runs"));
+                }
                 self.known_type(inner)
             }
             Type::Nullable { inner, span, .. } => {

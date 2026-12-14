@@ -370,6 +370,10 @@ pub(super) struct Index<'a> {
     /// N42: the project of the code that is read: what others declare that it
     /// does not depend on is not there for it.
     pub from: std::cell::Cell<u16>,
+    /// N43: what is left of the steps of a constant's calls, and how many of
+    /// them are in one another (eval.rs).
+    pub steps: std::cell::Cell<u32>,
+    pub calls: std::cell::Cell<u32>,
     /// Member positions by name, for each type met.
     members: std::cell::RefCell<HashMap<usize, Rc<HashMap<&'a str, Vec<(usize, usize)>>>>>,
 }
@@ -1527,6 +1531,15 @@ impl<'a> Index<'a> {
                     _ => None,
                 }
             }
+            // N43: `Count(3)`, and `cBig ? 8 : 4`.
+            Expr::Call { callee, args, .. } => {
+                let args = args.iter().map(of).collect::<Option<Vec<_>>>()?;
+                self.const_call(callee, &args, place, depth)
+            }
+            Expr::Ternary { cond, then, els, .. } => match self.truth(cond, place, local, depth + 1)? {
+                true => of(then),
+                false => of(els),
+            },
             Expr::Ident(s) => {
                 if let Some(k) = local(text(*s)) {
                     return k;

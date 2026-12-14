@@ -1,77 +1,113 @@
 // NewBF corlib — HashSet<T> (N7). The API follows upstream Beef's
 // System.Collections.HashSet (BeefLibs, MIT, Copyright (c) 2019 BeefyTech
 // LLC): Add (false when already present) / Contains / Remove / Clear /
-// Count, and `foreach` over the elements. The implementation is our own, the
-// same open addressing as Dictionary: `GetHashCode()` to place, `==` to match.
+// Count, and `foreach` over the elements in the order they were added, a
+// removed one's place going to the next. The implementation is our own, as
+// Dictionary's is: `GetHashCode()` to place, `==` to match.
 class HashSet<T> {
 	public typealias Enumerator = HashSetEnumerator<T>;
 	T* mItems;
-	int32* mState;     // 0 = empty, 1 = full, 2 = removed (tombstone)
-	int mCount;
-	int mUsed;
-	int mCap;
+	int32* mHash;      // of the entry there, or -1: free
+	int32* mNext;      // the next entry of its bucket, or of the free ones
+	int32* mHead;      // the first entry of each bucket, or -1
+	int32 mFree;       // the first free entry, or -1
+	int32 mUsed;       // entries, with the free ones
+	int32 mCount;
+	int32 mCap;        // a power of two
 
 	public this() {
 		this.Alloc(8);
 	}
 	public ~this() {
 		Internal.Free(this.mItems);
-		Internal.Free(this.mState);
+		Internal.Free(this.mHash);
 	}
 
-	void Alloc(int cap) {
-		this.mCap = cap;
+	void Alloc(int32 cap) {
+		this.Places(cap);
 		this.mItems = Internal.Malloc(cap * strideof(T));
-		this.mState = Internal.Malloc(cap * 4);
-		for (int i = 0; i < cap; i++) {
-			this.mState[i] = 0;
-		}
 		this.mCount = 0;
 		this.mUsed = 0;
+		this.mFree = -1;
 	}
 
-	int Home(T item) {
-		int h = item.GetHashCode();
-		h = (h ^ (h >> 16)) % this.mCap;
-		if (h < 0) { h = h + this.mCap; }
-		return h;
+	void Places(int32 cap) {
+		this.mCap = cap;
+		this.mHash = Internal.Malloc(cap * 12);
+		this.mNext = this.mHash + cap;
+		this.mHead = this.mNext + cap;
+		for (int32 i < cap) { this.mHead[i] = -1; }
 	}
+	[Inline]
+	int32 Hashed(int h) { return (int32)((h ^ (h >> 16) ^ (h >> 32)) & 0x7FFFFFFF); }
 
 	int Find(T item) {
-		int i = this.Home(item);
-		for (int n = 0; n < this.mCap; n++) {
-			int32 st = this.mState[i];
-			if (st == 0) { return -1; }
-			if (st == 1 && this.mItems[i] == item) { return i; }
-			i = i + 1;
-			if (i == this.mCap) { i = 0; }
+		int32 h = this.Hashed(item.GetHashCode());
+		int32 i = this.mHead[h & (this.mCap - 1)];
+		while (i >= 0) {
+			if (this.mHash[i] == h && this.mItems[i] == item) { return i; }
+			i = this.mNext[i];
 		}
 		return -1;
 	}
 
+	// (No entry is free when it grows.)
 	void Grow() {
-		T* oldItems = this.mItems;
-		int32* oldState = this.mState;
-		int oldCap = this.mCap;
-		this.Alloc(oldCap * 2);
-		for (int i = 0; i < oldCap; i++) {
-			if (oldState[i] == 1) { this.Insert(oldItems[i]); }
+		int32* oldHash = this.mHash;
+		int32 used = this.mUsed;
+		this.Places(this.mCap * 2);
+		for (int32 i < used) {
+			int32 h = oldHash[i];
+			int32 b = h & (this.mCap - 1);
+			this.mHash[i] = h;
+			this.mNext[i] = this.mHead[b];
+			this.mHead[b] = i;
 		}
-		Internal.Free(oldItems);
-		Internal.Free(oldState);
+		Internal.Free(oldHash);
+		T* items = Internal.Malloc(this.mCap * strideof(T));
+		Internal.MemCpy(items, this.mItems, used * strideof(T));
+		Internal.Free(this.mItems);
+		this.mItems = items;
+	}
+
+	// A place for an entry of hash `h`, in its bucket.
+	int32 Link(int32 h) {
+		int32 i = this.mFree;
+		if (i >= 0) {
+			this.mFree = this.mNext[i];
+		} else {
+			if (this.mUsed == this.mCap) { this.Grow(); }
+			i = this.mUsed;
+			this.mUsed = i + 1;
+		}
+		int32 b = h & (this.mCap - 1);
+		this.mHash[i] = h;
+		this.mNext[i] = this.mHead[b];
+		this.mHead[b] = i;
+		this.mCount = this.mCount + 1;
+		return i;
+	}
+
+	// The entry `i` is free, the first to be taken again.
+	void Unlink(int32 i) {
+		int32 b = this.mHash[i] & (this.mCap - 1);
+		if (this.mHead[b] == i) {
+			this.mHead[b] = this.mNext[i];
+		} else {
+			int32 k = this.mHead[b];
+			while (this.mNext[k] != i) { k = this.mNext[k]; }
+			this.mNext[k] = this.mNext[i];
+		}
+		this.mHash[i] = -1;
+		this.mNext[i] = this.mFree;
+		this.mFree = i;
+		this.mCount = this.mCount - 1;
+		if (this.mCount == 0) { this.mUsed = 0; this.mFree = -1; }
 	}
 
 	void Insert(T item) {
-		if ((this.mUsed + 1) * 4 > this.mCap * 3) { this.Grow(); }
-		int i = this.Home(item);
-		while (this.mState[i] == 1) {
-			i = i + 1;
-			if (i == this.mCap) { i = 0; }
-		}
-		if (this.mState[i] == 0) { this.mUsed = this.mUsed + 1; }
-		this.mState[i] = 1;
+		int32 i = this.Link(this.Hashed(item.GetHashCode()));
 		this.mItems[i] = item;
-		this.mCount = this.mCount + 1;
 	}
 
 	public int Count { get { return this.mCount; } }
@@ -86,17 +122,15 @@ class HashSet<T> {
 	public Result<T> GetAndRemove(T item) {
 		int i = this.Find(item);
 		if (i < 0) { return .Err; }
-		this.mState[i] = 2;
-		this.mCount = this.mCount - 1;
+		this.Unlink((int32)i);
 		return .Ok(this.mItems[i]);
 	}
 	/// Takes out those that `match`, and says how many they were.
 	public int32 RemoveWhere(delegate bool(T item) match) {
 		int32 gone = 0;
-		for (int i = 0; i < this.mCap; i++) {
-			if (this.mState[i] == 1 && match(this.mItems[i])) {
-				this.mState[i] = 2;
-				this.mCount = this.mCount - 1;
+		for (int32 i < this.mUsed) {
+			if (this.mHash[i] >= 0 && match(this.mItems[i])) {
+				this.Unlink(i);
 				gone++;
 			}
 		}
@@ -105,23 +139,19 @@ class HashSet<T> {
 	public void CopyTo(T[] array) { this.CopyTo(array, 0); }
 	public void CopyTo(T[] array, int32 arrayIndex) {
 		int to = arrayIndex;
-		for (int i = 0; i < this.mCap; i++) {
-			if (this.mState[i] == 1) { array[to] = this.mItems[i]; to++; }
+		for (int32 i < this.mUsed) {
+			if (this.mHash[i] >= 0) { array[to] = this.mItems[i]; to++; }
 		}
 	}
 
 	// N40: by a value of another type that has the same hash and compares
 	// with `T` (a `StringView` for a `String`).
 	int FindAlt<A>(A item) {
-		int i = item.GetHashCode();
-		i = (i ^ (i >> 16)) % this.mCap;
-		if (i < 0) { i = i + this.mCap; }
-		for (int n = 0; n < this.mCap; n++) {
-			int32 st = this.mState[i];
-			if (st == 0) { return -1; }
-			if (st == 1 && this.mItems[i] == item) { return i; }
-			i = i + 1;
-			if (i == this.mCap) { i = 0; }
+		int32 h = this.Hashed(item.GetHashCode());
+		int32 i = this.mHead[h & (this.mCap - 1)];
+		while (i >= 0) {
+			if (this.mHash[i] == h && this.mItems[i] == item) { return i; }
+			i = this.mNext[i];
 		}
 		return -1;
 	}
@@ -129,8 +159,7 @@ class HashSet<T> {
 	public Result<T> GetAndRemoveAlt<A>(A item) {
 		int i = this.FindAlt<A>(item);
 		if (i < 0) { return .Err; }
-		this.mState[i] = 2;
-		this.mCount = this.mCount - 1;
+		this.Unlink((int32)i);
 		return .Ok(this.mItems[i]);
 	}
 
@@ -145,23 +174,21 @@ class HashSet<T> {
 	public bool Remove(T item) {
 		int i = this.Find(item);
 		if (i < 0) { return false; }
-		this.mState[i] = 2;
-		this.mCount = this.mCount - 1;
+		this.Unlink((int32)i);
 		return true;
 	}
 	public void Clear() {
-		for (int i = 0; i < this.mCap; i++) {
-			this.mState[i] = 0;
-		}
+		for (int32 i < this.mCap) { this.mHead[i] = -1; }
 		this.mCount = 0;
 		this.mUsed = 0;
+		this.mFree = -1;
 	}
 
 	public HashSetEnumerator<T> GetEnumerator() {
 		HashSetEnumerator<T> e = ?;
 		e.mItems = this.mItems;
-		e.mState = this.mState;
-		e.mCap = this.mCap;
+		e.mHash = this.mHash;
+		e.mUsed = this.mUsed;
 		e.mIndex = -1;
 		return e;
 	}
@@ -169,16 +196,16 @@ class HashSet<T> {
 
 struct HashSetEnumerator<T> : IEnumerator<T> {
 	public T* mItems;
-	public int32* mState;
-	public int mCap;
+	public int32* mHash;
+	public int mUsed;
 	public int mIndex;
 
 	public bool MoveNext() {
 		this.mIndex = this.mIndex + 1;
-		while (this.mIndex < this.mCap && this.mState[this.mIndex] != 1) {
+		while (this.mIndex < this.mUsed && this.mHash[this.mIndex] < 0) {
 			this.mIndex = this.mIndex + 1;
 		}
-		return this.mIndex < this.mCap;
+		return this.mIndex < this.mUsed;
 	}
 	public Result<T> GetNext() {
 		if (this.MoveNext()) { return .Ok(this.Current); }

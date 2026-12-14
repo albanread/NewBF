@@ -10654,7 +10654,9 @@ fn shown_as(t: &StructTable, i: usize, base_name: &dyn Fn(&str) -> String) -> St
         return format!("{}?", shown_ty(t, el));
     }
     let full = &t.defs[i].name;
-    let Some((base, codes)) = full.split_once('$').filter(|(b, _)| !b.is_empty()) else {
+    // N43: a tuple, `$tuple$i64f32|a,b`: `(int a, float b)`.
+    let tuple = full.strip_prefix("$tuple$").map(|k| k.split_once('|').unwrap_or((k, "")));
+    let Some((base, codes)) = tuple.map(|k| ("", k.0)).or_else(|| full.split_once('$').filter(|(b, _)| !b.is_empty())) else {
         return newbf_ir::user_name(&base_name(full)).into_owned();
     };
     let base = newbf_ir::user_name(&base_name(base)).into_owned();
@@ -10688,6 +10690,11 @@ fn shown_as(t: &StructTable, i: usize, base_name: &dyn Fn(&str) -> String) -> St
         });
     }
     let args: Vec<String> = args.into_iter().map(|a| shown_ty(t, a)).collect();
+    if let Some((_, names)) = tuple {
+        let names = names.split(',').chain(std::iter::repeat(""));
+        let parts = args.into_iter().zip(names).map(|(a, n)| if n.is_empty() || n.starts_with(|c: char| c.is_ascii_digit()) { a } else { format!("{a} {n}") });
+        return format!("({})", parts.collect::<Vec<_>>().join(", "));
+    }
     format!("{base}<{}>", args.join(", "))
 }
 
@@ -30507,6 +30514,15 @@ impl<'a> Lowerer<'a> {
     }
 
     /// N32: the `Type` of a primitive or a value struct.
+    /// N43: the `Type` of a struct, as `typeof` gives it (its global was named
+    /// and never made: `p.GetType()` gave a type of rubbish).
+    fn struct_type(&mut self, id: StructId, result_ty: IrType) -> (Value, IrType) {
+        if self.structs.reflects() {
+            self.structs.reflected.borrow_mut().insert(id);
+        }
+        self.value_type_of(IrType::Struct(id), result_ty).unwrap_or((Value::Const(Const::Null), result_ty))
+    }
+
     fn value_type_of(&mut self, t: IrType, result_ty: IrType) -> Option<(Value, IrType)> {
         let g = note_value_type(value_type_spec(self.structs, t)?);
         Some((self.fb.global_addr(g), result_ty))
@@ -30731,6 +30747,9 @@ impl<'a> Lowerer<'a> {
     fn custom_heap_alloc(&mut self, alloc: Value, aid: StructId, obj: Option<StructId>, size: Value) -> Option<Value> {
         let type_ref = self.structs.by_name.get("Type").copied().map_or(IrType::Ptr, IrType::Ref);
         let tyv = |this: &mut Self, id: StructId| {
+            if matches!(this.structs.kinds[id.0 as usize], StructKind::Value) {
+                return this.struct_type(id, type_ref);
+            }
             let g = type_global_name(&this.structs.prefixes[id.0 as usize]);
             (this.fb.global_addr(g), type_ref)
         };
@@ -34711,6 +34730,19 @@ impl<'a> Lowerer<'a> {
         // the receiver's type declares its own `GetType` (the user-override gate:
         // then fall through to the normal instance path so the user method runs).
         // Nullary only (`GetType()` takes no args).
+        // N43: `t.GetType()` of a `T t`, with `typeof(T)` (the check writes it).
+        if mname == "__GetType"
+            && let [of] = args
+        {
+            if let Some((recv, id)) = self.struct_base(base, src)
+                && !matches!(self.structs.kinds[id.0 as usize], StructKind::Value)
+            {
+                let ty = self.structs.by_name.get("Type").copied().map_or(IrType::Ptr, IrType::Ref);
+                let id = self.load_type_id(recv);
+                return (self.fb.call("__newbf_type_by_id", vec![id], ty), ty);
+            }
+            return self.expr(of, src);
+        }
         if mname == "GetType"
             && args.is_empty()
             && let Some((recv, owner_id)) = self.struct_base(base, src)
@@ -34743,10 +34775,7 @@ impl<'a> Lowerer<'a> {
                 // static type, known at compile time — `typeof(static type)` =
                 // `GlobalAddr` of its Type global (a v1 simplification vs Beef's
                 // runtime null; reflection.md §10). No `LoadTypeId`.
-                StructKind::Value => {
-                    let g = type_global_name(&self.structs.prefixes[owner_id.0 as usize]);
-                    return (self.fb.global_addr(g), result_ty);
-                }
+                StructKind::Value => return self.struct_type(owner_id, result_ty),
                 // An interface-typed receiver falls through to normal dispatch
                 // (an interface that declares `GetType` resolves as a slot).
                 StructKind::Interface => {}
@@ -36575,7 +36604,8 @@ impl<'a> Lowerer<'a> {
             if matches!(v, Value::Const(Const::Str(_))) {
                 return self.construct_string(v);
             }
-            let known = self.arg_boxes.iter().rev().find(|(a, _)| *a == v).map(|(_, k)| k.clone());
+            // (A `T` that is a pointer or an array has a name there, and no box.)
+            let known = self.arg_boxes.iter().rev().find(|(a, _)| t != IrType::Ptr && *a == v).map(|(_, k)| k.clone());
             if let Some(key) = known.or_else(|| self.box_key(t, None)) {
                 return self.box_value(v, t, &key, None).0;
             }
