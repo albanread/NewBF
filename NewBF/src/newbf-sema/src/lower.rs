@@ -167,6 +167,9 @@ struct EnumMethod {
     is_mut: bool,
     ret: IrType,
     params: Vec<IrType>,
+    /// N44: the method as one of any other type (an instance method's first
+    /// parameter is the value, or its address).
+    sig: MethodSig,
 }
 
 /// N29: a typealias template: its own and its owners' type parameters, the
@@ -463,6 +466,8 @@ struct StructTable {
     /// N35: per method and constructor symbol its parameters' names, kept
     /// only for a program that names an argument (`F(b: 2)`).
     param_names: HashMap<String, Vec<String>>,
+    /// N44: those of interfaces' methods, as they are met.
+    iface_param_names: RefCell<HashMap<String, Vec<String>>>,
     names_args: bool,
     /// `static` fields → a mutable global. Key is the global symbol
     /// `{prefix}{field}` (e.g. "Counter.Total"); value is its IR type.
@@ -1083,7 +1088,7 @@ impl StructTable {
                 let ty = match e {
                     TupElem::Plain(t) => Some(*t),
                     TupElem::Struct(n) => t.defs.iter().position(|d| &d.name == n).map(|i| IrType::Struct(StructId(i as u32))),
-                    TupElem::Ref(_) | TupElem::Names(_) => None,
+                    TupElem::Ref(_) | TupElem::Names(_) | TupElem::Sized(_) => None,
                 };
                 if let Some(ty) = ty {
                     record_inst_tys("Nullable", decl, decl_src, &[ty], &generics, &gmethods, &mut t, &mut seen, &mut monos);
@@ -1099,7 +1104,7 @@ impl StructTable {
                     TupElem::Plain(t) => Some(*t),
                     TupElem::Struct(n) => t.defs.iter().position(|d| &d.name == n).map(|i| IrType::Struct(StructId(i as u32))),
                     TupElem::Ref(n) => t.defs.iter().position(|d| &d.name == n).map(|i| IrType::Ref(StructId(i as u32))),
-                    TupElem::Names(_) => None,
+                    TupElem::Names(_) | TupElem::Sized(_) => None,
                 };
                 if let Some(ty) = ty {
                     record_inst_tys("Span", decl, decl_src, &[ty], &generics, &gmethods, &mut t, &mut seen, &mut monos);
@@ -1277,6 +1282,10 @@ impl StructTable {
         // N29: tuple shapes an earlier lowering round met (`lower_program`).
         let extra = EXTRA_TUPLES.with(|e| e.borrow().clone());
         for shape in &extra {
+            let (shape, sized) = match shape.split_last() {
+                Some((TupElem::Sized(n), rest)) => (rest, Some(*n)),
+                _ => (&shape[..], None),
+            };
             let (shape, names): (&[TupElem], &[String]) = match shape.split_last() {
                 Some((TupElem::Names(n), rest)) => (rest, n),
                 _ => (shape, &[]),
@@ -1289,11 +1298,13 @@ impl StructTable {
                         let id = StructId(t.defs.iter().position(|d| &d.name == n)? as u32);
                         Some(if matches!(e, TupElem::Struct(_)) { IrType::Struct(id) } else { IrType::Ref(id) })
                     }
-                    TupElem::Names(_) => None,
+                    TupElem::Names(_) | TupElem::Sized(_) => None,
                 })
                 .collect();
-            if let Some(tys) = tys {
-                register_tuple_shape_named(&tys, names, &mut t);
+            match (tys, sized) {
+                (Some(tys), Some(n)) => _ = sized_of(tys[0], n, &mut t),
+                (Some(tys), None) => _ = register_tuple_shape_named(&tys, names, &mut t),
+                _ => {}
             }
         }
         for (i, f) in files.iter().enumerate() {
@@ -2870,20 +2881,7 @@ fn register_tuple_type_env(ty: &AstType, src: &str, t: &mut StructTable, env: Ty
                 return;
             }
             for &n in dims.iter().rev() {
-                let key = (type_codes(&[ety]), n);
-                let id = match t.sized.get(&key) {
-                    Some(&id) => id,
-                    None => {
-                        let id = register_mono(t, &format!("$sized${}${n}", key.0), StructKind::Value);
-                        for i in 0..n {
-                            t.defs[id.0 as usize].fields.push(FieldDef { name: i.to_string(), ty: ety });
-                            t.field_elems[id.0 as usize].push(None);
-                        }
-                        t.sized.insert(key, id);
-                        t.sized_info.insert(id, (ety, n));
-                        id
-                    }
-                };
+                let id = sized_of(ety, n, t);
                 ety = IrType::Struct(id);
             }
         }
@@ -2905,6 +2903,22 @@ fn register_tuple_type_env(ty: &AstType, src: &str, t: &mut StructTable, env: Ty
         }
         _ => {}
     }
+}
+
+/// The fixed-size array of `n` `ety`s.
+fn sized_of(ety: IrType, n: u64, t: &mut StructTable) -> StructId {
+    let key = (type_codes(&[ety]), n);
+    if let Some(&id) = t.sized.get(&key) {
+        return id;
+    }
+    let id = register_mono(t, &format!("$sized${}${n}", key.0), StructKind::Value);
+    for i in 0..n {
+        t.defs[id.0 as usize].fields.push(FieldDef { name: i.to_string(), ty: ety });
+        t.field_elems[id.0 as usize].push(None);
+    }
+    t.sized.insert(key, id);
+    t.sized_info.insert(id, (ety, n));
+    id
 }
 
 /// Compose single inheritance across the table: each class with a base gains
@@ -3727,6 +3741,8 @@ fn fill_iface_members(files: &[SourceFile<'_>], monos: &MonoList<'_>, t: &mut St
             own.insert(*id, slots);
         }
     }
+    let named = t.iface_param_names.take();
+    t.param_names.extend(named);
     // Flatten transitively (base-interface methods first), memoized by id.
     let ids: Vec<StructId> = own.keys().copied().collect();
     let mut composed: IfaceComposed = HashMap::default();
@@ -3871,25 +3887,30 @@ fn iface_own_slots(
             // A default (bodied) interface method carries a symbol so the
             // itable slot can resolve to it; an abstract (body-less) one has
             // no emitted symbol and dispatches only through the slot.
-            let default_sym = if matches!(body, MethodBody::None) {
-                None
-            } else {
-                Some(format!("{}{}", t.prefixes[id.0 as usize], nm))
-            };
+            // (N44: each overload its own; the first body was every one's.)
+            let mut sym = format!("{}{}", t.prefixes[id.0 as usize], nm);
+            let elems = param_elems(params, src, t, env);
+            for more in [type_codes(&ps[1..]), elem_codes(&elems)] {
+                if slots.iter().any(|s| s.1.full_name == sym) {
+                    sym = format!("{sym}${more}");
+                }
+            }
+            let default_sym = (!matches!(body, MethodBody::None)).then(|| sym.clone());
+            if t.names_args {
+                t.iface_param_names.borrow_mut().insert(sym.clone(), param_names(params, src));
+            }
             let sig = MethodSig {
                 // An abstract interface method's `full_name` is never emitted
                 // (it dispatches only via the slot); a default's matches the
                 // symbol IT-T6 will emit.
-                full_name: default_sym
-                    .clone()
-                    .unwrap_or_else(|| format!("{}{}", t.prefixes[id.0 as usize], nm)),
+                full_name: sym,
                 ret: lower_value_ty(return_ty, src, t, env),
                 params: ps,
                 is_instance: true,
                 variadic,
                 // (N42: for a lambda among the arguments.)
                 param_fn_sigs: params.iter().map(|p| param_fn_sig(p, src, t, env)).collect(),
-                defaults: param_default_texts(params, src), ins: in_params(params), elems: param_elems(params, src, t, env), mutates: modifiers.iter().any(|(mo, _)| matches!(mo, Modifier::Mut)) };
+                defaults: param_default_texts(params, src), ins: in_params(params), elems, mutates: modifiers.iter().any(|(mo, _)| matches!(mo, Modifier::Mut)) };
             slots.push((nm, sig, default_sym));
         }
         // N37: a property's accessors are slots too (`get_X`, `set_X`; an
@@ -7338,7 +7359,7 @@ fn enum_is_layoutable(td: &TypeDecl) -> bool {
     // N43: with interfaces, statics, constants, mixins and types within too:
     // with any of these it was a number, and had no `.Case(…)`.
     td.members.iter().all(|m| match m {
-            Member::EnumCase { .. } | Member::Method { .. } | Member::Mixin { .. } | Member::Nested(_) => true,
+            Member::EnumCase { .. } | Member::Method { .. } | Member::Mixin { .. } | Member::Nested(_) | Member::TypeAlias { .. } => true,
             Member::Field { modifiers, .. } | Member::Constructor { modifiers, .. } | Member::Destructor { modifiers, .. } => {
                 modifiers.iter().any(|(m, _)| matches!(m, Modifier::Static | Modifier::Const))
             }
@@ -8891,14 +8912,63 @@ fn fill_type_struct(td: &TypeDecl, src: &str, t: &mut StructTable) {
                 && !(matches!(body, MethodBody::None) && name.text(src).starts_with("operator"))
             {
                 let has = |k: fn(&Modifier) -> bool| modifiers.iter().any(|(mo, _)| k(mo));
-                ms.push(EnumMethod {
-                    name: name.text(src).to_string(),
-                    sym: format!("$enum.{en}.{}", name.text(src)),
-                    is_static: has(|m| matches!(m, Modifier::Static)),
-                    is_mut: has(|m| matches!(m, Modifier::Mut)),
-                    ret: lower_value_ty(return_ty, src, t, &[]),
-                    params: params.iter().map(|p| param_ir_ty(p, src, t, &[])).collect(),
-                });
+                let (is_static, is_mut) = (has(|m| matches!(m, Modifier::Static)), has(|m| matches!(m, Modifier::Mut)));
+                let nm = name.text(src);
+                let explicit: Vec<IrType> = params.iter().map(|p| param_ir_ty(p, src, t, &[])).collect();
+                let elems = param_elems(params, src, t, &[]);
+                let ret = lower_value_ty(return_ty, src, t, &[]);
+                // N44: an overload has its own symbol (they had one: each
+                // called the first).
+                let mut sym = format!("$enum.{en}.{nm}");
+                let had = |sym: &str| {
+                    let before = t.enum_methods.raw(&en).into_iter().flatten();
+                    before.chain(&ms).any(|m: &EnumMethod| m.sym == sym)
+                };
+                if had(&sym) {
+                    sym = format!("{sym}${}", type_codes(&explicit));
+                    if had(&sym) {
+                        sym = format!("{sym}$e{}$r{}", elem_codes(&elems), type_codes(&[ret]));
+                    }
+                }
+                let param_fn_sigs: Vec<_> = params.iter().map(|p| param_fn_sig(p, src, t, &[])).collect();
+                let param_fn_sigs = if param_fn_sigs.iter().any(|s| s.is_some()) { param_fn_sigs } else { Vec::new() };
+                if !param_fn_sigs.is_empty() {
+                    note_fn_refs(t, &sym, params, src, &[]);
+                }
+                if t.names_args {
+                    t.param_names.insert(sym.clone(), param_names(params, src));
+                }
+                t.param_enum_tys.insert(sym.clone(), params.iter().map(|p| param_ty_text(&p.ty, src)).collect());
+                if let AstType::Array { inner, .. } | AstType::Pointer { inner, .. } = return_ty {
+                    let el = lower_ty_env(inner, src, t, &[]);
+                    t.ret_elems.insert(sym.clone(), el);
+                    if matches!(return_ty, AstType::Array { .. }) {
+                        t.ret_arrays.insert(sym.clone());
+                    }
+                }
+                if let Some(rs) = local_fn_sig_ty(return_ty, src, t, &[]) {
+                    t.ret_dlg_sigs.insert(sym.clone(), rs);
+                }
+                let mut ps = explicit.clone();
+                if !is_static {
+                    ps.insert(0, if is_mut { IrType::Ptr } else { t.enum_ty(&en) });
+                }
+                let sig = MethodSig {
+                    full_name: sym.clone(),
+                    ret,
+                    params: ps,
+                    is_instance: !is_static,
+                    variadic: params
+                        .last()
+                        .filter(|p| matches!(p.modifier, Some((ParamModifier::Params, _))))
+                        .and_then(|p| params_elem_env(&p.ty, src, t, &[])),
+                    param_fn_sigs,
+                    defaults: param_default_texts(params, src),
+                    ins: in_params(params),
+                    elems,
+                    mutates: is_mut,
+                };
+                ms.push(EnumMethod { name: nm.to_string(), sym, is_static, is_mut, ret, params: explicit, sig });
             }
         }
         if !ms.is_empty() {
@@ -12319,7 +12389,11 @@ fn collect_static_init_edit(td: &TypeDecl, owner: &str, src: &str, cx: &mut GenC
     // instantiated; `inject_static_inits` calls each copy.
     let _ = owner;
     // N29: an extension's statics too (its method joins the type's).
-    if !matches!(td.kind, TypeKind::Class | TypeKind::Struct | TypeKind::Extension) {
+    // N44: and a generic enum's, of which each instance has its own. (Those of
+    // another are in a class beside it by now.)
+    if !matches!(td.kind, TypeKind::Class | TypeKind::Struct | TypeKind::Extension)
+        && !(td.kind == TypeKind::Enum && !td.generic_params.is_empty())
+    {
         return;
     }
     let mut body = String::new();
@@ -13199,6 +13273,8 @@ enum TupElem {
     Ref(String),
     /// N30: the element names of a named shape, as the shape's last entry.
     Names(Vec<String>),
+    /// N44: no tuple, but a fixed-size array of so many of the one before.
+    Sized(u64),
 }
 
 impl TupElem {
@@ -13216,7 +13292,7 @@ impl TupElem {
             TupElem::Plain(ty) => Some(*ty),
             TupElem::Struct(n) => id(n).map(IrType::Struct),
             TupElem::Ref(n) => id(n).map(IrType::Ref),
-            TupElem::Names(_) => None,
+            TupElem::Names(_) | TupElem::Sized(_) => None,
         }
     }
 }
@@ -16042,6 +16118,18 @@ fn lower_type_at(
         Some(id) => &structs.methods[id.0 as usize],
         None => &empty,
     };
+    // N44: a plain enum's are its own.
+    let of_enum: HashMap<String, Vec<MethodSig>> = match owner_id {
+        None if matches!(td.kind, TypeKind::Enum | TypeKind::Extension) => {
+            let mut all: HashMap<String, Vec<MethodSig>> = HashMap::default();
+            for m in structs.enum_methods.raw(&crate::scope::reg_name(td, src)).into_iter().flatten() {
+                all.entry(m.name.clone()).or_default().push(m.sig.clone());
+            }
+            all
+        }
+        _ => HashMap::default(),
+    };
+    let sigs = if of_enum.is_empty() { sigs } else { &of_enum };
     // N8: the non-constant instance field initializers, as one
     // `{prefix}$finit(this)` method of `this.f = <init>;` statements.
     let finit = owner_id.and_then(|id| {
@@ -16295,6 +16383,13 @@ fn lower_type_at(
                         })
                     })
                     .map(|s| s.full_name.clone()))
+                    // N44: an interface's, of which there may be several.
+                    .or_else(|| {
+                        let slots = &structs.imethods[owner_id.filter(|_| td.kind == TypeKind::Interface)?.0 as usize];
+                        let own = |s: &MethodSig| s.full_name.strip_prefix(new_prefix).is_some_and(|r| r.split('$').next() == Some(key));
+                        let same = |s: &MethodSig| s.params[1..] == explicit[..] && s.elems == elems;
+                        slots.iter().find(|(n, s)| n == key && own(s) && same(s)).map(|(_, s)| s.full_name.clone())
+                    })
                     .unwrap_or_else(|| format!("{new_prefix}{}", name.text(src)));
                 // FV-T3: a `function R(P)` *return type* is a closure-carrying
                 // position, so it lowers to `$Func` (`lower_value_ty`) — letting
@@ -16316,7 +16411,10 @@ fn lower_type_at(
                     && matches!(td.kind, TypeKind::Enum | TypeKind::Extension)
                     && let Some(em) = structs
                         .enum_methods.raw(&crate::scope::reg_name(td, src))
-                        .and_then(|v| v.iter().find(|e| e.name == name.text(src) && e.params == explicit))
+                        .and_then(|v| {
+                            let same = |e: &&EnumMethod| e.name == name.text(src) && e.params == explicit && e.sig.elems == elems;
+                            v.iter().find(|e| same(e) && e.ret == ret)
+                        })
                 {
                     full_name = em.sym.clone();
                     if !em.is_static {
@@ -17979,6 +18077,19 @@ impl<'a> Lowerer<'a> {
                     return Some(BareName::Static(sym, ty));
                 }
             }
+        } else if let Some(full) = crate::scope::current()
+            && self.structs.enums.contains_key(full.rsplit('.').next().unwrap_or(""))
+            && let Some(id) = self.outer_of_enum(&full)
+        {
+            // N44: (of a plain enum, which is no struct.)
+            let mut prefix = self.structs.prefixes[id.0 as usize].as_str();
+            while !prefix.is_empty() {
+                let sym = format!("{prefix}{name}");
+                if let Some(&ty) = self.structs.statics.get(&sym) {
+                    return Some(BareName::Static(sym, ty));
+                }
+                prefix = prefix.trim_end_matches('.').rfind('.').map_or("", |cut| &prefix[..=cut]);
+            }
         }
         None
     }
@@ -18085,7 +18196,16 @@ impl<'a> Lowerer<'a> {
         match strip_parens(e) {
             Expr::Cast { ty, .. } => self.enum_name_of_ty(ty, src),
             // N40: in a method of the enum.
-            Expr::This(_) => Some(self.fb.name().strip_prefix("$enum.")?.rsplit_once('.')?.0.to_string()),
+            // (N44: or in a lambda there.)
+            Expr::This(_) => match self.fb.name().strip_prefix("$enum.") {
+                Some(n) => Some(n.rsplit_once('.')?.0.to_string()),
+                None if self.cur_type.is_none() => {
+                    let full = crate::scope::current()?;
+                    let en = crate::scope::rn(full.rsplit('.').next()?).into_owned();
+                    self.structs.enums.contains_key(en.as_str()).then_some(en)
+                }
+                None => None,
+            },
             Expr::Ident(s) => {
                 let n = s.text(src);
                 if self.lookup(n).is_some() {
@@ -21825,7 +21945,8 @@ impl<'a> Lowerer<'a> {
     /// N15: a lambda that names `this` or an instance member captures `this`.
     fn caps_this(&self, seen: &mut HashSet<String>, caps: &mut Vec<(String, Value, IrType)>) {
         if let Some((slot, ty)) = self.this_slot.clone()
-            && matches!(ty, IrType::Ref(_))
+            // (N44: a plain enum's is its number.)
+            && (matches!(ty, IrType::Ref(_)) || self.cur_type.is_none() && ty.is_int())
             && seen.insert("this".to_string())
         {
             caps.push(("this".to_string(), slot, ty));
@@ -21868,7 +21989,10 @@ impl<'a> Lowerer<'a> {
                 } else if !bound.contains(n)
                     && self.lookup(n).is_none()
                     && (matches!(self.bare_member(n), Some(BareName::Field | BareName::Property))
-                        || self.cur_type.is_some_and(|id| self.structs.methods[id.0 as usize].contains_key(n)))
+                        || self.cur_type.is_some_and(|id| {
+                            let i = id.0 as usize;
+                            self.structs.methods[i].contains_key(n) || self.structs.imethods[i].iter().any(|m| m.0 == n)
+                        }))
                 {
                     self.caps_this(seen, caps);
                 }
@@ -22284,6 +22408,26 @@ impl<'a> Lowerer<'a> {
             // (N40: `F(let x)` is this type's own `F`.)
             _ => self.cur_type,
         };
+        // N44: a plain enum's methods and an interface's are not in `methods`.
+        let others: Vec<&MethodSig> = match strip_parens(callee) {
+            Expr::Member { base, .. } if recv_owner.is_none() => {
+                let en = self.enum_named(base, src).or_else(|| self.enum_of_expr(base, src));
+                en.and_then(|en| self.structs.enum_methods.get(&en)).into_iter().flatten().filter(|m| m.name == mname).map(|m| &m.sig).collect()
+            }
+            Expr::Ident(_) if recv_owner.is_none() => self.methods.get(&mname).into_iter().flatten().collect(),
+            _ => recv_owner
+                .filter(|id| matches!(self.structs.kinds[id.0 as usize], StructKind::Interface))
+                .map_or(Vec::new(), |id| self.structs.imethods[id.0 as usize].iter().filter(|m| m.0 == mname).map(|m| &m.1).collect()),
+        };
+        let mut given: Vec<IrType> = others
+            .iter()
+            .filter(|s| s.params.len() == usize::from(s.is_instance) + nargs)
+            .filter_map(|s| s.elems.get(i).copied().flatten().map(|e| e.1))
+            .collect();
+        given.dedup();
+        if let [t] = given[..] {
+            return Some(t);
+        }
         // (It may be a base's method.)
         let recv_owner = std::iter::successors(recv_owner, |id| self.structs.bases[id.0 as usize])
             .map(|id| id.0 as usize)
@@ -22696,14 +22840,26 @@ impl<'a> Lowerer<'a> {
         // N27: `float[2](a, b)` builds the fixed-size array `float[2]`.
         if let Expr::Call { callee, args, .. } = e
             && let Some(ty) = sized_ctor_type(callee)
-            && let AstType::Sized { inner, .. } = &ty
+            && let AstType::Sized { inner, size, .. } = &ty
             && self.written_type(inner, src)
         {
+            if size.span().text(src).trim() == "?" {
+                INFERRED_LENS.with(|m| m.borrow_mut().insert((src.as_ptr() as usize, size.span().lo), args.len() as u64));
+            }
             match lower_ty_env(&ty, src, self.structs, self.env) {
                 t @ IrType::Struct(id) if self.structs.sized_info.contains_key(&id) => {
                     return self.lower_sized_init(t, args, e, src);
                 }
                 _ => {
+                    // N44: in a constructor, a property or generic code it is
+                    // met here first: the next round has it.
+                    let of = tuple_elem_ty(inner, src, self.structs, self.env);
+                    if let (AstType::Tuple { elems, names, .. }, IrType::Ptr) = (&**inner, of) {
+                        let tys: Vec<IrType> = elems.iter().map(|t| tuple_elem_ty(t, src, self.structs, self.env)).collect();
+                        self.note_missing_tuple_named(&tys, &tuple_type_names(names, src));
+                    } else if let Some(n) = sized_len(size, src).filter(|_| of != IrType::Void) {
+                        MISSING_TUPLES.with(|m| m.borrow_mut().push(vec![TupElem::of(of, self.structs), TupElem::Sized(n)]));
+                    }
                     self.diag_at(e.span(), src, "NewBF cannot build this fixed-size array type here");
                     return (Value::int(0, IrType::I64), IrType::I64);
                 }
@@ -23556,6 +23712,7 @@ impl<'a> Lowerer<'a> {
                 // pointer; `emit_iface_dispatch` returns `None` if `name`
                 // isn't an interface slot, so a non-interface bare call inside
                 // such a body falls through unchanged.)
+                self.note_arg_elems(args, arg_tys.clone(), src);
                 if let Some((slot, ty @ IrType::Ref(id))) = self.this_slot.clone()
                     && matches!(self.structs.kinds[id.0 as usize], StructKind::Interface)
                 {
@@ -23570,8 +23727,6 @@ impl<'a> Lowerer<'a> {
                 // method's leading `this` won't match here, so a bare call
                 // reaches it only via `this.M(..)`). Coercion then makes each
                 // arg exactly the param type. No match → a defaulted external.
-                let arg_tys: Vec<IrType> = arg_vals.iter().map(|(_, t)| *t).collect();
-                self.note_arg_elems(args, arg_tys.clone(), src);
                 let resolved = self
                     .methods
                     .get(name)
@@ -28216,12 +28371,26 @@ impl<'a> Lowerer<'a> {
                 }
             }
             Expr::Member { base, name, .. } => {
+                let n = name.text(src);
+                // N44: of a plain enum, an interface, or what `new C()` makes.
+                if let Some(en) = self.enum_named(base, src).or_else(|| self.enum_of_expr(base, src)) {
+                    let all = self.structs.enum_methods.get(&en).into_iter().flatten();
+                    return all.filter(|m| m.name == n).map(|m| m.sig.clone()).collect();
+                }
                 let owner = if self.names_type_path(base, src) {
                     qualified_gen_owner(base, src, self.env, self.structs)
                 } else {
-                    self.expr_struct_id(base, src)
+                    self.expr_struct_id(base, src).or_else(|| match strip_parens(base) {
+                        Expr::Prefix { kw: PrefixKw::New | PrefixKw::Scope, operand, .. } => self.new_class_id(operand, src),
+                        _ => None,
+                    })
                 };
-                chain(owner, name.text(src))
+                match owner {
+                    Some(id) if matches!(self.structs.kinds[id.0 as usize], StructKind::Interface) => {
+                        self.structs.imethods[id.0 as usize].iter().filter(|m| m.0 == n).map(|m| m.1.clone()).collect()
+                    }
+                    _ => chain(owner, n),
+                }
             }
             _ => Vec::new(),
         }
@@ -29640,11 +29809,31 @@ impl<'a> Lowerer<'a> {
         (self.fb.load(slot, target), target)
     }
 
+    /// N44: the type that the type with the full name `full` is in.
+    fn outer_of_enum(&self, full: &str) -> Option<StructId> {
+        let of = full.rsplit_once('.')?.0;
+        let reg = of.rsplit('.').next()?;
+        let _sg = crate::scope::enter(of.to_string());
+        self.structs.by_name.get(reg).copied().filter(|i| !self.structs.prefixes[i.0 as usize].is_empty())
+    }
+
     /// N11: a bare call `Log(5)` inside a nested type (or its bases) to a
     /// static method of an enclosing type.
     fn outer_static_sig(&self, name: &str, arg_tys: &[IrType]) -> Option<MethodSig> {
-        let start = self.cur_type?;
-        let mut outer = Some(start);
+        // N44: in a method of an enum whose cases have no values, which is no
+        // struct here (or in a lambda there).
+        let mut outer = self.cur_type;
+        if outer.is_none()
+            && let Some(full) = crate::scope::current()
+        {
+            let en = full.rsplit('.').next().unwrap_or("");
+            let own: Vec<MethodSig> =
+                self.structs.enum_methods.get(en).into_iter().flatten().filter(|m| m.is_static && m.name == name).map(|m| m.sig.clone()).collect();
+            if let Some(sig) = pick_overload_dflt(&own, arg_tys, false) {
+                return Some(sig.clone());
+            }
+            outer = self.outer_of_enum(&full);
+        }
         while let Some(o) = outer {
             let mut cur = Some(o);
             while let Some(id) = cur {
@@ -32291,60 +32480,93 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// The enum with members that `e` names: `E`, `Outer.E`, or a `T` that is
+    /// one here.
+    fn enum_named(&self, e: &Expr, src: &str) -> Option<String> {
+        match strip_parens(e) {
+            Expr::Ident(b) if self.lookup(b.text(src)).is_some() => None,
+            Expr::Ident(b) if self.structs.enum_methods.contains_key(b.text(src)) => Some(b.text(src).to_string()),
+            // (N44: a `T` that is an enum here.)
+            Expr::Ident(b) if self.env.iter().any(|(g, _)| g == b.text(src)) => {
+                let en = self.told(Some(format!("'{}", b.text(src))), None)?;
+                Some(en).filter(|n| self.structs.enums.contains_key(n.as_str()))
+            }
+            e @ Expr::Member { .. } if self.names_type_path(e, src) => {
+                let reg = crate::scope::rn_path(&crate::scope::expr_path(e, src)?)?;
+                self.structs.enum_methods.raw(&reg).map(|_| reg)
+            }
+            _ => None,
+        }
+    }
+
     /// N12: `e.M(…)` on a plain enum value (`mut` methods get its address)
     /// and `Enum.M(…)` for a static one.
     fn try_enum_method_call(&mut self, base: &Expr, mname: &str, args: &[Expr], src: &str) -> Option<(Value, IrType)> {
         if self.structs.enum_methods.is_empty() {
             return None;
         }
-        let (en, is_type) = match strip_parens(base) {
-            Expr::Ident(b) if self.lookup(b.text(src)).is_none() && self.structs.enum_methods.contains_key(b.text(src)) => {
-                (b.text(src).to_string(), true)
-            }
-            // (N44: a `T` that is an enum here.)
-            Expr::Ident(b) if self.lookup(b.text(src)).is_none() && self.env.iter().any(|(g, _)| g == b.text(src)) => {
-                let en = self.told(Some(format!("'{}", b.text(src))), None)?;
-                (Some(en).filter(|n| self.structs.enums.contains_key(n.as_str()))?, true)
-            }
-            _ => match self.enum_of_expr(base, src) {
+        let (en, is_type) = match self.enum_named(base, src) {
+            Some(en) => (en, true),
+            None => match self.enum_of_expr(base, src) {
                 Some(en) => (en, false),
                 None => (self.quiet_name_of(base, src).filter(|n| self.structs.enums.contains_key(n.as_str()))?, false),
             },
         };
-        let cands: Vec<EnumMethod> = self
-            .structs
-            .enum_methods
-            .get(&en)?
-            .iter()
-            .filter(|m| m.name == mname && m.params.len() == args.len() && m.is_static == is_type)
-            .cloned()
-            .collect();
-        let em = cands.first()?.clone();
-        let mut call_args = Vec::new();
-        if !em.is_static {
-            if em.is_mut {
-                let addr = match self.lvalue(base, src) {
-                    Some((a, _)) => a,
-                    None => {
-                        let (v, t) = self.expr(base, src);
-                        let et = self.structs.enum_ty(&en);
-                        let slot = self.fb.alloca(et);
-                        let v = self.coerce(v, t, et);
-                        self.fb.store(slot.clone(), v);
-                        slot
-                    }
-                };
-                call_args.push(addr);
-            } else {
+        let cands: Vec<EnumMethod> =
+            self.structs.enum_methods.get(&en)?.iter().filter(|m| m.name == mname && m.is_static == is_type).cloned().collect();
+        let sigs: Vec<MethodSig> = cands.iter().map(|m| m.sig.clone()).collect();
+        let first = sigs.first()?;
+        // N44: as any other method: overloads, what is left out, `params`,
+        // a lambda typed by its parameter.
+        let this = match (cands[0].is_static, cands[0].is_mut) {
+            (true, _) => None,
+            (false, true) => Some(match self.lvalue(base, src) {
+                Some((a, _)) => a,
+                None => {
+                    let (v, t) = self.expr(base, src);
+                    let et = self.structs.enum_ty(&en);
+                    let slot = self.fb.alloca(et);
+                    let v = self.coerce(v, t, et);
+                    self.fb.store(slot.clone(), v);
+                    slot
+                }
+            }),
+            (false, false) => {
                 let (v, t) = self.expr_enum_hinted(base, Some(&en), src);
-                { let et = self.structs.enum_ty(&en); call_args.push(self.coerce(v, t, et)); }
+                let et = self.structs.enum_ty(&en);
+                Some(self.coerce(v, t, et))
             }
+        };
+        if sigs.len() == 1 {
+            self.record_inline_lambda_sigs(&first.full_name, &first.param_fn_sigs, args);
         }
-        for (a, pt) in args.iter().zip(&em.params) {
-            let (v, t) = self.lower_arg_targeted(*pt, a, src).unwrap_or_else(|| self.expr(a, src));
-            call_args.push(self.coerce(v, t, *pt));
-        }
-        Some((self.fb.call(em.sym, call_args, em.ret), em.ret))
+        let (partial, shapes) = self.lower_args_phase1(args, src);
+        let sig = pick_overload_partial(&sigs, &shapes, !is_type, self.structs)?.clone();
+        self.arg_enum_hints = self.enum_hints_of(&sig.full_name);
+        self.record_inline_lambda_sigs(&sig.full_name, &sig.param_fn_sigs, args);
+        // (Of overloads, one may be `mut` and another not.)
+        let this = match (this, cands.iter().find(|m| m.sym == sig.full_name)) {
+            (Some(v), Some(m)) if m.is_mut != cands[0].is_mut => {
+                let et = self.structs.enum_ty(&en);
+                Some(if m.is_mut {
+                    match self.lvalue(base, src) {
+                        Some((a, _)) => a,
+                        None => {
+                            let slot = self.fb.alloca(et);
+                            self.fb.store(slot.clone(), v);
+                            slot
+                        }
+                    }
+                } else {
+                    self.fb.load(v, et)
+                })
+            }
+            (v, _) => v,
+        };
+        let lead = this.is_some() as usize;
+        let mut call_args: Vec<Value> = this.into_iter().collect();
+        call_args.extend(self.finish_args(&sig.params[lead..], sig.variadic, partial, args, src, &sig.defaults.clone()));
+        Some((self.fb.call(sig.full_name, call_args, sig.ret), sig.ret))
     }
 
     /// `a.Count` / `a.Length` for a heap-array local → load the length header
@@ -34909,8 +35131,10 @@ impl<'a> Lowerer<'a> {
                 // Qualified static `Type.M<T>(x)`: the receiver names a registered
                 // type. `[by_name[Type], None]` — receiver-less.
                 let qual_static = qualified_gen_owner(mbase, src, self.env, self.structs).and_then(|tid| {
-                    [Some(tid), None]
-                        .into_iter()
+                    // (N44: `Derived.M<T>(x)` of a base's.)
+                    std::iter::successors(Some(tid), |c| self.structs.bases[c.0 as usize])
+                        .map(Some)
+                        .chain([None])
                         .find_map(|o| lookup_sig(self.structs, o))
                         .filter(|s| !s.is_instance)
                 });
@@ -36900,10 +37124,21 @@ impl<'a> Lowerer<'a> {
             }
             Expr::Ident(s) => {
                 let n = s.text(src);
-                let start = self.cur_type?;
                 if self.lookup(n).is_some() {
                     return None;
                 }
+                // N44: a plain enum's own, then what is around it.
+                let around = if self.cur_type.is_none() { crate::scope::current() } else { None };
+                if let Some(full) = &around
+                    && let Some(m) = self.structs.enum_methods.get(full.rsplit('.').next().unwrap_or("")).and_then(|ms| {
+                        ms.iter().find(|m| m.is_static && m.name.strip_prefix(acc).is_some_and(|r| r.strip_prefix('_') == Some(n)))
+                    })
+                {
+                    return Some(m.sig.clone());
+                }
+                let Some(start) = self.cur_type.or_else(|| self.outer_of_enum(&around?)) else {
+                    return self.globals_with(&format!("{acc}_{n}")).into_iter().find_map(|id| pick(id, n));
+                };
                 let mut cur = Some(start);
                 while let Some(id) = cur {
                     if let Some(m) = pick(id, n) {
@@ -36920,7 +37155,7 @@ impl<'a> Lowerer<'a> {
                         return Some(m);
                     }
                 }
-                None
+                self.globals_with(&format!("{acc}_{n}")).into_iter().find_map(|id| pick(id, n))
             }
             _ => None,
         }
