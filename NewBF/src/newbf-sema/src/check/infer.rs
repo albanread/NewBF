@@ -2314,10 +2314,28 @@ impl<'a, 'x> Checker<'a, 'x> {
             self.note_lambda(els, want);
             let mut a = self.expr(then, want);
             // (N42: `b ? a : .Case`, where nothing says what is wanted.)
-            let dot = |e: &Expr, v: &Val| want.is_unknown() && matches!(e, Expr::DotIdent { .. }) && !v.ty.is_unknown();
+            let dotted = |e: &Expr| match e {
+                Expr::DotIdent { name, .. } => Some(*name),
+                Expr::Call { callee, .. } => match &**callee {
+                    Expr::DotIdent { name, .. } => Some(*name),
+                    _ => None,
+                },
+                _ => None,
+            };
+            let dot = |e: &Expr, v: &Val| want.is_unknown() && dotted(e).is_some() && !v.ty.is_unknown();
             let b = if dot(els, &a) { self.expr(els, &a.ty.clone()) } else { self.expr(els, want) };
             if dot(then, &b) {
                 a = self.expr(then, &b.ty.clone());
+            }
+            // (N43: lowering takes `.Err` for a case of what is wanted.)
+            for (e, o) in [(then, &b), (els, &a)] {
+                if dot(e, o)
+                    && matches!(o.ty, Ty::Named(..))
+                    && let Some(name) = dotted(e)
+                    && let Some(t) = self.written(&o.ty)
+                {
+                    self.edit(name.lo - 1, t);
+                }
             }
             self.locals.truncate(n);
             // `b ? default : x`

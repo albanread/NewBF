@@ -23841,7 +23841,12 @@ impl<'a> Lowerer<'a> {
                     return r;
                 }
                 let (v, vt) = self.expr(operand, src);
-                self.check_cast(&v, vt, to, operand.span(), src);
+                // (A class's own conversion to another looks at no object.)
+                if !matches!((vt, to), (IrType::Ref(a), IrType::Ref(b)) if self.structs.has_class_conv && !self.class_is_a(a, b) && !self.class_is_a(b, a))
+                    || self.user_conversion(vt, to, true).is_none()
+                {
+                    self.check_cast(&v, vt, to, operand.span(), src);
+                }
                 self.unbox_key = if self.may_hold_box(vt) { self.box_key_ty(ty, src).map(|k| k.0) } else { None };
                 let r = self.coerce_cast(v, vt, to);
                 self.unbox_key = None;
@@ -23992,7 +23997,14 @@ impl<'a> Lowerer<'a> {
                 if vt == n { (self.coerce_cast(v, n, t), t) } else { (v, vt) }
             }
             UnOp::Neg | UnOp::BitNot => (undef(t), t),
-            UnOp::Not => (self.fb.cmp(CmpPred::Eq, v, zero_of(t)), IrType::Bool),
+            UnOp::Not => {
+                // (Of a struct or an object that says whether it is true.)
+                let (v, t) = match t {
+                    IrType::Struct(_) | IrType::Ref(_) => (self.coerce_bool(v, t), IrType::Bool),
+                    _ => (v, t),
+                };
+                (self.fb.cmp(CmpPred::Eq, v, zero_of(t)), IrType::Bool)
+            }
             // `*deref` / `&addr-of` need pointer lvalues — later. (PreInc/
             // PreDec are handled above; PostInc/PostDec are separate exprs.)
             _ => (undef(t), t),
@@ -27760,8 +27772,13 @@ impl<'a> Lowerer<'a> {
                 at[pos] = Some(i);
                 pos += 1;
             }
-            let ok = at.iter().enumerate().all(|(k, a)| a.is_some() || sig.defaults.get(k).is_some_and(|d| d.is_some()));
-            (ok && sig.variadic.is_none()).then_some(at)
+            // (Nothing is given for the `params` of one that has them.)
+            let many = sig.variadic.is_some().then(|| at.len().wrapping_sub(1));
+            let ok = at.iter().enumerate().all(|(k, a)| match many == Some(k) {
+                true => a.is_none(),
+                false => a.is_some() || sig.defaults.get(k).is_some_and(|d| d.is_some()),
+            });
+            ok.then_some(at)
         };
         let Some((sig, at)) = cands.iter().find_map(|s| Some((s.clone(), place(s)?))) else {
             self.diag_at(*span, src, "no method or constructor takes these named arguments");
@@ -27770,7 +27787,7 @@ impl<'a> Lowerer<'a> {
         let formal = &sig.params[usize::from(sig.is_instance)..];
         let mut starts = span.text(src).char_indices().skip(1).map(|(i, _)| i as u32);
         let mut fresh = || Span { file: span.file, lo: span.lo + starts.next().unwrap_or(1), hi: span.hi };
-        let mut new_args: Vec<Option<Expr>> = vec![None; formal.len()];
+        let mut new_args: Vec<Option<Expr>> = vec![None; formal.len().max(at.len())];
         let mut binds: Vec<(Span, Value, IrType)> = Vec::new();
         for (i, a) in args.iter().enumerate() {
             let Some(k) = at.iter().position(|p| *p == Some(i)) else { continue };
@@ -27796,7 +27813,10 @@ impl<'a> Lowerer<'a> {
             new_args[k] = Some(Expr::Ident(at));
         }
         // A parameter left out before the last one given takes its default.
-        let last = new_args.iter().rposition(|a| a.is_some()).map_or(0, |k| k + 1);
+        let last = match sig.variadic {
+            Some(_) => at.len() - 1,
+            None => new_args.iter().rposition(|a| a.is_some()).map_or(0, |k| k + 1),
+        };
         for (k, a) in new_args.iter_mut().enumerate().take(last) {
             if a.is_none() {
                 let text = sig.defaults[k].clone().unwrap_or_default();
@@ -36498,10 +36518,17 @@ impl<'a> Lowerer<'a> {
     /// Coerce a value to `i1`: comparisons already are; otherwise `!= 0`.
     fn coerce_bool(&mut self, v: Value, ty: IrType) -> Value {
         if ty == IrType::Bool {
-            v
-        } else {
-            self.fb.cmp(CmpPred::Ne, v, zero_of(ty))
+            return v;
         }
+        // N43: a type's own `implicit operator bool` says it.
+        if matches!(ty, IrType::Struct(_) | IrType::Ref(_))
+            && !matches!(v, Value::Const(_))
+            && self.user_conversion(ty, IrType::Bool, true).is_some_and(|(s, _)| s.ret == IrType::Bool)
+            && let Some(r) = self.try_conversion_operator(v.clone(), ty, IrType::Bool)
+        {
+            return r;
+        }
+        self.fb.cmp(CmpPred::Ne, v, zero_of(ty))
     }
 
     /// Convert `v` (currently of type `from`) to type `to`, emitting the
@@ -36630,6 +36657,17 @@ impl<'a> Lowerer<'a> {
             && !matches!(v, Value::Const(_))
             && !self.class_is_a(a, b)
             && !self.class_is_a(b, a)
+            && let Some(r) = self.try_conversion_operator(v.clone(), from, to)
+        {
+            return r;
+        }
+        // N43: and to a number or a struct, in a cast (an `int` was its
+        // address).
+        if self.explicit_conv
+            && let IrType::Ref(a) = from
+            && (to.is_int() || to.is_float() || matches!(to, IrType::Struct(_)))
+            && !matches!(v, Value::Const(_))
+            && matches!(self.structs.kinds[a.0 as usize], StructKind::Ref)
             && let Some(r) = self.try_conversion_operator(v.clone(), from, to)
         {
             return r;

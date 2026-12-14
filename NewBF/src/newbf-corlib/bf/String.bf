@@ -341,6 +341,7 @@ class String {
 	public int IndexOf(StringView find, int start) { return StringView(this).IndexOf(find, start, false); }
 	public int IndexOf(StringView find, bool ignoreCase) { return StringView(this).IndexOf(find, 0, ignoreCase); }
 	public int IndexOf(StringView find, int start, bool ignoreCase) { return StringView(this).IndexOf(find, start, ignoreCase); }
+	public static bool Equals(String a, String b, StringComparison how = .Ordinal) { return a == null || b == null ? a == null && b == null : StringView(a).Equals(StringView(b), how); }
 	public bool Equals(StringView other, StringComparison how) { return StringView(this).Equals(other, how); }
 	public bool StartsWith(StringView other, StringComparison how) { return StringView(this).StartsWith(other, how); }
 	public bool EndsWith(StringView other, StringComparison how) { return StringView(this).EndsWith(other, how); }

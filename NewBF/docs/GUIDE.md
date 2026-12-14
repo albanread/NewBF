@@ -767,6 +767,10 @@ and `a ?? new .(3)` take the type of the other side (`joined_types.bf`).
   that a call gives, where the static method is the program's and uses whole
   numbers, `bool`, `if`, loops and calls alone. Another is refused (it was a
   pointer).
+- **A type's own conversions** (`n43_conversions.bf`): `(int)obj` through the
+  class's `explicit operator int` (it was the object's address), to a struct
+  and to another class; `implicit operator bool` in `if`, `while`, `!`, `?:`,
+  `&&`. Named arguments beside a `params`; `.Err` as one part of `?:`.
 - **In the library** (`n43_library.bf`): `Version`, `BitConverter`,
   `String.Escape`/`Unescape`, `HashSet.RemoveWhere`, `TryAdd`, `GetAndRemove`,
   `Queue.Front`/`Back`, `Dictionary.TryGetRef`, and all of `NumberStyles`.
