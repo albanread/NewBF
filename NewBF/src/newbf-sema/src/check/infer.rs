@@ -128,10 +128,10 @@ pub(super) struct Checker<'a, 'x> {
     pub chaining: bool,
     /// The `out` parameters of the method, and whether what they hold refers
     /// to something (an object, a pointer, an array).
-    pub outs: Vec<(&'a str, bool)>,
+    pub outs: Vec<(&'a str, Ty)>,
     /// N43: the fields that a struct's constructor has to give a value, and
     /// the names of its parameters.
-    pub fields: (Vec<&'a str>, Vec<&'a str>),
+    pub fields: (Vec<(&'a str, Ty)>, Vec<&'a str>),
     /// Above zero: nothing is reported.
     /// The tuple read next is a variable's whole value: its constants have the
     /// types they have alone.
@@ -958,7 +958,7 @@ impl<'a, 'x> Checker<'a, 'x> {
 
     /// N43: the fields that a constructor of the struct `id` has to give a
     /// value (upstream's rule; those of an extension are cleared for it).
-    fn to_fill(&self, id: usize) -> Vec<&'a str> {
+    fn to_fill(&self, id: usize) -> Vec<(&'a str, Ty)> {
         let d = &self.ix.decls[id];
         let Some(td) = d.td() else { return Vec::new() };
         let Some(root) = d.parts.first() else { return Vec::new() };
@@ -987,7 +987,7 @@ impl<'a, 'x> Checker<'a, 'x> {
                 Member::Field { modifiers, attributes, name, ty, init: None, .. }
                     if !has(modifiers, Modifier::Static) && !has(modifiers, Modifier::Const) && attributes.is_empty() && holds(ty) =>
                 {
-                    Some(self.text(*name))
+                    Some((self.text(*name), self.ix.ty(ty, &self.place)))
                 }
                 Member::Property { modifiers, name, ty, accessors, explicit_iface: None, init: None, index_params, .. }
                     if !has(modifiers, Modifier::Static)
@@ -997,11 +997,11 @@ impl<'a, 'x> Checker<'a, 'x> {
                         && accessors.iter().all(|a| matches!(a.body, MethodBody::None))
                         && holds(ty) =>
                 {
-                    Some(self.text(*name))
+                    Some((self.text(*name), self.ix.ty(ty, &self.place)))
                 }
                 _ => None,
             })
-            .filter(|n| n.starts_with(|c: char| c.is_alphabetic() || c == '_'))
+            .filter(|(n, _)| n.starts_with(|c: char| c.is_alphabetic() || c == '_'))
             .collect()
     }
 
@@ -1026,8 +1026,7 @@ impl<'a, 'x> Checker<'a, 'x> {
             }
             let ty = self.param_ty(p);
             if fixed && matches!(p.modifier, Some((ParamModifier::Out, _))) {
-                let refers = self.refers(&ty);
-                self.outs.push((self.text(n), refers));
+                self.outs.push((self.text(n), ty.clone()));
             }
             let by_ref = matches!(
                 p.modifier,
@@ -4527,7 +4526,7 @@ impl<'a, 'x> Checker<'a, 'x> {
     }
 
     /// The flow of a body inside the method's: `outs` are its own.
-    fn flow_inner(&mut self, body: &'a Stmt, must_return: bool, outs: Vec<(&'a str, bool)>) {
+    fn flow_inner(&mut self, body: &'a Stmt, must_return: bool, outs: Vec<(&'a str, Ty)>) {
         let was = std::mem::replace(&mut self.outs, outs);
         self.flow(body, must_return);
         self.outs = was;

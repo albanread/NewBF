@@ -1371,6 +1371,46 @@ impl<'a> Index<'a> {
             .collect()
     }
 
+    /// N44: the fields of a struct, its bases' first, and whether each has a
+    /// value to be given. (An extension's are cleared for it, a union's lie on
+    /// one another; `None` for what is no struct or not known.)
+    pub fn fields_of(&self, t: &Ty) -> Option<Vec<(&'a str, Ty, bool)>> {
+        let (Ty::Named(id, args), true) = (t, !t.is_unknown()) else { return None };
+        let d = &self.decls[*id];
+        let td = d.td().filter(|td| td.kind == TypeKind::Struct)?;
+        let part = *d.parts.first()?;
+        let src = self.files[part.file].src;
+        if attr_named(&td.attributes, src, "Union") {
+            return None;
+        }
+        let map: Vec<(&str, Ty)> = d.gps.iter().copied().zip(args.iter().cloned()).collect();
+        let mut out = match self.base_class(*id) {
+            Some(b) => self.fields_of(&b.subst(&map))?,
+            None => Vec::new(),
+        };
+        let at = self.place_in(*id, part);
+        for p in &d.parts {
+            let ext = p.td.kind == TypeKind::Extension;
+            for m in &p.td.members {
+                if let Member::Field { modifiers, name, ty, .. } = m
+                    && !has(modifiers, Modifier::Static)
+                    && !has(modifiers, Modifier::Const)
+                {
+                    let place = if ext { self.place_in(*id, *p) } else { at.clone() };
+                    let ty = self.ty(ty, &place).subst(&map);
+                    let holds = !ext
+                        && match &ty {
+                            Ty::Void | Ty::Unknown | Ty::Sized(..) => false,
+                            Ty::Named(i, _) if self.decls[*i].is(TypeKind::Struct) => self.fields_of(&ty).is_none_or(|f| !f.is_empty()),
+                            _ => true,
+                        };
+                    out.push((name.text(self.files[p.file].src), ty, holds));
+                }
+            }
+        }
+        Some(out)
+    }
+
     /// `m`, which the type `id` declares.
     pub fn mem_of(&self, m: &'a Member, id: usize) -> Option<Mem<'a>> {
         let part = *self.decls[id].parts.iter().find(|p| p.td.members.iter().any(|x| std::ptr::eq(x, m)))?;
