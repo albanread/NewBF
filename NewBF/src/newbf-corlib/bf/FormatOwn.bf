@@ -42,3 +42,15 @@ static class FormatOwn {
 		}
 	}
 }
+
+// N44: the numbers as an `IFormattable`.
+extension Int8 : IFormattable { public static void ToString(int8 self, String outStr, String format, IFormatProvider provider) { ToString(self, outStr, format == null ? "" : format); } }
+extension UInt8 : IFormattable { public static void ToString(uint8 self, String outStr, String format, IFormatProvider provider) { ToString(self, outStr, format == null ? "" : format); } }
+extension Int16 : IFormattable { public static void ToString(int16 self, String outStr, String format, IFormatProvider provider) { ToString(self, outStr, format == null ? "" : format); } }
+extension UInt16 : IFormattable { public static void ToString(uint16 self, String outStr, String format, IFormatProvider provider) { ToString(self, outStr, format == null ? "" : format); } }
+extension Int32 : IFormattable { public static void ToString(int32 self, String outStr, String format, IFormatProvider provider) { ToString(self, outStr, format == null ? "" : format); } }
+extension UInt32 : IFormattable { public static void ToString(uint32 self, String outStr, String format, IFormatProvider provider) { ToString(self, outStr, format == null ? "" : format); } }
+extension Int64 : IFormattable { public static void ToString(int64 self, String outStr, String format, IFormatProvider provider) { ToString(self, outStr, format == null ? "" : format); } }
+extension UInt64 : IFormattable { public static void ToString(uint64 self, String outStr, String format, IFormatProvider provider) { ToString(self, outStr, format == null ? "" : format); } }
+extension Float : IFormattable {}
+extension Double : IFormattable {}

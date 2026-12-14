@@ -3836,13 +3836,13 @@ impl<'a, 'x> Checker<'a, 'x> {
                         Ty::Named(f, _) if self.ix.decls[*f].is_value() => {
                             self.ix.derives(*f, *i) == Tri::No || self.ix.of_others(&v.ty, *i, args)
                         }
-                        Ty::Prim(p) => !matches!(self.ix.corlib_ty(p.struct_name()), Ty::Named(f, _) if self.ix.derives(f, *i) != Tri::No),
+                        Ty::Prim(p) => !self.ix.number_lists(*p, *i, args),
                         _ => false,
                     };
                     let (t, w) = (self.ix.show(&v.ty), self.ix.show(want));
                     if no && self.ix.files[self.ix.decls[*i].file].user {
                         self.refuse(operand.span(), format!("cannot convert `{t}` to `{w}`"));
-                    } else if no || matches!(&v.ty, Ty::Prim(_)) {
+                    } else if no {
                         self.refuse(operand.span(), format!("`{t}` cannot be boxed as `{w}` in NewBF yet"));
                     }
                 }

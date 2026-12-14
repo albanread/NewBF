@@ -19,3 +19,17 @@ class Program {
 		s.Hi(); // refuse: `S` has no `Hi` of its own
 	}
 }
+
+interface ISized { int Size(); }
+enum En { A, B }
+static class Numbers {
+	static int Of(ISized i) => i.Size();
+	static void Go() {
+		IEquatable<int> a = 5; // refuse: cannot convert `int` to `IEquatable<int>`
+		IEquatable<float> b = 5.0; // refuse: cannot convert `double` to `IEquatable<float>`
+		ISized c = 5; // refuse: cannot convert `int` to `ISized`
+		ISized d = En.B; // refuse: cannot convert `En` to `ISized`
+		Of('a'); // refuse: cannot convert `char8` to `ISized`
+		Of(En.A); // refuse: cannot convert `En` to `ISized`
+	}
+}

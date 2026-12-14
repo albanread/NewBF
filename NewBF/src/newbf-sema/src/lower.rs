@@ -4377,10 +4377,17 @@ fn emit_object_texts(structs: &StructTable, m: &mut Module) {
                     s.is_instance && s.ret == IrType::Void && s.params.len() == 2 && s.params[1] == IrType::Ref(string) && have.contains(&s.full_name)
                 })
             });
+            // (N44: a number's is its corlib struct's, of the value.)
+            let number = structs.box_vals.get(&id).filter(|(k, t)| !structs.enums.contains_key(k) && (is_number(*t) || *t == IrType::Bool));
+            let shown = number.filter(|_| !name_only).and_then(|(k, t)| {
+                let of = structs.by_name.raw(char_struct_of(k).or(prim_struct_of(*t))?)?;
+                let s = structs.methods[of.0 as usize].get("ToString")?.iter().find(|s| !s.is_instance && s.params == [*t, IrType::Ref(string)])?;
+                have.contains(&s.full_name).then(|| (s.full_name.clone(), *t))
+            });
             let target = target.filter(|_| !name_only);
             // (N44: of a boxed enum, its case: `emit_box_texts`.)
             let text = format!("{}$text", structs.prefixes[i]);
-            let text = structs.box_vals.get(&id).filter(|_| target.is_none() && !name_only && have.contains(&text)).map(|(_, t)| (text, *t));
+            let text = structs.box_vals.get(&id).filter(|_| target.is_none() && !name_only && have.contains(&text)).map(|(_, t)| (text, *t)).or(shown);
             let (hit, next) = (fb.create_block("hit"), fb.create_block("next"));
             let cv = fb.global_addr(classvdata_name(&structs.prefixes[i]));
             let eq = fb.cmp(CmpPred::Eq, hdr.clone(), cv);
@@ -4619,21 +4626,47 @@ fn note_enum_ifaces(td: &TypeDecl, src: &str, t: &mut StructTable, links: &Iface
         return;
     }
     let en = crate::scope::reg_name(td, src);
-    if t.by_name.raw(&en).is_some() || t.enums.raw(&en).is_none() {
-        return;
-    }
+    // (Also `extension Int32 : IShown`.)
+    let numbers: Vec<String> = NUMBERS.iter().filter(|(h, ..)| *h == en).map(|(_, k, _)| k.to_string()).collect();
+    let names = match numbers.is_empty() {
+        false if td.kind == TypeKind::Extension => numbers,
+        _ if t.by_name.raw(&en).is_none() && t.enums.raw(&en).is_some() => vec![en],
+        _ => return,
+    };
     // (No type has this number.)
     let flat = class_iface_flat(td, StructId(u32::MAX), src, t, &[], links);
     if flat.is_empty() {
         return;
     }
-    let have = t.enum_ifaces.entry(en).or_default();
-    for i in flat {
-        if !have.contains(&i) {
-            have.push(i);
+    for en in names {
+        let have = t.enum_ifaces.entry(en).or_default();
+        for i in &flat {
+            if !have.contains(i) {
+                have.push(*i);
+            }
         }
     }
 }
+
+/// The corlib's struct of each number, what its box is called, its type.
+const NUMBERS: [(&str, &str, IrType); 16] = [
+    ("Int8", "int8", IrType::Int { bits: 8, signed: true }),
+    ("UInt8", "uint8", IrType::U8),
+    ("Int16", "int16", IrType::Int { bits: 16, signed: true }),
+    ("UInt16", "uint16", IrType::Int { bits: 16, signed: false }),
+    ("Int32", "int32", IrType::I32),
+    ("UInt32", "uint32", IrType::U32),
+    ("Int64", "int", IrType::I64),
+    ("Int64", "int64", IrType::I64),
+    ("UInt64", "uint", IrType::U64),
+    ("UInt64", "uint64", IrType::U64),
+    ("Float", "float", IrType::Float { bits: 32 }),
+    ("Double", "double", IrType::Float { bits: 64 }),
+    ("Boolean", "bool", IrType::Bool),
+    ("Char8", "char8", IrType::U8),
+    ("Char16", "char16", IrType::Int { bits: 16, signed: false }),
+    ("Char32", "char32", IrType::U32),
+];
 
 /// N44: the box of each plain enum that lists interfaces has them, through
 /// thunks that hand the enum's own methods the value (`mut` ones its place).
@@ -4641,15 +4674,31 @@ fn mint_enum_boxes(t: &mut StructTable) {
     let mut all: Vec<(String, Vec<StructId>)> = t.enum_ifaces.iter().map(|(n, i)| (n.clone(), i.clone())).collect();
     all.sort_by(|a, b| a.0.cmp(&b.0));
     for (en, listed) in all {
-        let own = t.enum_methods.raw(&en).cloned().unwrap_or_default();
+        let number = NUMBERS.iter().find(|n| n.1 == en);
+        // Name, parameters after the value, result, symbol.
+        let mut own: Vec<(String, Vec<IrType>, IrType, String)> = Vec::new();
+        match number {
+            Some((holder, _, ty)) => {
+                let Some(h) = t.by_name.raw(holder) else { continue };
+                for (n, ms) in &t.methods[h.0 as usize] {
+                    for m in ms.iter().filter(|m| !m.is_instance && m.params.first() == Some(ty)) {
+                        own.push((n.clone(), m.params[1..].to_vec(), m.ret, m.full_name.clone()));
+                    }
+                }
+            }
+            None => {
+                for m in t.enum_methods.raw(&en).into_iter().flatten().filter(|m| !m.is_static) {
+                    own.push((m.name.clone(), m.params.clone(), m.ret, m.sym.clone()));
+                }
+            }
+        }
         let fits = |n: &str, isig: &MethodSig| {
             own.iter().find(|m| {
                 let formals = isig.params.get(1..).unwrap_or(&[]);
-                !m.is_static
-                    && m.name == n
-                    && m.params.len() == formals.len()
-                    && abi_compatible(m.ret.plain(), isig.ret.plain())
-                    && m.params.iter().zip(formals).all(|(a, b)| abi_compatible(a.plain(), b.plain()))
+                m.0 == n
+                    && m.1.len() == formals.len()
+                    && abi_compatible(m.2.plain(), isig.ret.plain())
+                    && m.1.iter().zip(formals).all(|(a, b)| abi_compatible(a.plain(), b.plain()))
             })
         };
         let mut ifaces = Vec::new();
@@ -4658,7 +4707,7 @@ fn mint_enum_boxes(t: &mut StructTable) {
             Some(&b) => b,
             None => {
                 let b = register_mono(t, &format!("{en}$box"), StructKind::Ref);
-                let ty = t.enum_ty(&en);
+                let ty = number.map_or_else(|| t.enum_ty(&en), |n| n.2);
                 t.defs[b.0 as usize].fields = vec![
                     FieldDef { name: "$header".into(), ty: IrType::Ptr },
                     FieldDef { name: "$value".into(), ty },
@@ -4679,7 +4728,7 @@ fn mint_enum_boxes(t: &mut StructTable) {
             for (n, isig) in slots {
                 let Some(m) = fits(n, isig) else { continue };
                 let mut sig = isig.clone();
-                sig.full_name = format!("{}$boxthunk", m.sym);
+                sig.full_name = format!("{}$boxthunk{}", m.3, number.map_or("", |n| n.1));
                 sig.params[0] = IrType::Ref(bid);
                 let of = ms.entry(n.clone()).or_default();
                 if !of.iter().any(|o| o.params == sig.params) {
@@ -8440,6 +8489,15 @@ fn iface_bound_is_met(b: &AstType, src: &str, env: TyEnv, arg: IrType, t: &Struc
         return true;
     }
     match arg {
+        // N44: a number, or an enum, which is one here.
+        _ if is_number(arg) || arg == IrType::Bool => {
+            let named = names::name_of_targ(arg);
+            let is = |n: &str| t.enum_ifaces.get(n).is_some_and(|i| i.contains(&iid));
+            match named {
+                Some(n) => is(&n),
+                None => NUMBERS.iter().any(|n| n.2 == arg.plain() && is(n.1)),
+            }
+        }
         // (N41: also those of its base classes.)
         IrType::Ref(cid) => std::iter::successors(Some(cid), |c| t.bases[c.0 as usize])
             .any(|c| c == iid || t.iface_bases.get(c.0 as usize).is_some_and(|v| v.contains(&iid))),
@@ -33831,11 +33889,17 @@ impl<'a> Lowerer<'a> {
         {
             return None;
         }
-        let en = self.quiet_name_of(e, src).filter(|n| self.enum_is(n, id))?;
-        let (v, t) = self.expr(e, src);
-        if !t.is_int() {
-            return Some((self.coerce(v, t, target), target));
+        let named = self.quiet_name_of(e, src);
+        let en = named.filter(|n| self.enum_is(n, id));
+        if en.is_none() && (!NUMBERS.iter().any(|n| self.enum_is(n.1, id)) || matches!(strip_parens(e), Expr::Ternary { .. })) {
+            return None;
         }
+        let (v, t) = self.expr(e, src);
+        let en = en.or_else(|| self.box_key_expr(e, t, src)).filter(|n| self.enum_is(n, id));
+        let Some(en) = en.filter(|_| is_number(t) || t == IrType::Bool) else {
+            self.box_line = line_of(src, e.span());
+            return Some((self.coerce(v, t, target), target));
+        };
         self.box_line = line_of(src, e.span());
         Some((self.box_value(v, t, &en, None).0, target))
     }
@@ -37191,7 +37255,7 @@ impl<'a> Lowerer<'a> {
                     && !matches!(self.structs.kinds[id.0 as usize], StructKind::Value) =>
             {
                 // N44: an enum's, where it is told.
-                let told = self.arg_boxes.iter().rev().find(|(x, _)| *x == v).map(|(_, k)| k.clone()).or_else(|| names::name_of_targ(from));
+                let told = self.arg_boxes.iter().rev().find(|(x, _)| *x == v).map(|(_, k)| k.clone()).or_else(|| names::name_of_targ(from)).or_else(|| self.box_key(from, None));
                 if let Some(en) = told.filter(|n| self.enum_is(n, id)) {
                     return self.box_value(v, from, &en, None).0;
                 }

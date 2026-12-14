@@ -280,6 +280,20 @@ impl<'a> Index<'a> {
         other
     }
 
+    /// N44: whether the struct of the number `p` may list the interface `id`.
+    /// (The program's extensions of `Int` may be read as `Int64`'s.)
+    pub fn number_lists(&self, p: Prim, id: usize, args: &[Ty]) -> bool {
+        let also = match p {
+            Prim::Int => "Int",
+            Prim::UInt => "UInt",
+            _ => p.struct_name(),
+        };
+        [p.struct_name(), also].iter().any(|n| match self.corlib_ty(n) {
+            t @ Ty::Named(f, _) => self.derives(f, id) != No && !self.of_others(&t, id, args),
+            _ => true,
+        })
+    }
+
     fn to_named(&self, v: &Val, to: &Ty, id: usize, args: &Rc<[Ty]>, within: Option<usize>, ops: bool) -> Tri {
         let d = &self.decls[id];
         let corlib = !self.files[d.file].user;
@@ -313,6 +327,14 @@ impl<'a> Index<'a> {
             && let Ty::Named(f, _) = from
             && *f != id
             && !self.is_typed_prim(*f)
+        {
+            return No;
+        }
+        // N44: a number, as what its struct lists.
+        if let Ty::Prim(p) = from
+            && d.is(TypeKind::Interface)
+            && (!corlib || d.name == "IEquatable")
+            && !self.number_lists(*p, id, args)
         {
             return No;
         }

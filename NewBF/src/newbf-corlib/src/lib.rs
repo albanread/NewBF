@@ -33,6 +33,7 @@ pub fn prelude() -> &'static [(&'static str, &'static str)] {
         ("FormatObjects.bf", include_str!("../bf/FormatObjects.bf")),
         // N41: IFormattable.
         ("FormatOwn.bf", include_str!("../bf/FormatOwn.bf")),
+        ("Equatable.bf", include_str!("../bf/Equatable.bf")),
         // System.Reflection.FieldInfo — a reflected field's metadata (RF-T6). A
         // value `struct` whose layout mirrors the emitted `%struct.FieldInfo`.
         // `Type.mFields` is `FieldInfo*`, so it must register BEFORE `Type.bf`.
@@ -168,6 +169,7 @@ pub fn left_out_unless(file: &str) -> Option<&'static [&'static str]> {
         "FormatObjects.bf" => &["params"],
         "FormatMore.bf" | "CharText.bf" => &[],
         "FormatOwn.bf" => &["IFormattable", ":Q}", "DateTime"],
+        "Equatable.bf" => &["IEquatable"],
         "Random.bf" => &["Random", "gRand"],
         "Diagnostics.bf" => &["Debug", "Stopwatch", ".Elapsed.", ".Elapsed)", ".Elapsed;", ".Elapsed,", ".Elapsed ", ".Elapsed}"],
         "Threading.bf" => &["Thread", "Monitor", "WaitEvent"],

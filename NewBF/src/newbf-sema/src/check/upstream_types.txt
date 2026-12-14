@@ -155,7 +155,6 @@ ICharacter
 ICollection
 IDictionary
 IDisposable
-IEquatable
 IFileStream
 IFloating
 IFormattable
