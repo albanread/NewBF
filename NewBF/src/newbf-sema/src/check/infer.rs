@@ -10,6 +10,7 @@ use newbf_parser::{
 };
 
 use super::Refusal;
+use super::ask::What;
 use super::conv::{Tri, Val};
 use super::ty::{Found, Index, Mem, Part, Place, Prim, Ty, dotted, has, modifiers};
 
@@ -47,7 +48,7 @@ pub(super) struct Local<'a> {
     /// N44: it is a mixin inside a method.
     mixin: Option<(&'a [Param], &'a Stmt)>,
     /// N47: a local function, as it is written.
-    stmt: Option<&'a Stmt>,
+    pub stmt: Option<&'a Stmt>,
 }
 
 struct Generic<'a> {
@@ -106,7 +107,7 @@ pub(super) struct Cand<'a> {
     /// Each parameter's type; `Unknown` for one given by `ref`.
     pub tys: Vec<Ty>,
     /// Its own type parameters.
-    gps: Vec<&'a str>,
+    pub gps: Vec<&'a str>,
 }
 
 /// N45: see [`Checker::told`].
@@ -872,9 +873,14 @@ impl<'a, 'x> Checker<'a, 'x> {
         let found = self.decl_of(td, file);
         if let Some((id, part)) = found {
             let was = std::mem::replace(&mut self.place, self.ix.place_in(id, part));
-            self.type_rules(id, part);
-            self.mark_no_ctor(id, part);
+            if !self.one_place() {
+                self.type_rules(id, part);
+                self.mark_no_ctor(id, part);
+            }
             for m in &td.members {
+                if self.passed_over(m.span()) {
+                    continue;
+                }
                 self.member(m, id);
                 if let Member::Constructor { modifiers, span, .. } = m
                     && self.ix.decls[id].is(TypeKind::Enum)
@@ -888,6 +894,9 @@ impl<'a, 'x> Checker<'a, 'x> {
         }
         for m in &td.members {
             if let Member::Nested(n) = m {
+                self.type_decl(n, file);
+            }
+            if let Member::Field { ty: Type::Anonymous(n), .. } | Member::Property { ty: Type::Anonymous(n), .. } = m {
                 self.type_decl(n, file);
             }
         }
@@ -1153,6 +1162,7 @@ impl<'a, 'x> Checker<'a, 'x> {
             let kind = if by_ref || !fixed || matches!(p.ty, Type::Var(_)) { LocalKind::Var } else { LocalKind::Param };
             self.bind(self.text(n), Val::of(ty.clone()), kind);
             self.locals.last_mut().expect("just bound").declared = true;
+            self.bound_is(What::Param);
             if let Some(d) = &p.default
                 && !by_ref
             {
@@ -1197,6 +1207,7 @@ impl<'a, 'x> Checker<'a, 'x> {
         }
         self.binds += 1;
         self.locals.push(Local { nth: self.binds, name, val, kind, declared: false, made: false, lambda: false, counts: (0, usize::MAX), func: None, generic: None, fault: self.fault, at: 0, mixin: None, stmt: None });
+        self.saw_bind(name);
     }
 
     /// N43: `T mF ~ delete _;`, where `_` is the field.
@@ -1367,7 +1378,11 @@ impl<'a, 'x> Checker<'a, 'x> {
                 {
                     l.mixin = Some((params, body));
                 }
+                if self.ix.log.is_some() {
+                    self.saw_inner_mixin(generic_params, params, body);
+                }
             }
+            Stmt::Break { label: Some(l), .. } | Stmt::Continue { label: Some(l), .. } => self.saw_label(*l),
             Stmt::Empty(_) | Stmt::YieldBreak { .. } | Stmt::Break { .. } | Stmt::Continue { .. } | Stmt::Error(_) => {}
         }
     }
@@ -1589,8 +1604,12 @@ impl<'a, 'x> Checker<'a, 'x> {
             if let Some(l) = self.locals.last_mut() {
                 l.stmt = Some(s);
             }
+            self.bound_is(What::Inner);
             let gps = self.place.gps.len();
             self.place.gps.extend(generic_params.iter().map(|g| g.name.text(self.src)));
+            if self.ix.log.is_some() {
+                generic_params.iter().for_each(|g| self.saw_own(g.name, What::TypeParam));
+            }
             self.known_type(return_ty);
             let n = self.locals.len();
             let outs = self.outs.len();
@@ -1790,6 +1809,7 @@ impl<'a, 'x> Checker<'a, 'x> {
         if !matches!((ty, init), (None, None)) {
             self.named_before(text, name);
         }
+        let text = if matches!((ty, init), (None, None)) { self.saw_again(text) } else { text };
         self.bind(text, val, kind);
         let l = self.locals.last_mut().expect("just bound");
         l.declared = ty.is_some();
@@ -2094,6 +2114,9 @@ impl<'a, 'x> Checker<'a, 'x> {
                     return;
                 }
                 let payload = self.payload(on, name);
+                if self.ix.log.is_some() {
+                    self.saw_pattern(callee, on, args);
+                }
                 if let Some(p) = &payload
                     && args.len() != p.len()
                     // (`.Err(let e)` of a `Result<T>`: the error is a `void`.)
@@ -2477,6 +2500,9 @@ impl<'a, 'x> Checker<'a, 'x> {
 
     /// The type of `e`, where a `want` is expected.
     pub fn expr(&mut self, e: &'a Expr, want: &Ty) -> Val {
+        if self.ix.log.is_some() {
+            self.in_time();
+        }
         if matches!(want, Ty::Fn { .. }) && matches!(e, Expr::Ident(_) | Expr::Member { .. }) && self.quiet == 0 {
             match self.before(e.span()).strip_suffix("=>") {
                 Some(b) if !b.trim_end().ends_with(')') => self.same_shape(e, want),
@@ -2757,6 +2783,7 @@ impl<'a, 'x> Checker<'a, 'x> {
                 Val::of(Ty::Prim(Prim::Int))
             }
             Expr::Prefix { kw, operand, qualifier, .. } => {
+                self.saw_qualifier(*qualifier);
                 let v = self.prefix(*kw, operand, want);
                 self.fill(e.span(), operand, &v.ty);
                 if let (PrefixKw::New, Some(q)) = (kw, qualifier) {
@@ -2776,7 +2803,14 @@ impl<'a, 'x> Checker<'a, 'x> {
             },
             Expr::Cast { .. } => self.cast(e, want),
             Expr::CondDecl { .. } => self.cond_decl(e, want),
-            Expr::OffsetOf { .. } => Val { constant: true, ..Val::of(Ty::Prim(Prim::Int)) },
+            Expr::OffsetOf { ty, field, .. } => {
+                if self.ix.log.is_some() {
+                    let v = Val::of(self.ix.ty(ty, &self.place));
+                    self.caret_member(&v, e, *field);
+                    self.saw_after_dot(&v, e, *field);
+                }
+                Val { constant: true, ..Val::of(Ty::Prim(Prim::Int)) }
+            }
             Expr::SizeOf { ty, .. } => {
                 if self.decltype(ty).is_none() {
                     self.known_type(ty);
@@ -3166,7 +3200,9 @@ impl<'a, 'x> Checker<'a, 'x> {
                     self.say(args[0].span(), format!("`Try!` returns the error from this method, and it returns `{ret}`: it must return a `Result`"), true);
                 }
             }
-            self.mixin_gives(callee, type_args, args, &vals, span.hi)
+            let v = self.mixin_gives(callee, type_args, args, &vals, span.hi);
+            self.saw_else(callee, args);
+            v
     }
 
     /// `(T)a`
@@ -3333,7 +3369,10 @@ impl<'a, 'x> Checker<'a, 'x> {
             for (i, e) in elems.iter().enumerate() {
                 self.plain_tuple = plain && matches!(e, Expr::Tuple { .. });
                 let (name, e) = match e {
-                    Expr::Named { name, value, .. } => (Some(Rc::from(self.text(*name))), &**value),
+                    Expr::Named { name, value, .. } => {
+                        self.saw_part(*name);
+                        (Some(Rc::from(self.text(*name))), &**value)
+                    }
                     e => (None, e),
                 };
                 let w = wants.as_ref().map_or(Ty::Unknown, |w| w[i].1.clone());
@@ -4908,6 +4947,10 @@ impl<'a, 'x> Checker<'a, 'x> {
             },
         };
         self.mixin_declared(Some((c, vals)), args);
+        if self.ix.log.is_some() {
+            self.saw_called(core.span(), c, args, &self.bind_targs(c, vals), true);
+            self.saw_cands(std::slice::from_ref(c), self.text(core.span()), args, 0, Some(0));
+        }
         // (What its body asks for of its `T`s.)
         if targs.is_empty() && !c.gps.is_empty() && self.ix.files[c.mem.part.file].user {
             let map = self.bind_targs(c, vals);
@@ -5005,6 +5048,10 @@ impl<'a, 'x> Checker<'a, 'x> {
             && self.before(*name).ends_with("..")
         {
             self.quietly(|c| c.call_gives(*span, callee, args, &Ty::Unknown));
+            if self.ix.log.is_some() {
+                let on = self.quietly(|c| c.create(base, want));
+                self.saw_cascade(&on, base, callee, *name, args);
+            }
             // N47: `String s = scope .()..Append(t);`
             if let (Expr::Call { callee: made, .. }, Ty::Named(id, _)) = (&**base, want)
                 && matches!(&**made, Expr::DotIdent { name, .. } if self.text(*name) == ".")
@@ -5182,9 +5229,11 @@ impl<'a, 'x> Checker<'a, 'x> {
                 Expr::Assign { op: AssignOp::Assign, target, value, .. } => {
                     let field = match &**target {
                         Expr::Ident(s) => {
+                            self.caret_entry(*s, t);
                             let (m, _) = self.ix.members(t, self.text(*s));
                             match m.first() {
                                 Some(m) => {
+                                    self.saw_member(*s, m, true);
                                     let m = m.clone();
                                     self.accessible(&m, *s, t);
                                     self.member_ty(&m)
@@ -5196,7 +5245,13 @@ impl<'a, 'x> Checker<'a, 'x> {
                     };
                     self.want(value, &field);
                 }
-                Expr::Assign { value, .. } => {
+                Expr::Assign { target, value, .. } => {
+                    if let Expr::Ident(s) = &**target {
+                        self.caret_entry(*s, t);
+                        if let Some(m) = self.ix.members(t, self.text(*s)).0.first() {
+                            self.saw_member(*s, m, true);
+                        }
+                    }
                     self.expr(value, &Ty::Unknown);
                 }
                 // `{ _.a = 1; }`
@@ -5370,6 +5425,7 @@ impl<'a, 'x> Checker<'a, 'x> {
             if let Some(l) = self.locals.last_mut() {
                 l.lambda = true;
             }
+            self.bound_is(What::Param);
         }
         let was = self.method.clone();
         self.method.ret = Some(ret.clone());
@@ -5565,6 +5621,7 @@ impl<'a, 'x> Checker<'a, 'x> {
 
     /// `.Case`, `.sStatic` of the type wanted.
     fn dot(&mut self, name: Span, want: &Ty) -> Val {
+        self.caret_dot(name, want);
         // (N45: of a pointer it is a member of what that points to.)
         let want = match want {
             Ty::Nullable(t) => t,
@@ -5577,6 +5634,7 @@ impl<'a, 'x> Checker<'a, 'x> {
             && matches!(m.m, Member::Field { .. } | Member::Property { .. })
             && let Some(of) = self.written(want)
         {
+            self.saw_member(name, &m, true);
             self.edit(name.lo - 1, of);
             return self.member_val(&m);
         }
@@ -5589,6 +5647,9 @@ impl<'a, 'x> Checker<'a, 'x> {
             return Val::unknown();
         };
         let (m, _) = self.ix.members(want, self.text(name));
+        if let Some(m) = m.first() {
+            self.saw_member(name, m, true);
+        }
         match m.first().map(|m| m.m) {
             Some(Member::EnumCase { .. }) => {
                 self.wants_payload(name, want);
@@ -5616,6 +5677,7 @@ impl<'a, 'x> Checker<'a, 'x> {
                     if let Some(m) = m.filter(|m| self.ix.decls[o].gps.is_empty() && matches!(m.m, Member::Field { .. } | Member::Property { .. }) && has(modifiers(m.m), Modifier::Static))
                         && let Some(text) = self.written(&of)
                     {
+                        self.saw_member(name, &m, true);
                         self.accessible(&m, name, &of);
                         self.edit(name.lo - 1, text);
                         return Val::of(self.member_ty(&m));
@@ -5693,8 +5755,10 @@ impl<'a, 'x> Checker<'a, 'x> {
         if n == "?" {
             return Val::unknown();
         }
+        self.caret_name(s);
         if let Some(l) = self.find_local(n) {
             let v = l.val.clone();
+            self.saw_local(s);
             if self.quiet == 0
                 && let Some(i) = l.fault
             {
@@ -5709,6 +5773,9 @@ impl<'a, 'x> Checker<'a, 'x> {
             return Val::unknown();
         }
         if let Some((m, t)) = self.bare_member(n) {
+            if self.ix.log.is_some() {
+                self.saw_bare(s, &m);
+            }
             self.this_of_enum(&m, s);
             if matches!(m.m, Member::Field { .. } | Member::Property { .. }) {
                 self.accessible(&m, s, &t);
@@ -5721,10 +5788,12 @@ impl<'a, 'x> Checker<'a, 'x> {
             }
             return self.member_val(&m);
         }
+        self.saw_enumerator(s);
         let t = self.type_name(n);
         if matches!(t, Some(Ty::Named(..))) {
             self.in_sight(s, 0);
         }
+        self.saw_type_at(&[n], &[], t.as_ref());
         self.write_self(s, t.as_ref());
         match t {
             Some(t) if matches!(t, Ty::Named(..)) && self.unalias(s, s, &t) => Val::of(Ty::Meta(Rc::new(t))),
@@ -5784,6 +5853,9 @@ impl<'a, 'x> Checker<'a, 'x> {
     fn named(&mut self, e: &'a Expr) {
         if !self.ix.files[self.place.file].user {
             return;
+        }
+        if self.ix.log.is_some() {
+            self.saw_named(e);
         }
         match e {
             Expr::Ident(s) => {
@@ -5887,7 +5959,7 @@ impl<'a, 'x> Checker<'a, 'x> {
         let fixed = has(mods, Modifier::Static) || has(mods, Modifier::Const) && matches!(m.m, Member::Field { .. });
         let (n, of) = (self.text(name), self.ix.decls[m.owner].name);
         if matches!(m.m, Member::EnumCase { .. }) {
-            if !of_type {
+            if !of_type && !self.saw_the_type(base) {
                 self.say(name, format!("`{n}` is a case of `{of}`: write `{of}.{n}`"), true);
             }
             return;
@@ -5897,12 +5969,18 @@ impl<'a, 'x> Checker<'a, 'x> {
         }
         if of_type {
             self.say(name, format!("`{n}` of `{of}` is not `static`: it needs an object before it"), true);
+        } else if self.saw_the_type(base) {
+            // (`Tank.sCount`, where the property `Tank` is a `Tank`.)
         } else if !matches!(base, Expr::Ident(s) if self.type_expr(base).is_some() || self.text(*s) == of) {
             self.refuse(name, format!("`{n}` is static: write `{of}.{n}`"));
         }
     }
 
     fn member_of(&mut self, b: &Val, name: Span, base: &'a Expr) -> Val {
+        if self.ix.log.is_some() {
+            self.caret_member(b, base, name);
+            self.saw_after_dot(b, base, name);
+        }
         let n = self.text(name);
         let t = match &b.ty {
             Ty::Meta(t) => {
@@ -5947,10 +6025,12 @@ impl<'a, 'x> Checker<'a, 'x> {
                 // (A property may share its name with a method, as the corlib's
                 // `Length` does.)
                 let at = m.iter().position(|m| matches!(m.m, Member::Field { .. } | Member::Property { .. })).unwrap_or(0);
+                let alone = m.len() == 1 || at > 0;
                 let Some(m) = m.into_iter().nth(at) else {
                     self.no_such(name, &t, "member");
                     return Val::unknown();
                 };
+                self.saw_member(name, &m, alone || !matches!(m.m, Member::Method { .. }));
                 if matches!(m.m, Member::Field { .. } | Member::Property { .. }) {
                     let through = self.through(base, &t);
                     self.accessible(&m, name, &through);
@@ -6040,7 +6120,7 @@ impl<'a, 'x> Checker<'a, 'x> {
         if matches!(base, Expr::Base(_)) { Ty::Unknown } else { t.clone() }
     }
 
-    fn type_expr_member(&self, base: &'a Expr, name: Span) -> Option<Ty> {
+    pub fn type_expr_member(&self, base: &'a Expr, name: Span) -> Option<Ty> {
         let mut path = Vec::new();
         if !dotted(base, self.src, &mut path) {
             return None;
@@ -6050,14 +6130,18 @@ impl<'a, 'x> Checker<'a, 'x> {
             return None;
         }
         path.push(self.text(name));
-        self.ix.named_path(&path, &self.place)
+        let t = self.ix.named_path(&path, &self.place);
+        self.saw_type_at(&path, &[], t.as_ref());
+        t
     }
 
     /// An expression that names a type.
     pub fn type_expr(&mut self, e: &'a Expr) -> Option<Ty> {
         match e {
             Expr::Ident(s) => {
+                self.ix.caret_type(&[self.text(*s)], &self.place);
                 let t = self.type_name(self.text(*s));
+                self.saw_type_at(&[self.text(*s)], &[], t.as_ref());
                 self.write_self(*s, t.as_ref());
                 if let Some(t @ Ty::Named(..)) = &t {
                     self.in_sight(*s, 0);
@@ -6066,6 +6150,9 @@ impl<'a, 'x> Checker<'a, 'x> {
                 t
             }
             Expr::Member { base, name, .. } => {
+                if self.ix.log.is_some() {
+                    self.caret_path(base, *name);
+                }
                 let t = self.type_expr_member(base, *name);
                 if let Some(t @ Ty::Named(..)) = &t {
                     self.unalias(e.span(), *name, t);
@@ -6081,7 +6168,8 @@ impl<'a, 'x> Checker<'a, 'x> {
                 let n = args.len();
                 self.known_args(args);
                 let args: Vec<Ty> = args.iter().map(|a| self.ix.ty(a, &self.place)).collect();
-                let t = self.ix.generic_here(&path, args, &self.place);
+                let t = self.ix.generic_here(&path, args.clone(), &self.place);
+                self.saw_type_at(&path, &args, t.as_ref());
                 if let Some(Ty::Named(id, args)) = &t {
                     self.met_by(*id, args, base.span());
                 }
@@ -6169,7 +6257,7 @@ impl<'a, 'x> Checker<'a, 'x> {
         Cand { tys, ret, params, gps, mem }
     }
 
-    fn as_cands(&self, mems: Vec<Mem<'a>>, targs: &[Ty]) -> Vec<Cand<'a>> {
+    pub fn as_cands(&self, mems: Vec<Mem<'a>>, targs: &[Ty]) -> Vec<Cand<'a>> {
         mems.into_iter()
             .filter_map(|m| match m.m {
                 // (`I.F` is called through the interface only.)
@@ -6248,7 +6336,11 @@ impl<'a, 'x> Checker<'a, 'x> {
 
     fn call(&mut self, span: Span, callee: &'a Expr, args: &'a [Expr], want: &Ty) -> Val {
         let was = self.given_ty.take();
+        if self.ix.log.is_some() {
+            self.caret_callee(callee, want);
+        }
         let v = self.call_gives(span, callee, args, want);
+        self.saw_else(callee, args);
         let told = std::mem::replace(&mut self.given_ty, was);
         // `.. x` gives the argument or the receiver.
         let mut core = callee;
@@ -6406,6 +6498,7 @@ impl<'a, 'x> Checker<'a, 'x> {
                         _ => Ty::Prim(Prim::Int),
                     });
                 }
+                self.saw_local(*s);
                 if let Some(l) = self.find_local(n) {
                     // (One of several local functions goes by its arguments.)
                     let alike = self.locals.iter().filter(|l| l.name == n).count();
@@ -6446,6 +6539,7 @@ impl<'a, 'x> Checker<'a, 'x> {
                         on = t;
                         if let Some(Member::Field { .. } | Member::Property { .. }) = m.first().map(|m| m.m) {
                             let t = self.member_ty(&m[0]);
+                            self.saw_member(*s, &m[0], true);
                             return self.call_value(core, &t, args);
                         }
                         if let Some(m) = m.first() {
@@ -6630,6 +6724,9 @@ impl<'a, 'x> Checker<'a, 'x> {
                         return self.ix.generic_here(&["Result"], vec![t.clone()], &self.place).map_or(Val::unknown(), Val::of);
                     }
                     self.via(p, *name);
+                    if self.ix.log.is_some() {
+                        self.saw_asked(p, *name, args);
+                    }
                     let gives: Vec<Ty> = (self.asked_members(p, n).into_iter())
                         .filter_map(|m| match m.m {
                             Member::Method { params, return_ty, generic_params, .. } if params.len() == args.len() && generic_params.is_empty() => {
@@ -6711,6 +6808,7 @@ impl<'a, 'x> Checker<'a, 'x> {
                 on = if matches!(b.ty, Ty::Prim(_)) { b.ty.clone() } else { self.through(base, &t) };
                 let (mut m, sure) = self.ix.members(&t, n);
                 if let Some(Member::EnumCase { .. }) = m.first().map(|m| m.m) {
+                    self.saw_member(*name, &m[0], true);
                     return self.case_of(*name, &t, n, args);
                 }
                 // N42: `list.Count(f)`: no field or property of the name is
@@ -6739,6 +6837,7 @@ impl<'a, 'x> Checker<'a, 'x> {
                     let through = self.through(base, &t);
                     self.accessible(&m, *name, &through);
                     let t = self.member_ty(&m);
+                    self.saw_member(*name, &m, true);
                     return self.call_value(core, &t, args);
                 }
                 if m.is_empty() && through_type {
@@ -6862,6 +6961,9 @@ impl<'a, 'x> Checker<'a, 'x> {
                     return Val::unknown();
                 }
                 if self.payload(&want, n).is_some() {
+                    if let Some(m) = self.ix.members(&want, n).0.first() {
+                        self.saw_member(*name, m, true);
+                    }
                     self.say_enum(core.span(), *name, &want);
                     return self.case_of(*name, &want, n, args);
                 }
@@ -6915,6 +7017,12 @@ impl<'a, 'x> Checker<'a, 'x> {
         }
         if cands.len() > 1 && !matches!(on, Ty::Param(_)) && cands.iter().any(|c| !self.only_asked(&on, &c.mem)) {
             cands.retain(|c| !self.only_asked(&on, &c.mem));
+        }
+        if self.ix.log.is_some() {
+            self.saw_cands(&cands, n, args, 0, None);
+            if let Some(c) = cands.first() {
+                self.saw_called(name, c, args, &[], cands.len() == 1);
+            }
         }
         if n == "GetType" && args.is_empty() && cands.iter().all(|c| !self.ix.files[c.mem.part.file].user) {
             if matches!(&on, Ty::Named(i, _) if self.ix.decls[*i].is(TypeKind::Enum) && !self.ix.has_payload(*i))
@@ -7052,6 +7160,10 @@ impl<'a, 'x> Checker<'a, 'x> {
             }
         }
         let i = i;
+        if self.ix.log.is_some() {
+            self.saw_cands(&cands, n, args, 0, Some(i));
+            self.saw_called(name, &cands[i], args, &self.bind_targs(&cands[i], &vals), true);
+        }
         if open {
             let c = &cands[i];
             let found = self.bind_targs(c, &vals);
@@ -7286,10 +7398,13 @@ impl<'a, 'x> Checker<'a, 'x> {
             self.asked.clear();
         }
         l.val = Val::of(t);
+        let name = l.name;
+        self.saw_bind(name);
     }
 
     fn case_of(&mut self, at: Span, t: &Ty, name: &str, args: &'a [Expr]) -> Val {
         let payload = self.payload(t, name).unwrap_or_default();
+        self.saw_case(t, name, args);
         if args.len() != payload.len() {
             let (n, s) = (payload.len(), if payload.len() == 1 { "" } else { "s" });
             let m = format!("the case `{name}` of `{}` has {n} value{s}, not {}", self.ix.show(t), args.len());
@@ -7303,6 +7418,7 @@ impl<'a, 'x> Checker<'a, 'x> {
     }
 
     fn call_value(&mut self, f: &'a Expr, t: &Ty, args: &'a [Expr]) -> Val {
+        self.saw_value_called(f, t, args);
         if let Ty::Event(d) = t {
             if matches!(&**d, Ty::Fn { outs, .. } if outs.1) {
                 return self.call_value(f, &(**d).clone(), args);
@@ -7468,7 +7584,7 @@ impl<'a, 'x> Checker<'a, 'x> {
         self.given(&rest, args)
     }
 
-    fn given(&mut self, cands: &[Cand<'a>], args: &'a [Expr]) -> Vec<Val> {
+    pub fn given(&mut self, cands: &[Cand<'a>], args: &'a [Expr]) -> Vec<Val> {
         let fit: Vec<usize> = (0..cands.len()).filter(|&i| self.takes(&cands[i], args)).collect();
         let mut vals = vec![Val::unknown(); args.len()];
         // N45: a lambda where each overload takes a text, a number or an object:
@@ -8258,6 +8374,7 @@ impl<'a, 'x> Checker<'a, 'x> {
         let vals = self.given(&cands, args);
         let Some(i) = self.resolve_call(&cands, args, &vals, true, n, span) else { return Val::unknown() };
         let c = &cands[i];
+        self.saw_inner(n, span, i);
         for (k, a) in args.iter().enumerate() {
             if let Some(t) = c.tys.get(k) {
                 self.declare_out(a, t.clone(), true);
@@ -8308,7 +8425,7 @@ impl<'a, 'x> Checker<'a, 'x> {
         self.edit(first.span().lo, text + "*/");
     }
 
-    fn resolve_call(&mut self, cands: &[Cand<'a>], args: &'a [Expr], vals: &[Val], known: bool, name: &str, span: Span) -> Option<usize> {
+    pub fn resolve_call(&mut self, cands: &[Cand<'a>], args: &'a [Expr], vals: &[Val], known: bool, name: &str, span: Span) -> Option<usize> {
         if cands.iter().any(|c| Self::c_variadic(c) && !matches!(c.mem.m, Member::Method { body: MethodBody::None, .. })) {
             self.refuse(span, format!("`{name}` takes `...`, which NewBF can call only where it is a C function (`VarArgs` is not here yet; `params` takes any number)"));
             return None;
@@ -8823,7 +8940,7 @@ impl<'a, 'x> Checker<'a, 'x> {
     }
 
     /// Whether the type arguments found meet the method's `where` clauses.
-    fn meets(&self, c: &Cand<'a>, vals: &[Val]) -> Tri {
+    pub fn meets(&self, c: &Cand<'a>, vals: &[Val]) -> Tri {
         let (Member::Method { constraints, .. } | Member::Mixin { constraints, .. }) = c.mem.m else { return Tri::Yes };
         if constraints.is_empty() || c.gps.is_empty() {
             return Tri::Yes;
@@ -9085,7 +9202,7 @@ impl<'a, 'x> Checker<'a, 'x> {
     }
 
     /// What a method's own type parameters stand for, from its arguments.
-    fn bind_targs(&self, c: &Cand<'a>, vals: &[Val]) -> Vec<(&'a str, Ty)> {
+    pub fn bind_targs(&self, c: &Cand<'a>, vals: &[Val]) -> Vec<(&'a str, Ty)> {
         let mut out: Vec<(&'a str, Ty)> = Vec::new();
         if c.gps.is_empty() {
             return out;
@@ -9511,6 +9628,10 @@ impl<'a, 'x> Checker<'a, 'x> {
         if cands.is_empty() || args.iter().any(|a| matches!(a, Expr::Named { .. })) {
             return None;
         }
+        if self.ix.log.is_some() {
+            self.saw_cands(&cands, n, args, 1, None);
+            self.saw_called(name, &cands[0], args, &[], cands.len() == 1);
+        }
         let alone = cands.iter().all(|c| c.mem.owner == cands[0].mem.owner);
         // Where namespaces around, or `using`, have some, those of the others
         // are not meant.
@@ -9563,6 +9684,8 @@ impl<'a, 'x> Checker<'a, 'x> {
         };
         let c = &cands[i];
         let map = self.bind_targs(c, &vals);
+        self.saw_cands(&cands, n, args, 1, Some(i));
+        self.saw_called(name, c, args, &map, true);
         let ret = self.ret_with(c, &map);
         let ret = if matches!(ret, Ty::Param(_)) { Val::unknown() } else { Val::of(ret) };
         if let Some(k) = args.iter().position(|a| self.before(a.span()).ends_with(".."))
@@ -9816,6 +9939,9 @@ impl<'a, 'x> Checker<'a, 'x> {
             self.refuse(args[0].span(), "`null` may be a `String` or a `char8*` here: write which, as `(String)null`".into());
         }
         let chosen = self.resolve_call(&cands, args, &vals, known, d.name, span);
+        if self.ix.log.is_some() {
+            self.saw_construct(t, &cands, chosen, args);
+        }
         if let Some(i) = chosen {
             self.pin(&cands, i, &vals, args);
         }

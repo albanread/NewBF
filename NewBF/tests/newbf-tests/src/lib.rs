@@ -6,3 +6,7 @@
 //! Rust only orchestrates and captures reports.
 
 pub mod half_written;
+pub mod names;
+pub mod rename;
+pub mod run;
+pub mod typed;

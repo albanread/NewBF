@@ -57,6 +57,16 @@ impl Workspace {
         Ok(Some(w))
     }
 
+    /// The folder of the project that `file` is in: the nearest above it.
+    pub fn around(file: &Path) -> Option<PathBuf> {
+        file.ancestors().skip(1).find(|d| named(d, "BeefProj.toml").is_some()).map(Path::to_path_buf)
+    }
+
+    /// The nearest folder above `file` that has a workspace.
+    pub fn space_above(file: &Path) -> Option<PathBuf> {
+        file.ancestors().skip(1).find(|d| named(d, "BeefSpace.toml").is_some()).map(Path::to_path_buf)
+    }
+
     /// Have the files' members told apart by their projects.
     pub fn set(&self) {
         let files: Vec<(FileId, u16)> = self.of.iter().enumerate().map(|(i, p)| (FileId(i as u32), *p)).collect();

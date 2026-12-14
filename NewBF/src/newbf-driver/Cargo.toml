@@ -15,10 +15,14 @@ newbf-lexer.workspace = true
 newbf-parser.workspace = true
 newbf-sema.workspace = true
 newbf-comptime.workspace = true
+newbf-lsp.workspace = true
 newbf-ir.workspace = true
 newbf-llvm.workspace = true
 newbf-runtime.workspace = true
 newbf-winapi.workspace = true
+
+[dev-dependencies]
+newbf-lsp.workspace = true
 
 [lints]
 workspace = true

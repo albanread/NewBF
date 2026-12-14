@@ -22,6 +22,7 @@
 //! The corlib's bodies are not read, only its declarations.
 
 mod access;
+pub mod ask;
 mod conv;
 mod cycles;
 mod decl;

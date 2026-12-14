@@ -861,7 +861,7 @@ impl<'a> Checker<'a, '_> {
     /// N43: two types of one name in one place.
     fn type_twice(&mut self, id: usize, part: Part<'a>) {
         let d = &self.ix.decls[id];
-        if part.td.kind == TypeKind::Extension || d.name.starts_with('{') {
+        if part.td.kind == TypeKind::Extension || d.name.starts_with('{') || d.name.is_empty() {
             return;
         }
         let Some(first) = self.ix.twin_of(id) else { return };

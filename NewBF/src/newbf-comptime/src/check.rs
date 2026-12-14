@@ -35,6 +35,17 @@ impl std::fmt::Display for Mistake {
 /// such a program is run, and if one would have written a part of it, only
 /// what cannot be read is told.
 pub fn check(files: &[(String, String)]) -> Vec<Mistake> {
+    look(files, true).0
+}
+
+/// The same; and whether that is all that is known of the program. It is not
+/// where a `[Comptime]` method would have written a part of it and is not run:
+/// those of a program that cannot be read whole, and none but with `run`.
+pub fn check_as(files: &[(String, String)], run: bool) -> (Vec<Mistake>, bool) {
+    look(files, run)
+}
+
+fn look(files: &[(String, String)], run: bool) -> (Vec<Mistake>, bool) {
     let mut out: Vec<Mistake> = Vec::new();
     let mut units = Vec::new();
     for (i, (name, src)) in files.iter().enumerate() {
@@ -54,7 +65,7 @@ pub fn check(files: &[(String, String)]) -> Vec<Mistake> {
             }
         }
     }
-    let whole = out.is_empty();
+    let whole = out.is_empty() && run;
     let files: Vec<SourceFile<'_>> = files
         .iter()
         .zip(&units)
@@ -87,7 +98,7 @@ pub fn check(files: &[(String, String)]) -> Vec<Mistake> {
     }
     let at = |m: &Mistake| files.iter().position(|f| f.name == m.file).unwrap_or(files.len());
     out.sort_by_key(|m| (at(m), m.line, m.column));
-    out
+    (out, !made)
 }
 
 /// What is wrong with the program of `files` where the check of it ended the
