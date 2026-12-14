@@ -1322,6 +1322,15 @@ impl<'a, 'x> Checker<'a, 'x> {
         }
     }
 
+    /// The span of a statement with the `;` that follows it.
+    fn with_semicolon(&self, mut b: Span) -> Span {
+        let rest = self.src.get(b.hi as usize..).unwrap_or("");
+        if rest.trim_start().starts_with(';') {
+            b.hi += (rest.len() - rest.trim_start().len()) as u32 + 1;
+        }
+        b
+    }
+
     /// `for (T x in c)`
     #[inline(never)]
     fn for_each(&mut self, s: &'a Stmt) {
@@ -1396,6 +1405,23 @@ impl<'a, 'x> Checker<'a, 'x> {
             let text = self.text(*name);
             if text.starts_with('(') {
                 self.bind_tuple(*name, &elem, kind);
+                // N46: `(a, (b, c))` is `(a, t)`, with a `let (b, c) = t;` in
+                // the loop.
+                let inner = text.strip_prefix('(').and_then(|t| t.strip_suffix(')')).unwrap_or("");
+                if self.quiet == 0 && inner.contains('(') && matches!(elem, Ty::Tuple(_) | Ty::Unknown) {
+                    let word = if matches!(kind, LocalKind::Let) { "let" } else { "var" };
+                    let mut more = String::new();
+                    for (lo, part) in tuple_parts(inner) {
+                        let n = part.trim();
+                        if n.starts_with('(') {
+                            let at = name.lo + 1 + (lo + part.len() - part.trim_start().len()) as u32;
+                            self.put(Span { lo: at, hi: at + n.len() as u32, ..*name }, format!("__nbt{at}"));
+                            more.push_str(&format!("{word} {n} = __nbt{at}; "));
+                        }
+                    }
+                    let b = self.with_semicolon(body.span());
+                    self.wrap(b, format!("{{ {more}"), " }");
+                }
             } else {
                 if ty.is_some() && !by_ref && it.ty != Ty::Prim(Prim::Int) && self.quiet == 0 && !self.before(*name).ends_with('*') {
                     // (N43: a cast, as upstream: `for (Dog d in animals)`.)
@@ -1413,11 +1439,7 @@ impl<'a, 'x> Checker<'a, 'x> {
                     {
                         // `for (var d in animals) { Dog d = (Dog)d; … }`
                         self.put(ty.span(), "var".into());
-                        let mut b = body.span();
-                        let rest = self.src.get(b.hi as usize..).unwrap_or("");
-                        if rest.trim_start().starts_with(';') {
-                            b.hi += (rest.len() - rest.trim_start().len()) as u32 + 1;
-                        }
+                        let b = self.with_semicolon(body.span());
                         self.wrap(b, format!("{{ {t} {0} = ({t}){0}; ", self.text(*name)), " }");
                     }
                 }
@@ -1838,6 +1860,9 @@ impl<'a, 'x> Checker<'a, 'x> {
         let text = &rest[..end.map_or(rest.len(), |n| n + 1)];
         let inner = text.strip_prefix('(').unwrap_or(text);
         let inner = inner.strip_suffix(')').unwrap_or(inner);
+        if matches!(ty, Ty::Named(..) | Ty::Prim(_) | Ty::Array(..) | Ty::Ptr(_)) && self.quiet == 0 {
+            self.refuse(name, format!("the names in `{text}` want a tuple, and `{}` is none", self.ix.show(ty)));
+        }
         if inner.contains('(') {
             // A tuple in it.
             for (i, (lo, part)) in tuple_parts(inner).into_iter().enumerate() {
@@ -1857,10 +1882,6 @@ impl<'a, 'x> Checker<'a, 'x> {
         }
         let elems = match ty {
             Ty::Tuple(e) => Some(e.clone()),
-            Ty::Named(..) | Ty::Prim(_) | Ty::Array(..) | Ty::Ptr(_) if self.quiet == 0 => {
-                self.refuse(name, format!("the names in `{text}` want a tuple, and `{}` is none", self.ix.show(ty)));
-                None
-            }
             _ => None,
         };
         if let Some(e) = &elems
@@ -3604,6 +3625,15 @@ impl<'a, 'x> Checker<'a, 'x> {
         };
         if let Some(v) = self.enum_binary(op, lhs, rhs, &l, &r) {
             return v;
+        }
+        // N46: `n + Mode.B` is a `Mode`, as `Mode.B + n` is (it was a number).
+        if matches!(op, BinOp::Add | BinOp::Sub)
+            && matches!(l.ty, Ty::Prim(p) if p.is_int() && !p.is_char())
+            && matches!(&r.ty, Ty::Named(i, _) if self.ix.decls[*i].is(TypeKind::Enum) && self.ix.is_typed_prim(*i))
+            && let Some(t) = self.written(&r.ty)
+        {
+            self.wrap(Span { hi: rhs.span().hi, ..lhs.span() }, format!("(({t})("), "))");
+            return Val::of(r.ty);
         }
         self.unseen_operator(op.as_str(), lhs, rhs, &l.ty, &r.ty);
         // N43: `state == "open"`, where an operator of the enum makes one.
@@ -6519,6 +6549,14 @@ impl<'a, 'x> Checker<'a, 'x> {
                     return v;
                 }
                 // N42: attr_fold.rs writes these.
+                let of_param = n == "GetParamCustomAttribute" && args.len() == 1;
+                if of_param && let [of] = &targs[..] {
+                    self.expr(&args[0], &Ty::Prim(Prim::Int));
+                    return match self.ix.corlib_ty("Result") {
+                        Ty::Named(id, _) if self.ix.decls[id].gps.len() == 1 => Val::of(Ty::Named(id, [of.clone()].into())),
+                        _ => Val::unknown(),
+                    };
+                }
                 if m.is_empty() && matches!(n, "GetCustomAttribute" | "HasCustomAttribute" | "GetCustomAttributes") && args.is_empty() && let [of] = &targs[..] {
                     return match self.ix.corlib_ty(if n == "GetCustomAttributes" { "CustomAttributes" } else { "Result" }) {
                         _ if n == "HasCustomAttribute" => Val::of(Ty::Prim(Prim::Bool)),
@@ -8008,6 +8046,18 @@ impl<'a, 'x> Checker<'a, 'x> {
         }
         let i = self.resolved(cands, args, vals, known, name, span)?;
         if self.quiet == 0 {
+            if name == "Assert"
+                && let Some(cond) = args.first()
+                && !self.ix.files[cands[i].mem.part.file].user
+                && self.ix.decls[cands[i].mem.owner].name == "Compiler"
+                && self.ix.truth(cond, &self.place, &|n| self.find_local(n).map(|l| l.val.k), 0) == Some(false)
+            {
+                let said = match args.get(1) {
+                    Some(Expr::Str(s)) => self.text(*s).trim_matches('"').to_string(),
+                    _ => "Assert failed".to_string(),
+                };
+                self.refuse(span, said);
+            }
             if Self::c_variadic(&cands[i]) {
                 self.c_rest(cands[i].params.len() - 1, args, vals, name);
             }

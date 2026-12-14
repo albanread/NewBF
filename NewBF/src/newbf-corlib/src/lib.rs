@@ -71,6 +71,8 @@ pub fn prelude() -> &'static [(&'static str, &'static str)] {
         // rewrites to the `__newbf_ct_emit` host shim; rides the prelude like
         // Type.bf (a duplicate corpus `Compiler` is skipped at registration).
         ("Compiler.bf", include_str!("../bf/Compiler.bf")),
+        ("TypeCode.bf", include_str!("../bf/TypeCode.bf")),
+        ("CompilerMore.bf", include_str!("../bf/CompilerMore.bf")),
         ("Console.bf", include_str!("../bf/Console.bf")),
         ("Allocator.bf", include_str!("../bf/Allocator.bf")),
         ("Pool.bf", include_str!("../bf/Pool.bf")),
@@ -209,6 +211,8 @@ pub fn left_out_unless(file: &str) -> Option<&'static [&'static str]> {
         "Comparison.bf" => &["Comparison", "BinaryHeap"],
         "LinkedList.bf" => &["LinkedList"],
         "BinaryHeap.bf" => &["BinaryHeap"],
+        "TypeCode.bf" => &["TypeCode"],
+        "CompilerMore.bf" => &["Compiler.Is", "Compiler.Assert"],
         "Process.bf" => &["Process"],
         "Socket.bf" => &["Socket"],
         "MemoryStream.bf" => &["MemoryStream"],
@@ -228,7 +232,7 @@ pub fn left_out_unless(file: &str) -> Option<&'static [&'static str]> {
         "BumpAllocator.bf" => &["BumpAllocator", "ListWithAlloc", "StringWithAlloc"],
         "Reflect.bf" => &[
             "GetMethods", "GetFields", "GetField(\"", "GetMethod(\"", "CustomAttribute<", "CustomAttributes<", "Variant", "BaseType", "IsSubtypeOf", "ImplementsInterface", "CreateObject", "GetFullName", "GetGenericArg",
-            "IsGenericType", "GenericParamCount", "SplitList",
+            "IsGenericType", "GenericParamCount", "SplitList", "UnderlyingType", "TypeIdEnd", ".TypeId", "GetParamName", ".FieldCount",
         ],
         "CustomAttributes.bf" => &["CustomAttributes<"],
         "ComptimeInfo.bf" => &["SplitList", "GetField", "GetMethod", "ComptimeFieldInfo", "ComptimeMethodInfo", "MethodError"],
@@ -329,7 +333,7 @@ pub const UNUSED_METHODS: &[&str] = &[
     "CreateDirectory", "Enumerate", "Exists", "Filter", "First", "Fold", "GetAllocSize", "GetArgCount",
     "GetCustomAttributeCount", "GetDirectories", "GetDirectoryPath", "GetExecutableFilePath", "GetExtension",
     "GetFileName", "GetFileNameWithoutExtension", "GetFiles", "GetFullPath", "GetMethodCount", "GetOffset",
-    "GetParamCount", "GetParamName", "GetProcessId", "GetSize", "GetStrArg", "GetSymbol", "GetTempPath",
+    "GetParamCount", "GetProcessId", "GetSize", "GetStrArg", "GetSymbol", "GetTempPath",
     "GetTimestamp", "GetTotalAllocSize", "GetTypeId", "GetValueOrDefault", "IgnoreError", "IsControl", "IsFinite", "IsInfinity",
     "IsLetterOrDigit", "IsLower", "IsNaN", "IsNegative", "IsNegativeInfinity", "IsNullOrEmpty", "IsNumber", "IsPositiveInfinity", "IsSubnormal", "IsUpper",
     "Last", "Load", "Map", "MoveMask", "Parse", "PopBack", "PopFront", "RSqrt", "ReadLine",

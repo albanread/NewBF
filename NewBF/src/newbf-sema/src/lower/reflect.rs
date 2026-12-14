@@ -18,7 +18,10 @@ const CALLABLE: i128 = 4;
 const CREATE: i128 = 5;
 const NAME: i128 = 6;
 const PUBLIC: i128 = 7;
+const UNDER: i128 = 8;
 const PARAM: i128 = 16;
+/// The name of a parameter of a method.
+const PARAM_NAME: i128 = 2048;
 const INTERFACE: i128 = 4096;
 /// An answer that begins with it is a text, and no global's name.
 const TEXT: char = '\u{1}';
@@ -161,7 +164,7 @@ fn fields_of(structs: &StructTable, m: &mut Module, id: StructId, owner: &str) -
     fields
 }
 
-fn methods_of(structs: &StructTable, m: &mut Module, id: StructId, owner: &str) -> Vec<MethodMeta> {
+fn methods_of(structs: &StructTable, m: &mut Module, id: StructId, owner: &str, asks: Asks) -> Vec<MethodMeta> {
     let emitted: HashSet<String> = m.funcs.iter().map(|f| f.name.clone()).collect();
     // N43: the type's own first, then its base's, those that it overrides too.
     let chain: Vec<StructId> = std::iter::successors(Some(id), |c| structs.bases[c.0 as usize]).collect();
@@ -184,12 +187,16 @@ fn methods_of(structs: &StructTable, m: &mut Module, id: StructId, owner: &str) 
             answers.push((PUBLIC, owner.clone()));
         }
         answers.extend(type_global(structs, sig.ret, names::member_enum(structs, id, &mm.name)).map(|g| (TYPE, g)));
+        let param_names = asks.params.then(|| structs.param_names.get(&sig.full_name)).flatten();
         let mut known = sig.ret == IrType::Void || answers.last().is_some_and(|a| a.0 == TYPE);
         for (k, &ty) in sig.params[usize::from(sig.is_instance)..].iter().enumerate() {
             let ty = match sig.elems.get(k) {
                 Some(Some((0, at))) => *at,
                 _ => ty,
             };
+            if let Some(n) = param_names.and_then(|n| n.get(k)) {
+                answers.push((PARAM_NAME + k as i128, format!("{TEXT}{n}")));
+            }
             match type_global(structs, ty, names::param_named(structs, &sig.full_name, k)) {
                 Some(g) => answers.push((PARAM + k as i128, g)),
                 None => known = false,
@@ -244,6 +251,12 @@ struct Asks {
     names: bool,
     interfaces: bool,
     create: bool,
+    /// What an enum, a pointer or an array of a fixed size is made of.
+    under: bool,
+    /// The names of parameters.
+    params: bool,
+    /// The types by their numbers.
+    numbers: bool,
 }
 
 /// What a type answers: its base class, and its type arguments.
@@ -259,6 +272,9 @@ fn type_query(structs: &StructTable, m: &mut Module, id: StructId, asks: Asks, e
         for (k, (_, ty)) in env.iter().enumerate() {
             answers.extend(type_global(structs, *ty, names::targ_name(structs, &key, k)).map(|g| (PARAM + k as i128, g)));
         }
+    }
+    if asks.under && let Some((el, _)) = structs.sized_info.get(&id) {
+        answers.extend(type_global(structs, *el, None).map(|g| (UNDER, g)));
     }
     if asks.names {
         answers.push((NAME, format!("{TEXT}{}", full_shown_name(structs, id.0 as usize))));
@@ -295,13 +311,13 @@ fn type_query(structs: &StructTable, m: &mut Module, id: StructId, asks: Asks, e
 /// folded before.
 fn calls(structs: &StructTable, m: &Module, names: &[&str]) -> bool {
     let Some(ty) = structs.by_name.get("Type") else { return false };
-    let methods = &structs.methods[ty.0 as usize];
-    let asked: HashSet<&str> = names
-        .iter()
-        .filter_map(|n| methods.get(*n))
+    let of_method = structs.by_name.get("MethodInfo");
+    let tables = [Some(ty), of_method].into_iter().flatten().map(|t| &structs.methods[t.0 as usize]);
+    let asked: HashSet<&str> = tables
+        .flat_map(|t| names.iter().filter_map(|n| t.get(*n)))
         .flatten()
         // `GetField(int32)` is the table as it is.
-        .filter(|s| s.params.get(1) != Some(&IrType::I32))
+        .filter(|s| !s.is_instance || s.params.get(1) != Some(&IrType::I32))
         .map(|s| s.full_name.as_str())
         .collect();
     let own = |f: &str| ["Type.", "FieldInfo.", "MethodInfo.", "ReflectCalls.", "FieldsWanted.", "MethodsWanted."].iter().any(|p| f.starts_with(p));
@@ -311,13 +327,16 @@ fn calls(structs: &StructTable, m: &Module, names: &[&str]) -> bool {
 }
 
 pub(super) fn emit(structs: &StructTable, m: &mut Module) {
-    let tables = calls(structs, m, &["GetFields", "GetField", "GetMethods", "GetMethod"]);
+    let tables = calls(structs, m, &["GetFields", "GetField", "GetMethods", "GetMethod", "get_FieldCount"]);
     let asks = Asks {
         names: calls(structs, m, &["GetFullName"]),
         interfaces: calls(structs, m, &["ImplementsInterface"]),
         create: calls(structs, m, &["CreateObject"]),
+        under: calls(structs, m, &["get_UnderlyingType"]),
+        params: calls(structs, m, &["GetParamName"]),
+        numbers: calls(structs, m, &["GetType", "get_TypeIdEnd"]),
     };
-    let more = asks.names || asks.interfaces || asks.create;
+    let more = asks.names || asks.interfaces || asks.create || asks.under || asks.numbers;
     let bases = ["get_BaseType", "IsSubtypeOf", "GetGenericArg", "get_IsGenericType", "get_GenericParamCount"];
     if !tables && !more && !calls(structs, m, &bases) {
         return;
@@ -335,7 +354,7 @@ pub(super) fn emit(structs: &StructTable, m: &mut Module) {
         }
         if wants(id, ReflectPolicy::METHODS) {
             tm.policy = ReflectPolicy(tm.policy.0 | ReflectPolicy::METHODS.0);
-            tm.methods = methods_of(structs, m, id, &owner);
+            tm.methods = methods_of(structs, m, id, &owner, asks);
         }
         // Every derived class tells its base: an object may be one.
         if more || wanted.contains(&id) || structs.bases[id.0 as usize].is_some() {
@@ -349,7 +368,7 @@ pub(super) fn emit(structs: &StructTable, m: &mut Module) {
     structs_told.retain(|(id, _)| more || wanted.contains(id) || structs.policies[id.0 as usize].0 != ReflectPolicy::TYPE.0);
     for (id, owner) in structs_told {
         let fields = if wants(id, ReflectPolicy::FIELDS) { fields_of(structs, m, id, &owner) } else { Vec::new() };
-        let methods = if wants(id, ReflectPolicy::METHODS) { methods_of(structs, m, id, &owner) } else { Vec::new() };
+        let methods = if wants(id, ReflectPolicy::METHODS) { methods_of(structs, m, id, &owner, asks) } else { Vec::new() };
         let query = type_query(structs, m, id, asks, &emitted);
         VALUE_TYPES.with(|v| {
             if let Some(t) = v.borrow_mut().iter_mut().find(|t| t.global == owner) {
@@ -357,4 +376,124 @@ pub(super) fn emit(structs: &StructTable, m: &mut Module) {
             }
         });
     }
+    if asks.under {
+        tell_under(structs, m);
+    }
+    if asks.numbers {
+        by_number(structs, m);
+    }
+}
+
+/// N46: the global of the `Type` that `global` is made of: what a pointer is
+/// to, an element of an array of a fixed size, the number an enum is.
+/// `names::type_key` gives such a type its name: `K*$vtype`, with `K` the name
+/// of the other.
+fn under_global(structs: &StructTable, t: &ValueTypeMeta) -> Option<String> {
+    let noted = |spec: Option<ValueTypeSpec>| spec.map(note_value_type);
+    if t.flags & 8 != 0 {
+        return noted(value_type_spec(structs, structs.enum_ty(t.global.strip_suffix(".$type")?)));
+    }
+    if t.flags & (16 | 256) == 0 {
+        return None;
+    }
+    let Some(key) = t.global.strip_suffix("$vtype") else {
+        let (el, _) = *structs.sized_info.get(&t.struct_id?)?;
+        return type_global(structs, el, None);
+    };
+    let of = if t.flags & 16 != 0 { key.strip_suffix('*')? } else { &key[..key.rfind('[')?] };
+    if of == "void" {
+        return None;
+    }
+    if of.ends_with(['*', ']', ')']) {
+        let whole = format!("{of}$vtype");
+        let named = t.name.strip_suffix('*').or_else(|| t.name.rfind('[').map(|i| &t.name[..i]))?;
+        let flags = if of.ends_with('*') { 16 } else if of.ends_with(')') { 128 } else { 1 | 32 };
+        let known = VALUE_TYPES.with(|v| v.borrow().iter().any(|v| v.global == whole));
+        // (Of an array of arrays, and of a tuple, only where the program names it.)
+        return if known || flags == 16 { noted(Some((whole, named.to_string(), None, 8, flags))) } else { None };
+    }
+    if let Some(n) = of.strip_suffix("$vtype") {
+        return noted(named_type_spec(n).or_else(|| PRIMS.iter().filter_map(|p| value_type_spec(structs, *p)).find(|s| s.0 == of)));
+    }
+    let prefix = of.strip_suffix("$type")?;
+    if let Some(n) = prefix.strip_suffix('.').filter(|n| structs.enums.contains_key(n)) {
+        return noted(Some(enum_type_spec(structs, n)));
+    }
+    let i = structs.prefixes.iter().position(|p| p == prefix)?;
+    match structs.kinds[i] {
+        StructKind::Ref => Some(of.to_string()),
+        _ => noted(value_type_spec(structs, IrType::Struct(StructId(i as u32)))),
+    }
+}
+
+const PRIMS: [IrType; 11] = [
+    IrType::Bool,
+    IrType::Int { bits: 8, signed: true },
+    IrType::Int { bits: 16, signed: true },
+    IrType::Int { bits: 32, signed: true },
+    IrType::Int { bits: 64, signed: true },
+    IrType::Int { bits: 8, signed: false },
+    IrType::Int { bits: 16, signed: false },
+    IrType::Int { bits: 32, signed: false },
+    IrType::Int { bits: 64, signed: false },
+    IrType::Float { bits: 32 },
+    IrType::Float { bits: 64 },
+];
+
+/// The types that are made of another answer which.
+fn tell_under(structs: &StructTable, m: &mut Module) {
+    let mut at = 0;
+    while let Some(t) = VALUE_TYPES.with(|v| v.borrow().get(at).cloned()) {
+        at += 1;
+        let Some(of) = under_global(structs, &t) else { continue };
+        // (One that tells more has told it in `type_query`.)
+        if t.query.is_some() {
+            continue;
+        }
+        let name = format!("{}$about", t.global);
+        m.add_function(query_fn(&name, &[(UNDER, of)], None));
+        VALUE_TYPES.with(|v| v.borrow_mut()[at - 1].query = Some(name));
+    }
+}
+
+/// `Type.ById` and `Type.NumbersEnd` of Reflect.bf: the types that this
+/// program has, by number.
+fn by_number(structs: &StructTable, m: &mut Module) {
+    let mut all: Vec<(u32, String)> = m.type_meta.iter().map(|t| (t.type_id, type_global_name(&structs.prefixes[t.struct_id.0 as usize]))).collect();
+    // (A type that only code of the compile names is none of the program's.)
+    let ct: HashSet<&str> = m.comptime.iter().map(String::as_str).collect();
+    let names = |at_compile: bool| -> HashSet<&str> {
+        let of = m.funcs.iter().filter(|f| ct.contains(f.name.as_str()) == at_compile);
+        of.flat_map(|f| &f.insts)
+            .filter_map(|i| match &i.kind {
+                newbf_ir::InstKind::GlobalAddr { name } => Some(name.as_str()),
+                _ => None,
+            })
+            .collect()
+    };
+    let here = names(false);
+    let not_here: HashSet<&str> = names(true).into_iter().filter(|n| !here.contains(n)).collect();
+    all.extend(VALUE_TYPES.with(|v| v.borrow().iter().filter(|t| !not_here.contains(t.global.as_str())).map(|t| (t.type_id, t.global.clone())).collect::<Vec<_>>()));
+    all.sort();
+    let end = all.last().map_or(0, |t| t.0 + 1);
+    let mut put = |name: &str, params: Vec<IrParam>, ret: IrType, body: &dyn Fn(&mut FunctionBuilder)| {
+        let Some(at) = m.funcs.iter().position(|f| f.name == name) else { return };
+        let mut fb = FunctionBuilder::new(name.to_string(), params, ret);
+        body(&mut fb);
+        m.funcs[at] = fb.finish();
+    };
+    put("Type.NumbersEnd", Vec::new(), IrType::I32, &|fb| fb.ret(Some(Value::int(i128::from(end), IrType::I32))));
+    let id = IrParam { name: Some("id".to_string()), ty: IrType::I32 };
+    put("Type.ById", vec![id], IrType::Ptr, &|fb| {
+        for (n, g) in &all {
+            let (hit, next) = (fb.create_block("is"), fb.create_block("next"));
+            let eq = fb.cmp(CmpPred::Eq, Value::Param(0), Value::int(i128::from(*n), IrType::I32));
+            fb.cond_br(eq, hit, next);
+            fb.switch_to(hit);
+            let v = fb.global_addr(g.clone());
+            fb.ret(Some(v));
+            fb.switch_to(next);
+        }
+        fb.ret(Some(Value::Const(Const::Null)));
+    });
 }

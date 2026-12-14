@@ -19,6 +19,8 @@ namespace System
 		public const int32 cCreate = 5;
 		public const int32 cName = 6;
 		public const int32 cPublic = 7;
+		public const int32 cUnder = 8;
+		public const int32 cParamName = 2048;
 		public const int32 cParam = 16;
 		public const int32 cInterface = 4096;
 
@@ -207,8 +209,28 @@ namespace System
 		}
 	}
 
+	// N46: the number of a type.
+	enum TypeId : int32 { }
+
 	extension Type
 	{
+		// What an enum, a pointer or an array of a fixed size is made of; null
+		// of any other.
+		public Type UnderlyingType { get { return ReflectCalls.AskType(mQuery, ReflectCalls.cUnder); } }
+		public int32 FieldCount { get { return mFieldCount; } }
+		public TypeId TypeId { get { return (TypeId)mTypeId; } }
+		// The types of this program by their numbers, from 0 to before the end;
+		// null where a number is none's. (The compiler writes the two below.)
+		public static TypeId TypeIdEnd { get { return (TypeId)NumbersEnd(); } }
+		public static Type GetType(TypeId typeId)
+		{
+			void* p = ById((int32)typeId);
+			if (p == null) return null;
+			return *(Type*)p;
+		}
+		static int32 NumbersEnd() { return 0; }
+		static void* ById(int32 id) { return null; }
+
 		public Type BaseType { get { return ReflectCalls.AskType(mQuery, ReflectCalls.cOwner); } }
 		public Span<FieldInfo> GetFields() { return Span<FieldInfo>(mFields, mFieldCount); }
 		public Span<MethodInfo> GetMethods() { return Span<MethodInfo>(mMethods, mMethodCount); }
@@ -460,6 +482,13 @@ namespace System
 		{
 			if (i < 0 || i >= mParamCount) return null;
 			return ReflectCalls.AskType(mQuery, ReflectCalls.cParam + (int32)i);
+		}
+
+		// N46.
+		public StringView GetParamName(int paramIdx)
+		{
+			if (paramIdx < 0 || paramIdx >= mParamCount) return default;
+			return StringView((char8*)ReflectCalls.Ask(mQuery, ReflectCalls.cParamName + (int32)paramIdx));
 		}
 
 		public enum CallError

@@ -371,6 +371,8 @@ impl<'a> Parser<'a> {
                     let from = self.start();
                     let ty = self.ty();
                     Expr::TypeOf { span: self.finish(from), ty }
+                } else if let Some(of) = if op == BinOp::Is { self.try_pointer_type() } else { None } {
+                    of
                 } else {
                     let was = std::mem::replace(&mut self.after_is, op != BinOp::Case);
                     let binds = matches!(self.kind(), TokenKind::Keyword(Keyword::Let | Keyword::Var));
@@ -442,6 +444,26 @@ impl<'a> Parser<'a> {
             }
         }
         lhs
+    }
+
+    /// N46: `o is int*`: a type that ends in a `*` before what no factor can
+    /// begin with.
+    fn try_pointer_type(&mut self) -> Option<Expr> {
+        if !self.at(TokenKind::Ident) && !matches!(self.kind(), TokenKind::Keyword(_)) {
+            return None;
+        }
+        let save = self.save();
+        let lo = self.start();
+        let ty = self.ty();
+        let ends = matches!(
+            self.kind(),
+            TokenKind::RParen | TokenKind::Comma | TokenKind::Semicolon | TokenKind::RBracket | TokenKind::RBrace | TokenKind::AmpAmp | TokenKind::PipePipe | TokenKind::Question | TokenKind::Eof
+        );
+        if matches!(ty, Type::Pointer { .. }) && ends && self.diagnostics.len() == save.diag_len {
+            return Some(Expr::TypeOf { span: self.finish(lo), ty });
+        }
+        self.restore(save);
+        None
     }
 
     /// N28: a tuple case pattern with a declaration, `x case (int64 p, int64?

@@ -1,4 +1,4 @@
-**Totals: 68/79 files compiled; 188/189 `[Test]` methods passed** (the total counts only files that compiled).
+**Totals: 69/79 files compiled; 189/190 `[Test]` methods passed** (the total counts only files that compiled).
 
 | file | compiled? | passed / total | first diagnostic |
 |---|---|---|---|
@@ -11,9 +11,9 @@
 | Boxing.bf | yes | 2 / 3 |  |
 | Cascades.bf | yes | 1 / 1 |  |
 | Comptime.bf | no | 0 / 0 | Comptime.bf:314: error: 'Compiler' has no method 'ReadText' |
-| ConstEval.bf | no | 0 / 0 | ConstEval.bf:134: error: 'Compiler' has no member 'IsComptime' |
+| ConstEval.bf | no | 0 / 0 | ConstEval.bf:189: error: cannot convert 'Span<int32>' to 'int32[…]' |
 | ConstExprs.bf | no | 0 / 0 | ConstExprs.bf:156: error: no method 'GetGenericArg' matching these arguments on '(type as SpecializedGenericType)' (in 'ConstExprs.GetConstArg') |
-| ConstraintReification.bf | no | 0 / 0 | ConstraintReification.bf:39: error: 'Type' has no member 'TypeIdEnd' |
+| ConstraintReification.bf | yes | 1 / 1 |  |
 | Constraints.bf | yes | 2 / 2 |  |
 | CrashCatcher.bf | yes | 0 / 0 |  |
 | CustomObjectAlloc.bf | yes | 1 / 1 |  |
@@ -57,8 +57,8 @@
 | Precedence.bf | yes | 1 / 1 |  |
 | Program.bf | yes | 0 / 0 |  |
 | Properties.bf | yes | 1 / 1 |  |
-| Reflection.bf | no | 0 / 0 | Reflection.bf:292: error: cannot resolve 'defaultType = defaultType.UnderlyingType': NewBF found no member, method or value for it (in 'Reflection.ClassF') |
-| Reflection2.bf | no | 0 / 0 | Reflection2.bf:15: error: 'Type' has no member 'UnderlyingType' |
+| Reflection.bf | no | 0 / 0 | Reflection.bf:537: error: no method 'GetCustomAttributes' matching these arguments on 'fieldInfo' (in 'Reflection.TestA') |
+| Reflection2.bf | no | 0 / 0 | Reflection2.bf:26: error: NewBF does not tell the 'typeof' of 'RemovePtr<int32>' here (in 'Reflection2.TestBasics') |
 | ReflectionInvoke.bf | yes | 6 / 6 |  |
 | ScopeStackMark.bf | yes | 1 / 1 |  |
 | Scopes.bf | yes | 4 / 4 |  |

@@ -84,6 +84,18 @@ pub(crate) struct TInfo {
     pub(crate) ns: String,
     /// N42: the attributes of its fields, and of its methods (`true`).
     pub(crate) member_attrs: Vec<(bool, String, AttrText)>,
+    /// N46: those of its methods' parameters.
+    pub(crate) param_attrs: Vec<ParamAttr>,
+}
+
+/// N46: an attribute of the parameter `at` of the method `name`, which takes
+/// `count`.
+#[derive(Clone, Debug)]
+pub(crate) struct ParamAttr {
+    pub(crate) name: String,
+    pub(crate) count: usize,
+    pub(crate) at: usize,
+    pub(crate) attr: AttrText,
 }
 
 #[derive(Clone, Debug)]
@@ -186,6 +198,14 @@ impl UsingIndex {
         })
     }
 
+    /// N46: the parameters that carry the attribute `want`, with their types.
+    pub(crate) fn param_carriers(&self, want: &str) -> Vec<(String, &ParamAttr)> {
+        let is = |a: &AttrText| a.name == want || format!("{}Attribute", a.name) == want;
+        let mut all: Vec<(&String, &TInfo)> = self.types.iter().filter(|(_, i)| !i.generic && !i.param_attrs.is_empty()).collect();
+        all.sort_by_key(|(p, _)| *p);
+        all.into_iter().flat_map(|(path, i)| i.param_attrs.iter().filter(|a| is(&a.attr)).map(move |a| (join(&i.ns, path), a))).collect()
+    }
+
     fn set_ns(&mut self, td: &TypeDecl, src: &str, prefix: &str, ns: &str) {
         let path = join(prefix, td.name.text(src));
         for m in &td.members {
@@ -258,6 +278,11 @@ impl UsingIndex {
             };
             let of = attr_texts(attributes, src).into_iter().map(|a| (method, names.text(src).to_string(), a));
             info.member_attrs.extend(of);
+            let Member::Method { name, params, .. } = m else { continue };
+            for (at, p) in params.iter().enumerate().filter(|(_, p)| !p.attributes.is_empty()) {
+                let of = attr_texts(&p.attributes, src).into_iter();
+                info.param_attrs.extend(of.map(|attr| ParamAttr { name: name.text(src).to_string(), count: params.len(), at, attr }));
+            }
         }
         let e = self.types.entry(path).or_default();
         if info.kind.is_some() {
@@ -270,6 +295,7 @@ impl UsingIndex {
         e.own.extend(info.own);
         e.attrs.extend(info.attrs);
         e.member_attrs.extend(info.member_attrs);
+        e.param_attrs.extend(info.param_attrs);
         e.methods.extend(info.methods);
         e.ctors.extend(info.ctors);
         e.names.extend(info.names);

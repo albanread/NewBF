@@ -603,6 +603,19 @@ them; methods by name), then those of its bases, the overridden ones too;
 `DeclaringType` are there, and constructors are not listed. `type.CreateObject()`,
 `Variant.GetBoxed()` and `type.GetFullName(s)` work.
 
+Types by number (N46, `n46_types_by_number.bf`): `type.UnderlyingType` of an enum,
+a pointer or an array of a fixed size, null of others; `type.TypeId`,
+`Type.TypeIdEnd` and `Type.[Friend]GetType(id)`, which is null for a number that
+is no type's of the program (the numbers have a gap: those of classes come first,
+the others from 0x40000000); `type.TypeCode`, `type.FieldCount`,
+`method.GetParamName(i)`, and `method.GetParamCustomAttribute<A>(i)`
+(`n46_param_attributes.bf`). `type.IsBoxed` is always false, as the type of a box
+is here that of what it holds.
+
+`Compiler.IsComptime` is true in what runs at compile time. `Compiler.Assert(cond,
+"text")` is an error where `cond` is plainly false; where only the run can tell,
+it stops the program.
+
 **Files** (`file_io_temp.bf`): `File.ReadAllText`/`WriteAllText`/`Exists`/
 `Delete`, `Directory.*`, `StreamReader`, `StreamWriter`, and `Path.GetTempPath`.
 These calls return upstream's results (N43): `Result<void, FileError>` for those
@@ -618,6 +631,42 @@ a `Result<int>`. A `FileStream` has its `Length` and `Position` (N42), writes at
 once (it has no buffer), and `Open(path)` opens for reading alone where the file
 may not be written. `TimeSpan` is upstream's, but as text it has the invariant
 form alone (`1.02:03:04.0050000`).
+
+**Streams that wrap others, and hashes** (N46; `n46_streams.bf`,
+`n46_hashes.bf`): `NullStream`, `Substream`, `DynMemStream` and
+`BufferedStream`. `System.Security.Cryptography` has `MD5` and `SHA256`, of a
+span at once (`MD5.Hash(span)`) or of pieces (`Update`, `Finish`), whose results
+print as hex, can be parsed and compared; `HashEncode` writes them shorter.
+
+**More collections** (N46; `n46_linked_list.bf`): `LinkedList<T>` with its
+nodes, `BinaryHeap<T>`, and `Comparison<T>`.
+
+**Other programs** (N46, `n46_processes.bf`): `System.Diagnostics` has
+`SpawnedProcess` and `Process`, started with a `ProcessStartInfo` (file,
+arguments, folder, environment, and which of its three streams to take):
+
+```beef
+ProcessStartInfo info = scope .();
+info.SetFileName("/bin/cat");
+info.UseShellExecute = false;
+info.RedirectStandardInput = true;
+info.RedirectStandardOutput = true;
+SpawnedProcess p = scope .();
+if (p.Start(info) case .Ok) { … p.WaitFor(); int code = p.ExitCode; }
+```
+
+A program that is not there is an `.Err` of `Start` (upstream's, on a Mac and
+on Linux, starts and ends with 255). One that a signal ended has 128 and the
+signal's number. Not there: the list of what runs, its names and windows.
+
+**Sockets** (N46, `n46_sockets.bf`): `System.Net.Socket` for TCP: `Init`,
+`Listen(port)`, `AcceptFrom`, `Connect(address, port)`, `Recv`, `Send`,
+`Blocking`, `Close`; `LocalPort` is ours, for `Listen(0)`. Not there: UDP,
+`Select`, `Poll`, options of a socket, the questions to a name server.
+
+**Cultures** (N46, `n46_culture.bf`): `CultureInfo` is there so that
+`x.ToString(s, "X4", CultureInfo.InvariantCulture)` compiles. There is the one
+culture.
 
 **The date, the environment, questions to lists** (N42; `n42_month_calendar.bf`,
 `n42_stock_list.bf`, `n42_ini_settings.bf`): `DateTime` is upstream's, with
@@ -966,7 +1015,12 @@ e.WaitFor(100); // false after 100 ms
 - `Console.WriteLine` writes its line in one piece. The collections, like
   upstream's, are not for several threads at once without a monitor, and
   neither is `gRand`.
-- Not there: `Suspend`, `Resume`, `Abort`, exit notifications, thread pools.
+- `ThreadPool.QueueUserWorkItem(new () => …)`, and `System.Threading.Tasks`
+  (N46, `n46_tasks.bf`): `Task`, and `Task<T>` with `Result` and `ContinueWith`,
+  with `Start`, `RunSynchronously` and `Wait(ms)`; a `CancellationTokenSource`
+  with its `Token`. The pool's threads are background
+  ones. Delegates are given with `new`: who runs one deletes it.
+- Not there: `Suspend`, `Resume`, `Abort`, exit notifications.
   `Priority` is kept and not passed on. A `[Comptime]` method can't start a
   thread.
 
@@ -1137,7 +1191,9 @@ method takes its address, unless the method has a `[CallingConvention]`. So do
 calls through a vtable, an interface, a `function` and a delegate (N38,
 `by_addr_indirect.bf`).
 
-**Events** (N23, `event_add_invoker.bf`): `e.Add(f)` and `e.Remove(f)` are
+**Events** (N23, N46; `event_add_invoker.bf`, `n46_events.bf`). A handler may add
+and remove handlers, itself too, while the event is called: those added wait for
+the next call, and those removed are not called any more. `e.Add(f)` and `e.Remove(f)` are
 `e += f` and `e -= f`. `=> obj`, with `obj` an object whose class has an
 `Invoke()` method, binds a delegate to `obj.Invoke`, and an event is passed as a delegate the same
 way (`DoIt(=> sEvt)` or `=> sEvt.Invoke`).
@@ -1390,13 +1446,15 @@ past the end stop a program only where the memory guard is on.
   for a method argument. `mut S this` in a `function` type is taken as a
   copy, like `S this`.
 - **`Object`**: an array does not go into one (an error; it has no header here).
-- **Refused or not found, though valid** (each tried at the end of N45):
-  - a generic method of an enum whose cases have no values; `new E(5)` of an
-    enum's own constructor (`E(5)` and `.(5)` work);
+- **Refused or not found, though valid** (each tried at the end of N46):
+  - `new E(5)` of an enum's own constructor (`E(5)` and `.(5)` work); a `mut`
+    generic method of an enum whose cases have no values;
   - `x++` of an enum's own operator as a value, where `x` calls something;
   - an `Object` in a `(int, Object)?` or a `Result` of a tuple, from `(1, "a")`;
   - an array in an `Object`; Beef's own methods that end in `...`;
-  - a tuple in a tuple taken apart by a `for`: `for (let (a, (b, c)) in l)`;
+  - `for (let d in ev)` of an event; `AppendF(culture, "{}", x)`;
+  - the reflection that upstream's own tests of it ask for: constructors in `GetMethods()`, `GetCustomAttributes()` without a type,
+    const arguments by `GetGenericArg`, `GetGenericArgType` of a method;
   - a generic type or method used with both arrays and pointers that prints its
     `T`;
   - `F(v)` of a `T v` beside an `F` for a tuple, a `List<T>`, an array or a
@@ -1407,7 +1465,8 @@ past the end stop a program only where the memory guard is on.
   projects add to one type with the same parameters, and two types of one name
   in two projects, are errors, as is a generic method of which two projects
   declare one each where only an instance tells which is meant.
-- **Upstream refuses them too**: `int* p = scope .(7)`, a tuple as a key of a `Dictionary` (a struct with
+- **Upstream refuses them too**: `GetHashCode()` of an enum whose cases have
+  values and that declares none, `int* p = scope .(7)`, a tuple as a key of a `Dictionary` (a struct with
   `GetHashCode` can be one), and `break LABEL` of a block that is no loop or
   `switch`.
 - **`case let i as int`** is an error that says so (it compiled before N40 and

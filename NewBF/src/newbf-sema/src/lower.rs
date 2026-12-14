@@ -976,7 +976,7 @@ impl StructTable {
         //    hardcodes a numeric id.
         t.func_struct = register_func_struct(&mut t);
         t.fn_ins = files.iter().any(|f| f.file.0 < PRELUDE_FILE_BASE && writes_fn_in(f.src));
-        t.names_args = files.iter().any(|f| f.file.0 < PRELUDE_FILE_BASE && may_name_args(f.src));
+        t.names_args = files.iter().any(|f| f.file.0 < PRELUDE_FILE_BASE && (may_name_args(f.src) || f.src.contains("GetParamName")));
         for f in files {
             // N21: a `using static` applies in its own file only.
             let mut v = Vec::new();
@@ -12253,7 +12253,7 @@ fn collect_field_apply_edits(td: &TypeDecl, src: &str, cx: &mut GenCx, edits: &m
     let text = |sp: Span| src[sp.lo as usize..sp.hi as usize].to_string();
     let mut out = String::new();
     for m in &td.members {
-        let Member::Field { attributes, name, .. } = m else { continue };
+        let Member::Field { attributes, name, ty, .. } = m else { continue };
         for a in attributes {
             let Some(n) = attr_simple_name(a, src) else { continue };
             let long = format!("{n}Attribute");
@@ -12284,10 +12284,11 @@ fn collect_field_apply_edits(td: &TypeDecl, src: &str, cx: &mut GenCx, edits: &m
             }
             let prev = ap.param2.as_ref().map_or(String::new(), |p| format!("void* {p} = null; "));
             out.push_str(&format!(
-                " [OnCompile(.TypeInit), Comptime] public static void __newbf_fapply_{tag}() {{ var __a = {make}{path}({}); {named}{locals}__NewBFFieldApply {} = scope .(\"{}\", typeof(Self)); {prev}{} }} ",
+                " [OnCompile(.TypeInit), Comptime] public static void __newbf_fapply_{tag}() {{ var __a = {make}{path}({}); {named}{locals}__NewBFFieldApply {} = scope .(\"{}\", typeof(Self), typeof({})); {prev}{} }} ",
                 pos.join(", "),
                 ap.param,
                 text(*name),
+                text(ty.span()),
                 ap.body,
             ));
         }
@@ -13212,7 +13213,7 @@ pub fn lower_program(files: &[SourceFile<'_>], _program: &Program) -> Module {
     crate::nested_lift::forget();
     let mut lifted: Vec<Option<(String, CompUnit)>> = files.iter().map(|_| None).collect();
     let user: Vec<(&str, &CompUnit)> = files.iter().map(|f| (f.src, f.unit)).collect();
-    for k in 0..5 {
+    for k in 0..6 {
         let edits = match k {
             0 => {
                 let mut edits = crate::user_types::rooted_edits(&user);
@@ -13221,6 +13222,7 @@ pub fn lower_program(files: &[SourceFile<'_>], _program: &Program) -> Module {
             }
             1 => crate::iface_ext::static_default_edits(&stage_inputs(&user, &lifted)),
             2 => crate::iface_ext::named_mixin_edits(&stage_inputs(&user, &lifted)),
+            3 => crate::enum_generic::enum_generic_edits(&stage_inputs(&user, &lifted)),
             _ => crate::nested_lift::lift_edits(&stage_inputs(&user, &lifted)),
         };
         for (i, e) in edits.into_iter().enumerate().filter(|(_, e)| !e.is_empty()) {
@@ -35031,9 +35033,24 @@ impl<'a> Lowerer<'a> {
         // carry a `$header` at offset 0; `type_test` reads it via a raw GEP.
         if let IrType::Ref(_) = ot
             && let Some(tid) = self.type_id_of(rhs, src)
-            && let Some(test) = self.type_test(ov, tid)
+            && let Some(test) = self.type_test(ov.clone(), tid)
         {
             return (test, IrType::Bool);
+        }
+        // N46: `o is int*`: whether it is a box of such a pointer.
+        if let Expr::TypeOf { ty: ty @ AstType::Pointer { .. }, .. } = strip_parens(rhs)
+            && self.may_hold_box(ot)
+            && let Some((key, _)) = names::type_key(ty, src, self.structs, self.env, &|p| self.targ_type(p))
+        {
+            let of = format!("{key}$vtype");
+            let mut boxes: Vec<StructId> = self.structs.box_vals.iter().filter(|(_, (_, t))| pointer_type_spec(self.structs, *t).is_some_and(|s| s.0 == of)).map(|(b, _)| *b).collect();
+            boxes.sort_by_key(|b| b.0);
+            let mut is = Value::bool(false);
+            for b in boxes {
+                let one = self.is_box(ov.clone(), b);
+                is = self.fb.bin(IrBin::Or, is, one, IrType::Bool);
+            }
+            return (is, IrType::Bool);
         }
         self.check_box_test(lhs, rhs, ot, src);
         (Value::bool(self.static_value_type(rhs, ot, src) == Some(ot)), IrType::Bool)

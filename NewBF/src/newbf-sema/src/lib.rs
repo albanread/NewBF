@@ -40,6 +40,7 @@ mod method_fold;
 mod const_generic;
 mod mixin_fold;
 mod const_type;
+mod enum_generic;
 mod ref_ret;
 mod using_stmt;
 mod nested_lift;
