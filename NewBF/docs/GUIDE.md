@@ -1323,7 +1323,7 @@ past the end stop a program only where the memory guard is on.
   - `x++` of an enum's own operator as a value, where `x` calls something;
   - an array or a pointer in an `Object`; Beef's own methods that end in `...`;
   - `let (a, (b, c)) = …`; `(1, "ab").1.Length`; `int* p = scope .(7)`;
-  - `List.Find`; `new { mA = 1 }`;
+  - `List.Find`;
   - a generic type used with both arrays and pointers that prints its `T`.
 
   Members that two projects add to one type under one name are not told apart.
@@ -1360,7 +1360,6 @@ past the end stop a program only where the memory guard is on.
   `Pool`.
 - **A member named like a type** (`Tank Tank { get; set; }`; N36): in
   `Tank.x` the name is the member's unless `x` is a static of the type.
-- **Anonymous struct types** are not supported.
 - **A call to an unknown name is an error**, also on Windows. Declare a C
   function with `[LinkName("sym")] static extern …` (see "C symbols the
   corlib links").
