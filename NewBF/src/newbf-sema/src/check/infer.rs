@@ -44,6 +44,8 @@ pub(super) struct Local<'a> {
     at: u32,
     /// N44: the how many-th local it is.
     nth: usize,
+    /// N44: it is a mixin inside a method.
+    mixin: Option<(&'a [Param], &'a Stmt)>,
 }
 
 struct Generic<'a> {
@@ -1108,7 +1110,7 @@ impl<'a, 'x> Checker<'a, 'x> {
             self.hidden.insert(name);
         }
         self.binds += 1;
-        self.locals.push(Local { nth: self.binds, name, val, kind, declared: false, made: false, lambda: false, counts: (0, usize::MAX), func: None, generic: None, fault: self.fault, at: 0 });
+        self.locals.push(Local { nth: self.binds, name, val, kind, declared: false, made: false, lambda: false, counts: (0, usize::MAX), func: None, generic: None, fault: self.fault, at: 0, mixin: None });
     }
 
     /// N43: `T mF ~ delete _;`, where `_` is the field.
@@ -1232,7 +1234,14 @@ impl<'a, 'x> Checker<'a, 'x> {
             Stmt::Defer { body, .. } => self.scoped(body),
             Stmt::Switch { span, scrutinee, arms } => self.switch(*span, scrutinee, arms),
             Stmt::LocalFunction { .. } => self.local_function(s),
-            Stmt::MixinDecl { name, .. } => self.bind(self.text(*name), Val::unknown(), LocalKind::Var),
+            Stmt::MixinDecl { name, generic_params, params, body, .. } => {
+                self.bind(self.text(*name), Val::unknown(), LocalKind::Var);
+                if generic_params.is_empty()
+                    && let Some(l) = self.locals.last_mut()
+                {
+                    l.mixin = Some((params, body));
+                }
+            }
             Stmt::Empty(_) | Stmt::YieldBreak { .. } | Stmt::Break { .. } | Stmt::Continue { .. } | Stmt::Error(_) => {}
         }
     }
@@ -2460,7 +2469,10 @@ impl<'a, 'x> Checker<'a, 'x> {
             self.cond(cond);
             self.note_lambda(then, want);
             self.note_lambda(els, want);
+            let tuple = |e: &Expr| want.is_unknown() && matches!(crate::lower::strip_parens(e), Expr::Tuple { .. });
+            self.plain_tuple = tuple(then);
             let mut a = self.expr(then, want);
+            self.plain_tuple = tuple(els);
             // (N42: `b ? a : .Case`, where nothing says what is wanted.)
             let dotted = |e: &Expr| match e {
                 Expr::DotIdent { name, .. } => Some(*name),
@@ -2527,7 +2539,19 @@ impl<'a, 'x> Checker<'a, 'x> {
                 return Val::of(t);
             }
             self.no_common("?:", cond.span(), &a, &b, want);
-            self.join(a, b)
+            let (x, y) = (a.ty.clone(), b.ty.clone());
+            // N44: the second as the first, or the first as the second.
+            let takes = |t: &Ty| matches!(t, Ty::Prim(_) | Ty::Nullable(_) | Ty::Tuple(_)) || self.is_class(t);
+            let met = (takes(&x) && takes(&y)).then(|| match () {
+                _ if self.ix.converts(&b, &x, None) == Tri::Yes => Some(x),
+                _ if self.ix.converts(&a, &y, None) == Tri::Yes => Some(y),
+                _ => None,
+            });
+            let v = self.join(a, b);
+            match met.flatten() {
+                Some(t) if v.ty.is_unknown() => Val::of(t),
+                _ => v,
+            }
     }
 
     /// N43: `b ? "a" : "b"` inside another choice, or added to: lowering has
@@ -2544,7 +2568,13 @@ impl<'a, 'x> Checker<'a, 'x> {
         let Expr::MixinCall { callee, args, span, type_args, .. } = e else { return Val::unknown() };
             self.callee_parts(callee);
             // (`M!(int n)` declares `n`: what it is comes after.)
-            let given = |c: &mut Self, a| if c.mixin_declares(a).is_some() { Val::unknown() } else { c.expr(a, &Ty::Unknown) };
+            let given = |c: &mut Self, a| {
+                if c.mixin_declares(a).is_some() {
+                    return Val::unknown();
+                }
+                c.plain_tuple = matches!(a, Expr::Tuple { .. });
+                c.expr(a, &Ty::Unknown)
+            };
             let vals: Vec<Val> = args.iter().map(|a| given(self, a)).collect();
             // (N43: an array that is an element or a loop's variable: lowering
             // does not see there what it is of.)
@@ -4038,6 +4068,36 @@ impl<'a, 'x> Checker<'a, 'x> {
         }
     }
 
+    /// N44: the same of one inside a method.
+    fn local_mixin_gives(&mut self, params: &'a [Param], body: &'a Stmt, vals: &[Val]) -> Val {
+        let last = match body {
+            Stmt::Block { stmts, .. } => match stmts.split_last() {
+                Some((Stmt::Expr { expr, .. }, rest))
+                    if !self.src.get(expr.span().hi as usize..).is_some_and(|r| r.trim_start().starts_with(';')) => (rest, expr),
+                _ => return Val::unknown(),
+            },
+            Stmt::Expr { expr, .. } => (&[][..], expr),
+            _ => return Val::unknown(),
+        };
+        if params.len() != vals.len() {
+            return Val::unknown();
+        }
+        let n = self.locals.len();
+        self.quiet += 1;
+        for (p, v) in params.iter().zip(vals) {
+            if let Some(n) = p.name {
+                let t = self.ix.ty(&p.ty, &self.place);
+                let t = if t.is_unknown() { v.ty.clone() } else { t };
+                self.bind(n.text(self.src), Val::of(t), LocalKind::Var);
+            }
+        }
+        last.0.iter().for_each(|s| self.stmt(s));
+        let v = self.expr(last.1, &Ty::Unknown);
+        self.quiet -= 1;
+        self.locals.truncate(n);
+        if v.ty == Ty::Null { Val::unknown() } else { Val { constant: v.untyped, ..Val::of(v.ty) } }
+    }
+
     /// What a mixin's body ends with, of these arguments.
     fn mixin_gives(&mut self, callee: &'a Expr, type_args: &'a [Type], args: &'a [Expr], vals: &[Val], end: u32) -> Val {
         if self.quiet > 12 {
@@ -4048,6 +4108,11 @@ impl<'a, 'x> Checker<'a, 'x> {
             Expr::Generic { base, args, .. } => (&**base, args.iter().map(|a| self.ix.ty(a, &self.place)).collect::<Vec<_>>()),
             c => (c, type_args.iter().map(|a| self.ix.ty(a, &self.place)).collect()),
         };
+        if let Expr::Ident(s) = core
+            && let Some((params, body)) = self.find_local(self.text(*s)).and_then(|l| l.mixin)
+        {
+            return self.local_mixin_gives(params, body, vals);
+        }
         let mems = match core {
             Expr::Ident(s) => self.bare_members(self.text(*s)).map(|m| m.0).unwrap_or_default(),
             Expr::Member { base, name, .. } => {
@@ -5585,6 +5650,10 @@ impl<'a, 'x> Checker<'a, 'x> {
                         for (k, a) in args.iter().enumerate() {
                             let t = takes.get(k).filter(|_| !self.by_ref_arg(a) && !matches!(a, Expr::Named { .. }));
                             self.want(a, t.unwrap_or(&Ty::Unknown));
+                            // N44: `F(let x)`
+                            if let Some(t) = takes.get(k) {
+                                self.declare_out(a, t.clone(), true);
+                            }
                         }
                         return Val::of(gives);
                     }

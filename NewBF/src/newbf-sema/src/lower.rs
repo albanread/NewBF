@@ -24695,6 +24695,9 @@ impl<'a> Lowerer<'a> {
             (IrType::Struct(_), IrType::Ref(y)) if Some(y) == self.structs.by_name.get("String").copied() => a,
             (IrType::Ptr, IrType::Struct(y)) if Some(y) == self.structs.by_name.get("StringView").copied() => b,
             (IrType::Struct(x), IrType::Ptr) if Some(x) == self.structs.by_name.get("StringView").copied() => a,
+            // N44: `c ? n : 5` of an `int? n` (it was a number: none was 0).
+            (IrType::Struct(_), _) if a != b && nullable_inner(self.structs, a).is_some() => a,
+            (_, IrType::Struct(_)) if a != b && nullable_inner(self.structs, b).is_some() => b,
             (IrType::Ref(x), IrType::Ref(y)) if x != y && self.class_is_a(x, y) => b,
             (IrType::Ref(x), IrType::Ref(y)) if x != y && self.class_is_a(y, x) => a,
             _ => common_type(a, b),
@@ -28056,6 +28059,10 @@ impl<'a> Lowerer<'a> {
                 || own_member(n)
                 // N31: a type name (`=> RetHolder.GetBig` in a mixin body).
                 || self.names_a_type(n)
+                // N44: what a `static { … }` block has.
+                || self.structs.using_statics.iter().any(|(f, p)| f == "*" && self.structs.statics.contains_key(&format!("{p}{n}")))
+                || !self.globals_with(n).is_empty()
+                || !self.globals_with(&format!("get_{n}")).is_empty()
         })
     }
 
@@ -38043,6 +38050,22 @@ impl<'a> Lowerer<'a> {
                         // an object as one of its bases.
                         (IrType::Ptr, IrType::Ref(s)) if self.structs.by_name.raw("String") == Some(&s) => 60,
                         (IrType::Ref(a), IrType::Ref(b)) if owner == to && self.is_subtype_of(a, b) => 60,
+                        // N44: or as an interface it has (`Result<IShape>`),
+                        // and a value as what may be none (`Result<int?>`).
+                        (IrType::Ref(a), IrType::Ref(b))
+                            if owner == to
+                                && is_interface(self.structs, b)
+                                && std::iter::successors(Some(a), |c| self.structs.bases[c.0 as usize])
+                                    .any(|c| self.structs.iface_bases[c.0 as usize].contains(&b)) =>
+                        {
+                            50
+                        }
+                        _ if owner == to
+                            && let Some(inner) = nullable_inner(self.structs, p)
+                            && let Some(r) = if inner == from { Some(90) } else { numeric_rank(from, inner) } =>
+                        {
+                            r / 2
+                        }
                         // N25: an object is not an array or a raw pointer (a
                         // `List<T>` went through `Span<T>(T[])` and read garbage).
                         (IrType::Ref(_), _) | (_, IrType::Ref(_)) => continue,
