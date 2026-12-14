@@ -29,8 +29,8 @@ class Program {
 		a = null;
 		T("null array", $"{a}", "null");
 		int[3] f = .(1, 2, 3); T("sized", $"{f}", "int[3]");
-		List<String> l = scope .() { "a" }; T("list", $"{l}", "List<String>");
-		T("type", $"{typeof(int)} {typeof(Plain)} {typeof(Dictionary<int, List<Vec>>)}", "int Plain Dictionary<int, List<Vec>>");
+		List<String> l = scope .() { "a" }; T("list", $"{l}", "System.Collections.List<System.String>");
+		T("type", $"{typeof(int)} {typeof(Plain)} {typeof(Dictionary<int, List<Vec>>)}", "int Plain System.Collections.Dictionary<int, System.Collections.List<Vec>>");
 		Plain p = scope Plain(); T("class", $"{p} {p.GetType()} {scope Named()}", "Plain Plain named");
 		o = v; T("box", $"{o}", "<1>");
 		Console.WriteLine(v + v); Console.WriteLine(a); Console.WriteLine(l); Console.WriteLine(typeof(Vec));

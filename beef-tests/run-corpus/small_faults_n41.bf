@@ -54,7 +54,7 @@ namespace N
 			List<decltype(c)> l = scope .();
 			l.Add('q');
 			s.AppendF("{} {} {} {} {}", typeof(decltype(n)), typeof(decltype(c)), typeof(decltype(l)), m, l[0]);
-			bad |= Check(s, "int char8 List<char8> 7 q", 8);
+			bad |= Check(s, "int char8 System.Collections.List<char8> 7 q", 8);
 			if (sizeof(decltype(k)) != 1) { bad |= 16; }
 
 			String t = "hello";

@@ -48,7 +48,7 @@ class Program {
 		Animal an = scope Dog();
 		String s = scope .();
 		s.AppendF($"{an.GetType()}");
-		if (s != "Dog" || an.GetType() != typeof(Dog)) bad |= 128;
+		if (s != "Tests.Dog" || an.GetType() != typeof(Dog)) bad |= 128;
 		if (typeof(String).GetFullName(.. scope .()) != "System.String") bad |= 256;
 		if (typeof(List<int32>).GetFullName(.. scope .()) != "System.Collections.List<int32>") bad |= 512;
 		if (typeof(Dog).GetFullName(.. scope .()) != "Tests.Dog") bad |= 1024;

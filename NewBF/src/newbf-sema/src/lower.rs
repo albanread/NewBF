@@ -3591,7 +3591,7 @@ type IfaceLinks = HashMap<StructId, Vec<StructId>>;
 /// Whether `id` names an `interface`-kind registered type.
 fn interface_type_spec(t: &StructTable, id: StructId) -> ValueTypeSpec {
     let i = id.0 as usize;
-    (format!("{}$itype", type_global_name(&t.prefixes[i])), shown_name(t, i), None, 8, 1024)
+    (format!("{}$itype", type_global_name(&t.prefixes[i])), full_shown_name(t, i), None, 8, 1024)
 }
 
 fn is_interface(t: &StructTable, id: StructId) -> bool {
@@ -4128,7 +4128,7 @@ fn value_type_spec(structs: &StructTable, t: IrType) -> Option<ValueTypeSpec> {
             } else {
                 128 * u32::from(structs.defs[i].name.starts_with("$tuple$"))
             };
-            let name = shown_name(structs, i);
+            let name = full_shown_name(structs, i);
             return Some((type_global_name(&structs.prefixes[i]), name, Some(id), 0, flags));
         }
         _ => return None,
@@ -4155,7 +4155,7 @@ fn enum_type_spec(structs: &StructTable, n: &str) -> ValueTypeSpec {
         IrType::Int { bits, .. } => bits / 8,
         _ => 4,
     };
-    (format!("{n}.$type"), n.to_string(), None, size as u32, 8)
+    (format!("{n}.$type"), full_of_reg(n), None, size as u32, 8)
 }
 
 /// Note the `Type` global of a non-class type; its symbol.
@@ -4404,14 +4404,14 @@ fn emit_object_texts(structs: &StructTable, m: &mut Module) {
                     fb.call(text, vec![at, Value::Param(1)], IrType::Void);
                 }
                 None => {
-                    let name = shown_name(structs, value.map_or(i, |v| v.0 as usize));
+                    let name = full_shown_name(structs, value.map_or(i, |v| v.0 as usize));
                     fb.call(append.clone(), vec![Value::Param(1), Value::str(name)], IrType::Void);
                 }
             }
             fb.ret(None);
             fb.switch_to(next);
         }
-        fb.call(append.clone(), vec![Value::Param(1), Value::str(shown_name(structs, of.0 as usize))], IrType::Void);
+        fb.call(append.clone(), vec![Value::Param(1), Value::str(full_shown_name(structs, of.0 as usize))], IrType::Void);
         fb.ret(None);
         m.add_function(fb.finish());
     }
@@ -10774,10 +10774,12 @@ fn shown_name(t: &StructTable, i: usize) -> String {
 
 /// N43: the same as upstream's `GetFullName` writes it, with namespaces.
 fn full_shown_name(t: &StructTable, i: usize) -> String {
-    shown_as(t, i, &|n| {
-        let full = crate::scope::full_by_reg(n, None).unwrap_or_else(|| n.to_string());
-        corlib_full_name(full)
-    })
+    shown_as(t, i, &full_of_reg)
+}
+
+/// Of a registered name, with nothing said of its arguments.
+fn full_of_reg(n: &str) -> String {
+    corlib_full_name(crate::scope::full_by_reg(n, None).unwrap_or_else(|| n.to_string()))
 }
 
 /// N31: corlib types report upstream's namespace.
@@ -10798,6 +10800,7 @@ fn shown_as(t: &StructTable, i: usize, base_name: &dyn Fn(&str) -> String) -> St
             IrType::Ref(id) | IrType::Struct(id) => shown_as(t, id.0 as usize, base_name),
             IrType::Ptr => "void*".into(),
             ty => match names::name_of_targ(ty) {
+                Some(n) if t.enums.contains_key(n.as_str()) => newbf_ir::user_name(&base_name(&n)).into_owned(),
                 Some(n) => newbf_ir::user_name(&n).into_owned(),
                 None => value_type_spec(t, ty).map_or_else(|| "void".into(), |s| s.1),
             },
@@ -10847,6 +10850,12 @@ fn shown_as(t: &StructTable, i: usize, base_name: &dyn Fn(&str) -> String) -> St
         });
     }
     let args: Vec<String> = args.into_iter().map(|a| shown_ty(t, a)).collect();
+    // N44: `Outer<int>.Inner<float>`.
+    if tuple.is_none()
+        && let Some(s) = crate::nested_lift::shown(&base, &args)
+    {
+        return s;
+    }
     if let Some((_, names)) = tuple {
         let names = names.split(',').chain(std::iter::repeat(""));
         let parts = args.into_iter().zip(names).map(|(a, n)| if n.is_empty() || n.starts_with(|c: char| c.is_ascii_digit()) { a } else { format!("{a} {n}") });
@@ -11016,7 +11025,7 @@ fn assign_type_ids_and_meta(structs: &StructTable, m: &mut Module) {
         m.add_type_meta(TypeMeta {
             type_id,
             struct_id: *id,
-            name: shown_name(structs, i),
+            name: full_shown_name(structs, i),
             policy,
             is_ref: true,
             fields,
@@ -12651,6 +12660,7 @@ pub fn lower_program(files: &[SourceFile<'_>], _program: &Program) -> Module {
     let prelude_units = parse_prelude(&texts, &unused);
     // N40: the types nested in generic ones first, so that the check knows
     // `Outer<int>.Cursor` from `Outer<float>.Cursor` (no line moves).
+    crate::nested_lift::forget();
     let mut lifted: Vec<Option<(String, CompUnit)>> = files.iter().map(|_| None).collect();
     let user: Vec<(&str, &CompUnit)> = files.iter().map(|f| (f.src, f.unit)).collect();
     for k in 0..4 {
@@ -22768,6 +22778,18 @@ impl<'a> Lowerer<'a> {
                 let cands = self.named_call_cands(e, src);
                 self.lower_named_call(e, &cands, src, |lw, c| lw.expr(c, src))
             }
+            // N44: `T()` in generic code: what `T t = .();` is.
+            Expr::Call { span, callee, args }
+                if args.is_empty()
+                    && let Expr::Ident(n) = &**callee
+                    && let Some(t) = self.env.iter().find(|(g, _)| g == n.text(src)).map(|(_, t)| *t)
+                    && (is_number(t) || matches!(t, IrType::Struct(_) | IrType::Bool))
+                    && self.lookup(n.text(src)).is_none() =>
+            {
+                let dot = Span { lo: 0, hi: 1, ..*span };
+                let of = Expr::Call { callee: Box::new(Expr::DotIdent { span: dot, name: dot }), args: Vec::new(), span: *span };
+                self.lower_arg_targeted(t, &of, ".").unwrap_or_else(|| (zero_of(t), t))
+            }
             Expr::Call { span, callee, args } => self.call_expr(e, span, callee, args, src),
             _ => self.expr_rest(e, src),
         }
@@ -24663,7 +24685,10 @@ impl<'a> Lowerer<'a> {
                         for a in &seg.args {
                             args.push(self.type_full_name(a, src)?);
                         }
-                        out.push_str(&format!("<{}>", args.join(", ")));
+                        out = match crate::nested_lift::shown(&out, &args) {
+                            Some(s) => s,
+                            None => format!("{out}<{}>", args.join(", ")),
+                        };
                     }
                 }
                 out
@@ -27886,7 +27911,7 @@ impl<'a> Lowerer<'a> {
             "FileName" => part(path.file_name()),
             "FileDir" => part(path.parent().map(|p| p.as_os_str())),
             "MemberName" => quoted(self.fb.name().rsplit('.').next()?.split('$').next()?),
-            "TypeName" => quoted(&shown_name(self.structs, self.cur_type?.0 as usize)),
+            "TypeName" => quoted(&full_shown_name(self.structs, self.cur_type?.0 as usize)),
             "Project" => quoted(""),
             w => quoted(c.args.get(w.strip_prefix("Expression[")?.strip_suffix(']')?.trim().parse::<usize>().ok()?)?),
         })
@@ -31464,7 +31489,7 @@ impl<'a> Lowerer<'a> {
                         self.fb.call(object_text_symbol(self.structs, id, false), vec![v, out.clone()], IrType::Void);
                     }
                     None => {
-                        let name = shown_name(self.structs, id.0 as usize);
+                        let name = full_shown_name(self.structs, id.0 as usize);
                         if let Some(app) = self.structs.methods[sid.0 as usize]
                             .get("Append")
                             .and_then(|c| pick_overload(c, &[IrType::Ptr], true))

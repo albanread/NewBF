@@ -353,7 +353,7 @@ pub(super) fn type_key(ty: &AstType, src: &str, t: &StructTable, env: &[(String,
     let r = lower_ty_env(ty, src, t, env);
     let spec = |s: ValueTypeSpec| (s.0, newbf_ir::user_name(&s.1).into_owned());
     if let IrType::Ref(id) = r {
-        return Some((type_global_name(&t.prefixes[id.0 as usize]), shown_name(t, id.0 as usize)));
+        return Some((type_global_name(&t.prefixes[id.0 as usize]), full_shown_name(t, id.0 as usize)));
     }
     if r.is_int()
         && let Some(n) = name_of_targ(r).or_else(|| name_of_ty(ty, src, t))
