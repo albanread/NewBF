@@ -1156,7 +1156,7 @@ impl StructTable {
         // N23: a first look at each type's interfaces, so this pass can infer
         // `M<T>(IEnumerator<T> e)` from a struct or class implementing
         // `IEnumerator<int>`. Step 4e recomputes them over every mono.
-        collect_iface_bases(files, &monos, &mut t);
+        collect_iface_bases(files, &monos, &gexts, &mut t);
         // N29: generic extensions join their template's monomorphs.
         apply_generic_exts(&monos, &gexts, &mut t);
         // 4d. Second generic-instantiation pass, now that fields are filled
@@ -1212,7 +1212,7 @@ impl StructTable {
         //     structs and interfaces skipped). `explicit_impls` was filled by the
         //     `Member::Method` arm during the member fill above.
         fill_iface_members(files, &monos, &mut t);
-        collect_iface_bases(files, &monos, &mut t);
+        collect_iface_bases(files, &monos, &gexts, &mut t);
         mint_struct_boxes(&mut t);
         t.lambda_ends = files.iter().any(|f| f.src.contains("__NewBFLambdaEnd.Of<"));
         t.asks_caller = files.iter().any(|f| f.src.contains("Compiler.Caller"));
@@ -3874,7 +3874,7 @@ fn compose_iface_members(id: StructId, own: &IfaceOwn, bases: &IfaceLinks, out: 
 /// Interface→interface base links (`interface IB : IA`) are needed for the
 /// transitive flatten; they are derived from the AST here (`iface_links`),
 /// keyed by interface id, so no extra `StructTable` field is required.
-fn collect_iface_bases(files: &[SourceFile<'_>], monos: &MonoList<'_>, t: &mut StructTable) {
+fn collect_iface_bases(files: &[SourceFile<'_>], monos: &MonoList<'_>, exts: &GenericExts<'_>, t: &mut StructTable) {
     // Per interface id: its direct interface-kind bases (from the AST), so a
     // class implementing `IB` drags in `IA` (`IB : IA`) transitively.
     let mut iface_links: IfaceLinks = HashMap::default();
@@ -3914,6 +3914,35 @@ fn collect_iface_bases(files: &[SourceFile<'_>], monos: &MonoList<'_>, t: &mut S
             if !flat.is_empty() {
                 t.struct_ifaces.insert(*id, flat);
             }
+        }
+    }
+    // N43: `extension Box<T> : IFace<T>`.
+    if !exts.values().flatten().any(|(e, _)| !e.bases.is_empty()) {
+        return;
+    }
+    for (id, decl, decl_src, env) in monos {
+        let key = (decl.name.text(decl_src).to_string(), env.len());
+        for &(ext, src) in exts.get(&key).into_iter().flatten().filter(|(e, _)| !e.bases.is_empty()) {
+            let eenv = generic_ext_env(ext, src, env);
+            if !generic_ext_applies(ext, src, &eenv, t) {
+                continue;
+            }
+            let flat = class_iface_flat(ext, *id, src, t, &eenv, &iface_links);
+            add_ext_ifaces(t, *id, flat);
+        }
+    }
+}
+
+/// Add the interfaces `flat` that an extension lists to those of the type `id`.
+fn add_ext_ifaces(t: &mut StructTable, id: StructId, flat: Vec<StructId>) {
+    let have = match t.kinds[id.0 as usize] {
+        StructKind::Ref => &mut t.iface_bases[id.0 as usize],
+        StructKind::Value if !flat.is_empty() => t.struct_ifaces.entry(id).or_default(),
+        _ => return,
+    };
+    for i in flat {
+        if !have.contains(&i) {
+            have.push(i);
         }
     }
 }
@@ -4505,24 +4534,7 @@ fn collect_ext_iface_bases(items: &[Item], src: &str, t: &mut StructTable, links
             && let Some(&id) = t.by_name.raw(&crate::scope::reg_name(td, src))
         {
             let flat = class_iface_flat(td, id, src, t, &[], links);
-            match t.kinds[id.0 as usize] {
-                StructKind::Ref => {
-                    for i in flat {
-                        if !t.iface_bases[id.0 as usize].contains(&i) {
-                            t.iface_bases[id.0 as usize].push(i);
-                        }
-                    }
-                }
-                StructKind::Value if !flat.is_empty() => {
-                    let v = t.struct_ifaces.entry(id).or_default();
-                    for i in flat {
-                        if !v.contains(&i) {
-                            v.push(i);
-                        }
-                    }
-                }
-                _ => {}
-            }
+            add_ext_ifaces(t, id, flat);
         }
         for m in &td.members {
             if let Member::Nested(n) = m {
@@ -29626,10 +29638,19 @@ impl<'a> Lowerer<'a> {
             return self.try_enum_method_call(base, &format!("get_{name}"), &[], src);
         };
         let acc = self.mut_bucket(owner, &format!("get_{name}"), base, src);
-        let getter = self.structs.methods[owner.0 as usize]
-            .get(&acc)
-            .and_then(|c| pick_overload(c, &[], true))?
-            .clone();
+        let getter = self.structs.methods[owner.0 as usize].get(&acc).and_then(|c| pick_overload(c, &[], true)).cloned();
+        let Some(getter) = getter else {
+            // N43: a property an interface of the receiver's has a body for.
+            let iface = self.iface_with_default(owner, &acc)?;
+            let st = IrType::Struct(owner);
+            let obj = if matches!(self.structs.kinds[owner.0 as usize], StructKind::Value) {
+                let v = self.fb.load(body_ptr, st);
+                self.coerce(v, st, IrType::Ref(iface))
+            } else {
+                body_ptr
+            };
+            return self.emit_iface_dispatch(obj, iface, &acc, Vec::new(), &[]);
+        };
         let mut call_args = Vec::new();
         if getter.is_instance {
             call_args.push(body_ptr);
@@ -34432,6 +34453,21 @@ impl<'a> Lowerer<'a> {
         Some((true, eid, rid, disc, t))
     }
 
+    /// The code of the slot `sig` of the interface `iface`, in the object at
+    /// `body_ptr`.
+    fn iface_fn(&mut self, body_ptr: Value, iface: StructId, mname: &str, sig: &MethodSig) -> Value {
+        let slots = &self.structs.imethods[iface.0 as usize];
+        let midx = slots.iter().position(|(n, s)| n == mname && s.params == sig.params && s.elems == sig.elems);
+        let slot = self.structs.iface_slot_base[&iface] + midx.expect("a signature of this interface");
+        // RF-T2: route through `load_vtable_base` (reads `$header`, struct-GEPs
+        // `%ClassVData` field 1) so the slot index is relative to the vtable
+        // array, not the ClassVData header. `body_ptr` may be interface-typed
+        // (empty StructDef) — `load_vtable_base` uses a raw offset-0 GEP.
+        let vtbl = self.load_vtable_base(body_ptr);
+        let slotp = self.fb.elem_addr(vtbl, IrType::Ptr, Value::int(slot as i128, IrType::I64));
+        self.fb.load(slotp, IrType::Ptr)
+    }
+
     fn emit_iface_dispatch(
         &mut self,
         body_ptr: Value,
@@ -34452,18 +34488,7 @@ impl<'a> Lowerer<'a> {
         let named: Vec<MethodSig> = slots.iter().filter(|(n, _)| n == mname).map(|(_, s)| s.clone()).collect();
         let sig = pick_overload_dflt(&named, &tys, true)?.clone();
         self.record_inline_lambda_sigs(&sig.full_name, &sig.param_fn_sigs, args);
-        let midx = slots.iter().position(|(n, s)| n == mname && s.params == sig.params && s.elems == sig.elems)?;
-        let base_slot = self.structs.iface_slot_base[&iface_id];
-        let slot = base_slot + midx;
-        // RF-T2: route through `load_vtable_base` (reads `$header`, struct-GEPs
-        // `%ClassVData` field 1) so the slot index is relative to the vtable
-        // array, not the ClassVData header. `body_ptr` may be interface-typed
-        // (empty StructDef) — `load_vtable_base` uses a raw offset-0 GEP.
-        let vtbl = self.load_vtable_base(body_ptr.clone());
-        let slotp = self
-            .fb
-            .elem_addr(vtbl, IrType::Ptr, Value::int(slot as i128, IrType::I64));
-        let fnptr = self.fb.load(slotp, IrType::Ptr);
+        let fnptr = self.iface_fn(body_ptr.clone(), iface_id, mname, &sig);
         // `this`-leading; coerce each arg to the slot sig's param type
         // (params[0] is `this : Ref(iface_id)`; formals start at index 1).
         let mut call_args = vec![body_ptr];
@@ -34520,7 +34545,8 @@ impl<'a> Lowerer<'a> {
             // N40: `T.Make(1)`, a static method its interface asks for.
             Expr::Ident(s) if let Some((_, t)) = self.env.iter().find(|(g, _)| g == s.text(src)) => match t {
                 IrType::Struct(id) | IrType::Ref(id) => Some(*id),
-                _ => None,
+                // N43: `T.Parse(s)` of a number.
+                _ => self.env_prim_struct(s.text(src)).and_then(|n| self.structs.by_name.get(n)).copied(),
             },
             Expr::Ident(s) if self.lookup(s.text(src)).is_none() => self
                 .structs
@@ -35204,11 +35230,44 @@ impl<'a> Lowerer<'a> {
         }
 
         // Instance call `obj.Method(args)` / `this.Method(args)`. `members: true`
-        // admits instance overloads (matched past `this`) and statics. (Interface
-        // dispatch with a pending arg is out of the first slice — an abstract
-        // interface method has no body to target against here; such a call falls
-        // through to the unresolved diagnostic below rather than mis-dispatching.)
+        // admits instance overloads (matched past `this`) and statics.
         if let Some((body_ptr, owner_id)) = self.struct_base(base, src) {
+            // N43: through an interface: the slot's own parameters say what
+            // `default` and `.(1, 2)` are.
+            if matches!(structs.kinds[owner_id.0 as usize], StructKind::Interface) {
+                let named: Vec<MethodSig> =
+                    structs.imethods[owner_id.0 as usize].iter().filter(|(n, _)| n == mname).map(|(_, s)| s.clone()).collect();
+                let Some(sig) = pick_overload_partial(&named, &shapes, true, structs).cloned() else {
+                    return (undef(IrType::I64), IrType::I64);
+                };
+                self.record_inline_lambda_sigs(&sig.full_name, &sig.param_fn_sigs, args);
+                let mut call_args = vec![body_ptr.clone()];
+                call_args.extend(self.finish_args(&sig.params[1..], sig.variadic, partial, args, src, &sig.defaults.clone()));
+                let fnptr = self.iface_fn(body_ptr, owner_id, mname, &sig);
+                let r = self.call_slot(fnptr, call_args, &sig);
+                return (r, sig.ret);
+            }
+            // A method that only an interface of the receiver's has a body for.
+            if !structs.methods[owner_id.0 as usize].contains_key(mname)
+                && let Some(iface) = self.iface_with_default(owner_id, mname)
+            {
+                let named: Vec<MethodSig> =
+                    structs.imethods[iface.0 as usize].iter().filter(|(n, _)| n == mname).map(|(_, s)| s.clone()).collect();
+                if let Some(sig) = pick_overload_partial(&named, &shapes, true, structs).cloned() {
+                    let st = IrType::Struct(owner_id);
+                    let obj = if matches!(structs.kinds[owner_id.0 as usize], StructKind::Value) {
+                        let v = self.fb.load(body_ptr, st);
+                        self.coerce(v, st, IrType::Ref(iface))
+                    } else {
+                        body_ptr
+                    };
+                    let mut call_args = vec![obj.clone()];
+                    call_args.extend(self.finish_args(&sig.params[1..], sig.variadic, partial, args, src, &sig.defaults.clone()));
+                    let fnptr = self.iface_fn(obj, iface, mname, &sig);
+                    let r = self.call_slot(fnptr, call_args, &sig);
+                    return (r, sig.ret);
+                }
+            }
             let sig = structs.methods[owner_id.0 as usize]
                 .get(mname)
                 .and_then(|cands| pick_overload_partial(cands, &shapes, true, structs))

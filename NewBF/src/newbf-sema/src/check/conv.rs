@@ -241,6 +241,45 @@ impl<'a> Index<'a> {
         if sure { No } else { Maybe }
     }
 
+    /// N43: whether `t`, which is or derives from a `b`, is only a `b` of
+    /// other arguments than `args` (a `Box<float>` is no `IFace<int>`).
+    pub fn of_others(&self, t: &Ty, b: usize, args: &[Ty]) -> bool {
+        if args.is_empty() || !args.iter().all(is_plain) {
+            return false;
+        }
+        let (mut todo, mut seen, mut other) = (vec![t.clone()], Vec::new(), false);
+        while let Some(t) = todo.pop() {
+            let Ty::Named(i, a) = &t else { continue };
+            if *i == b {
+                if **a == *args || !a.iter().all(is_plain) || a.len() != args.len() {
+                    return false;
+                }
+                other = true;
+                continue;
+            }
+            if seen.contains(&t) || seen.len() > 60 {
+                continue;
+            }
+            let d = &self.decls[*i];
+            for p in &d.parts {
+                let mut at = self.place_in(*i, *p);
+                let src = self.src(p.file);
+                at.decl = d.outer;
+                let names = p.td.generic_params.iter().map(|g| g.name.text(src));
+                let map: Vec<(&str, Ty)> = names.chain(d.gps.iter().copied()).zip(a.iter().chain(a.iter()).cloned()).collect();
+                at.gps.extend(d.gps.iter().copied());
+                for base in &p.td.bases {
+                    match self.resolve(base, &at) {
+                        Found::Ty(t) => todo.push(t.subst(&map)),
+                        _ => return false,
+                    }
+                }
+            }
+            seen.push(t);
+        }
+        other
+    }
+
     fn to_named(&self, v: &Val, to: &Ty, id: usize, args: &Rc<[Ty]>, within: Option<usize>, ops: bool) -> Tri {
         let d = &self.decls[id];
         let corlib = !self.files[d.file].user;
@@ -315,6 +354,9 @@ impl<'a> Index<'a> {
                 }
                 let derives = self.derives(*f, id);
                 if derives == Yes {
+                    if d.is(TypeKind::Interface) && self.of_others(from, id, args) {
+                        return if ops { self.by_operator(v, to, false) } else { No };
+                    }
                     return Yes;
                 }
                 // (An interface implemented by what the compiler writes.)
@@ -465,6 +507,16 @@ impl<'a> Index<'a> {
                     })
                 })
         })
+    }
+}
+
+/// Whether nothing in `t` is unknown or a type parameter.
+fn is_plain(t: &Ty) -> bool {
+    match t {
+        Ty::Prim(_) => true,
+        Ty::Named(_, a) => a.iter().all(is_plain),
+        Ty::Array(of, _) | Ty::Ptr(of) | Ty::Nullable(of) => is_plain(of),
+        _ => false,
     }
 }
 

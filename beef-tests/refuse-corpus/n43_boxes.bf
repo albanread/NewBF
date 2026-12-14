@@ -4,6 +4,8 @@ using System;
 using System.Collections;
 
 interface IShape { int Sides(); }
+struct Point { public int mX; }
+enum Kind : IShape { A, B; public int Sides() => 2; }
 struct Square : IShape { public int Sides() => 4; }
 
 class Program
@@ -13,5 +15,12 @@ class Program
 	static IShape Kept() { return new box Square(); }
 	static Object Number() => 5; // refuse: cannot be returned as an object or an interface
 
-	static int Main() => 42;
+	static int Main()
+	{
+		IShape a = scope box Square();
+		IShape b = scope box 5; // refuse: cannot convert `int` to `IShape`
+		IShape c = scope box Point(); // refuse: cannot convert `Point` to `IShape`
+		IShape d = scope box Kind.A; // refuse: `Kind` cannot be boxed as `IShape` in NewBF yet
+		return 42;
+	}
 }

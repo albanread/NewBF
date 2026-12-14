@@ -3133,6 +3133,15 @@ impl<'a, 'x> Checker<'a, 'x> {
             }
         };
         let v = self.expr(value, &t.ty);
+        // `n.Size += .(1, 1)` of a property or an indexer.
+        if self.quiet == 0
+            && self.text(value.span()).starts_with(".(")
+            && matches!(&t.ty, Ty::Named(i, _) if self.ix.decls[*i].is(TypeKind::Struct))
+            && (matches!(target, Expr::Index { .. }) || self.is_property(target))
+            && let Some(of) = self.written(&t.ty)
+        {
+            self.put(Span { hi: value.span().lo + 1, ..value.span() }, of);
+        }
         self.shifts(bin, &t.ty, &v, value.span());
         // `d += 1` of an enum that declares `operator +`.
         if let Some((of, name, ..)) = self.ix.enum_operator(bin.as_str(), &[&t.ty, &v.ty])
@@ -3518,6 +3527,25 @@ impl<'a, 'x> Checker<'a, 'x> {
             }
             PrefixKw::Box => {
                 let v = self.expr(operand, &Ty::Unknown);
+                // N43: `scope box Square()` as an `IShape` that it is not.
+                if let Ty::Named(i, args) = want
+                    && self.ix.decls[*i].is(TypeKind::Interface)
+                    && self.quiet == 0
+                {
+                    let no = match &v.ty {
+                        Ty::Named(f, _) if self.ix.decls[*f].is_value() => {
+                            self.ix.derives(*f, *i) == Tri::No || self.ix.of_others(&v.ty, *i, args)
+                        }
+                        Ty::Prim(p) => !matches!(self.ix.corlib_ty(p.struct_name()), Ty::Named(f, _) if self.ix.derives(f, *i) != Tri::No),
+                        _ => false,
+                    };
+                    let (t, w) = (self.ix.show(&v.ty), self.ix.show(want));
+                    if no && self.ix.files[self.ix.decls[*i].file].user {
+                        self.refuse(operand.span(), format!("cannot convert `{t}` to `{w}`"));
+                    } else if no || matches!(&v.ty, Ty::Prim(_)) || matches!(&v.ty, Ty::Named(f, _) if self.ix.decls[*f].is(TypeKind::Enum) && !self.ix.has_payload(*f)) {
+                        self.refuse(operand.span(), format!("`{t}` cannot be boxed as `{w}` in NewBF yet"));
+                    }
+                }
                 if !matches!(v.ty, Ty::Array(..)) {
                     self.name_it(operand, &v.ty);
                 }
@@ -4821,9 +4849,18 @@ impl<'a, 'x> Checker<'a, 'x> {
                 if let (Some(t @ Ty::Named(..)), Expr::Member { .. }) = (&t, &**base)
                     && let Some(w) = self.written(t)
                     && let Some((name, _)) = w.split_once('<')
-                    && !name.contains('.')
+                    && let Ty::Named(id, _) = t
+                    && !name.is_empty()
+                    && w.rfind('>') == Some(w.len() - 1)
+                    && !w.contains(">.")
                 {
-                    self.put(base.span(), name.to_string());
+                    let d = &self.ix.decls[*id];
+                    let name = if d.outer.is_some() { d.name } else { name };
+                    // (Of two such names lowering reads the whole path.)
+                    let twin = |o: &super::ty::Decl| o.name == d.name && o.gps.len() == d.gps.len();
+                    if self.ix.decls.iter().filter(|o| twin(o)).count() == 1 {
+                        self.put(base.span(), name.to_string());
+                    }
                 }
                 t
             }
@@ -5243,6 +5280,18 @@ impl<'a, 'x> Checker<'a, 'x> {
                 if let Ty::Param(p) = &t {
                     // (What it gives; the arguments are the instance's to say.)
                     self.args(args);
+                    // N43: `T.Parse(s)` where `T : IParseable<T>`.
+                    if through_type
+                        // (Not named whole: lib.rs of the corlib, UNUSED_METHODS.)
+                        && n.strip_prefix("Par") == Some("se")
+                        && args.len() == 1
+                        && self.asked_of(p).iter().any(|(a, f)| {
+                            matches!(a, Type::Path { segments, .. } if segments.last().is_some_and(|s| s.args.len() == 1 && s.name.text(self.ix.src(*f)) == "IParseable"))
+                        })
+                    {
+                        self.put(base.span(), format!("System.ParseAs<{p}>"));
+                        return self.ix.generic_here(&["Result"], vec![t.clone()], &self.place).map_or(Val::unknown(), Val::of);
+                    }
                     self.via(p, *name);
                     let gives: Vec<Ty> = (self.asked_members(p, n).into_iter())
                         .filter_map(|m| match m.m {
@@ -6868,7 +6917,7 @@ impl<'a, 'x> Checker<'a, 'x> {
         }
         if !self.ix.files[self.ix.decls[b].file].user {
             // (Our own corlib's types name fewer interfaces than upstream's.)
-            return Tri::Maybe;
+            return if self.ix.of_others(t, b, &named_args) { Tri::No } else { Tri::Maybe };
         }
         let a = match t {
             Ty::Named(a, _) => *a,
@@ -6884,7 +6933,10 @@ impl<'a, 'x> Checker<'a, 'x> {
             Ty::Array(..) | Ty::Tuple(_) => return Tri::No,
             _ => return Tri::Maybe,
         };
-        self.ix.derives(a, b)
+        match self.ix.derives(a, b) {
+            Tri::Yes if self.ix.of_others(t, b, &named_args) => Tri::No,
+            d => d,
+        }
     }
 
     /// Whether `WriteLine` takes a `t` as an object, not as a text or a number.

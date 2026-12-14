@@ -741,6 +741,15 @@ and `a ?? new .(3)` take the type of the other side (`joined_types.bf`).
   `class Ring<T, N> where N : const int`) is part of every one of its copies; a
   method of a `static { }` block may be given as a delegate; `GetType()`,
   `ToString(s)` and `GetHashCode()` need no `this.` (`n43_more_forms.bf`).
+- **Interfaces by an extension** (`n43_ext_ifaces.bf`): `extension Shelf<T> :
+  IFirst<T> { … }` of a generic class, struct or `List` is heard (the call went
+  to no method). A `Box<float>` is no `ITake<int>`, and is refused as one.
+  `T.Parse(s)` works where `T : IParseable<T>`, also for the numbers; and
+  `ICollection<T>`, `HashCode.Mix`, `ConsoleColor` are there.
+- **Through an interface** (`n43_iface_args.bf`): `panel.Put(default)`,
+  `view.Area(.(3, 4))`; and a property the interface gives a body to, read of a
+  `T : ISized`. `scope Outer.Pod<int>()`, a generic type inside another type,
+  is made and read.
 - **In the library** (`n43_library.bf`): `Version`, `BitConverter`,
   `String.Escape`/`Unescape`, `HashSet.RemoveWhere`, `TryAdd`, `GetAndRemove`,
   `Queue.Front`/`Back`, `Dictionary.TryGetRef`, and all of `NumberStyles`.

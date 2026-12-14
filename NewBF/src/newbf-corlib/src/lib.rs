@@ -141,6 +141,10 @@ pub fn prelude() -> &'static [(&'static str, &'static str)] {
         ("Array.bf", include_str!("../bf/Array.bf")),
         ("Split.bf", include_str!("../bf/Split.bf")),
         ("TextEscape.bf", include_str!("../bf/TextEscape.bf")),
+        ("HashCode.bf", include_str!("../bf/HashCode.bf")),
+        ("ConsoleColor.bf", include_str!("../bf/ConsoleColor.bf")),
+        ("ParseAs.bf", include_str!("../bf/ParseAs.bf")),
+        ("ICollection.bf", include_str!("../bf/ICollection.bf")),
         ("Version.bf", include_str!("../bf/Version.bf")),
         ("BitConverter.bf", include_str!("../bf/BitConverter.bf")),
         ("ArrayMore.bf", include_str!("../bf/ArrayMore.bf")),
@@ -203,6 +207,10 @@ pub fn left_out_unless(file: &str) -> Option<&'static [&'static str]> {
         "Queue.bf" => &["Queue"],
         "TextEscape.bf" => &["Escape(", "Unescape("],
         "Version.bf" => &["Version"],
+        "ICollection.bf" => &["ICollection"],
+        "ParseAs.bf" => &["IParseable"],
+        "HashCode.bf" => &["HashCode."],
+        "ConsoleColor.bf" => &["ConsoleColor", "ForegroundColor", "BackgroundColor", "ResetColor", "Console.Clear"],
         "BitConverter.bf" => &["BitConverter"],
         "SplitList.bf" => &["SplitList"],
         "Probe.bf" => &["Probe"],
@@ -267,7 +275,7 @@ pub const LIST_OWN: &[&str] = &["First", "Last", "Reverse", "Map", "Filter", "Fo
 
 /// N43: files of the prelude that count as the program's own for the list
 /// below: what they name is there where they are.
-pub const NAMING: &[&str] = &["FileMore.bf", "FileTime.bf"];
+pub const NAMING: &[&str] = &["FileMore.bf", "FileTime.bf", "ParseAs.bf"];
 
 /// N38: methods of the prelude that neither it nor the compiler calls. A
 /// program whose text has none of these names is compiled without them: most
