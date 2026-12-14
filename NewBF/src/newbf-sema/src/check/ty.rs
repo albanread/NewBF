@@ -1033,20 +1033,25 @@ impl<'a> Index<'a> {
     /// Each base written for `id` and its extensions; `None` for one that is
     /// not known.
     pub fn bases(&self, id: usize) -> Vec<Option<Ty>> {
+        self.parts_bases(id).map(|b| b.2).collect()
+    }
+
+    /// The same, each with how it is written, and the text it is in.
+    pub fn parts_bases(&self, id: usize) -> impl Iterator<Item = (&'a str, &'a Type, Option<Ty>)> + '_ {
         let d = &self.decls[id];
-        let mut out = Vec::new();
-        for p in &d.parts {
+        d.parts.iter().flat_map(move |p| {
             let mut at = self.place_in(id, *p);
             at.decl = d.outer;
             at.gps.extend(d.gps.iter().copied());
-            for b in &p.td.bases {
-                out.push(match self.resolve(b, &at) {
+            let src = self.files[p.file].src;
+            p.td.bases.iter().map(move |b| {
+                let t = match self.resolve(b, &at) {
                     Found::Ty(t) => Some(t),
                     _ => None,
-                });
-            }
-        }
-        out
+                };
+                (src, b, t)
+            })
+        })
     }
 
     pub fn resolve(&self, t: &'a Type, at: &Place<'a>) -> Found {

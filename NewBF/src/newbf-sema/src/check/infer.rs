@@ -6284,11 +6284,15 @@ impl<'a, 'x> Checker<'a, 'x> {
                     return Val::of(Ty::Void);
                 }
                 if let Ty::Event(d) = &b.ty
-                    && matches!((n, args), ("Add" | "Remove", [_] | [_, _]))
+                    && matches!((n, args), ("Add" | "AddFront" | "Contains", [_]) | ("Remove", [_] | [_, _]))
                 {
                     self.want(&args[0], d);
                     self.args(&args[1..]);
-                    return Val::unknown();
+                    return Val::of(match (n, self.ix.corlib_ty("Result")) {
+                        ("Contains", _) => Ty::Prim(Prim::Bool),
+                        ("Remove", Ty::Named(i, _)) => Ty::Named(i, [Ty::Void].into()),
+                        _ => Ty::Void,
+                    });
                 }
                 let t = match &b.ty {
                     Ty::Meta(t) => {
@@ -7966,7 +7970,11 @@ impl<'a, 'x> Checker<'a, 'x> {
     fn pin(&mut self, cands: &[Cand<'a>], i: usize, vals: &[Val], args: &[Expr]) {
         let c = &cands[i];
         let Some(first) = args.first() else { return };
-        if self.quiet > 0 || cands.len() < 2 || !c.gps.is_empty() || !self.ix.files[c.mem.part.file].user || vals.iter().any(|v| v.ty.is_unknown()) {
+        // (N46: of the corlib's those that take a delegate beside an interface.)
+        let iface = |t: &Ty| matches!(t, Ty::Named(i, _) if self.ix.decls[*i].is(TypeKind::Interface));
+        let beside = || c.tys.iter().enumerate().any(|(k, t)| matches!(t, Ty::Fn { .. }) && cands.iter().any(|o| o.tys.get(k).is_some_and(iface)));
+        let ours = self.ix.files[c.mem.part.file].user || beside();
+        if self.quiet > 0 || cands.len() < 2 || !c.gps.is_empty() || !ours || vals.iter().any(|v| v.ty.is_unknown()) {
             return;
         }
         let src = self.ix.src(c.mem.part.file);

@@ -1010,6 +1010,8 @@ the ROSLIN table.
 - `newbf_atomic_load`, `newbf_atomic_store`, `newbf_atomic_cas`, `newbf_atomic_rmw`, `newbf_atomic_fence` — runtime atomics (Interlocked.bf)
 - `newbf_dir_create`, `newbf_dir_open`, `newbf_dir_next`, `newbf_dir_close` — runtime directories (IO.bf)
 - `__newbf_ct_emit` — the comptime emit shim (Compiler.bf)
+- `newbf_process_start`, `newbf_process_stream`, `newbf_process_wait`, `newbf_process_kill`, `newbf_process_number`, `newbf_process_free`, `newbf_process_there` — runtime processes (Process.bf)
+- `newbf_socket_listen`, `newbf_socket_connect`, `newbf_socket_accept`, `newbf_socket_blocking`, `newbf_socket_recv`, `newbf_socket_send`, `newbf_socket_shutdown`, `newbf_socket_port`, `newbf_socket_free` — runtime TCP (Socket.bf)
 <!-- corlib-linkname-end -->
 
 Beside these the compiler itself calls `newbf_alloc`, `newbf_free`, and, in a

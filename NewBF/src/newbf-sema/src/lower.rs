@@ -14246,8 +14246,8 @@ fn lower_all(all: &[SourceFile<'_>]) -> Module {
         ps.extend(ptys.iter().map(|&t| param("a", t)));
         let mut fb = FunctionBuilder::new(sym.clone(), ps, *ret);
         let argv: Vec<Value> = (1..=ptys.len() as u32).map(Value::Param).collect();
-        emit_event_loop(&mut fb, &structs, &Value::Param(0), &argv, *ret);
-        fb.ret((*ret != IrType::Void).then(|| zero_of(*ret)));
+        let (_, gives) = emit_event_loop(&mut fb, &structs, &Value::Param(0), &argv, *ret);
+        fb.ret((*ret != IrType::Void).then_some(gives));
         let f = fb.finish();
         if let Some(Some(ins)) = structs.in_sigs.borrow().get(&sig_key(*ret, ptys)).filter(|_| structs.fn_ins) {
             let ins: Vec<usize> = ins.iter().map(|i| i + 1).collect();
@@ -14261,8 +14261,6 @@ fn lower_all(all: &[SourceFile<'_>]) -> Module {
     newbf_ir::phase_time("  lower: worklist+thunks", t_ph);
     let t_ph = std::time::Instant::now();
     emit_destroy_thunks(&structs, &mut m);
-    // N4/DE-T0: the hand-emitted `Multicast` verbs (16-byte `$Func` stride).
-    emit_multicast_fns(&structs, &mut m);
     // N23: the struct boxes' interface thunks.
     emit_box_thunks(&structs, &mut m);
     emit_object_dispatch(&structs, &mut m);
@@ -15040,7 +15038,7 @@ fn field_needs_destroy(structs: &StructTable, ty: IrType, depth: u32) -> bool {
     if depth > 8 || structs.is_func(sid) {
         return false;
     }
-    if multicast_layout(structs).is_some_and(|(mid, _)| mid == sid) || structs.dtor_of(sid).is_some() {
+    if multicast(structs) == Some(sid) || structs.dtor_of(sid).is_some() {
         return true;
     }
     structs.defs[sid.0 as usize]
@@ -15057,7 +15055,7 @@ fn emit_field_dtors(fb: &mut FunctionBuilder, structs: &StructTable, obj: Value,
     if depth > 8 {
         return;
     }
-    let mid = multicast_layout(structs).map(|(m, _)| m);
+    let mid = multicast(structs);
     let fields: Vec<(u32, StructId)> = structs.defs[id.0 as usize]
         .fields
         .iter()
@@ -15071,7 +15069,7 @@ fn emit_field_dtors(fb: &mut FunctionBuilder, structs: &StructTable, obj: Value,
     for (idx, sid) in fields.into_iter().rev() {
         let fp = fb.field_addr(obj.clone(), id, idx);
         if Some(sid) == mid {
-            fb.call("Multicast.Dispose", vec![fp], IrType::Void);
+            fb.call(multicast_fn(structs, "Dispose"), vec![fp], IrType::Void);
             continue;
         }
         if let Some(d) = structs.dtor_of(sid) {
@@ -15125,27 +15123,27 @@ fn emit_destroy_thunks(structs: &StructTable, m: &mut Module) {
 }
 
 /// N4/DE-T3a: call every subscriber of the event at `slot`, in order, with the
-/// arguments already made its parameters.
-fn emit_event_loop(fb: &mut FunctionBuilder, structs: &StructTable, slot: &Value, argv: &[Value], ret: IrType) -> Value {
-    let Some((mid, [fi, fc, _])) = multicast_layout(structs) else { return Value::Const(Const::Null) };
+/// arguments already made its parameters. (N46: what the last one gives, and
+/// of none the type's zero, as upstream.)
+fn emit_event_loop(fb: &mut FunctionBuilder, structs: &StructTable, slot: &Value, argv: &[Value], ret: IrType) -> (Value, Value) {
+    let round = structs.by_name.get("MulticastRound").copied();
+    let Some(round) = round else { return (Value::Const(Const::Null), zero_of(ret)) };
     let fid = structs.func_struct;
-    let func = IrType::Struct(fid);
-    let i_slot = fb.alloca(IrType::I64);
-    fb.store(i_slot.clone(), Value::int(0, IrType::I64));
+    let at = fb.alloca(IrType::Struct(round));
+    let last = (ret != IrType::Void).then(|| fb.alloca(ret));
+    if let Some(l) = &last {
+        fb.store(l.clone(), zero_of(ret));
+    }
     let head = fb.create_block("ev.head");
     let body = fb.create_block("ev.body");
     let exit = fb.create_block("ev.exit");
+    fb.call(multicast_fn(structs, "Begin"), vec![slot.clone(), at.clone()], IrType::Void);
     fb.br(head);
     fb.switch_to(head);
-    let iv = fb.load(i_slot.clone(), IrType::I64);
-    let pc = fb.field_addr(slot.clone(), mid, fc);
-    let n = fb.load(pc, IrType::I64);
-    let more = fb.cmp(CmpPred::Slt, iv.clone(), n);
+    let entry = fb.call(multicast_fn(structs, "Next"), vec![at], IrType::Ptr);
+    let more = fb.cmp(CmpPred::Ne, entry.clone(), Value::Const(Const::Null));
     fb.cond_br(more, body, exit);
     fb.switch_to(body);
-    let pi = fb.field_addr(slot.clone(), mid, fi);
-    let items = fb.load(pi, IrType::Ptr);
-    let entry = fb.elem_addr(items, func, iv.clone());
     let ca = fb.field_addr(entry.clone(), fid, 0);
     let code = fb.load(ca, IrType::Ptr);
     let ta = fb.field_addr(entry, fid, 1);
@@ -15154,232 +15152,26 @@ fn emit_event_loop(fb: &mut FunctionBuilder, structs: &StructTable, slot: &Value
     call_args.extend(argv.iter().cloned());
     let call = fb.call_indirect(code, call_args, ret);
     crate::by_addr::note_fn_value_call(fb.name(), &call);
-    let inext = fb.bin(IrBin::Add, iv, Value::int(1, IrType::I64), IrType::I64);
-    fb.store(i_slot, inext);
+    if let Some(l) = &last {
+        fb.store(l.clone(), call.clone());
+    }
     fb.br(head);
     fb.switch_to(exit);
-    call
+    let gives = last.map_or(Value::Const(Const::Undef(IrType::Void)), |l| fb.load(l, ret));
+    (call, gives)
 }
 
-/// N4/DE-T0: `Multicast`'s id and its `(mItems, mCount, mCap)` field indices.
-fn multicast_layout(structs: &StructTable) -> Option<(StructId, [u32; 3])> {
-    let id = *structs.by_name.get("Multicast")?;
-    let f = &structs.defs[id.0 as usize].fields;
-    let at = |n: &str| f.iter().position(|x| x.name == n).map(|i| i as u32);
-    Some((id, [at("mItems")?, at("mCount")?, at("mCap")?]))
+/// N4: the corlib's `Multicast`, what an event holds (absent from a program
+/// that has no event).
+fn multicast(structs: &StructTable) -> Option<StructId> {
+    structs.by_name.get("Multicast").copied()
 }
 
-/// N4/DE-T0: hand-emit `Multicast.Add(this*, $Func)`, `Multicast.Remove(this*,
-/// $Func)` and `Multicast.Dispose(this*)` (delegates-events.md §3.3). The
-/// buffer holds `$Func` values: it is sized by `size_of($Func)` and EVERY
-/// element address uses the explicit `Struct(func_struct)` element type, so the
-/// stride is 16 bytes (R-DE2). `this` is always the event's address.
-fn emit_multicast_fns(structs: &StructTable, m: &mut Module) {
-    let Some((mid, [fi, fc, fcap])) = multicast_layout(structs) else {
-        return;
-    };
-    let fid = structs.func_struct;
-    let func = IrType::Struct(fid);
-    let i64t = IrType::I64;
-    let null = || Value::Const(Const::Null);
-    let int = |v: i128| Value::int(v, IrType::I64);
-    let this_param = || IrParam {
-        name: Some("this".to_string()),
-        ty: IrType::Ptr,
-    };
-    let f_param = || IrParam {
-        name: Some("f".to_string()),
-        ty: func,
-    };
-
-    // ── Add: grow when full (cap 0 → 4, else ×2; copy; free old), append. ──
-    let mut fb = FunctionBuilder::new("Multicast.Add", vec![this_param(), f_param()], IrType::Void);
-    let this = Value::Param(0);
-    let (pi, pc, pcap) = (
-        fb.field_addr(this.clone(), mid, fi),
-        fb.field_addr(this.clone(), mid, fc),
-        fb.field_addr(this.clone(), mid, fcap),
-    );
-    let count = fb.load(pc.clone(), i64t);
-    let cap = fb.load(pcap.clone(), i64t);
-    let full = fb.cmp(CmpPred::Sge, count.clone(), cap.clone());
-    let grow_b = fb.create_block("mc.grow");
-    let copy_head = fb.create_block("mc.copy.head");
-    let copy_body = fb.create_block("mc.copy.body");
-    let copy_done = fb.create_block("mc.copy.done");
-    let free_b = fb.create_block("mc.free");
-    let swap_b = fb.create_block("mc.swap");
-    let append_b = fb.create_block("mc.append");
-    fb.cond_br(full, grow_b, append_b);
-    fb.switch_to(grow_b);
-    let is_zero = fb.cmp(CmpPred::Eq, cap.clone(), int(0));
-    let dbl = fb.bin(IrBin::Mul, cap, int(2), i64t);
-    let ncap = fb.select(is_zero, int(4), dbl, i64t);
-    let esz = fb.size_of(fid);
-    let bytes = fb.bin(IrBin::Mul, ncap.clone(), esz, i64t);
-    let nbuf = fb.call(
-        "newbf_alloc",
-        vec![bytes, Value::int(-1, IrType::I32), Value::int(0, IrType::I32)],
-        IrType::Ptr,
-    );
-    let old = fb.load(pi.clone(), IrType::Ptr);
-    let j = fb.alloca(i64t);
-    fb.store(j.clone(), int(0));
-    fb.br(copy_head);
-    fb.switch_to(copy_head);
-    let jv = fb.load(j.clone(), i64t);
-    let more = fb.cmp(CmpPred::Slt, jv.clone(), count.clone());
-    fb.cond_br(more, copy_body, copy_done);
-    fb.switch_to(copy_body);
-    let from = fb.elem_addr(old.clone(), func, jv.clone());
-    let to = fb.elem_addr(nbuf.clone(), func, jv.clone());
-    let e = fb.load(from, func);
-    fb.store(to, e);
-    let jn = fb.bin(IrBin::Add, jv, int(1), i64t);
-    fb.store(j, jn);
-    fb.br(copy_head);
-    fb.switch_to(copy_done);
-    let had = fb.cmp(CmpPred::Ne, old.clone(), null());
-    fb.cond_br(had, free_b, swap_b);
-    fb.switch_to(free_b);
-    fb.call("newbf_free", vec![old], IrType::Void);
-    fb.br(swap_b);
-    fb.switch_to(swap_b);
-    fb.store(pi.clone(), nbuf);
-    fb.store(pcap, ncap);
-    fb.br(append_b);
-    fb.switch_to(append_b);
-    let items = fb.load(pi, IrType::Ptr);
-    let slot = fb.elem_addr(items, func, count.clone());
-    fb.store(slot, Value::Param(1));
-    let c1 = fb.bin(IrBin::Add, count, int(1), i64t);
-    fb.store(pc, c1);
-    fb.ret(None);
-    m.add_function(fb.finish());
-
-    // ── Remove: the FIRST entry whose code AND target equal f's; shift down. ──
-    let mut fb = FunctionBuilder::new("Multicast.Remove", vec![this_param(), f_param()], IrType::Void);
-    let this = Value::Param(0);
-    let fslot = fb.alloca(func);
-    fb.store(fslot.clone(), Value::Param(1));
-    let fca = fb.field_addr(fslot.clone(), fid, 0);
-    let fcode = fb.load(fca, IrType::Ptr);
-    let fta = fb.field_addr(fslot, fid, 1);
-    let ftarget = fb.load(fta, IrType::Ptr);
-    let pi = fb.field_addr(this.clone(), mid, fi);
-    let pc = fb.field_addr(this, mid, fc);
-    let items = fb.load(pi, IrType::Ptr);
-    let count = fb.load(pc.clone(), i64t);
-    let j = fb.alloca(i64t);
-    fb.store(j.clone(), int(0));
-    let head = fb.create_block("mr.head");
-    let body = fb.create_block("mr.body");
-    let same_code = fb.create_block("mr.code");
-    let next = fb.create_block("mr.next");
-    let found = fb.create_block("mr.found");
-    let sh_head = fb.create_block("mr.shift.head");
-    let sh_body = fb.create_block("mr.shift.body");
-    let sh_done = fb.create_block("mr.shift.done");
-    let done = fb.create_block("mr.done");
-    fb.br(head);
-    fb.switch_to(head);
-    let jv = fb.load(j.clone(), i64t);
-    let more = fb.cmp(CmpPred::Slt, jv.clone(), count.clone());
-    fb.cond_br(more, body, done);
-    fb.switch_to(body);
-    let e = fb.elem_addr(items.clone(), func, jv.clone());
-    let eca = fb.field_addr(e.clone(), fid, 0);
-    let ecode = fb.load(eca, IrType::Ptr);
-    let c_eq = fb.cmp(CmpPred::Eq, ecode, fcode);
-    fb.cond_br(c_eq, same_code, next);
-    fb.switch_to(same_code);
-    let eta = fb.field_addr(e, fid, 1);
-    let etarget = fb.load(eta, IrType::Ptr);
-    let t_eq = fb.cmp(CmpPred::Eq, etarget, ftarget);
-    fb.cond_br(t_eq, found, next);
-    fb.switch_to(next);
-    let jn = fb.bin(IrBin::Add, jv.clone(), int(1), i64t);
-    fb.store(j.clone(), jn);
-    fb.br(head);
-    fb.switch_to(found);
-    let last = fb.bin(IrBin::Sub, count.clone(), int(1), i64t);
-    fb.br(sh_head);
-    fb.switch_to(sh_head);
-    let kv = fb.load(j.clone(), i64t);
-    let more = fb.cmp(CmpPred::Slt, kv.clone(), last.clone());
-    fb.cond_br(more, sh_body, sh_done);
-    fb.switch_to(sh_body);
-    let k1 = fb.bin(IrBin::Add, kv.clone(), int(1), i64t);
-    let from = fb.elem_addr(items.clone(), func, k1.clone());
-    let to = fb.elem_addr(items.clone(), func, kv);
-    let ev = fb.load(from, func);
-    fb.store(to, ev);
-    fb.store(j.clone(), k1);
-    fb.br(sh_head);
-    fb.switch_to(sh_done);
-    fb.store(pc, last);
-    fb.br(done);
-    fb.switch_to(done);
-    fb.ret(None);
-    m.add_function(fb.finish());
-
-    // ── Dispose: free the buffer, reset to the empty event. ──
-    let mut fb = FunctionBuilder::new("Multicast.Dispose", vec![this_param()], IrType::Void);
-    let this = Value::Param(0);
-    let pi = fb.field_addr(this.clone(), mid, fi);
-    let items = fb.load(pi.clone(), IrType::Ptr);
-    let had = fb.cmp(CmpPred::Ne, items.clone(), null());
-    let free_b = fb.create_block("md.free");
-    let done = fb.create_block("md.done");
-    fb.cond_br(had, free_b, done);
-    fb.switch_to(free_b);
-    // N15: each subscriber whose target is a closure env (low bit set: the
-    // target is env + 1) is owned by the event: free it, as upstream's
-    // `Event.Dispose` deletes its delegates. A bound method's object is kept.
-    let i_slot = fb.alloca(i64t);
-    fb.store(i_slot.clone(), int(0));
-    let pc0 = fb.field_addr(this.clone(), mid, fc);
-    let n = fb.load(pc0, i64t);
-    let head = fb.create_block("md.head");
-    let body = fb.create_block("md.body");
-    let chk = fb.create_block("md.chk");
-    let fenv = fb.create_block("md.fenv");
-    let next = fb.create_block("md.next");
-    let fbuf = fb.create_block("md.fbuf");
-    fb.br(head);
-    fb.switch_to(head);
-    let iv = fb.load(i_slot.clone(), i64t);
-    let more = fb.cmp(CmpPred::Slt, iv.clone(), n);
-    fb.cond_br(more, body, fbuf);
-    fb.switch_to(body);
-    let entry = fb.elem_addr(items.clone(), func, iv.clone());
-    let ta = fb.field_addr(entry, fid, 1);
-    let target = fb.load(ta, IrType::Ptr);
-    let ti = fb.cast(CastKind::PtrToInt, target.clone(), i64t);
-    let bit = fb.bin(IrBin::And, ti, int(1), i64t);
-    let is_env = fb.cmp(CmpPred::Ne, bit, int(0));
-    fb.cond_br(is_env, chk, next);
-    fb.switch_to(chk);
-    fb.br(fenv);
-    fb.switch_to(fenv);
-    let env = fb.elem_addr(target, IrType::U8, int(-1));
-    free_env(&mut fb, structs, env);
-    fb.br(next);
-    fb.switch_to(next);
-    let inext = fb.bin(IrBin::Add, iv, int(1), i64t);
-    fb.store(i_slot, inext);
-    fb.br(head);
-    fb.switch_to(fbuf);
-    fb.call("newbf_free", vec![items], IrType::Void);
-    fb.br(done);
-    fb.switch_to(done);
-    fb.store(pi, null());
-    let pc = fb.field_addr(this.clone(), mid, fc);
-    fb.store(pc, int(0));
-    let pcap = fb.field_addr(this, mid, fcap);
-    fb.store(pcap, int(0));
-    fb.ret(None);
-    m.add_function(fb.finish());
+/// N46: the symbol of one of its methods.
+fn multicast_fn(structs: &StructTable, name: &str) -> String {
+    multicast(structs)
+        .and_then(|id| structs.methods[id.0 as usize].get(name)?.first())
+        .map_or_else(|| format!("Multicast.{name}"), |m| m.full_name.clone())
 }
 
 /// N18: `(ref s)` as a method-ref receiver: the place `s`, bound by reference.
@@ -15404,8 +15196,6 @@ fn emit_method_ref_thunk(thunk: &MethodRefThunk) -> Function {
         ty: *t,
     }));
     let mut fb = FunctionBuilder::new(thunk.thunk_sym.clone(), ir_params, thunk.ret);
-    /// N46: which of the arguments last noted go into no narrower number.
-    static EXACT: RefCell<Vec<bool>> = const { RefCell::new(Vec::new()) };
     // For a bound ref, `$self` (Param 0) is the receiver and leads the call
     // (the method's `this`); for a static ref it is dropped. The explicit params
     // always start at `Param(1)` (after `$self`).
@@ -15614,6 +15404,8 @@ thread_local! {
     /// N40: the argument last read was written `params x`: a method that has
     /// a `params` there is meant.
     static PARAMS_GIVEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// N46: which of the arguments last noted go into no narrower number.
+    static EXACT: RefCell<Vec<bool>> = const { RefCell::new(Vec::new()) };
     /// N44: what the call whose arguments were last noted may be a call of,
     /// where the check says which of several it is.
     static PINNED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -15841,11 +15633,9 @@ fn pending_kind<'a>(e: &'a Expr, src: &'a str) -> Option<PendingKind<'a>> {
 fn fn_text_arity(t: &str) -> Option<usize> {
     let rest = t.strip_prefix("delegate").or_else(|| t.strip_prefix("function"))?;
     if !rest.starts_with(char::is_whitespace) || !t.ends_with(')') {
-    let exact = EXACT.with(|e| e.take());
         return None;
     }
     let (mut deep, mut commas, mut start) = (0, 0, 0);
-    EXACT.with(|e| e.replace(exact));
     for (i, c) in t.char_indices() {
         match c {
             '(' | '<' | '[' => {
@@ -16051,9 +15841,11 @@ fn pick_overload<'s>(
     // name was the one of a `String` when that call had passed another pointer).
     let noted = ARG_ELEMS.with(|e| e.take());
     let pins = PINNED.with(|p| p.take());
+    let exact = EXACT.with(|e| e.take());
     let picked = pick_overload_noted(cands, arg_tys, members);
     ARG_ELEMS.with(|e| e.replace(noted));
     PINNED.with(|p| p.replace(pins));
+    EXACT.with(|e| e.replace(exact));
     picked
 }
 
@@ -17026,7 +16818,6 @@ fn lower_type_at(
                 // AST body via `lower_method` (sees `this` like any instance
                 // method); an auto accessor has no body, so we synthesize a
                 // trivial read/write of the backing field `{Name}$prop`. An
-    shared::instance(structs, env);
                 // indexer's bracket params (`this[i]`) are the accessor's explicit
                 // params — bound in the body just like a method's.
                 let nm = prop_nm(td, member, src);
@@ -17235,6 +17026,7 @@ fn lower_method(
         MethodBody::None => return None,
         other => other,
     };
+    shared::instance(structs, env);
 
     // Instance methods / ctors / dtors take a leading `this` (a reference to
     // the instance body); explicit params follow, so their LLVM `Param` index
@@ -17349,7 +17141,6 @@ fn lower_method(
     }
     if let Some(et) = MUT_THIS.with(|c| c.replace(None)) {
         // N12: a `mut` enum method's `this` is the caller's value in place.
-    shared::instance(structs, env);
         lw.this_slot = Some((Value::Param(0), et));
     } else if let Some(t) = this_ty {
         let slot = lw.fb.alloca(t);
@@ -17558,6 +17349,7 @@ fn emit_closure(
     // name is its `$lambdaN` symbol; the file name is unknown here (`""`).
     alloc_sites: &mut Vec<AllocSite>,
 ) -> Option<Function> {
+    shared::instance(structs, env);
     let body_stmt = match body {
         MethodBody::None => return None,
         other => other,
@@ -18734,8 +18526,9 @@ impl<'a> Lowerer<'a> {
                     || self.methods.contains_key(name)
                     || self.local_fns.contains_key(name)
                     || self.fn_sigs.contains_key(name)
-                    // (N45: in an interface, its own.)
-                    || self.cur_type.is_some_and(|c| is_interface(self.structs, c) && plain(c))
+                    // (N45: in an interface, its own; N46: in a lambda, those
+                    // of the type it is in.)
+                    || self.cur_type.is_some_and(plain)
                 {
                     return None;
                 }
@@ -19049,13 +18842,23 @@ impl<'a> Lowerer<'a> {
         let Some((slot, _)) = self.lvalue(target, src) else {
             return (fv, func);
         };
-        let sym = if matches!(op, AssignOp::Add) {
-            "Multicast.Add"
+        let at = self.fb.alloca(func);
+        self.fb.store(at.clone(), fv.clone());
+        if matches!(op, AssignOp::Add) {
+            self.fb.call(multicast_fn(self.structs, "Add"), vec![slot, at], IrType::Void);
         } else {
-            "Multicast.Remove"
-        };
-        self.fb.call(sym, vec![slot, fv.clone()], IrType::Void);
+            self.call_multicast("Remove", vec![slot, at, Value::bool(false)]);
+        }
         (fv, func)
+    }
+
+    /// N46: a call of a method of the corlib's `Multicast`.
+    fn call_multicast(&mut self, name: &str, args: Vec<Value>) -> (Value, IrType) {
+        let m = multicast(self.structs).and_then(|id| self.structs.methods[id.0 as usize].get(name)?.first());
+        let Some((sym, ret)) = m.map(|m| (m.full_name.clone(), m.ret)) else {
+            return (Value::Const(Const::Undef(IrType::Void)), IrType::Void);
+        };
+        (self.fb.call(sym, args, ret), ret)
     }
 
     /// N4/DE-T3a: invoke-all. When `callee` names an `event` field (`e.N`, a
@@ -19085,23 +18888,37 @@ impl<'a> Lowerer<'a> {
             && self.event_sig(base, src).is_some()
         {
             let (slot, _) = self.lvalue(base, src)?;
-            self.fb.call("Multicast.Dispose", vec![slot], IrType::Void);
+            self.call_multicast("Dispose", vec![slot]);
             return Some((Value::Const(Const::Undef(IrType::Void)), IrType::Void));
         }
-        // N23: `e.Add(f)` / `e.Remove(f)` are `e += f` / `e -= f`.
+        // N23: `e.Add(f)` is `e += f`; N46: so are the others of upstream's.
         if let Expr::Member { base, name, .. } = callee
-            && matches!((name.text(src), args), ("Add", [_]) | ("Remove", [_] | [_, _]))
+            && let n @ ("Add" | "AddFront" | "Contains" | "Remove") = name.text(src)
+            && (args.len() == 1 || n == "Remove" && args.len() == 2)
             && let Some(sig) = self.event_sig(base, src)
         {
-            let op = if name.text(src) == "Add" { AssignOp::Add } else { AssignOp::Sub };
-            self.lower_event_subscribe(op, base, &args[0], sig, src);
-            // N43: `e.Remove(f, true)` deletes it too.
-            if let [f, also] = args {
-                let del = Expr::Prefix { span: f.span(), kw: PrefixKw::Delete, qualifier: None, operand: Box::new(f.clone()) };
-                let then = Box::new(Stmt::Expr { span: f.span(), expr: del });
-                self.stmt(&Stmt::If { span: f.span(), cond: also.clone(), then, els: None }, src);
+            if n == "Add" {
+                self.lower_event_subscribe(AssignOp::Add, base, &args[0], sig, src);
+                return Some((Value::Const(Const::Undef(IrType::Void)), IrType::Void));
             }
-            return Some((Value::Const(Const::Undef(IrType::Void)), IrType::Void));
+            let func = IrType::Struct(self.structs.func_struct);
+            self.record_inline_lambda_sigs("", &[Some(sig)], &args[..1]);
+            let (v, t) = self.lower_arg_targeted(func, &args[0], src).unwrap_or_else(|| self.expr(&args[0], src));
+            let f = self.coerce(v, t, func);
+            let at = self.fb.alloca(func);
+            self.fb.store(at.clone(), f);
+            let (slot, _) = self.lvalue(base, src)?;
+            let mut all = vec![slot, at];
+            if n == "Remove" {
+                all.push(match args.get(1) {
+                    Some(a) => {
+                        let (v, t) = self.expr(a, src);
+                        self.coerce(v, t, IrType::Bool)
+                    }
+                    None => Value::bool(false),
+                });
+            }
+            return Some(self.call_multicast(n, all));
         }
         let (place, (ret, ptys)) = match callee {
             Expr::Member { base, name, .. } if name.text(src) == "Invoke" => {
@@ -19112,18 +18929,14 @@ impl<'a> Lowerer<'a> {
             }
             _ => (callee, self.event_sig(callee, src)?),
         };
-        multicast_layout(self.structs)?;
+        multicast(self.structs)?;
         let Some(argv) = self.fn_targeted_args(&ptys, args, place.span(), src) else {
             return Some((zero_of(ret), ret));
         };
         let (slot, _) = self.lvalue(place, src)?;
-        let call = emit_event_loop(&mut self.fb, self.structs, &slot, &argv, ret);
+        let (call, gives) = emit_event_loop(&mut self.fb, self.structs, &slot, &argv, ret);
         self.note_fn_ins(&call, ret, &ptys, place.span(), src);
-        if ret == IrType::Void {
-            Some((Value::Const(Const::Undef(IrType::Void)), IrType::Void))
-        } else {
-            Some((zero_of(ret), ret))
-        }
+        Some((gives, ret))
     }
 
     /// Whether a bare name names a type (registered, a generic template via its
@@ -26085,7 +25898,7 @@ impl<'a> Lowerer<'a> {
         // its emptiness: `e.mCount == 0` (an event has no null; this is the
         // C#-shaped surface newcomers write before raising it).
         if matches!(op, AstBin::Eq | AstBin::Ne)
-            && let Some((mid, [_, count_ix, _])) = multicast_layout(self.structs)
+            && let Some(mid) = multicast(self.structs)
         {
             let ev = if lt == IrType::Struct(mid) && matches!(rhs, Expr::Null(_)) {
                 Some(l.clone())
@@ -26097,8 +25910,7 @@ impl<'a> Lowerer<'a> {
             if let Some(ev) = ev {
                 let slot = self.fb.alloca(IrType::Struct(mid));
                 self.fb.store(slot.clone(), ev);
-                let addr = self.fb.field_addr(slot, mid, count_ix);
-                let n = self.fb.load(addr, IrType::I64);
+                let n = self.fb.call(multicast_fn(self.structs, "get_Count"), vec![slot], IrType::I64);
                 let pred = if matches!(op, AstBin::Ne) { CmpPred::Ne } else { CmpPred::Eq };
                 let res = self.fb.cmp(pred, n, Value::Const(Const::Int(0, IrType::I64)));
                 return (res, IrType::Bool);
@@ -28329,25 +28141,6 @@ impl<'a> Lowerer<'a> {
         let Some(yield_expr) = trailing else {
             // A value was wanted but the block has no trailing yield (it ended in
             // a terminator handled above, or was empty). Dead/degenerate: yield a
-        // N46: in an instance of generic code the check did not choose: there a
-        // variable goes into no narrower number (`F(Object)` was beaten by
-        // `F(int8)` for an `int64`).
-        // (The checks write `F((T)(v))`.)
-        let variable = |mut a: &Expr| loop {
-            a = match a {
-                Expr::Paren { inner, .. } => inner,
-                Expr::Cast { ty, operand, .. } if self.env.iter().any(|(g, _)| g == ty.span().text(src)) => operand,
-                a => break matches!(a, Expr::Ident(n) if self.lookup(n.text(src)).is_some()),
-            };
-        };
-        let exact = !self.env.is_empty() && tys.iter().any(|t| t.is_int() || t.is_float());
-        EXACT.with(|e| {
-            let mut e = e.borrow_mut();
-            e.clear();
-            if exact {
-                e.extend(args.iter().map(variable));
-            }
-        });
             // default of the target type.
             let ty = target.unwrap_or(IrType::I64);
             return Some((undef(ty), ty));
@@ -28461,7 +28254,13 @@ impl<'a> Lowerer<'a> {
             {
                 return self.bare_member(n).is_some() || self.structs.methods[cur.0 as usize].contains_key(n);
             }
-            let Some(owner) = def.owner else { return false };
+            let Some(owner) = def.owner else {
+                // (N46: one declared in a method is written out in it.)
+                let has = |i: StructId| self.structs.methods[i.0 as usize].contains_key(n);
+                return def.within.is_some()
+                    && (self.bare_member(n).is_some()
+                        || std::iter::successors(self.cur_type, |i| self.structs.bases[i.0 as usize]).any(has));
+            };
             let mut id = self.cur_type;
             let mut derived = false;
             while let Some(i) = id {
@@ -28531,6 +28330,25 @@ impl<'a> Lowerer<'a> {
     /// address points at.
     fn note_arg_elems(&mut self, args: &[Expr], tys: Vec<IrType>, src: &str) {
         self.note_pin(args, src);
+        // N46: in an instance of generic code the check did not choose: there a
+        // variable goes into no narrower number (`F(Object)` was beaten by
+        // `F(int8)` for an `int64`).
+        // (The checks write `F((T)(v))`.)
+        let variable = |mut a: &Expr| loop {
+            a = match a {
+                Expr::Paren { inner, .. } => inner,
+                Expr::Cast { ty, operand, .. } if self.env.iter().any(|(g, _)| g == ty.span().text(src)) => operand,
+                a => break matches!(a, Expr::Ident(n) if self.lookup(n.text(src)).is_some()),
+            };
+        };
+        let exact = !self.env.is_empty() && tys.iter().any(|t| t.is_int() || t.is_float());
+        EXACT.with(|e| {
+            let mut e = e.borrow_mut();
+            e.clear();
+            if exact {
+                e.extend(args.iter().map(variable));
+            }
+        });
         let elems = args
             .iter()
             .zip(&tys)
@@ -33732,7 +33550,7 @@ impl<'a> Lowerer<'a> {
     fn value_struct_needs_dtor(&self, sid: StructId) -> bool {
         if self.structs.is_func(sid)
             || !matches!(self.structs.kinds.get(sid.0 as usize), Some(StructKind::Value))
-            || multicast_layout(self.structs).is_some_and(|(m, _)| m == sid)
+            || multicast(self.structs) == Some(sid)
         {
             return false;
         }
@@ -34125,7 +33943,7 @@ impl<'a> Lowerer<'a> {
         // N4/DE: an `event` field starts as the empty Multicast (heap memory is
         // not zeroed), so its first `+=` allocates and an unsubscribed raise
         // calls nothing.
-        if let Some((mid, [fi, fc, fcap])) = multicast_layout(self.structs) {
+        if let Some(mid) = multicast(self.structs) {
             let evs: Vec<u32> = self.structs.defs[id.0 as usize]
                 .fields
                 .iter()
@@ -34135,12 +33953,8 @@ impl<'a> Lowerer<'a> {
                 .collect();
             for idx in evs {
                 let fp = self.fb.field_addr(obj.clone(), id, idx);
-                let a = self.fb.field_addr(fp.clone(), mid, fi);
+                let a = self.fb.field_addr(fp, mid, 0);
                 self.fb.store(a, Value::Const(Const::Null));
-                let a = self.fb.field_addr(fp.clone(), mid, fc);
-                self.fb.store(a, Value::int(0, IrType::I64));
-                let a = self.fb.field_addr(fp, mid, fcap);
-                self.fb.store(a, Value::int(0, IrType::I64));
             }
         }
         // N37: the derived type's first, as upstream runs them before the
