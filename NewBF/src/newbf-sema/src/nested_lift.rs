@@ -122,7 +122,8 @@ fn delegates_of(items: &[Item], out: &mut Vec<(Span, Span)>) {
 /// The nested types of `td` to lift: those that name a parameter of `td`, or
 /// another type that is lifted.
 fn find(td: &TypeDecl, src: &str, delegates: &[(Span, Span)], lifts: &mut Vec<Lift>, now: &mut HashSet<u32>) {
-    if td.generic_params.is_empty() || td.kind == TypeKind::Extension {
+    // (N47: one nested in an extension is as good.)
+    if td.generic_params.is_empty() {
         return;
     }
     let nested: Vec<(&TypeDecl, HashSet<&str>)> = td
@@ -172,7 +173,7 @@ fn find(td: &TypeDecl, src: &str, delegates: &[(Span, Span)], lifts: &mut Vec<Li
         let inner = n.name.text(src).to_string();
         now.insert(n.name.lo);
         lifts.push(Lift {
-            outer: td.name.text(src).to_string(),
+            outer: td.name.text(src).rsplit('.').next().unwrap_or_default().to_string(),
             arity: td.generic_params.len(),
             name: inner.clone(),
             inner,

@@ -55,7 +55,7 @@ class String {
 	}
 	public ~this() {
 		if (this.mCapacity == 0) { Runtime.FatalError("a string literal cannot be deleted: it is the program's own"); }
-		Internal.Free(this.mPtr);
+		if (this.mCapacity > 0) { Internal.Free(this.mPtr); }
 	}
 	public int AllocSize { get { return this.mCapacity; } }
 
@@ -308,6 +308,11 @@ class String {
 	public void Append(StringView a, StringView b, StringView c) { this.Append(a, b); this.Append(c); }
 	public void Append(StringView a, StringView b, StringView c, StringView d) { this.Append(a, b); this.Append(c, d); }
 	public void Append(StringView a, StringView b, StringView c, StringView d, StringView e) { this.Append(a, b, c); this.Append(d, e); }
+	public void Append(StringView a, StringView b, StringView c, StringView d, StringView e, StringView f, params StringView[] more) {
+		this.Append(a, b, c);
+		this.Append(d, e, f);
+		for (int i = 0; i < more.Count; i++) { this.Append(more[i]); }
+	}
 	public void Append(String s, int offset) { this.Append(StringView(s).Substring(offset)); }
 	public void Append(String s, int offset, int length) { this.Append(StringView(s).Substring(offset, length)); }
 	public void Append(StringView s, int offset) { this.Append(s.Substring(offset)); }
@@ -339,7 +344,7 @@ class String {
 	public void Reserve(int n) { while (this.mCapacity < n) { this.Grow(); } }
 	// The text with a NUL after it.
 	public char8* CStr() {
-		if (this.mCapacity == 0) { return this.mPtr; }
+		if (this.mCapacity <= 0) { return this.mPtr; }
 		if (this.mLength >= this.mCapacity) { this.Grow(); }
 		this.mPtr[this.mLength] = (char8)0;
 		return this.mPtr;
@@ -412,6 +417,8 @@ class String {
 		this.Append(c);
 	}
 	void Grow() {
+		// (N47: see StringRefer.bf.)
+		if (this.mCapacity < 0) { Runtime.FatalError("a string that refers to a text of another's cannot grow: make a String of it first (scope String(text))"); }
 		if (this.mCapacity == 0) { Runtime.FatalError("a string literal cannot be changed: make a String of it first (scope String(text))"); }
 		int nc = this.mCapacity * 2;
 		char8* nb = Internal.Malloc(nc);
@@ -424,7 +431,12 @@ class String {
 	// ---- N7: upstream-shaped helpers -----------------------------------
 	// Empty the string (keeps the buffer).
 	public void Clear() {
-		if (this.mCapacity == 0) { if (this.mLength == 0) { return; } this.Grow(); }
+		if (this.mCapacity <= 0) {
+			if (this.mLength == 0) { return; }
+			if (this.mCapacity == 0) { this.Grow(); }
+			this.mLength = 0;
+			return;
+		}
 		this.mLength = 0;
 		this.mPtr[0] = (char8)0;
 	}
@@ -435,7 +447,7 @@ class String {
 			if (v.mLength == this.mLength) { return; }
 			if (this.mCapacity == 0) { this.Grow(); }
 			this.mLength = v.mLength;
-			this.mPtr[v.mLength] = (char8)0;
+			if (this.mCapacity > 0) { this.mPtr[v.mLength] = (char8)0; }
 			return;
 		}
 		this.Clear();
@@ -445,6 +457,7 @@ class String {
 	}
 	// Append `this` to `outStr` (the ToString every formatter calls).
 	public void ToString(String outStr) { outStr.Append(this); }
+	public bool Contains(StringView needle, bool ignoreCase) { return StringView(this).IndexOf(needle, ignoreCase) >= 0; }
 	public bool Contains(StringView needle) { return StringView(this).IndexOf(needle, 0, false) >= 0; }
 	public bool Contains(String needle) { return this.IndexOf(needle) >= 0; }
 	// In place: every occurrence of `find` becomes `replace` (upstream's
@@ -471,8 +484,9 @@ class String {
 		delete r;
 	}
 	// Upstream `AppendF`: composite formatting (Format.bf).
-	public void AppendF(StringView fmt, params FormatArg[] args) {
+	public Result<void> AppendF(StringView fmt, params FormatArg[] args) {
 		NumberFormat.AppendFormat(this, fmt, args);
+		return .Ok;
 	}
 	// A new String (the caller owns it) holding the formatted text.
 	public static String Format(StringView fmt, params FormatArg[] args) {

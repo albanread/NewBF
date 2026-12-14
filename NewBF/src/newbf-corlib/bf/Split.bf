@@ -97,6 +97,7 @@ struct StringSplitEnumerator : IEnumerator<StringView> {
 		}
 		return false;
 	}
+	public void Reset() mut { mPos = 0; mMatchPos = -1; mNext = 0; mCount = 0; }
 	public StringView Current { get { return StringView(mText.mPtr + mPos, mMatchPos - mPos); } }
 	public int Pos { get { return mPos; } }
 	public int MatchPos { get { return mMatchPos; } }

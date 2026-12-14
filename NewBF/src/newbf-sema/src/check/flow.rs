@@ -744,6 +744,15 @@ impl<'a> Flow<'a, '_, '_, '_> {
 
     fn pattern(&mut self, p: &'a Expr) {
         match p {
+            // (N47: `case let .A(x)`.)
+            Expr::Call { callee, args, .. } if matches!(&**callee, Expr::Member { base, .. } if matches!(&**base, Expr::Ident(w) if matches!(self.text(*w), "let" | "var"))) => {
+                for a in args {
+                    match a {
+                        Expr::Ident(s) if !matches!(self.text(*s), "_" | "?") => self.declare(self.text(*s)),
+                        a => self.pattern(a),
+                    }
+                }
+            }
             Expr::Call { args, .. } => args.iter().for_each(|a| self.pattern(a)),
             Expr::Tuple { elems, .. } => elems.iter().for_each(|a| self.pattern(a)),
             Expr::Named { value, .. } => self.pattern(value),

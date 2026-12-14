@@ -139,6 +139,7 @@ struct StringView {
 		return -1;
 	}
 	public bool Contains(char8 c) { return this.IndexOf(c) >= 0; }
+	public bool Contains(StringView find, bool ignoreCase) { return this.IndexOf(find, ignoreCase) >= 0; }
 	public bool Contains(StringView find) { return this.IndexOf(find) >= 0; }
 	public bool StartsWith(char8 c) { return this.mLength > 0 && this.mPtr[0] == c; }
 	public bool EndsWith(char8 c) { return this.mLength > 0 && this.mPtr[this.mLength - 1] == c; }

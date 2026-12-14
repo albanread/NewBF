@@ -100,6 +100,8 @@ pub fn prelude() -> &'static [(&'static str, &'static str)] {
         ("MethodApply.bf", include_str!("../bf/MethodApply.bf")),
         ("IO.bf", include_str!("../bf/IO.bf")),
         ("FileMore.bf", include_str!("../bf/FileMore.bf")),
+        ("PathMore.bf", include_str!("../bf/PathMore.bf")),
+        ("TextRest.bf", include_str!("../bf/TextRest.bf")),
         ("FileTime.bf", include_str!("../bf/FileTime.bf")),
         ("MemoryStream.bf", include_str!("../bf/MemoryStream.bf")),
         // N44.
@@ -116,6 +118,8 @@ pub fn prelude() -> &'static [(&'static str, &'static str)] {
         ("EnvironmentMore.bf", include_str!("../bf/EnvironmentMore.bf")),
         // N4, N46: what an `event` holds.
         ("Delegate.bf", include_str!("../bf/Delegate.bf")),
+        ("DelegateMore.bf", include_str!("../bf/DelegateMore.bf")),
+        ("TypeInstance.bf", include_str!("../bf/TypeInstance.bf")),
         // N6: Action / Action<T…> / Func<…> / Predicate<T> (generic delegates).
         ("Func.bf", include_str!("../bf/Func.bf")),
         ("Probe.bf", include_str!("../bf/Probe.bf")),
@@ -175,6 +179,14 @@ pub fn prelude() -> &'static [(&'static str, &'static str)] {
         ("BinaryHeap.bf", include_str!("../bf/BinaryHeap.bf")),
         ("Process.bf", include_str!("../bf/Process.bf")),
         ("Socket.bf", include_str!("../bf/Socket.bf")),
+        // N47: what upstream's own libraries and tools ask for.
+        ("Encoding.bf", include_str!("../bf/Encoding.bf")),
+        ("Utf8.bf", include_str!("../bf/Utf8.bf")),
+        ("StringRefer.bf", include_str!("../bf/StringRefer.bf")),
+        ("ErrorHandlers.bf", include_str!("../bf/ErrorHandlers.bf")),
+        ("FileRest.bf", include_str!("../bf/FileRest.bf")),
+        ("GcMore.bf", include_str!("../bf/GcMore.bf")),
+        ("Platform.bf", include_str!("../bf/Platform.bf")),
     ]
 }
 
@@ -194,17 +206,20 @@ pub fn left_out_unless(file: &str) -> Option<&'static [&'static str]> {
         "FormatMore.bf" | "CharText.bf" => &[],
         "FormatOwn.bf" => &["IFormattable", ":Q}", "DateTime", "CultureInfo"],
         "Culture.bf" => &["CultureInfo"],
-        "Delegate.bf" => &["event", "Event<"],
+        "Delegate.bf" => &["event", "Event<", "GetFuncPtr", "GetTarget"],
+        "TypeInstance.bf" => &["TypeInstance"],
+        "DelegateMore.bf" => &["event", "Event<", "GetFuncPtr", "GetTarget"],
         "Equatable.bf" => &["IEquatable"],
         "Random.bf" => &["Random", "gRand"],
-        "Diagnostics.bf" => &["Debug", "Stopwatch", ".Elapsed.", ".Elapsed)", ".Elapsed;", ".Elapsed,", ".Elapsed ", ".Elapsed}"],
-        "Threading.bf" => &["Thread", "Monitor", "WaitEvent", "Lazy", "Task", "CancellationToken", "Process"],
+        "Diagnostics.bf" => &["Path.Equals", "CompareKind", "Debug", "Stopwatch", ".Elapsed.", ".Elapsed)", ".Elapsed;", ".Elapsed,", ".Elapsed ", ".Elapsed}"],
+        "Threading.bf" => &["Thread", "Monitor", "WaitEvent", "Lazy", "Task", "CancellationToken", "Process", "Platform."],
         "Interlocked.bf" => &["Interlocked", "Volatile"],
         "IO.bf" => &[
-            "Console.In", "File", "Directory", "Stream", "Path", "Environment", "Encoding", "WriteAllLines", "HasExtension", "IsDirectorySeparatorChar", "MD5", "SHA256", "HashEncode",
+            "Console.In", "File", "Directory", "Stream", "Path", "Environment", "Encoding", "UTF16", ".UTF8", "WriteAllLines", "HasExtension", "IsDirectorySeparatorChar", "MD5", "SHA256", "HashEncode", "CompareKind", "WildcareCompare", "EnumerateFlags", "GetActualPathName",
             "Process", "Substream", "GetLastWriteTime", "OSVersion", "OperatingSystem", "PlatformID",
+            "Platform.",
         ],
-        "FileMore.bf" => &[
+        "FileMore.bf" => &["Path.Equals", "CompareKind",
             "File.ReadAll(", "File.WriteAll(", "WriteAllLines", "File.Move", "File.Copy", "Directory.Move", "StreamReader", "GetRelativePath",
             "GetTempFileName", "HasExtension", "IsDirectorySeparatorChar",
         ],
@@ -218,8 +233,19 @@ pub fn left_out_unless(file: &str) -> Option<&'static [&'static str]> {
         "BinaryHeap.bf" => &["BinaryHeap"],
         "TypeCode.bf" => &["TypeCode"],
         "CompilerMore.bf" => &["Compiler.Is", "Compiler.Assert"],
-        "Process.bf" => &["Process"],
+        "Process.bf" => &["Process", "Platform."],
         "Socket.bf" => &["Socket"],
+        "Utf8.bf" => &["UTF8.", "GetChar32", "Encoding", "IsCombiningMark", "UTF16", ".UTF8"],
+        "Encoding.bf" => &["Encoding", "UTF16", ".UTF8"],
+        "StringRefer.bf" => &["NullTerminate", "CreateFlags", "PrepareBuffer", "StackSplit", "MoveTo(", "Reference(", "AdjustPtr", "NewOrSet", "String.Empty", "Encoding", "UTF16", ".UTF8"],
+        "ErrorHandlers.bf" => &["ErrorHandler", "AssertError", "ErrorStage"],
+        "TextRest.bf" => &["HasMultibyteChars", "LastIndexOf(", "String.Compare("],
+        "PathMore.bf" => &[
+            "Path.Equals", "CompareKind", "GetActualPathName", "WildcareCompare", "IsFileSystemCaseSensitive", "MaxPath", "EnumerateFlags", "Directory.Enumerate",
+        ],
+        "FileRest.bf" => &["FileAttributes", "UnbufferedFileStream", "SetCurrentDirectory", "File.SetAttributes", "File.GetAttributes"],
+        "GcMore.bf" => &["GC.", "GCMarkMembers"],
+        "Platform.bf" => &["Platform."],
         "MemoryStream.bf" => &["MemoryStream"],
         "StringStream.bf" => &["StringStream"],
         "ConsoleIn.bf" => &["Console.In"],
@@ -232,7 +258,7 @@ pub fn left_out_unless(file: &str) -> Option<&'static [&'static str]> {
         ],
         "StopwatchSpan.bf" => &[".Elapsed.", ".Elapsed)", ".Elapsed;", ".Elapsed,", ".Elapsed ", ".Elapsed}"],
         "DateTime.bf" => &["DateTime", "DayOfWeek", "GetLastWriteTime"],
-        "EnvironmentMore.bf" => &["EnvironmentVariable", "Environment.Exit", "Process"],
+        "EnvironmentMore.bf" => &["EnvironmentVariable", "Environment.Exit", "Process", "Platform."],
         "ProgramArgs.bf" => &["String[]"],
         "BumpAllocator.bf" => &["BumpAllocator", "ListWithAlloc", "StringWithAlloc"],
         "Reflect.bf" => &[
@@ -244,13 +270,14 @@ pub fn left_out_unless(file: &str) -> Option<&'static [&'static str]> {
         "Array.bf" => &["Array."],
         // (IO.bf and EnumNames.bf use it.)
         "Split.bf" => &[
-            "Split", "Enum.Parse", "Guid", "Console.In", "File", "Directory", "Stream", "Path", "Environment", "Encoding", "WriteAllLines", "HasExtension",
-            "IsDirectorySeparatorChar", "MD5", "SHA256", "HashEncode", "Process", "Substream", "GetLastWriteTime", "OSVersion", "OperatingSystem", "PlatformID",
+            "CompareKind", "WildcareCompare", "EnumerateFlags",
+            "Split", "Enum.Parse", "Guid", "Console.In", "File", "Directory", "Stream", "Path", "Environment", "Encoding", "UTF16", ".UTF8", "WriteAllLines", "HasExtension",
+            "IsDirectorySeparatorChar", "MD5", "SHA256", "HashEncode", "Process", "Substream", "GetLastWriteTime", "OSVersion", "OperatingSystem", "PlatformID", "Platform.",
         ],
         "ArrayMore.bf" => &[".CopyTo(", ".IndexOf", ".Contains", ".SetAll(", ".CArray("],
         "Pool.bf" | "Handle.bf" => &["Pool", "Handle"],
         "HashSet.bf" => &["HashSet"],
-        "IDisposable.bf" => &["IDisposable", "Monitor", "Thread", "WaitEvent", "Lazy", "Task", "CancellationToken", "Process"],
+        "IDisposable.bf" => &["IDisposable", "Monitor", "Thread", "WaitEvent", "Lazy", "Task", "CancellationToken", "Process", "Platform."],
         "Queue.bf" => &["Queue"],
         "TextEscape.bf" => &["Escape(", "Unescape("],
         "Version.bf" => &["Version", "OperatingSystem", "PlatformID"],
@@ -262,8 +289,8 @@ pub fn left_out_unless(file: &str) -> Option<&'static [&'static str]> {
         "SplitList.bf" => &["SplitList"],
         "Probe.bf" => &["Probe"],
         "Option.bf" => &["Option"],
-        "TextMore.bf" => &["CopyTo", "Slice(", 
-            "PadLeft", "PadRight", ".Join(", "IsWhiteSpace", "IsNullOrWhiteSpace", ".Concat(", "IndexOfAny", "DecodedChars", "Quote",
+        "TextMore.bf" => &["Path.Equals", "CompareKind", "CopyTo", "Slice(",
+            "PadLeft", "PadRight", ".Join(", "IsWhiteSpace", "IsNullOrWhiteSpace", ".Concat(", "IndexOfAny", "DecodedChars", "Encoding", "UTF16", ".UTF8", "Quote",
             "UTF8Enumerator", "char32", "RemoveFrom", "RemoveToEnd", ".Adjust(", "EndPtr", ".IsNull",
             "TrueString", "FalseString", "IFormattable", ":Q}", "DateTime", "CultureInfo",
         ],
@@ -271,14 +298,14 @@ pub fn left_out_unless(file: &str) -> Option<&'static [&'static str]> {
         "TrimChar.bf" => &["Trim(", "TrimStart(", "TrimEnd("],
         "ListMore.bf" => &[
             "DynMemStream", "NullStream", "Substream", "BufferedStream", "Capacity", "AddFront", "Reversed", "FindIndex", "LastIndexOf", "RemoveAll", "GetAndRemove", "GetRange", "Resize", "CopyTo",
-            "SetAll", "BinarySearch", "ClearAndDeleteItems", "GrowUnin", "GrowUnit", ".Insert(", "RemoveRangeFast", ".Set(",
+            "SetAll", "BinarySearch", "ClearAndDeleteItems", "GrowUnin", "GrowUnit", ".Insert(", "RemoveRangeFast", ".Set(", ".Remove()", ".RemoveFast()",
         ],
         "ListFrom.bf" => &[".Split(", ".Keys", ".Values", "Enumerator"],
         "DictionaryMore.bf" => &["GetValue", "ContainsValue", "GetAndRemove", "TryGet(", "TryGetRef("],
-        "DictionaryAlt.bf" => &["KeyAlt", "ValueAlt", "GetAlt", "RefAlt", "RemoveAlt", "TryAddAlt"],
+        "DictionaryAlt.bf" => &["KeyAlt", "ValueAlt", "GetAlt", "RefAlt", "RemoveAlt", "TryAdd"],
         "EnumNames.bf" => &["Enum.Parse"],
         "MathMore.bf" => &[
-            "PI_", "E_d", "E_f", "Acos", "Asin", "Atan", "Cosh", "Sinh", "Tanh", "Cbrt", "Log10", "Truncate", "ToDegrees",
+            "Barycentric", "CatmullRom", "Hermite", "PI_", "E_d", "E_f", "Acos", "Asin", "Atan", "Cosh", "Sinh", "Tanh", "Cbrt", "Log10", "Truncate", "ToDegrees",
             "ToRadians", "Math.Distance", "Lerp", "SmoothStep", "DivRem", "Math.Align", "WithinEpsilon",
         ],
         _ => return None,
@@ -327,7 +354,7 @@ pub const LIST_OWN: &[&str] = &["First", "Last", "Reverse", "Map", "Filter", "Fo
 
 /// N43: files of the prelude that count as the program's own for the list
 /// below: what they name is there where they are.
-pub const NAMING: &[&str] = &["FileMore.bf", "FileTime.bf", "ParseAs.bf", "StringStream.bf", "ConsoleIn.bf", "OperatingSystem.bf", "Guid.bf", "Lazy.bf", "StreamMore.bf", "Cryptography.bf", "LinkedList.bf", "BinaryHeap.bf", "Process.bf"];
+pub const NAMING: &[&str] = &["DictionaryAlt.bf", "FileMore.bf", "FileTime.bf", "ParseAs.bf", "StringStream.bf", "ConsoleIn.bf", "OperatingSystem.bf", "Guid.bf", "Lazy.bf", "StreamMore.bf", "Cryptography.bf", "LinkedList.bf", "BinaryHeap.bf", "Process.bf", "Utf8.bf", "Encoding.bf", "DelegateMore.bf", "StringRefer.bf", "ErrorHandlers.bf", "FileRest.bf", "PathMore.bf", "TextRest.bf", "Platform.bf"];
 
 /// N38: methods of the prelude that neither it nor the compiler calls. A
 /// program whose text has none of these names is compiled without them: most

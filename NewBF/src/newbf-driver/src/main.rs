@@ -215,6 +215,10 @@ fn sources(input: &str, who: &str) -> Vec<std::path::PathBuf> {
             Ok(Some(w)) => {
                 w.set();
                 paths = w.files;
+                if paths.is_empty() {
+                    eprintln!("{who}: the project at {input} has no Beef in it (no `src`, or it is a `CustomBuild`)");
+                    std::process::exit(1);
+                }
             }
             Ok(None) => newbf_sema::bf_files(root, &mut paths),
             Err(e) => {

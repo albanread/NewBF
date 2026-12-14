@@ -356,6 +356,8 @@ pub(super) struct Index<'a> {
     pub decls: Vec<Decl<'a>>,
     pub by_name: HashMap<&'a str, Vec<usize>>,
     exts: Vec<(Part<'a>, Rc<str>, Option<usize>)>,
+    /// N47: the types declared in each of them.
+    ext_types: Vec<(usize, usize)>,
     /// The names of extension methods (`this T x`), and of methods that never
 /// The cases more than one enum has.
     pub twin_cases: crate::fxmap::HashSet<&'a str>,
@@ -519,8 +521,12 @@ impl<'a> Index<'a> {
             }
         }
         let id = if td.kind == TypeKind::Extension {
+            // (N47: the types that it declares are the extended type's.)
+            let (at, first) = (self.exts.len(), self.decls.len());
             self.exts.push((part, ns.clone(), outer));
-            None
+            self.nested(td, ns, None, file);
+            self.ext_types.extend((first..self.decls.len()).filter(|&i| self.decls[i].outer.is_none()).map(|i| (at, i)));
+            return;
         } else {
             let id = self.decls.len();
             self.push(td.name.text(src), ns, outer, file, DeclKind::Type(td), &td.generic_params);
@@ -556,21 +562,9 @@ impl<'a> Index<'a> {
 
     /// Give each extension to the type it extends.
     pub fn finish(&mut self) {
-        let mut cases: HashMap<&'a str, usize> = HashMap::default();
-        for (i, d) in self.decls.iter().enumerate() {
-            for p in &d.parts {
-                let src = self.files[p.file].src;
-                for m in &p.td.members {
-                    if let Member::EnumCase { name, .. } = m
-                        && *cases.entry(name.text(src)).or_insert(i) != i
-                    {
-                        self.twin_cases.insert(name.text(src));
-                    }
-                }
-            }
-        }
         self.no_return.extend(["FatalError", "NotImplemented", "ThrowUnimplemented"]);
-        for (part, ns, outer) in std::mem::take(&mut self.exts) {
+        let types = std::mem::take(&mut self.ext_types);
+        for (at, (part, ns, outer)) in std::mem::take(&mut self.exts).into_iter().enumerate() {
             let src = self.files[part.file].src;
             let name = part.td.name.text(src);
             let last = name.rsplit('.').next().unwrap_or(name).trim();
@@ -591,13 +585,33 @@ impl<'a> Index<'a> {
             // Of several types of that name: the one in the same place.
             let here: Vec<usize> =
                 all.iter().copied().filter(|&i| self.decls[i].ns == ns && self.decls[i].outer == outer).collect();
-            for i in if here.is_empty() { all } else { here } {
+            let of = if here.is_empty() { all } else { here };
+            if let [i] = of[..] {
+                for (_, t) in types.iter().filter(|t| t.0 == at) {
+                    self.decls[*t].outer = Some(i);
+                }
+            }
+            for i in of {
                 self.decls[i].parts.push(part);
             }
         }
         self.find_shared();
         self.find_same();
         self.find_hidden();
+        // (N47: with the enums that an extension has.)
+        let mut cases: HashMap<&'a str, usize> = HashMap::default();
+        for (i, d) in self.decls.iter().enumerate() {
+            for p in &d.parts {
+                let src = self.files[p.file].src;
+                for m in &p.td.members {
+                    if let Member::EnumCase { name, .. } = m
+                        && *cases.entry(name.text(src)).or_insert(i) != i
+                    {
+                        self.twin_cases.insert(name.text(src));
+                    }
+                }
+            }
+        }
     }
 
     fn find_hidden(&mut self) {
@@ -1063,6 +1077,10 @@ impl<'a> Index<'a> {
         Found::Ty(match t {
             Type::Path { segments, .. } => {
                 return match self.path(segments, at) {
+                    // N47: `Nullable<T>` is `T?`.
+                    Found::Ty(Ty::Named(i, a)) if a.len() == 1 && self.files[at.file].user && self.is_corlib(&Ty::Named(i, a.clone()), "Nullable") => {
+                        Found::Ty(if a[0].is_unknown() { Ty::Unknown } else { Ty::Nullable(Rc::new(a[0].clone())) })
+                    }
                     Found::Ty(t) => Found::Ty(t),
                     _ if matches!(&segments[..], [s] if s.args.len() == 1 && s.name.text(src) == "Event") => {
                         Found::Ty(Ty::Event(sub(&segments[0].args[0])))

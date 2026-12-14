@@ -7,8 +7,18 @@
 static class Runtime
 {
 	static int* sFatalPtr;
+	// N47: asks the handlers of ErrorHandlers.bf, where there are any, whether
+	// the error is to be ignored. `kind`: 0 a fatal error, 1 a failed assert.
+	static function bool(int32 kind, String msg) sAsk;
 
 	public static void FatalError(String msg)
+	{
+		if (sAsk != null && sAsk(0, msg))
+			return;
+		Halt(msg);
+	}
+
+	static void Halt(String msg)
 	{
 		Console.WriteLine(msg);
 		*sFatalPtr = 0;
@@ -22,13 +32,13 @@ static class Runtime
 	public static void Assert(bool cond)
 	{
 		if (!cond)
-			FatalError("Assert failed");
+			Assert(false, "Assert failed");
 	}
 
 	public static void Assert(bool cond, String msg)
 	{
-		if (!cond)
-			FatalError(msg);
+		if (!cond && (sAsk == null || !sAsk(1, msg)))
+			Halt(msg);
 	}
 
 	// N38: what sema calls before `a[i]` in a build that checks indices

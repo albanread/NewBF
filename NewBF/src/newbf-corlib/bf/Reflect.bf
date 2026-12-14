@@ -382,6 +382,7 @@ namespace System
 
 		public bool IsStatic { get { return ReflectCalls.Ask(mQuery, ReflectCalls.cStatic) != null; } }
 		public bool IsInstanceField { get { return !IsStatic; } }
+		public int32 MemberOffset { get { return (int32)mOffset; } }
 
 		// Where the field of `target` is; null when it has no such field.
 		void* Place(Object target)

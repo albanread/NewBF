@@ -22,6 +22,14 @@ namespace System
 			container.Clear();
 		}
 
+		// N47: and as a method.
+		public static void ClearAndDeleteItems<T>(List<T> container) where T : var
+		{
+			for (var value in container)
+				delete value;
+			container.Clear();
+		}
+
 		public static mixin DeleteAndClearItems(var container)
 		{
 			for (var value in container)

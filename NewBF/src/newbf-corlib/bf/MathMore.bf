@@ -38,5 +38,24 @@ extension Math {
 	public static int64 DivRem(int64 a, int64 b, out int64 result) { result = a % b; return a / b; }
 	public static int32 Align(int32 val, int32 align) { return (val + (align - 1)) & ~(align - 1); }
 	public static int64 Align(int64 val, int64 align) { return (val + (align - 1)) & ~(align - 1); }
+	// N47: ported from upstream's Math.bf (MIT, Copyright (c) 2019 BeefyTech LLC).
+	public static float Barycentric(float value1, float value2, float value3, float amount1, float amount2) {
+		return value1 + (value2 - value1) * amount1 + (value3 - value1) * amount2;
+	}
+	public static float CatmullRom(float value1, float value2, float value3, float value4, float amount) {
+		double amountSquared = amount * amount;
+		double amountCubed = amountSquared * amount;
+		return (float)(0.5 * ((2.0 * value2 + (value3 - value1) * amount) +
+			((2.0 * value1 - 5.0 * value2 + 4.0 * value3 - value4) * amountSquared) +
+			(3.0 * value2 - value1 - 3.0 * value3 + value4) * amountCubed));
+	}
+	public static float Hermite(float value1, float tangent1, float value2, float tangent2, float amount) {
+		double v1 = value1, v2 = value2, t1 = tangent1, t2 = tangent2, s = amount;
+		double sCubed = s * s * s;
+		double sSquared = s * s;
+		if (WithinEpsilon(amount, 0f)) { return value1; }
+		if (WithinEpsilon(amount, 1f)) { return value2; }
+		return (float)(((2 * v1 - 2 * v2 + t2 + t1) * sCubed) + ((3 * v2 - 3 * v1 - 2 * t1 - t2) * sSquared) + (t1 * s) + v1);
+	}
 	public static bool WithinEpsilon(float a, float b) { return Abs(a - b) < 1.192092896e-07f; }
 }

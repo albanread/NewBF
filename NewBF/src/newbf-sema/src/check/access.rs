@@ -337,7 +337,8 @@ impl<'a> Checker<'a, '_> {
                     return;
                 }
                 // With a condition, or a value in it, it is not for all.
-                let whole = a.guard.is_none() && args.iter().all(|x| self.takes_any(x));
+                let word = matches!(p, Expr::Call { callee, .. } if self.word_before_case(callee).is_some());
+                let whole = a.guard.is_none() && args.iter().all(|x| self.takes_any(x) || word && matches!(x, Expr::Ident(_)));
                 if whole {
                     seen.push(name);
                 }

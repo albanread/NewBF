@@ -69,6 +69,7 @@ pub(crate) struct Edit {
     pub text: String,
 }
 
+pub(crate) use conv::converts_by_name;
 pub(crate) use newbf_parser::NOTE;
 
 /// N41: a field each thread has for itself.

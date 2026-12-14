@@ -25,6 +25,7 @@ mod build;
 mod check;
 mod constraints;
 mod coroutine;
+mod hook_fold;
 mod iface_ext;
 mod intern;
 mod lower;

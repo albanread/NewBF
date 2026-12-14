@@ -28,6 +28,12 @@ class Dictionary<K, V> {
 	public this() {
 		this.Alloc(8);
 	}
+	// N47: with room for `capacity` entries.
+	public this(int capacity) {
+		int32 cap = 8;
+		while (cap < capacity) { cap = cap * 2; }
+		this.Alloc(cap);
+	}
 	public ~this() {
 		Internal.Free(this.mKeys);
 		Internal.Free(this.mValues);
@@ -208,6 +214,7 @@ class Dictionary<K, V> {
 			e.mHash = this.mHash;
 			e.mUsed = this.mUsed;
 			e.mIndex = -1;
+			e.mDict = this;
 			return e;
 		}
 	}
@@ -218,6 +225,7 @@ class Dictionary<K, V> {
 			e.mHash = this.mHash;
 			e.mUsed = this.mUsed;
 			e.mIndex = -1;
+			e.mDict = this;
 			return e;
 		}
 	}
@@ -307,6 +315,7 @@ struct ValueRefEnumerator<K, V> {
 	public this(ValueEnumerator<K, V> at) { mAt = at; }
 	public bool MoveNext() mut { return mAt.MoveNext(); }
 	public V* Current { get { return mAt.mValues + mAt.mIndex; } }
+	public void Remove() { mAt.Remove(); }
 	public void Dispose() { }
 }
 
@@ -317,6 +326,7 @@ struct KeyEnumerator<K, V> : IEnumerator<K> {
 	public int32* mHash;
 	public int mUsed;
 	public int mIndex;
+	public Dictionary<K, V> mDict;
 
 	public KeyEnumerator<K, V> GetEnumerator() { return this; }
 	public bool MoveNext() {
@@ -331,6 +341,8 @@ struct KeyEnumerator<K, V> : IEnumerator<K> {
 		return .Err;
 	}
 	public K Current { get { return this.mKeys[this.mIndex]; } }
+	// N47: the loop goes on with the one after it.
+	public void Remove() { this.mDict.RemoveSlot(this.mIndex); }
 	public void Dispose() { }
 }
 struct ValueEnumerator<K, V> : IEnumerator<V> {
@@ -338,6 +350,7 @@ struct ValueEnumerator<K, V> : IEnumerator<V> {
 	public int32* mHash;
 	public int mUsed;
 	public int mIndex;
+	public Dictionary<K, V> mDict;
 
 	public ValueEnumerator<K, V> GetEnumerator() { return this; }
 	public ValueRefEnumerator<K, V> GetRefEnumerator() { return ValueRefEnumerator<K, V>(this); }
@@ -353,5 +366,6 @@ struct ValueEnumerator<K, V> : IEnumerator<V> {
 		return .Err;
 	}
 	public V Current { get { return this.mValues[this.mIndex]; } }
+	public void Remove() { this.mDict.RemoveSlot(this.mIndex); }
 	public void Dispose() { }
 }

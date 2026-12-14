@@ -69,6 +69,7 @@ pub const PROJECT_MARK: &str = "__nbproject";
 /// the number of the project that calls.
 pub const SEEN_MARK: &str = "__nbseen";
 pub use print::{format_function, format_ir, format_reflection};
+pub use newbf_lexer::text::{bytes as text_bytes, of_bytes as text_of_bytes};
 pub use ty::{IrType, StructId};
 
 /// N38: `globaladdr` of this and a text names the corlib `String` object of a

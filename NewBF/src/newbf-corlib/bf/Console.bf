@@ -12,20 +12,22 @@ struct ConsoleStream {
 	bool mIsError;
 
 	public this(bool isError) { mIsError = isError; }
-	public void Write(String s) {
+	// (N47: each answers whether it went well, as upstream's.)
+	public Result<void> Write(String s) {
 		if (mIsError) { ConsoleStream.WriteError(s.Ptr(), (int32)s.Length()); } else { Console.Write(s); }
+		return .Ok;
 	}
-	public void WriteLine(String s) { Write(s); Write("\n"); }
-	public void WriteLine() { Write("\n"); }
-	public void Write(StringView fmt, params FormatArg[] args) {
+	public Result<void> WriteLine(String s) { Write(s); return Write("\n"); }
+	public Result<void> WriteLine() { return Write("\n"); }
+	public Result<void> Write(StringView fmt, params FormatArg[] args) {
 		String s = scope String();
 		NumberFormat.AppendFormat(s, fmt, args);
-		Write(s);
+		return Write(s);
 	}
-	public void WriteLine(StringView fmt, params FormatArg[] args) {
+	public Result<void> WriteLine(StringView fmt, params FormatArg[] args) {
 		String s = scope String();
 		NumberFormat.AppendFormat(s, fmt, args);
-		WriteLine(s);
+		return WriteLine(s);
 	}
 }
 

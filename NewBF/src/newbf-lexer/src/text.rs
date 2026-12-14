@@ -38,14 +38,31 @@ pub fn surrogate(rest: &str) -> Option<u32> {
     (0xD800..0xE000).contains(&v).then_some(v)
 }
 
-/// The same as a character of a string: an `x80`..`xFF` byte has none
-/// (NewBF's literals are UTF-8 text).
+/// The same as a character of a string. (N47: `\xFF` is a byte, and no
+/// character: until [`bytes`] it stands as one of the last of plane 16, which
+/// no text has.)
 pub fn escape_char(rest: &str) -> Option<(char, usize)> {
     let (v, n) = escape_value(rest)?;
-    if rest.starts_with('x') && v > 0x7F {
-        return None;
-    }
+    let v = if rest.starts_with('x') && v > 0x7F { BYTE + v } else { v };
     char::from_u32(v).map(|c| (c, n))
+}
+
+const BYTE: u32 = 0x10_FE00;
+
+/// N47: the bytes of a literal's text.
+pub fn bytes(text: &str) -> std::borrow::Cow<'_, [u8]> {
+    let byte = |c: char| (c as u32).checked_sub(BYTE).filter(|b| (0x80..0x100).contains(b));
+    if !text.contains(|c| byte(c).is_some()) {
+        return text.as_bytes().into();
+    }
+    let mut out = Vec::with_capacity(text.len());
+    for c in text.chars() {
+        match byte(c) {
+            Some(b) => out.push(b as u8),
+            None => out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes()),
+        }
+    }
+    out.into()
 }
 
 /// The content of a `"""` literal whose text between the delimiters is
@@ -70,4 +87,9 @@ pub fn multiline_layout(body: &str) -> Option<(std::ops::Range<usize>, &str)> {
 /// How many bytes of `line` are the indentation `header`.
 pub fn indent_len(line: &str, header: &str) -> usize {
     line.bytes().zip(header.bytes()).take_while(|(a, b)| a == b).count()
+}
+
+/// N47: the text whose [`bytes`] are these.
+pub fn of_bytes(bytes: impl IntoIterator<Item = u8>) -> String {
+    bytes.into_iter().filter_map(|b| if b < 0x80 { Some(b as char) } else { char::from_u32(BYTE + b as u32) }).collect()
 }

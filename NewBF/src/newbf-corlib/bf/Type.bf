@@ -98,7 +98,7 @@ struct Type {
 	public bool IsSigned { get { return IsPrimitive && (mName[0] == 'i' || IsFloatingPoint); } }
 	// N22: the byte size of an instance (a class: its whole object, header
 	// included), what a custom allocator is asked for.
-	public int InstanceSize { get { return this.mSize; } }
+	public int32 InstanceSize { get { return (int32)this.mSize; } }
 	// N22: upstream's class vtable pointer, which an `AllocObject` allocator
 	// writes into the object's first word. NewBF writes the object header
 	// itself once `AllocObject` returns, so this is null.
