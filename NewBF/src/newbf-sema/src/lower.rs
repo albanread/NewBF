@@ -878,7 +878,7 @@ fn may_name_args(src: &str) -> bool {
             return false;
         }
         let e = back(i, &|c| c == b' ' || c == b'\t');
-        let s = back(e, &|c| c.is_ascii_alphanumeric() || c == b'_');
+        let s = back(e, &|c| c.is_ascii_alphanumeric() || c == b'_' || c >= 0x80);
         let p = back(s, &|c| c.is_ascii_whitespace());
         s < e && p > 0 && matches!(b[p - 1], b'(' | b',')
     })
@@ -3082,7 +3082,7 @@ fn prop_nm(td: &TypeDecl, m: &Member, src: &str) -> String {
     if !td.members.iter().any(another) {
         return nm.to_string();
     }
-    let of: String = iface.span().text(src).chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
+    let of: String = iface.span().text(src).chars().map(|c| if c.is_alphanumeric() { c } else { '_' }).collect();
     format!("{nm}$explicit${of}")
 }
 
@@ -3104,7 +3104,7 @@ fn indexer_suffix(index_params: &[AstParam], src: &str) -> String {
         if matches!(p.modifier, Some((ParamModifier::Params, _))) {
             out.push_str("params_");
         }
-        out.extend(p.ty.span().text(src).chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }));
+        out.extend(p.ty.span().text(src).chars().map(|c| if c.is_alphanumeric() { c } else { '_' }));
         out.push('$');
     }
     out

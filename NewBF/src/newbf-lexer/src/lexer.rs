@@ -99,18 +99,18 @@ impl Lexer<'_> {
                 self.string(TokenKind::InterpStr)
             }
             // N28: `@@ident` — the identifier a `@ident` shadows (see `run`).
-            b'@' if self.at(1) == b'@' && is_ident_start(self.at(2)) => {
+            b'@' if self.at(1) == b'@' && self.name_starts(2) => {
                 self.pos += 2;
                 self.ident_tail();
                 TokenKind::Ident
             }
             // `@ident` — a verbatim identifier (escapes a keyword).
-            b'@' if is_ident_start(self.at(1)) => {
+            b'@' if self.name_starts(1) => {
                 self.pos += 1; // consume '@'
                 self.ident_tail();
                 TokenKind::Ident
             }
-            _ if is_ident_start(c) => self.ident(),
+            _ if self.name_starts(0) => self.ident(),
             _ => self.punct_or_unknown(),
         }
     }
@@ -363,10 +363,27 @@ impl Lexer<'_> {
     }
 
     fn ident_tail(&mut self) {
-        self.pos += 1; // first char already validated
-        while self.pos < self.b.len() && is_ident_continue(self.b[self.pos]) {
-            self.pos += 1;
+        // (The first character is known to be one that a name may have.)
+        loop {
+            self.pos += self.b.get(self.pos).map_or(1, |c| utf8_len(*c));
+            let c = self.at(0);
+            if !is_ident_continue(c) && !self.letter(self.pos).is_some_and(char::is_alphanumeric) {
+                break;
+            }
         }
+        self.pos = self.pos.min(self.b.len());
+    }
+
+    /// Whether a name starts `ahead` bytes from here.
+    fn name_starts(&self, ahead: usize) -> bool {
+        is_ident_start(self.at(ahead)) || self.letter(self.pos + ahead).is_some_and(char::is_alphabetic)
+    }
+
+    /// The character at `at`, where it is not one of ASCII: a name may be
+    /// written with the letters of any language, as upstream's.
+    fn letter(&self, at: usize) -> Option<char> {
+        let lead = *self.b.get(at).filter(|c| **c >= 0xc0)?;
+        std::str::from_utf8(self.b.get(at..at + utf8_len(lead))?).ok()?.chars().next()
     }
 
     /// Recover the start of the current identifier run for keyword lookup.

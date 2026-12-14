@@ -996,6 +996,9 @@ program.
   the types around.
 - **`fallthrough`** at the end of a `case`, and `Compiler.CallerLineNum` and the
   like in a mixin (`n47_called_where.bf`).
+- **Names** may have the letters of any language: `größe`, `Δ`
+  (`n47_names_of_letters.bf`). An accent that is a character of its own after its
+  letter, and the signs that upstream takes too (emoji), are refused.
 - **`"\xFF"`** is that byte. (Above 0x7F it was refused.)
 - **`[StaticHook]`** (`n47_static_hook.bf`): `[StaticHook(typeof(S))] struct Hook {}`
   has, for each static method of `S` with the attribute, a field `sName` and a

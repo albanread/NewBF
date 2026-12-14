@@ -602,7 +602,7 @@ fn interpolations(t: &Token, f: &File, shadows: &[(&str, usize, usize)], out: &m
     let base = t.span.lo as usize;
     let text = t.span.text(f.src);
     let b = text.as_bytes();
-    let word = |c: u8| c == b'_' || c.is_ascii_alphanumeric();
+    let word = |c: u8| c == b'_' || c.is_ascii_alphanumeric() || c >= 0x80;
     let mut depth = 0;
     let mut i = 0;
     while i < b.len() {
