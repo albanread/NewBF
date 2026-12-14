@@ -67,6 +67,30 @@ time). `NEWBF_SIG_LINT=full` adds N18's slower LLVM-side form of the check,
 which also sees through inlining. A debug build of NewBF also runs LLVM's
 verifier over every module.
 
+## Checking a program
+
+`newbf-driver check FILE|DIR` tells the mistakes of a program and makes nothing
+of it (N47): a line for each, sorted, and 1 as its exit code if one is an error.
+
+```
+prog.bf:3:11: error: cannot convert `String` to `int`
+```
+
+The numbers are the line and the column, in bytes from 1; `run`, `compile` and
+`dump-ir` give them too. It is meant for an editor, and so for half-written
+programs: what cannot be read is told (the first on each line; a missing `;` where
+the text before it ends), and the rest is
+checked as far as it was read. No `[Comptime]` method of such a program is run,
+and if one would have written a part of it, only what cannot be read is told.
+
+The check is done in a second process. A `[Comptime]` method that faults, or that
+runs for more than 10 s, is one mistake at its place, and then the only one told.
+In Rust it is `newbf_comptime::check(&[(name, text)])`, which is without that:
+there such a method ends the caller.
+
+`half_written` (in `tests/newbf-tests`) cuts the programs of a folder at many
+points, takes single tokens out, and checks what is left.
+
 ## What works
 
 **Console, strings, formatting** (`hello_console.bf`, `string_interp.bf`,

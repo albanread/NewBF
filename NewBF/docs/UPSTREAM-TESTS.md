@@ -10,9 +10,9 @@
 | Bitfields.bf | yes | 1 / 1 |  |
 | Boxing.bf | yes | 2 / 3 |  |
 | Cascades.bf | yes | 1 / 1 |  |
-| Comptime.bf | no | 0 / 0 | Comptime.bf:314: error: 'Compiler' has no method 'ReadText' |
-| ConstEval.bf | no | 0 / 0 | ConstEval.bf:189: error: cannot convert 'Span<int32>' to 'int32[…]' |
-| ConstExprs.bf | no | 0 / 0 | ConstExprs.bf:156: error: no method 'GetGenericArg' matching these arguments on '(type as SpecializedGenericType)' (in 'ConstExprs.GetConstArg') |
+| Comptime.bf | no | 0 / 0 | Comptime.bf:314:34: error: 'Compiler' has no method 'ReadText' |
+| ConstEval.bf | no | 0 / 0 | ConstEval.bf:189:26: error: cannot convert 'Span<int32>' to 'int32[…]' |
+| ConstExprs.bf | no | 0 / 0 | ConstExprs.bf:156:14: error: no method 'GetGenericArg' matching these arguments on '(type as SpecializedGenericType)' (in 'ConstExprs.GetConstArg') |
 | ConstraintReification.bf | yes | 1 / 1 |  |
 | Constraints.bf | yes | 2 / 2 |  |
 | CrashCatcher.bf | yes | 0 / 0 |  |
@@ -28,14 +28,14 @@
 | Floats.bf | yes | 16 / 16 |  |
 | FuncRefs.bf | yes | 5 / 5 |  |
 | Functions.bf | yes | 7 / 7 |  |
-| Generics.bf | no | 0 / 0 | Generics.bf:511: error: 'List<float>' has no method 'Sum' |
-| Generics2.bf | no | 0 / 0 | Generics2.bf:239: error: 'BigNum<const 3>' is not a value: a type, or a method that is not called (in 'Generics2.TestBasics') |
+| Generics.bf | no | 0 / 0 | Generics.bf:511:26: error: 'List<float>' has no method 'Sum' |
+| Generics2.bf | no | 0 / 0 | Generics2.bf:239:16: error: 'BigNum<const 3>' is not a value: a type, or a method that is not called (in 'Generics2.TestBasics') |
 | Globals.bf | yes | 6 / 6 |  |
 | Helper.bf | yes | 0 / 0 |  |
 | Indexers.bf | yes | 1 / 1 |  |
 | Initializers.bf | yes | 1 / 1 |  |
 | Interfaces.bf | yes | 3 / 3 |  |
-| Interop.bf | no | 0 / 0 | Interop.bf:458: error: no method 'MethodA2' matching these arguments on 'sa0' (in 'Interop.TestBasics') |
+| Interop.bf | no | 0 / 0 | Interop.bf:458:16: error: no method 'MethodA2' matching these arguments on 'sa0' (in 'Interop.TestBasics') |
 | Ints.bf | yes | 10 / 10 |  |
 | LambdaCaptureMarking.bf | yes | 4 / 4 |  |
 | Lambdas.bf | yes | 6 / 6 |  |
@@ -53,12 +53,12 @@
 | Objects.bf | yes | 2 / 2 |  |
 | Opaques.bf | yes | 1 / 1 |  |
 | Operators.bf | yes | 6 / 6 |  |
-| Params.bf | no | 0 / 0 | Params.bf:20: error: 'MethodInfo' has no method 'GetGenericArgType' |
+| Params.bf | no | 0 / 0 | Params.bf:20:35: error: 'MethodInfo' has no method 'GetGenericArgType' |
 | Precedence.bf | yes | 1 / 1 |  |
 | Program.bf | yes | 0 / 0 |  |
 | Properties.bf | yes | 1 / 1 |  |
-| Reflection.bf | no | 0 / 0 | Reflection.bf:537: error: no method 'GetCustomAttributes' matching these arguments on 'fieldInfo' (in 'Reflection.TestA') |
-| Reflection2.bf | no | 0 / 0 | Reflection2.bf:26: error: NewBF does not tell the 'typeof' of 'RemovePtr<int32>' here (in 'Reflection2.TestBasics') |
+| Reflection.bf | no | 0 / 0 | Reflection.bf:537:6: error: no method 'GetCustomAttributes' matching these arguments on 'fieldInfo' (in 'Reflection.TestA') |
+| Reflection2.bf | no | 0 / 0 | Reflection2.bf:26:23: error: NewBF does not tell the 'typeof' of 'RemovePtr<int32>' here (in 'Reflection2.TestBasics') |
 | ReflectionInvoke.bf | yes | 6 / 6 |  |
 | ScopeStackMark.bf | yes | 1 / 1 |  |
 | Scopes.bf | yes | 4 / 4 |  |
@@ -78,6 +78,6 @@
 | Unions.bf | yes | 1 / 1 |  |
 | UsingField.bf | yes | 2 / 2 |  |
 | UsingStatic.bf | yes | 0 / 0 |  |
-| VarArgs.bf | no | 0 / 0 | VarArgs.bf:80: error: 'SPrintF' takes '...', which NewBF can call only where it is a C function ('VarArgs' is not here yet; 'params' takes any number) |
+| VarArgs.bf | no | 0 / 0 | VarArgs.bf:80:4: error: 'SPrintF' takes '...', which NewBF can call only where it is a C function ('VarArgs' is not here yet; 'params' takes any number) |
 | Virtuals.bf | yes | 2 / 2 |  |
 | TestsB | yes | 1 / 1 |  |
