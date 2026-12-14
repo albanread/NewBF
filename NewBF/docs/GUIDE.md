@@ -592,14 +592,21 @@ generators, `typeof`, field and method reflection (`comptime_*`,
 `Result<Variant, MethodInfo.CallError>`. A program that calls one of these gets
 the tables of the types it names in a `typeof` or marks `[Reflect]`, and of no
 others. An argument must be of its parameter's type; for a `ref` give a box,
-whose value changes. The fields and methods of a base class are listed, static
-fields and constructors are not, and a method that takes or gives a pointer, an
-array, a delegate or an interface cannot be called this way
-(`.Err(.NotCallable)`).
+whose value changes. A method that takes or gives a pointer, an array, a
+delegate or an interface cannot be called this way (`.Err(.NotCallable)`).
+Since N43 (`n43_member_flags.bf`, `n42_reflected_names.bf`) the lists are
+upstream's: a type's own members first (fields as written, static ones among
+them; methods by name), then those of its bases, the overridden ones too;
+`GetFields(flags)` and `GetMethods(flags)` take `BindingFlags`, `IsPublic` and
+`DeclaringType` are there, and constructors are not listed. `type.CreateObject()`,
+`Variant.GetBoxed()` and `type.GetFullName(s)` work.
 
 **Files** (`file_io_temp.bf`): `File.ReadAllText`/`WriteAllText`/`Exists`/
 `Delete`, `Directory.*`, `StreamReader`, `StreamWriter`, and `Path.GetTempPath`.
-These calls return `Result<bool, FileError>`.
+These calls return upstream's results (N43): `Result<void, FileError>` for those
+that give nothing, and an error is `.FileOpenError(.NotFound)` or the like.
+`Delete` of a file that is not there is no error. `File.Move`, `Copy`,
+`GetLastWriteTime`, `StreamWriter.Flush` and `AutoFlush` are there.
 
 **Streams in memory, and lengths of time** (N41, `record_stream.bf`):
 `MemoryStream`, `FixedMemoryStream` and upstream's `Stream` (`Read<T>()`,
@@ -649,8 +656,8 @@ and `a ?? new .(3)` take the type of the other side (`joined_types.bf`).
 
 - **Fields** lie in upstream's order: the largest alignment first, the rest as
   written, unless the type is `[Ordered]`, `[CRepr]`, `[Union]` or packed. So
-  `sizeof` and `InstanceSize` are upstream's. (Not its use of the room at the end
-  of a base.) `typeof(C).Size` of a class is that of a reference, 8.
+  `sizeof` and `InstanceSize` are upstream's. Since N43 the room at the end
+  of a base is used again, as there. `typeof(C).Size` of a class is that of a reference, 8.
 - **A hidden member** (`new int M()`, `public new int mX`) is another one. Generic
   code and an interface reach the one their constraint or interface names. Two
   fields of one name in one type are refused.
@@ -691,6 +698,60 @@ and `a ?? new .(3)` take the type of the other side (`joined_types.bf`).
 - **`default(int)` for an `int?`** is 0, not null.
 - **`static` methods with a body in an interface** are each implementing type's
   own; `Self` and the interface's other statics in it are that type's.
+
+## Rules that N43 made upstream's
+
+- **Counts**: `int[4] b = .(1, 2, 3)` is refused; `.(1, 2, )` says that the rest
+  are 0.
+- **Declared twice**: types, methods with the same parameters, fields,
+  properties and cases. So are types that contain themselves, and generic types
+  that need ever larger ones.
+- **A struct's constructor** gives every field a value that has none of its own.
+- **`T?` of a class** is refused: a class may be null as it is.
+- **Order**: in `a[i()] += f()` and in an indexer's arguments the target comes
+  first, then the value (`n43_order.bf`).
+- **`mut`**: a method that is not `mut` calls none that is, and reads no `get mut`.
+  Of `get` and `get mut`, or a method in both forms, the `mut` one is taken where
+  the target may change. A property whose `set` is not `mut` can be set on a
+  struct that is returned by value (`handles[i].X = 3`,
+  `n43_set_elsewhere.bf`); one with `set mut` not, nor on a `let`.
+- **A statement does something**: `x == 1;`, `a + b;` and `x;` are refused, and
+  `(void)x;` says that it is meant. A `const` local has a value.
+- **Delegates** fit when their parameters do; `=> M` finds the overload and the
+  type arguments (`n43_named_methods.bf`).
+- **`is`** of a value asks for its type at compile time: `5 is int` is true.
+- **An object is shown by its own class**: `Console.Write(a)`, `$"{a}"` and
+  `a.ToString(s)` ask the `ToString` of what `a` refers to, also where the
+  variable is of a base class or an interface, and give its class's name where
+  there is none (`n43_object_text.bf`).
+- **Patterns**: a name that two patterns of one `case` bind is refused (each has
+  its own there, and only the last one's is seen). `var ref x` is the place in the
+  enum. A `case` of booleans or texts does not count where all cases must be
+  there.
+- **Destructors of fields** (`int mA ~ Done(_);`) are checked as methods are
+  (`n43_field_ends.bf`).
+- **Enums**: operators, conversions, static members and interfaces of an enum
+  that is a number are its own. **Operators of a `T?`** are those of `T`, and null
+  where a side is (`n43_lifted.bf`; unary ones and `++` are refused, as there).
+- **A `String`** is made of nothing, a number (the room), a text, a view, a
+  `Span<char8>`, a `char8*`, parts of these, or several texts
+  (`scope String("a", "b")`); of anything else it is refused. A constructor that a
+  program adds to a class of the corlib needs no `: this()`.
+- **`nameof(x)`** wants something that is there.
+- **Characters** take no part in `*`, `/`, `%`, `<<`, nor floats in `&`, `|`, `^`.
+- **Names**: a type that two `using`s name is ambiguous; `Ns.Type` works from any
+  namespace that holds `Ns`. The program's own `class Pool` or `struct Span` is
+  checked as its other types are.
+- **Numbers as text** (`n43_formats.bf`): `{:+0.0;-0.0;zero}`, `{:0.#%}`,
+  `{:0.00E+00}`, `{:G3}`, `{:C}`, and texts in quotes.
+- **`IHashable`** may be the type of a variable, and an enum or a struct with
+  `GetHashCode` is a key.
+- **`SplitList<T>`** (`n43_split_list.bf`) keeps each field of `T` in a column of
+  its own: `l[i].mX`, `l.Data.mX` (a `Span`), `l[i].Value` and `for (var e in l)`.
+  Its parts are called `SplitListEntry<T>` and so on here, which `SplitList<T>.Entry`
+  names too.
+- Habits of other languages (`throw`, `try`, `foreach`, `goto`, `lock`, `{1, 2}`,
+  `int a[3]`, `object`) are answered with the Beef form.
 
 ## Threads
 
@@ -829,10 +890,8 @@ enumerator (a constrained `TEnumerator`) iterates in place
 `p + 1` on an `int32*` moves 4 bytes and `p - q` counts elements
 (`ptr_arith_elems.bf`; it used to move bytes). A delegate-typed field
 (`Action mAct;`) is called as `mAct()`, takes a lambda that captures
-`this`, and is deleted with its closure (`delegate_field.bf`). Not yet: an
-event passed as a delegate (`DoIt(=> mEvt)`), a field typed by a delegate
-type parameter (`F mAction` with `where F : delegate void()`), and a
-generic extension method called on its receiver.
+`this`, and is deleted with its closure (`delegate_field.bf`). So is a field typed by a delegate type parameter
+(`F mAction` with `where F : delegate void()`).
 
 `typeof(A) == typeof(B)` is decided at compile time (`decltype(e)` is the
 type of `e`; `typeof_compare.bf`). N32: every primitive, value struct and
@@ -907,9 +966,8 @@ calls through a vtable, an interface, a `function` and a delegate (N38,
 
 **Events** (N23, `event_add_invoker.bf`): `e.Add(f)` and `e.Remove(f)` are
 `e += f` and `e -= f`. `=> obj`, with `obj` an object whose class has an
-`Invoke()` method, binds a delegate to `obj.Invoke`. Not yet: an event passed
-as a delegate (`DoIt(=> mEvt)`), and a delegate-typed *field* (`Action
-mAct;`) cannot be called or given a lambda that captures `this`; use a local.
+`Invoke()` method, binds a delegate to `obj.Invoke`, and an event is passed as a delegate the same
+way (`DoIt(=> sEvt)`). Not yet: `=> sEvt.Invoke`.
 
 **Text of values** (N37, `cross_enums.bf`, `number_formats.bf`): `{}` and
 `$"{v}"` of an enum give its case's name (its number when no case has it),
@@ -1121,7 +1179,7 @@ past the end stop a program only where the memory guard is on.
 - **A bare `.Case`** whose enum cannot be told from the source (no declared
   type, return type, other `==` operand or `Result<T, E>` argument), and
   whose name belongs to more than one enum, is an "ambiguous" error. Write
-  it qualified: `FileError.NotFound`.
+  it qualified: `FileOpenError.NotFound`.
 - **Object initializers** take fields, settable properties and `Add`
   entries (`.() { mB = 345, ValC = 456, 567.8f, 789 }`,
   `default_params_initializer.bf`), `[k] = v`, and blocks and member
@@ -1129,12 +1187,11 @@ past the end stop a program only where the memory guard is on.
 - **Default parameter values** (`F(int a, int b = 5)`, then `F(1)`) work for
   methods and constructors. The default is re-read from its source text at
   each call, so it should be a constant or a static name.
-- `T?` of a class is plain `T`.
 - **`get mut` / `M() mut` overloads** (N21): a `mut` accessor or method
   beside a plain one is chosen on a mutable receiver (a local not bound by
   `let`, `this`, a bare field, a field of one, an element); the plain one on
-  a `let` local or an rvalue. A struct-typed *parameter* counts as mutable
-  (upstream: immutable). A `ref` auto-property (`ref T P { get mut; set
+  a `let` local or an rvalue. A struct-typed *parameter* cannot
+  change (N43). A `ref` auto-property (`ref T P { get mut; set
   mut; }`) is stored as a plain field. `[SkipCall]` on a computed property
   makes its reads the type's default. `[SkipCall]` on a method (N22) skips
   its body, so a call yields the return type's default; the call's
@@ -1151,19 +1208,19 @@ past the end stop a program only where the memory guard is on.
   for a method argument. `mut S this` in a `function` type is taken as a
   copy, like `S this`.
 - **`Object`** (N36): a pointer or an array does not go into one (an
-  error). `Variant` (N38) has `Create`, `Get<T>`, `VariantType` and `Dispose`.
-- **Refused or not found, though valid** (N40 to N42): `x++` of an enum's own
-  operator as a value, where `x` calls something; a conversion operator declared
-  by a plain enum; a generic extension whose parameters have other names than the
-  type's; a generic type used with both arrays and pointers that deletes or
-  prints its `T`; an extension that adds constructors to a corlib type; one
-  generic for both `uint8` and `char8`; `f ?? () => 4` of functions; a mixin
-  whose body has a lambda, a local function or a `using`; `return` in a mixin
-  called in a `=>` body; `break LABEL` of a plain block; a tuple as a key of a
-  `Dictionary`; attributes on members of generic types; a generic type nested in
-  a generic one; `typeof(T).CreateObject()`, `GetFullName` at compile time,
-  `Variant.GetBoxed`. The corlib has no `SplitList`. Members that two projects
-  add to one type under one name are not told apart.
+  error). `Variant` (N38) has `Create`, `Get<T>`, `VariantType`, `GetBoxed` and
+  `Dispose`.
+- **Refused or not found, though valid** (each tried at the end of N43): `x++` of
+  an enum's own operator as a value, where `x` calls something; an enum's
+  conversion to a class (`String s = colour`); a generic type used with both arrays
+  and pointers that prints its `T`; a generic type nested in a generic one
+  (`Outer<int>.Inner<float>`); overloaded local functions as a value; a C function
+  with `...`; `where T : Span<U>` as the only place that says what `U` is;
+  anonymous types. Members that two projects add to one type under one name are
+  not told apart.
+- **Upstream refuses them too**: a tuple as a key of a `Dictionary` (a struct with
+  `GetHashCode` can be one), and `break LABEL` of a block that is no loop or
+  `switch`.
 - **`case let i as int`** is an error that says so (it compiled before N40 and
   was never true).
 - **`[Bitfield]`**: positions `Auto`, `Bits`, `BitsAt`, `ValueRange`

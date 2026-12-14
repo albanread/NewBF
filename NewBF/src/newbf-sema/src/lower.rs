@@ -7748,7 +7748,13 @@ fn fill_members_at(
                         t.ctor_chained.insert(full_name.clone());
                     }
                     let fn_sigs = params.iter().map(|p| param_fn_sig(p, src, t, env)).collect();
-                    let elems = param_elems(params, src, t, env);
+                    // N43: (the checks hand `this(params T[] x)` the array, and
+                    // `this(StringView x)` beside it would take that too.)
+                    let mut elems = param_elems(params, src, t, env);
+                    if let Some(AstParam { ty: AstType::Array { inner, .. }, modifier: Some((ParamModifier::Params, _)), .. }) = params.last() {
+                        elems.resize(params.len(), None);
+                        elems[params.len() - 1] = Some((2, lower_ty_env(inner, src, t, env)));
+                    }
                     t.ctors[id.0 as usize].push(MethodSig {
                         full_name,
                         ret: IrType::Void,
@@ -8118,7 +8124,7 @@ fn fill_members_at(
                             is_instance,
                             variadic: idx_variadic,
                             param_fn_sigs: Vec::new(),
-                            defaults: Vec::new(), ins: Vec::new(), elems: Vec::new(), mutates: false };
+                            defaults: Vec::new(), ins: Vec::new(), elems: Vec::new(), mutates: matches!(acc.body, MethodBody::None) || acc.modifiers.iter().any(|(m, _)| matches!(m, Modifier::Mut)) };
                         if let Some(i) = of_iface {
                             t.explicit_impls.insert((id, i, format!("set_{slot}{mt}")), sig.clone());
                         }
@@ -8554,8 +8560,10 @@ fn fill_type_struct(td: &TypeDecl, src: &str, t: &mut StructTable) {
         let mut ms = Vec::new();
         let _sg = crate::scope::enter_decl(td);
         for m in &td.members {
-            if let Member::Method { return_ty, name, params, modifiers, generic_params, .. } = m
+            if let Member::Method { return_ty, name, params, modifiers, generic_params, body, .. } = m
                 && generic_params.is_empty()
+                // (`static operator int(Self self);` is the number itself.)
+                && !(matches!(body, MethodBody::None) && name.text(src).starts_with("operator"))
             {
                 let has = |k: fn(&Modifier) -> bool| modifiers.iter().any(|(mo, _)| k(mo));
                 ms.push(EnumMethod {
@@ -24181,6 +24189,10 @@ impl<'a> Lowerer<'a> {
             }
             return None;
         }
+        // (What is not there is not divided by.)
+        if matches!(op, AstBin::Div | AstBin::Mod | AstBin::Shl | AstBin::Shr) {
+            return self.nullable_structs(op, (lh, lv, lvt), (rh, rv, rvt), lhs, rhs, src);
+        }
         let ct = if lvt == IrType::Bool && rvt == IrType::Bool { IrType::Bool } else { common_type(lvt, rvt) };
         let lv = self.coerce(lv, lvt, ct);
         let rv = self.coerce(rv, rvt, ct);
@@ -24230,7 +24242,7 @@ impl<'a> Lowerer<'a> {
     ) -> Option<(Value, IrType)> {
         use AstBin::*;
         let compares = matches!(op, Eq | Ne | Lt | Le | Gt | Ge);
-        if !compares && !matches!(op, Add | Sub | Mul | Div | Mod) {
+        if !compares && !matches!(op, Add | Sub | Mul | Div | Mod | Shl | Shr) {
             return None;
         }
         let both = self.fb.bin(IrBin::And, lh.clone(), rh.clone(), IrType::Bool);
@@ -25698,6 +25710,14 @@ impl<'a> Lowerer<'a> {
             let ms = &self.structs.methods[o.0 as usize];
             ms.contains_key("ref_this") && ms.contains_key("set_this")
         })
+    }
+
+    /// N43: whether `base.name` is a property whose `set` is not `mut`: it
+    /// changes what the struct refers to, so a copy of the struct will do.
+    fn sets_elsewhere(&self, base: &Expr, name: Span, src: &str) -> bool {
+        let Some(id) = self.expr_struct_id(base, src) else { return false };
+        let set = self.structs.methods[id.0 as usize].get(&format!("set_{}", name.text(src)));
+        set.is_some_and(|s| !s.is_empty() && s.iter().all(|m| !m.mutates))
     }
 
     /// N37: whether `e` is a struct that a property or an indexer returns by
@@ -27543,6 +27563,10 @@ impl<'a> Lowerer<'a> {
             e => infer_arg_ty(e, src, self.structs, self.env, &|n: &str| self.infer_name_ty(n)),
         };
         match strip_parens(a) {
+            // (`String("a", "b")`, for which the checks write one array.)
+            Expr::Prefix { kw: PrefixKw::Scope, .. } if matches!(noted_ty(a, src), Some(AstType::Array { .. })) => {
+                Some((2, noted_elem(a, src, self.structs, self.env)?))
+            }
             Expr::Prefix { kw: PrefixKw::Ref | PrefixKw::Out, operand, .. } => Some((0, place(operand)?)),
             Expr::Unary { op: UnOp::AddrOf, operand, .. } => Some((1, match place(operand)? {
                 // The address of a sized array is its first element's.
@@ -35698,8 +35722,9 @@ impl<'a> Lowerer<'a> {
             return self.assign(op, &s, value, src);
         }
         // N37: `obj.Prop.x = v` would store in a copy.
-        if let Expr::Member { base, .. } = target
+        if let Expr::Member { base, name, .. } = target
             && self.is_value_copy(base, src)
+            && !self.sets_elsewhere(base, *name, src)
         {
             let what = base.span().text(src);
             self.diag_at(target.span(), src, &format!("cannot assign to a field of `{what}`: it is returned by value, so the change would be lost"));
@@ -36222,8 +36247,9 @@ impl<'a> Lowerer<'a> {
     /// *old* value). On a non-local operand (a field/index — not lowered yet)
     /// it just evaluates the operand for its value, emitting no store.
     fn incdec(&mut self, operand: &Expr, delta: i128, pre: bool, src: &str) -> (Value, IrType) {
-        if let Expr::Member { base, .. } = operand
+        if let Expr::Member { base, name, .. } = operand
             && self.is_value_copy(base, src)
+            && !self.sets_elsewhere(base, *name, src)
         {
             let what = base.span().text(src);
             self.diag_at(operand.span(), src, &format!("cannot change a field of `{what}`: it is returned by value, so the change would be lost"));

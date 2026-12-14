@@ -583,6 +583,14 @@ impl<'a, 'x> Checker<'a, 'x> {
                     None => {
                         let top = self.ix.chain(Some(*id)).filter(|&i| !self.ix.decls[i].name.starts_with('{')).last()?;
                         let ns = &self.ix.decls[top].ns;
+                        // (The program's own `Pool`, which lowering gives a
+                        // name apart from the corlib's, here too.)
+                        if ns.is_empty() && self.ix.files[self.ix.decls[top].file].user {
+                            return Some(match list(args)? {
+                                a if a.is_empty() => path.join("."),
+                                a => format!("{}<{a}>", path.join(".")),
+                            });
+                        }
                         if ns.is_empty() {
                             return None;
                         }
@@ -827,6 +835,17 @@ impl<'a, 'x> Checker<'a, 'x> {
                 self.params(params, true);
                 if let Some(c) = chain {
                     self.ctor_chain(c, id);
+                } else if !is_static && self.ix.decls[id].is(TypeKind::Class) && !self.ix.files[self.ix.decls[id].file].user {
+                    // N43: what the corlib's `String` or `List` is before its
+                    // constructor, the one without arguments makes.
+                    let at = match body {
+                        MethodBody::Block(s) => Some(s.span().lo as usize),
+                        MethodBody::Expr(e) => self.src[..e.span().lo as usize].rfind("=>"),
+                        MethodBody::None => None,
+                    };
+                    if let Some(at) = at {
+                        self.edit(at as u32, " : this() ".into());
+                    }
                 }
                 if !is_static && chain.as_ref().is_none_or(|c| self.text(c.span()).trim_start().starts_with("base")) {
                     self.fields = (self.to_fill(id), params.iter().filter_map(|p| p.name).map(|n| self.text(n)).collect());
@@ -1581,7 +1600,9 @@ impl<'a, 'x> Checker<'a, 'x> {
                     self.cond(p);
                     continue;
                 }
+                let from = self.locals.len();
                 self.pattern(p, &v.ty);
+                self.bound_twice(p, from);
                 // (The value of one `case` is that of no other.)
                 let name = match p {
                     Expr::DotIdent { name, .. } => self.text(*name),
@@ -1611,6 +1632,14 @@ impl<'a, 'x> Checker<'a, 'x> {
     }
 
     /// Bind what a pattern names.
+    /// N43: `.A(let x, let x)`: only the last of them was seen.
+    fn bound_twice(&mut self, p: &'a Expr, from: usize) {
+        let names: Vec<&str> = self.locals.iter().skip(from).map(|l| l.name).filter(|n| *n != "_").collect();
+        if let Some(n) = names.iter().enumerate().find_map(|(i, n)| names[..i].contains(n).then_some(*n)) {
+            self.refuse(p.span(), format!("this pattern binds `{n}` twice"));
+        }
+    }
+
     fn pattern(&mut self, p: &'a Expr, on: &Ty) {
         match p {
             Expr::Call { callee, args, .. } => {
@@ -1621,6 +1650,8 @@ impl<'a, 'x> Checker<'a, 'x> {
                 let payload = self.payload(on, name);
                 if let Some(p) = &payload
                     && args.len() != p.len()
+                    // (`.Err(let e)` of a `Result<T>`: the error is a `void`.)
+                    && !(name == "Err" && args.len() == 1 && self.ix.is_corlib(on, "Result"))
                 {
                     let (n, s) = (p.len(), if p.len() == 1 { "" } else { "s" });
                     let m = format!("the case `{name}` of `{}` has {n} value{s}, not {}", self.ix.show(on), args.len());
@@ -1981,7 +2012,16 @@ impl<'a, 'x> Checker<'a, 'x> {
             Expr::Paren { inner, .. } => self.expr(inner, want),
             Expr::Unary { op, operand, .. } => self.unary(*op, operand, want),
             Expr::PostInc { .. } | Expr::PostDec { .. } => self.stepped(e, want),
-            Expr::Binary { op, lhs, rhs, .. } => self.binary(*op, lhs, rhs, want),
+            Expr::Binary { op, lhs, rhs, .. } => {
+                let v = self.binary(*op, lhs, rhs, want);
+                // N43: `Show(n + 1)` of an `int? n`.
+                if matches!(v.ty, Ty::Nullable(_))
+                    && let Some(w) = self.written(&v.ty)
+                {
+                    self.wrap(e.span(), format!("{}{w}*/", super::NOTE), ")");
+                }
+                v
+            }
             Expr::Assign { span, op, target, value } => self.assign(*span, *op, target, value),
             Expr::Ternary { .. } => self.choice(e, want),
             // `int[3](1, 2, 3)`, `int[?](1, 2)`
@@ -2017,6 +2057,9 @@ impl<'a, 'x> Checker<'a, 'x> {
             }
             Expr::Member { base, name, conditional, .. } => {
                 let b = self.base_expr(base);
+                if let Some(v) = self.split_field(e, base, *name, &b.ty) {
+                    return v;
+                }
                 self.stays_null(base, *name, *conditional);
                 self.own_not_type(base, &b.ty, self.text(*name));
                 self.note(base, &b.ty);
@@ -2081,6 +2124,34 @@ impl<'a, 'x> Checker<'a, 'x> {
             Expr::Named { value, .. } => self.expr(value, want),
             Expr::Error(_) => Val::unknown(),
         }
+    }
+
+    /// N43: `l[i].mA` and `l.Data.mA` of a `SplitList<S>`, where `mA` is a
+    /// field of the `S`: its place in the list, and the span of all of them.
+    #[inline(never)]
+    fn split_field(&mut self, e: &'a Expr, base: &Expr, name: Span, of: &Ty) -> Option<Val> {
+        let Ty::Named(i, args) = of else { return None };
+        let (d, [s @ Ty::Named(..)]) = (&self.ix.decls[*i], &args[..]) else { return None };
+        if !matches!(d.name, "SplitListEntry" | "SplitListColumns") || self.ix.files[d.file].user {
+            return None;
+        }
+        let n = self.text(name);
+        if !self.ix.members(of, n).0.is_empty() {
+            return None;
+        }
+        let m = self.ix.members(s, n).0.into_iter().find(|m| matches!(m.m, Member::Field { modifiers, .. } if !has(modifiers, Modifier::Static) && !has(modifiers, Modifier::Const)))?;
+        let t = self.member_ty(&m);
+        let (way, s) = (d.name, self.written(s)?);
+        let f = self.written(&t)?;
+        let end = Span { lo: base.span().hi, ..e.span() };
+        if way == "SplitListEntry" {
+            self.wrap(Span { hi: end.lo, ..e.span() }, format!("(*({f}*)("), "");
+            self.put(end, format!(").__At(offsetof({s}, {n}), strideof({f})))"));
+            return Some(Val::of(t));
+        }
+        self.wrap(Span { hi: end.lo, ..e.span() }, format!("SplitColumns.Of<{f}>("), "");
+        self.put(end, format!(".__Column(offsetof({s}, {n})))"));
+        Some(Val::of(self.ix.corlib("Span").map_or(Ty::Unknown, |i| self.ix.named(i, vec![t]))))
     }
 
     /// A number, a character or a text.
@@ -2405,6 +2476,19 @@ impl<'a, 'x> Checker<'a, 'x> {
     #[inline(never)]
     fn interp(&mut self, e: &'a Expr, _want: &Ty) -> Val {
         let Expr::Interp { parts, .. } = e else { return Val::unknown() };
+        let plain = !self.text(e.span()).get(..3).is_some_and(|t| t.contains('@'));
+        let mut from = e.span().lo;
+        for p in parts {
+            if let InterpPart::Hole(h) = p
+                && plain
+            {
+                self.escapes(Span { lo: from, hi: h.span().lo, ..e.span() });
+                from = h.span().hi;
+            }
+        }
+        if plain {
+            self.escapes(Span { lo: from, ..e.span() });
+        }
             for p in parts {
                 if let InterpPart::Hole(h) = p {
                     let v = self.expr(h, &Ty::Unknown);
@@ -2526,6 +2610,11 @@ impl<'a, 'x> Checker<'a, 'x> {
                         UnOp::Pos => "+",
                         _ => "~",
                     };
+                    if let Ty::Nullable(_) = &v.ty {
+                        let m = format!("no `{sym}` takes `{}`: ask for its `.Value`, or give another with `??`", self.ix.show(&v.ty));
+                        self.refuse(operand.span(), m);
+                        return Val::unknown();
+                    }
                     if let Some(v) = self.enum_unary(sym, operand, &v.ty) {
                         return v;
                     }
@@ -2577,11 +2666,13 @@ impl<'a, 'x> Checker<'a, 'x> {
             }
             BinOp::Case => {
                 let v = self.expr(lhs, &Ty::Unknown);
+                let n = self.locals.len();
                 // (N42: what a `T?` has is matched: `n case let x` is a `T`.)
                 match &v.ty {
                     Ty::Nullable(t) => self.pattern(rhs, &t.clone()),
                     t => self.pattern(rhs, t),
                 }
+                self.bound_twice(rhs, n);
                 return Val::of(bool_ty);
             }
             BinOp::Is => {
@@ -2611,7 +2702,7 @@ impl<'a, 'x> Checker<'a, 'x> {
                     Ty::Named(i, _) => self.ix.decls[*i].is_value(),
                     _ => false,
                 };
-                if value && !t.is_unknown() && !matches!(t, Ty::Param(_)) && matches!(lhs, Expr::Ident(_) | Expr::Member { .. } | Expr::This(_)) {
+                if value && !t.is_unknown() && !matches!(t, Ty::Param(_)) && matches!(lhs, Expr::Ident(_) | Expr::Member { .. } | Expr::This(_) | Expr::Int(_) | Expr::Float(_) | Expr::Char(_) | Expr::Bool(..)) {
                     let is = match &t {
                         t if *t == v.ty || self.ix.is_corlib(t, "Object") => Some(true),
                         Ty::Named(i, _) if self.ix.decls[*i].is(TypeKind::Interface) => match self.ix.converts(&Val::of(v.ty.clone()), &t, None) {
@@ -2624,6 +2715,9 @@ impl<'a, 'x> Checker<'a, 'x> {
                     if let Some(is) = is {
                         self.put(Span { hi, ..lhs.span() }, is.to_string());
                     }
+                }
+                if matches!(lhs, Expr::Str(_)) && (self.ix.is_corlib(&t, "String") || self.ix.is_corlib(&t, "Object")) {
+                    self.put(Span { hi, ..lhs.span() }, "true".into());
                 }
                 return Val::of(bool_ty);
             }
@@ -2818,6 +2912,15 @@ impl<'a, 'x> Checker<'a, 'x> {
             } else {
                 t
             };
+        }
+        // N43: `n + 1` of an `int? n` is an `int?`.
+        if let (Ty::Nullable(_), Ty::Nullable(_) | Ty::Prim(_)) | (Ty::Prim(_), Ty::Nullable(_)) = (&l.ty, &r.ty) {
+            let of = |v: &Val| match &v.ty {
+                Ty::Nullable(t) => Val::of((**t).clone()),
+                _ => v.clone(),
+            };
+            let v = self.ix.binary(op, &of(&l), &of(&r), &Ty::Unknown, self.place.decl);
+            return if matches!(v.ty, Ty::Prim(_)) { Val::of(Ty::Nullable(Rc::new(v.ty))) } else { Val::unknown() };
         }
         self.shifts(op, &l.ty, &r, rhs.span());
         let mut v = self.ix.binary(op, &l, &r, want, self.place.decl);
@@ -4371,6 +4474,41 @@ impl<'a, 'x> Checker<'a, 'x> {
         self.ix.members_at(n, &self.place)
     }
 
+    /// N43: `nameof(e)`: there is something of that name.
+    fn named(&mut self, e: &'a Expr) {
+        if !self.ix.files[self.place.file].user {
+            return;
+        }
+        match e {
+            Expr::Ident(s) => {
+                let n = self.text(*s);
+                let space = || self.ix.decls.iter().any(|d| d.ns.split('.').any(|p| p == n));
+                if n != "this"
+                    && self.find_local(n).is_none()
+                    && self.bare_members(n).is_none_or(|m| m.0.is_empty())
+                    && !space()
+                    && self.type_expr(e).is_none()
+                {
+                    self.refuse(*s, format!("there is nothing here that is named `{n}`"));
+                }
+            }
+            Expr::Member { base, name, conditional: false, .. } => {
+                let t = match self.quietly(|c| c.expr(base, &Ty::Unknown)).ty {
+                    Ty::Meta(t) => (*t).clone(),
+                    t => t,
+                };
+                if matches!(&t, Ty::Named(i, _) if self.ix.files[self.ix.decls[*i].file].user)
+                    && self.ix.members(&t, self.text(*name)).0.is_empty()
+                    && self.ix.methods(&t, self.text(*name)).is_empty()
+                {
+                    let m = format!("`{}` has no member `{}`", self.ix.show(&t), self.text(*name));
+                    self.refuse(*name, m);
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// The declared type of a field, a property or an enum case.
     pub fn member_ty(&self, m: &Mem<'a>) -> Ty {
         let at = self.ix.place_in(m.owner, m.part);
@@ -4879,6 +5017,10 @@ impl<'a, 'x> Checker<'a, 'x> {
                 let n = self.text(*s);
                 if matches!(n, "default" | "nameof" | "comptype" | "rettype" | "decltype" | "alloctype" | "typeof" | "sizeof") {
                     let of = match (n, args) {
+                        ("nameof", [e]) => {
+                            self.named(e);
+                            Some(self.ix.corlib_ty("String"))
+                        }
                         ("nameof", _) => Some(self.ix.corlib_ty("String")),
                         ("default", [t]) => {
                             let of = self.type_expr(t);
@@ -4980,7 +5122,13 @@ impl<'a, 'x> Checker<'a, 'x> {
                 self.own_not_type(base, &b.ty, n);
                 known = !conditional;
                 // N43: `n.ToString(s, "X", null)`: there is one culture.
-                if let (Ty::Prim(_), "ToString", [_, f, c @ Expr::Null(_)]) = (&b.ty, n, args) {
+                if let (Ty::Prim(_), "ToString", [o, f, c @ Expr::Null(_)]) = (&b.ty, n, args) {
+                    // (`.. scope .()`: lowering asks no `ToString` with a format.)
+                    let (at, text) = (o.span(), self.text(o.span()));
+                    if let Some(i) = text.find(".(").filter(|i| text[..*i].trim_start_matches(['.', ' ']).trim_end() == "scope" || text[..*i].ends_with("new ")) {
+                        let lo = at.lo + i as u32;
+                        self.put(Span { lo, hi: lo + 1, ..at }, "String".into());
+                    }
                     self.put(Span { lo: f.span().hi, ..c.span() }, String::new());
                     self.args(args);
                     return Val::of(Ty::Void);
@@ -6079,7 +6227,12 @@ impl<'a, 'x> Checker<'a, 'x> {
     }
 
     fn variadic(c: &Cand<'a>) -> bool {
-        matches!(c.params.last(), Some(p) if matches!(p.modifier, Some((ParamModifier::Params, _))))
+        Self::c_variadic(c) || matches!(c.params.last(), Some(p) if matches!(p.modifier, Some((ParamModifier::Params, _))))
+    }
+
+    /// Whether `c` is a C function that ends in `...`.
+    fn c_variadic(c: &Cand<'a>) -> bool {
+        c.params.len() > 1 && matches!(c.params.last(), Some(p) if p.name.is_none() && p.modifier.is_none() && matches!(p.ty, Type::Var(_)))
     }
 
     /// Whether `c` takes as many arguments.
@@ -6226,6 +6379,10 @@ impl<'a, 'x> Checker<'a, 'x> {
     }
 
     fn resolve_call(&mut self, cands: &[Cand<'a>], args: &'a [Expr], vals: &[Val], known: bool, name: &str, span: Span) -> Option<usize> {
+        if cands.iter().any(Self::c_variadic) {
+            self.refuse(span, format!("`{name}` takes `...`, which NewBF cannot call yet (with fixed parameters instead, an Arm Mac's C would look for them elsewhere)"));
+            return None;
+        }
         let i = self.resolved(cands, args, vals, known, name, span)?;
         if self.quiet == 0 {
             self.by_place(&cands[i], args, name);
@@ -7481,13 +7638,15 @@ impl<'a, 'x> Checker<'a, 'x> {
             })
             .collect();
         let vals = self.given(&cands, args);
-        // (The corlib lacks some of upstream's, and the compiler has some of
-        // its own: `String("…")`.)
-        let known = (user || d.name != "String" && self.ix.files[self.place.file].user) && !cands.is_empty();
+        let known = (user || self.ix.files[self.place.file].user) && !cands.is_empty();
         // N43: one that declares a constructor has none without arguments but
         // what it declares.
         if args.is_empty() && self.makes_only_with(*id, targs) {
             self.refuse(span, format!("`{}` has no constructor without arguments", d.name));
+        }
+        // N43: which one a `null` is for, upstream cannot tell either.
+        if d.name == "String" && !user && args.len() == 1 && matches!(args[0], Expr::Null(_)) {
+            self.refuse(args[0].span(), "`null` may be a `String` or a `char8*` here: write which, as `(String)null`".into());
         }
         let chosen = self.resolve_call(&cands, args, &vals, known, d.name, span);
         // `this(params T[] all)`: lowering is given the array.
@@ -7507,8 +7666,9 @@ impl<'a, 'x> Checker<'a, 'x> {
                 && let Some(t) = elem.and_then(|e| self.written(&e))
             {
                 if args.len() > fixed {
-                    self.edit(args[fixed].span().lo, format!("scope {t}[]("));
-                    self.edit(args[args.len() - 1].span().hi, ")".into());
+                    // (N43: noted, for `this(StringView)` beside it takes one too.)
+                    self.edit(args[fixed].span().lo, format!("{}{t}[]*/scope {t}[](", super::NOTE));
+                    self.edit(args[args.len() - 1].span().hi, "))".into());
                 } else {
                     let comma = if args.is_empty() { "" } else { ", " };
                     self.edit(span.hi - 1, format!("{comma}scope {t}[0]"));

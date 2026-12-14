@@ -523,7 +523,36 @@ fn file_edits(fi: usize, src: &str, unit: &CompUnit, decls: &[Decl]) -> Vec<(usi
         let at = if whole { toks[from].span.lo as usize } else { at };
         out.push((at, t.span.hi as usize, new.clone()));
     }
+    noted(&f, &mut out);
     out
+}
+
+/// N43: the types that the checks have put in the source, `(/*:Pool*/x)`.
+fn noted(f: &File, out: &mut Vec<(usize, usize, String)>) {
+    let n = out.len();
+    for (i, open) in f.src.match_indices(crate::check::NOTE) {
+        let lo = i + open.len();
+        let Some(len) = f.src[lo..].find("*/") else { continue };
+        let text = &f.src[lo..lo + len];
+        if !f.decls.iter().any(|d| text.contains(&d.name)) {
+            continue;
+        }
+        let toks: Vec<Token> = lex(text, FileId(0)).into_iter().filter(|t| !t.kind.is_trivia()).collect();
+        for (k, t) in toks.iter().enumerate().filter(|(_, t)| t.kind == TokenKind::Ident) {
+            let word = t.span.text(text);
+            let qual = (k > 1 && toks[k - 1].kind == TokenKind::Dot).then(|| toks[k - 2].span.text(text));
+            let arity = match toks.get(k + 1) {
+                Some(t) if t.kind == TokenKind::Lt => generic_args(&toks, k + 1).map_or(0, |(a, _)| a.len()),
+                _ => 0,
+            };
+            if let Some(new) = f.choose(word, arity, qual, i).and_then(|d| d.new_name.as_ref()) {
+                out.push((lo + t.span.lo as usize, lo + t.span.hi as usize, new.clone()));
+            }
+        }
+    }
+    if out.len() > n {
+        out.sort_by_key(|e| e.0);
+    }
 }
 
 fn shadowed(shadows: &[(&str, usize, usize)], word: &str, at: usize) -> bool {

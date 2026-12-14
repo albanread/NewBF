@@ -111,7 +111,7 @@ impl<'a> Checker<'a, '_> {
                             return;
                         }
                         // A property's setter is called on the value.
-                        if by_value && matches!(m.m, Member::Property { .. }) && !self.auto(&m) {
+                        if by_value && matches!(m.m, Member::Property { .. }) && !self.set_is_mut(&m) {
                             return;
                         }
                     } else {
@@ -183,6 +183,13 @@ impl<'a> Checker<'a, '_> {
         matches!(m.m, Member::Property { accessors, .. } if !accessors.is_empty() && accessors.iter().all(|a| matches!(a.body, MethodBody::None)))
     }
 
+    /// Whether a property's `set` changes the struct it is of: `set mut`, or
+    /// one whose storage the compiler makes.
+    fn set_is_mut(&self, m: &Mem<'a>) -> bool {
+        let Member::Property { accessors, .. } = m.m else { return false };
+        self.auto(m) || accessors.iter().any(|a| a.kind == AccessorKind::Set && has(&a.modifiers, Modifier::Mut))
+    }
+
     /// Whether the member itself can be changed; says why not. `own`: it is
     /// named without an object, or of `this`.
     fn modify_member(&mut self, m: &Mem<'a>, name: Span, own: bool) -> bool {
@@ -235,7 +242,7 @@ impl<'a> Checker<'a, '_> {
         if !self.place.decl.is_some_and(|d| self.ix.decls[d].is_value() && self.ix.bases_deep(d).contains(&m.owner)) {
             return true;
         }
-        if matches!(m.m, Member::Property { .. }) && !self.auto(m) {
+        if matches!(m.m, Member::Property { .. }) && !self.set_is_mut(m) {
             return true;
         }
         let (n, owner) = (self.text(name), self.ix.decls[m.owner].name);

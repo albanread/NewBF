@@ -35,7 +35,9 @@ class String {
 	public this(String s, int offset, int length) : this(StringView(s).Substring(offset, length)) { }
 	public this(char8* s, int length) : this(StringView(s, length)) { }
 	public this(char8[] s, int offset, int length) : this(StringView(s, offset, length)) { }
+	public this(Span<char8> s) : this(StringView(s.Ptr, s.Length)) { }
 	public this(char8 c, int count) : this(count) { for (int i = 0; i < count; i++) { this.Append(c); } }
+	public this(params StringView[] strs) : this() { for (int i = 0; i < strs.Count; i++) { StringView v = strs[i]; this.Append(v); } }
 	public this(StringView s) {
 		int n = s.mLength;
 		this.mCapacity = n + 1;

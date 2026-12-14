@@ -89,6 +89,7 @@ pub fn prelude() -> &'static [(&'static str, &'static str)] {
         // N40: Queue<T> (upstream's API).
         ("IDisposable.bf", include_str!("../bf/IDisposable.bf")),
         ("Queue.bf", include_str!("../bf/Queue.bf")),
+        ("SplitList.bf", include_str!("../bf/SplitList.bf")),
         // N29: upstream's global container mixins (`ClearAndDeleteItems!`).
         ("Mixins.bf", include_str!("../bf/Mixins.bf")),
         ("ScopeCStr.bf", include_str!("../bf/ScopeCStr.bf")),
@@ -182,10 +183,10 @@ pub fn left_out_unless(file: &str) -> Option<&'static [&'static str]> {
         "BumpAllocator.bf" => &["BumpAllocator", "ListWithAlloc", "StringWithAlloc"],
         "Reflect.bf" => &[
             "GetMethods", "GetFields", "GetField(\"", "GetMethod(\"", "CustomAttribute<", "CustomAttributes<", "Variant", "BaseType", "IsSubtypeOf", "ImplementsInterface", "CreateObject", "GetFullName", "GetGenericArg",
-            "IsGenericType", "GenericParamCount",
+            "IsGenericType", "GenericParamCount", "SplitList",
         ],
         "CustomAttributes.bf" => &["CustomAttributes<"],
-        "ComptimeInfo.bf" => &["GetField", "GetMethod", "ComptimeFieldInfo", "ComptimeMethodInfo", "MethodError"],
+        "ComptimeInfo.bf" => &["SplitList", "GetField", "GetMethod", "ComptimeFieldInfo", "ComptimeMethodInfo", "MethodError"],
         "Array.bf" => &["Array."],
         // (IO.bf and EnumNames.bf use it.)
         "Split.bf" => &[
@@ -197,6 +198,7 @@ pub fn left_out_unless(file: &str) -> Option<&'static [&'static str]> {
         "HashSet.bf" => &["HashSet"],
         "IDisposable.bf" => &["IDisposable", "Monitor", "Thread", "WaitEvent"],
         "Queue.bf" => &["Queue"],
+        "SplitList.bf" => &["SplitList"],
         "Probe.bf" => &["Probe"],
         "Option.bf" => &["Option"],
         "TextMore.bf" => &["CopyTo", "Slice(", 

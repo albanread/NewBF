@@ -563,6 +563,13 @@ impl<'a> Index<'a> {
                 .copied()
                 .filter(|&i| self.decls[i].td().is_some() && self.decls[i].gps.len() == part.td.generic_params.len())
                 .collect();
+            // (The corlib's extensions are of its own types, and a program's
+            // of its own first.)
+            let side = |i: usize| self.files[self.decls[i].file].user == self.files[part.file].user;
+            let mut all = all;
+            if all.iter().any(|&i| side(i)) {
+                all.retain(|&i| side(i));
+            }
             // Of several types of that name: the one in the same place.
             let here: Vec<usize> =
                 all.iter().copied().filter(|&i| self.decls[i].ns == ns && self.decls[i].outer == outer).collect();
@@ -857,7 +864,13 @@ impl<'a> Index<'a> {
                 }
                 [i] => return Ok(i),
                 [] => {}
-                _ => return Err(Found::Maybe),
+                // N43: the program's own, beside one that this corlib keeps
+                // in the top level: each means its own.
+                _ => {
+                    let side = self.files[at.file].user;
+                    let own: Vec<usize> = here.into_iter().filter(|&i| self.files[self.decls[i].file].user == side).collect();
+                    return if let [i] = own[..] { Ok(i) } else { Err(Found::Maybe) };
+                }
             }
             match ns.rfind('.') {
                 Some(k) => ns = &ns[..k],
@@ -1220,7 +1233,15 @@ impl<'a> Index<'a> {
                 }
                 around = around.rfind('.').map_or("", |i| &around[..i]);
             }
-            of(&ns).map(|i| (k, i))
+            // N43: `System.Pool`, which this corlib keeps in the top level.
+            let ours = || {
+                let mut it = ids.iter().copied().filter(|&i| {
+                    let d = &self.decls[i];
+                    d.outer.is_none() && d.gps.len() == arity(k) && !self.files[d.file].user
+                });
+                it.next().filter(|_| names[0] == "System" && it.next().is_none())
+            };
+            of(&ns).or_else(ours).map(|i| (k, i))
         })
     }
 
