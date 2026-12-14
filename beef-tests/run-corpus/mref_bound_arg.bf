@@ -17,6 +17,11 @@ class Scaler {
 	public int32 Times(int32 x) { return x * this.factor; }
 }
 class Program {
+	static List<R> Each<T, R>(List<T> of, delegate R(T) f) {
+		List<R> all = new List<R>();
+		for (let x in of) all.Add(f(x));
+		return all;
+	}
 	public static int32 Main() {
 		List<int32> xs = new List<int32>();
 		xs.Add(1);
@@ -24,8 +29,9 @@ class Program {
 		xs.Add(3);
 		xs.Add(4);
 		Scaler m = new Scaler(5);
-		function int32(int32) f = m.Times;               // BOUND instance method ref
-		List<int32> ys = Map<int32, int32>(xs, f);       // [5, 10, 15, 20]
+		// N45: a `delegate`, as in Beef: a `function` has no place for the object.
+		delegate int32(int32) f = scope => m.Times;      // BOUND instance method ref
+		List<int32> ys = Each<int32, int32>(xs, f);      // [5, 10, 15, 20]
 		function int32(int32, int32) plus = (acc, x) => acc + x;
 		int32 r = Fold<int32, int32>(ys, 0, plus);       // 5 + 10 + 15 + 20 = 50
 		delete m;   // MS-T5.5: balance `new Scaler(5)` after its bound ref is done

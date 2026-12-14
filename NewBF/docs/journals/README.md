@@ -60,6 +60,9 @@ that's expensive to re-derive and invisible in a diff.
 - [2026-12-13-42](2026-12-13-42.md) — N42: hidden members, order of fields,
   overloads of lambdas and literals, mixins' scopes, names in conditions and
   patterns, const parameters inferred, `DateTime`, `Environment`, Linq.
+- [2026-12-14-45](2026-12-14-45.md) — N45: the overload a value is for, values that
+  do not convert, objects made in place, pointers in objects, static and generic
+  methods of interfaces, enum constructors, constants as type arguments.
 - [2026-12-14-44](2026-12-14-44.md) — N44: what has no value yet in local
   functions, constants without room, overloads of enums' and interfaces'
   methods, enums and numbers as interfaces, types nested in generic ones, C's
