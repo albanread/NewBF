@@ -312,6 +312,9 @@ struct StructTable {
     commutable: HashSet<String>,
     const_texts: HashMap<(StructId, String), String>,
     explicit_ops: HashSet<String>,
+    /// N44: the C functions that end in `...`: the types of what comes before
+    /// it, and what they return.
+    c_rest: HashMap<String, (Vec<IrType>, IrType)>,
     /// N35: methods of a monomorph whose own `where` clauses its type
     /// arguments do not meet, by (type, file, offset): they do not exist.
     absent_methods: HashSet<(StructId, u32, u32)>,
@@ -8104,6 +8107,9 @@ fn fill_members_at(
                     .last()
                     .filter(|p| matches!(p.modifier, Some((ParamModifier::Params, _))))
                     .and_then(|p| params_elem_env(&p.ty, src, t, env));
+                // N44: C's `...` takes each argument as it is (`Void` here).
+                let c_rest = matches!(body, MethodBody::None) && params.len() > 1 && params.last().is_some_and(is_c_rest);
+                let variadic = if c_rest { Some(IrType::Void) } else { variadic };
                 if let AstType::Array { inner, .. } = return_ty {
                     let el = lower_ty_env(inner, src, t, env);
                     t.ret_elems.insert(full_name.clone(), el);
@@ -8123,6 +8129,10 @@ fn fill_members_at(
                             *p = IrType::Ptr;
                         }
                     }
+                }
+                if c_rest {
+                    let ret = lower_value_ty(return_ty, src, t, env);
+                    t.c_rest.insert(full_name.clone(), (ps[..ps.len() - 1].to_vec(), ret));
                 }
                 let sig = MethodSig {
                     full_name,
@@ -13755,6 +13765,10 @@ fn lower_all(all: &[SourceFile<'_>]) -> Module {
     note_box_types(&structs, &mut m);
     if structs.reflects() {
         reflect::emit(&structs, &mut m);
+    }
+    for (name, (ps, ret)) in structs.c_rest.iter() {
+        let ps = ps.iter().chain([&IrType::Void]).map(|t| IrParam { name: None, ty: *t }).collect();
+        m.declare_extern(name.as_str(), ps, *ret);
     }
     crate::by_addr::rewrite(&mut m, &large_structs(&structs));
     crate::by_addr::target_last(&mut m);
@@ -28206,7 +28220,7 @@ impl<'a> Lowerer<'a> {
             // never index `formal` out of bounds.
             let param_ty: IrType = if i < fixed {
                 formal[i]
-            } else if let Some(elem) = variadic {
+            } else if let Some(elem) = variadic.filter(|t| *t != IrType::Void) {
                 elem
             } else {
                 // Past the formal arity with no variadic: recover with the cached
@@ -31227,6 +31241,21 @@ impl<'a> Lowerer<'a> {
             if let Some((v, t)) = it.next() {
                 out.push(self.coerce(v, t, *ft));
             }
+        }
+        // N44: C's `...`: a small number goes as an `int32` and a `float` as a
+        // `double`, as C has it; a `String` goes as its text.
+        if elem == IrType::Void {
+            for (v, t) in it {
+                let to = match t {
+                    IrType::Bool => IrType::I32,
+                    IrType::Int { bits, .. } if bits < 32 => IrType::I32,
+                    IrType::Float { .. } => IrType::F64,
+                    IrType::Ref(_) => IrType::Ptr,
+                    t => t,
+                };
+                out.push(self.coerce(v, t, to));
+            }
+            return out;
         }
         let rest: Vec<(Value, IrType)> = it.collect();
         // N35: `params xs`: an array, a span or a list passed as the whole of
@@ -38198,6 +38227,11 @@ fn large_struct(structs: &StructTable, id: StructId, n: &mut usize) -> bool {
 /// raw pointer to the caller's storage; any other is its value type. Used at
 /// every signature-building site so the mangled symbol and the call's coercions
 /// agree on the pointer shape.
+/// N44: whether `p` is C's `...`.
+fn is_c_rest(p: &AstParam) -> bool {
+    p.name.is_none() && p.modifier.is_none() && matches!(p.ty, AstType::Var(_))
+}
+
 fn param_ir_ty(p: &AstParam, src: &str, structs: &StructTable, env: TyEnv) -> IrType {
     if is_by_ref(p) {
         // A `ref`/`out` param is always a pointer to caller storage — even a

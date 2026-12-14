@@ -1857,6 +1857,7 @@ impl<'a, 'x> Checker<'a, 'x> {
             } else if let Some(by) = self.enum_made(v, to, false) {
                 self.wrap(at, format!("{by}("), ")");
             }
+            self.chars_of(v, to, at);
             // (A text is the `String` it is written as.)
             if self.ix.is_corlib(to, "Span") && self.ix.is_corlib(&v.ty, "String") {
                 self.wrap(at, "(String)(".into(), ")");
@@ -1884,6 +1885,15 @@ impl<'a, 'x> Checker<'a, 'x> {
             } else if let Some(by) = self.enum_made(v, t, false) {
                 self.wrap(args[k].span(), format!("{by}("), ")");
             }
+            self.chars_of(v, t, args[k].span());
+        }
+    }
+
+    /// N44: a `String` as a `char8*` is its text, with a 0 behind it. (One
+    /// that is written there is that already.)
+    fn chars_of(&mut self, v: &Val, to: &Ty, at: Span) {
+        if !v.lit && self.quiet == 0 && *to == Ty::Ptr(Ty::Prim(Prim::C8).into()) && self.ix.is_corlib(&v.ty, "String") {
+            self.wrap(at, "String.CharsOf(".into(), ")");
         }
     }
 
@@ -2560,6 +2570,7 @@ impl<'a, 'x> Checker<'a, 'x> {
             {
                 self.wrap(operand.span(), format!("({by}("), "))");
             }
+            self.chars_of(&v, &t, operand.span());
             // (It would be read as an object.)
             if (matches!(v.ty, Ty::Array(..)) || matches!(&v.ty, Ty::Ptr(of) if **of != Ty::Void)) && self.ix.is_corlib(&t, "Object") {
                 self.refuse(*span, "NewBF cannot box a pointer or an array into an `Object`".into());
@@ -6751,6 +6762,22 @@ impl<'a, 'x> Checker<'a, 'x> {
         Self::c_variadic(c) || matches!(c.params.last(), Some(p) if matches!(p.modifier, Some((ParamModifier::Params, _))))
     }
 
+    /// N44: what goes into a C function's `...`: a number, a pointer, an object.
+    fn c_rest(&mut self, from: usize, args: &'a [Expr], vals: &[Val], name: &str) {
+        for (a, v) in args.iter().zip(vals).skip(from) {
+            let value = match &v.ty {
+                Ty::Tuple(_) | Ty::Nullable(_) | Ty::Sized(..) | Ty::Fn { .. } => true,
+                Ty::Named(i, _) => (self.ix.decls[*i].is(TypeKind::Struct) || self.ix.decls[*i].is(TypeKind::Enum)) && !self.ix.is_typed_prim(*i),
+                _ => false,
+            };
+            self.chars_of(v, &Ty::Ptr(Ty::Prim(Prim::C8).into()), a.span());
+            if value {
+                let text = self.ix.show(&v.ty);
+                self.refuse(a.span(), format!("a `{text}` cannot go into the `...` of `{name}`: a number, a pointer, a `char8*` or a `String` can"));
+            }
+        }
+    }
+
     /// Whether `c` is a C function that ends in `...`.
     fn c_variadic(c: &Cand<'a>) -> bool {
         c.params.len() > 1 && matches!(c.params.last(), Some(p) if p.name.is_none() && p.modifier.is_none() && matches!(p.ty, Type::Var(_)))
@@ -6762,7 +6789,7 @@ impl<'a, 'x> Checker<'a, 'x> {
         if this {
             return true;
         }
-        let need = c.params.iter().filter(|p| p.default.is_none() && !matches!(p.modifier, Some((ParamModifier::Params, _)))).count();
+        let need = c.params.iter().filter(|p| p.default.is_none() && !matches!(p.modifier, Some((ParamModifier::Params, _)))).count() - usize::from(Self::c_variadic(c));
         args.len() >= need && (args.len() <= c.params.len() || Self::variadic(c))
     }
 
@@ -6817,7 +6844,7 @@ impl<'a, 'x> Checker<'a, 'x> {
         let mut n: Vec<usize> = Vec::new();
         let mut open = false;
         for c in cands {
-            let need = c.params.iter().filter(|p| p.default.is_none() && !matches!(p.modifier, Some((ParamModifier::Params, _)))).count();
+            let need = c.params.iter().filter(|p| p.default.is_none() && !matches!(p.modifier, Some((ParamModifier::Params, _)))).count() - usize::from(Self::c_variadic(c));
             open |= Self::variadic(c);
             n.extend(need..=c.params.len() - usize::from(Self::variadic(c)));
         }
@@ -6900,12 +6927,15 @@ impl<'a, 'x> Checker<'a, 'x> {
     }
 
     fn resolve_call(&mut self, cands: &[Cand<'a>], args: &'a [Expr], vals: &[Val], known: bool, name: &str, span: Span) -> Option<usize> {
-        if cands.iter().any(Self::c_variadic) {
-            self.refuse(span, format!("`{name}` takes `...`, which NewBF cannot call yet (with fixed parameters instead, an Arm Mac's C would look for them elsewhere)"));
+        if cands.iter().any(|c| Self::c_variadic(c) && !matches!(c.mem.m, Member::Method { body: MethodBody::None, .. })) {
+            self.refuse(span, format!("`{name}` takes `...`, which NewBF can call only where it is a C function (`VarArgs` is not here yet; `params` takes any number)"));
             return None;
         }
         let i = self.resolved(cands, args, vals, known, name, span)?;
         if self.quiet == 0 {
+            if Self::c_variadic(&cands[i]) {
+                self.c_rest(cands[i].params.len() - 1, args, vals, name);
+            }
             self.by_place(&cands[i], args, name);
             // N44: beside an `F(int)`, lowering takes an enum for its number.
             if cands.len() > 1 && cands[i].gps.is_empty() {
