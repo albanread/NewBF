@@ -29,7 +29,7 @@ impl Lowerer<'_> {
     }
 
     fn place_text(&self, at: Span, src: &str) -> Value {
-        let line = src.get(..at.lo as usize).map_or(0, |p| p.matches('\n').count() + 1);
+        let line = line_at(src, at.lo);
         let file = if self.file_name.is_empty() { file_of_src(src) } else { self.file_name.clone() };
         Value::Const(Const::Str(format!("{file}:{line}")))
     }

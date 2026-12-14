@@ -29,6 +29,7 @@ pub fn prelude() -> &'static [(&'static str, &'static str)] {
         // N27: System.Interop's C type aliases (c_int, c_long, …).
         ("Interop.bf", include_str!("../bf/Interop.bf")),
         ("Format.bf", include_str!("../bf/Format.bf")),
+        ("FormatMore.bf", include_str!("../bf/FormatMore.bf")),
         ("FormatObjects.bf", include_str!("../bf/FormatObjects.bf")),
         // N41: IFormattable.
         ("FormatOwn.bf", include_str!("../bf/FormatOwn.bf")),
@@ -62,6 +63,7 @@ pub fn prelude() -> &'static [(&'static str, &'static str)] {
         ("Reflection.bf", include_str!("../bf/Reflection.bf")),
         // N38: the fields and methods of a type at run time, and `Variant`.
         ("Reflect.bf", include_str!("../bf/Reflect.bf")),
+        ("CustomAttributes.bf", include_str!("../bf/CustomAttributes.bf")),
         // System.Compiler — the comptime emission surface (comptime-breadth
         // §3.2, CB-T3). A `static class` whose `EmitTypeBody(text)` call sema
         // rewrites to the `__newbf_ct_emit` host shim; rides the prelude like
@@ -87,15 +89,19 @@ pub fn prelude() -> &'static [(&'static str, &'static str)] {
         // N40: Queue<T> (upstream's API).
         ("IDisposable.bf", include_str!("../bf/IDisposable.bf")),
         ("Queue.bf", include_str!("../bf/Queue.bf")),
+        ("SplitList.bf", include_str!("../bf/SplitList.bf")),
         // N29: upstream's global container mixins (`ClearAndDeleteItems!`).
         ("Mixins.bf", include_str!("../bf/Mixins.bf")),
         ("ScopeCStr.bf", include_str!("../bf/ScopeCStr.bf")),
         ("MethodApply.bf", include_str!("../bf/MethodApply.bf")),
         ("IO.bf", include_str!("../bf/IO.bf")),
+        ("FileMore.bf", include_str!("../bf/FileMore.bf")),
+        ("FileTime.bf", include_str!("../bf/FileTime.bf")),
         ("MemoryStream.bf", include_str!("../bf/MemoryStream.bf")),
         ("TimeSpan.bf", include_str!("../bf/TimeSpan.bf")),
         // N42: the time of day; the environment's variables.
         ("DateTime.bf", include_str!("../bf/DateTime.bf")),
+        ("StopwatchSpan.bf", include_str!("../bf/StopwatchSpan.bf")),
         ("EnvironmentMore.bf", include_str!("../bf/EnvironmentMore.bf")),
         // N4/DE-T0: the `event` backing store (verbs hand-emitted in sema).
         ("Delegate.bf", include_str!("../bf/Delegate.bf")),
@@ -134,6 +140,14 @@ pub fn prelude() -> &'static [(&'static str, &'static str)] {
         // N39: `Array.Sort(arr, …)`.
         ("Array.bf", include_str!("../bf/Array.bf")),
         ("Split.bf", include_str!("../bf/Split.bf")),
+        ("TextEscape.bf", include_str!("../bf/TextEscape.bf")),
+        ("HashCode.bf", include_str!("../bf/HashCode.bf")),
+        ("ConsoleColor.bf", include_str!("../bf/ConsoleColor.bf")),
+        ("ParseAs.bf", include_str!("../bf/ParseAs.bf")),
+        ("ICollection.bf", include_str!("../bf/ICollection.bf")),
+        ("CharText.bf", include_str!("../bf/CharText.bf")),
+        ("Version.bf", include_str!("../bf/Version.bf")),
+        ("BitConverter.bf", include_str!("../bf/BitConverter.bf")),
         ("ArrayMore.bf", include_str!("../bf/ArrayMore.bf")),
         ("BumpAllocator.bf", include_str!("../bf/BumpAllocator.bf")),
         ("Diagnostics.bf", include_str!("../bf/Diagnostics.bf")),
@@ -152,31 +166,54 @@ pub fn left_out_unless(file: &str) -> Option<&'static [&'static str]> {
         "RefCounted.bf" => &["RefCounted"],
         "ScopeCStr.bf" => &["ToScopeCStr"],
         "FormatObjects.bf" => &["params"],
+        "FormatMore.bf" | "CharText.bf" => &[],
         "FormatOwn.bf" => &["IFormattable", ":Q}", "DateTime"],
         "Random.bf" => &["Random", "gRand"],
-        "Diagnostics.bf" => &["Debug", "Stopwatch"],
+        "Diagnostics.bf" => &["Debug", "Stopwatch", ".Elapsed.", ".Elapsed)", ".Elapsed;", ".Elapsed,", ".Elapsed ", ".Elapsed}"],
         "Threading.bf" => &["Thread", "Monitor", "WaitEvent"],
-        "Interlocked.bf" => &["Interlocked"],
-        "IO.bf" => &["File", "Directory", "Stream", "Path", "Environment", "Encoding"],
+        "Interlocked.bf" => &["Interlocked", "Volatile"],
+        "IO.bf" => &[
+            "File", "Directory", "Stream", "Path", "Environment", "Encoding", "WriteAllLines", "HasExtension", "IsDirectorySeparatorChar",
+        ],
+        "FileMore.bf" => &[
+            "File.ReadAll(", "File.WriteAll(", "WriteAllLines", "File.Move", "File.Copy", "Directory.Move", "StreamReader", "GetRelativePath",
+            "GetTempFileName", "HasExtension", "IsDirectorySeparatorChar",
+        ],
+        "FileTime.bf" => &["GetLastWriteTime"],
         "MemoryStream.bf" => &["MemoryStream"],
-        "TimeSpan.bf" => &["TimeSpan", "DateTime"],
-        "DateTime.bf" => &["DateTime", "DayOfWeek"],
+        "TimeSpan.bf" => &[
+            "TimeSpan", "DateTime", "DayOfWeek", "GetLastWriteTime", ".Elapsed.", ".Elapsed)", ".Elapsed;", ".Elapsed,", ".Elapsed ", ".Elapsed}",
+        ],
+        "StopwatchSpan.bf" => &[".Elapsed.", ".Elapsed)", ".Elapsed;", ".Elapsed,", ".Elapsed ", ".Elapsed}"],
+        "DateTime.bf" => &["DateTime", "DayOfWeek", "GetLastWriteTime"],
         "EnvironmentMore.bf" => &["EnvironmentVariable", "Environment.Exit"],
         "ProgramArgs.bf" => &["String[]"],
         "BumpAllocator.bf" => &["BumpAllocator", "ListWithAlloc", "StringWithAlloc"],
         "Reflect.bf" => &[
-            "GetMethods", "GetFields", "GetField(\"", "GetMethod(\"", "Variant", "BaseType", "GetGenericArg",
-            "IsGenericType", "GenericParamCount",
+            "GetMethods", "GetFields", "GetField(\"", "GetMethod(\"", "CustomAttribute<", "CustomAttributes<", "Variant", "BaseType", "IsSubtypeOf", "ImplementsInterface", "CreateObject", "GetFullName", "GetGenericArg",
+            "IsGenericType", "GenericParamCount", "SplitList",
         ],
-        "ComptimeInfo.bf" => &["GetField", "GetMethod", "ComptimeFieldInfo", "ComptimeMethodInfo", "MethodError"],
+        "CustomAttributes.bf" => &["CustomAttributes<"],
+        "ComptimeInfo.bf" => &["SplitList", "GetField", "GetMethod", "ComptimeFieldInfo", "ComptimeMethodInfo", "MethodError"],
         "Array.bf" => &["Array."],
         // (IO.bf and EnumNames.bf use it.)
-        "Split.bf" => &["Split", "Enum.Parse", "File", "Directory", "Stream", "Path", "Environment", "Encoding"],
+        "Split.bf" => &[
+            "Split", "Enum.Parse", "File", "Directory", "Stream", "Path", "Environment", "Encoding", "WriteAllLines", "HasExtension",
+            "IsDirectorySeparatorChar",
+        ],
         "ArrayMore.bf" => &[".CopyTo(", ".IndexOf", ".Contains", ".SetAll(", ".CArray("],
         "Pool.bf" | "Handle.bf" => &["Pool", "Handle"],
         "HashSet.bf" => &["HashSet"],
         "IDisposable.bf" => &["IDisposable", "Monitor", "Thread", "WaitEvent"],
         "Queue.bf" => &["Queue"],
+        "TextEscape.bf" => &["Escape(", "Unescape("],
+        "Version.bf" => &["Version"],
+        "ICollection.bf" => &["ICollection"],
+        "ParseAs.bf" => &["IParseable"],
+        "HashCode.bf" => &["HashCode."],
+        "ConsoleColor.bf" => &["ConsoleColor", "ForegroundColor", "BackgroundColor", "ResetColor", "Console.Clear"],
+        "BitConverter.bf" => &["BitConverter"],
+        "SplitList.bf" => &["SplitList"],
         "Probe.bf" => &["Probe"],
         "Option.bf" => &["Option"],
         "TextMore.bf" => &["CopyTo", "Slice(", 
@@ -191,7 +228,7 @@ pub fn left_out_unless(file: &str) -> Option<&'static [&'static str]> {
             "SetAll", "BinarySearch", "ClearAndDeleteItems", "GrowUnin", "GrowUnit", ".Insert(", "RemoveRangeFast", ".Set(",
         ],
         "ListFrom.bf" => &[".Split(", ".Keys", ".Values", "Enumerator"],
-        "DictionaryMore.bf" => &["GetValue", "ContainsValue", "GetAndRemove", "TryGet("],
+        "DictionaryMore.bf" => &["GetValue", "ContainsValue", "GetAndRemove", "TryGet(", "TryGetRef("],
         "DictionaryAlt.bf" => &["KeyAlt", "ValueAlt", "GetAlt", "RefAlt", "RemoveAlt", "TryAddAlt"],
         "EnumNames.bf" => &["Enum.Parse"],
         "MathMore.bf" => &[
@@ -202,12 +239,49 @@ pub fn left_out_unless(file: &str) -> Option<&'static [&'static str]> {
     })
 }
 
+/// N43: whether a program has a character of more than one byte (CharText.bf).
+pub fn has_wide_char(src: &str) -> bool {
+    ["char32", "char16", "'\\u"].iter().any(|w| src.contains(w)) || src.as_bytes().windows(2).any(|w| w[0] == b'\'' && w[1] >= 0x80)
+}
+
+/// N43: whether a program has a format that FormatMore.bf is for: in a hole,
+/// `{x:+0;-0}`, or as a text of its own, `n.ToString(s, "0.0%", null)`.
+pub fn has_rare_format(src: &str) -> bool {
+    let rare = |spec: &str| {
+        let mut c = spec.chars();
+        let first = c.next().unwrap_or('0');
+        let rest = c.as_str();
+        match first.is_ascii_alphabetic() && rest.chars().all(|c| c.is_ascii_digit()) {
+            true => matches!(first, 'C' | 'c') || matches!(first, 'G' | 'g') && !rest.is_empty(),
+            false => spec.contains(['0', '#']) && !spec.chars().all(|c| matches!(c, '0' | '#' | '.' | ','))
+                || spec.contains([',']) && spec.trim_end_matches(',').ends_with(['0', '#']) && spec.ends_with(','),
+        }
+    };
+    let hole = |at: usize| {
+        let rest = &src[at + 1..];
+        let end = rest.find(['}', '\n']).unwrap_or(0);
+        rare(&rest[..end]) && {
+            let line = &src[src[..at].rfind('\n').map_or(0, |n| n + 1)..at];
+            line.rfind('{').is_some_and(|o| !line[o..].contains('}')) && line.contains('"')
+        }
+    };
+    src.match_indices(':').any(|(at, _)| hole(at))
+        || src.split('"').skip(1).any(|t| {
+            t.contains(['0', '#']) && t.len() < 40 && t.chars().all(|c| matches!(c, '0' | '#' | '.' | ',' | ';' | '%' | '+' | '-' | '(' | ')' | 'E' | 'e' | ' ')) && rare(t)
+                || matches!(t.as_bytes(), [b'G' | b'g', b'0'..=b'9', ..] if rare(t)) && t.len() < 4
+        })
+}
+
 /// N42: libraries that a program names by their namespace; they are compiled
 /// as files of the program.
 pub const LIBRARIES: &[(&str, &str, &str)] = &[("System.Linq", "Linq.bf", include_str!("../bf/Linq.bf"))];
 
 /// Methods of our `List` that upstream's has not.
 pub const LIST_OWN: &[&str] = &["First", "Last", "Reverse", "Map", "Filter", "Fold"];
+
+/// N43: files of the prelude that count as the program's own for the list
+/// below: what they name is there where they are.
+pub const NAMING: &[&str] = &["FileMore.bf", "FileTime.bf", "ParseAs.bf"];
 
 /// N38: methods of the prelude that neither it nor the compiler calls. A
 /// program whose text has none of these names is compiled without them: most
@@ -220,7 +294,7 @@ pub const UNUSED_METHODS: &[&str] = &[
     "GetFileName", "GetFileNameWithoutExtension", "GetFiles", "GetFullPath", "GetMethodCount", "GetOffset",
     "GetParamCount", "GetParamName", "GetProcessId", "GetSize", "GetStrArg", "GetSymbol", "GetTempPath",
     "GetTimestamp", "GetTotalAllocSize", "GetTypeId", "GetValueOrDefault", "IgnoreError", "IsControl", "IsFinite", "IsInfinity",
-    "IsLetterOrDigit", "IsLower", "IsNaN", "IsNegative", "IsNullOrEmpty", "IsNumber", "IsUpper",
+    "IsLetterOrDigit", "IsLower", "IsNaN", "IsNegative", "IsNegativeInfinity", "IsNullOrEmpty", "IsNumber", "IsPositiveInfinity", "IsSubnormal", "IsUpper",
     "Last", "Load", "Map", "MoveMask", "Parse", "PopBack", "PopFront", "RSqrt", "ReadLine",
     "ReadToEnd", "RemoveAtFast", "RemoveFast", "RemoveFromEnd", "RemoveFromStart", "RemoveRange", "Reset", "Restart", "Reverse", "Select", "Sign",
     "Sleep", "Slice", "Sort", "Split", "StartNew", "Stop", "Store", "StrEq", "ToArray", "ToRawData", "Trim",
@@ -247,7 +321,7 @@ mod tests {
         let (mut bf, mut rs) = (Vec::new(), Vec::new());
         read(&here.join("bf"), "bf", &mut bf);
         // (A library counts as a file of the program that asks for it.)
-        bf.retain(|(file, _)| !super::LIBRARIES.iter().any(|(_, f, _)| f == file));
+        bf.retain(|(file, _)| !super::LIBRARIES.iter().any(|(_, f, _)| f == file) && !super::NAMING.contains(&file.as_str()));
         read(&here.join(".."), "rs", &mut rs);
         let word = |c: char| c.is_alphanumeric() || c == '_';
         let is_word = |text: &str, at: usize, n: usize| {

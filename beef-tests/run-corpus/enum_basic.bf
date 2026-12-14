@@ -6,6 +6,6 @@ class Program {
 	public static int32 Main() {
 		Color c = Color.Blue;   // 2
 		Dir d = Dir.West;       // 3
-		return c + d;           // 2 + 3 = 5
+		return (int32)c + (int32)d; // 2 + 3 = 5
 	}
 }

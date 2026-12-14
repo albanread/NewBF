@@ -36,6 +36,8 @@ struct Var<'a> {
     touched: bool,
     /// It has its value for good, as upstream has it.
     done: bool,
+    /// It refers to what it holds: an object, a pointer, an array.
+    refers: bool,
 }
 
 /// Which variables are older than the branch or the loop being read: those
@@ -56,6 +58,8 @@ struct Flow<'a, 'c, 'i, 'x> {
     consts: Vec<(&'a str, Option<bool>)>,
     /// The `out` parameters, by their number in `vars`.
     outs: usize,
+    /// The fields to fill in, the same way.
+    fields: std::ops::Range<usize>,
     ret_at: Span,
     at: Unset,
     /// What is unset where each loop or `switch` is left: its label, whether
@@ -66,6 +70,10 @@ struct Flow<'a, 'c, 'i, 'x> {
     objects: Vec<&'a str>,
     /// Reading the condition of an `if`.
     in_if: bool,
+    /// Inside a `defer`: how many loops are around it.
+    deferred: Option<usize>,
+    /// Which of `exits` are those of a `switch`.
+    switches: Vec<usize>,
     _x: std::marker::PhantomData<&'x ()>,
 }
 
@@ -101,18 +109,32 @@ impl<'a> Checker<'a, '_> {
         }
         let outs = std::mem::take(&mut self.outs);
         let n = outs.len();
+        // N43: and the fields that a struct's constructor has to fill in; a
+        // parameter of the name stands before them.
+        let (fields, params) = std::mem::take(&mut self.fields);
         let mut f = Flow {
             c: self,
-            vars: outs.iter().map(|o| Var { name: o, at: body.span(), reported: false, touched: false, done: false }).collect(),
-            scope: outs.iter().enumerate().map(|(i, o)| (*o, Some(i))).collect(),
+            vars: outs
+                .iter()
+                .copied()
+                .chain(fields.iter().map(|f| (*f, false)))
+                .map(|(name, refers)| Var { name, at: body.span(), reported: false, touched: false, done: false, refers })
+                .collect(),
+            scope: (fields.iter().enumerate().map(|(i, f)| (*f, Some(n + i))))
+                .chain(params.into_iter().map(|p| (p, None)))
+                .chain(outs.iter().enumerate().map(|(i, o)| (o.0, Some(i))))
+                .collect(),
             consts: Vec::new(),
             outs: n,
+            fields: n..n + fields.len(),
             ret_at: body.span(),
-            at: Some((0..n).collect()),
+            at: Some((0..n + fields.len()).collect()),
             exits: Vec::new(),
             region: Region { from: None, inner_else: false },
             objects: Vec::new(),
             in_if: false,
+            deferred: None,
+            switches: Vec::new(),
             _x: std::marker::PhantomData,
         };
         f.stmt(body);
@@ -167,7 +189,7 @@ impl<'a> Flow<'a, '_, '_, '_> {
         let n = self.text(s);
         let Some(id) = self.scope.iter().rev().find(|(m, _)| *m == n).and_then(|(_, v)| *v) else { return };
         let v = &self.vars[id];
-        if v.done || part && v.touched {
+        if v.done || part && v.touched || self.fields.contains(&id) {
             return;
         }
         if self.at.as_ref().is_some_and(|a| a.contains(&id)) && !v.reported {
@@ -185,6 +207,35 @@ impl<'a> Flow<'a, '_, '_, '_> {
             self.vars[v].reported = true;
             let n = self.vars[v].name;
             self.c.refuse(self.ret_at, format!("the method can end here without a value for the `out` parameter `{n}`"));
+        }
+        let Some(at) = &self.at else { return };
+        let left: Vec<usize> = at.iter().copied().filter(|v| self.fields.contains(v) && !self.vars[*v].reported).collect();
+        if !left.is_empty() {
+            let names: Vec<String> = left.iter().map(|&v| format!("`{}`", self.vars[v].name)).collect();
+            left.iter().for_each(|&v| self.vars[v].reported = true);
+            let m = format!("the constructor of a struct gives every field a value, and can end here without one for {}", names.join(", "));
+            self.c.refuse(self.ret_at, m);
+        }
+    }
+
+    /// All the fields may have their values now: `this` was given away.
+    fn filled(&mut self) {
+        if let Some(at) = &mut self.at
+            && !self.fields.is_empty()
+        {
+            at.retain(|v| !self.fields.contains(v));
+        }
+    }
+
+    /// The field `name` of `this` is set (or a property, which sets what it
+    /// likes).
+    fn set_own(&mut self, name: &'a str) {
+        if let Some(v) = self.fields.clone().find(|&v| self.vars[v].name == name) {
+            if let Some(at) = &mut self.at {
+                at.retain(|x| *x != v);
+            }
+        } else if self.c.own_method(name) {
+            self.filled();
         }
     }
 
@@ -234,8 +285,10 @@ impl<'a> Flow<'a, '_, '_, '_> {
                     }
                     (Some(t), None) if self.needs_value(t) => {
                         let id = self.vars.len();
-                        self.vars.push(Var { name: text, at: *name, reported: false, touched: false, done: false });
+                        self.vars.push(Var { name: text, at: *name, reported: false, touched: false, done: false, refers: false });
                         self.scope.push((text, Some(id)));
+                        let held = self.c.ix.ty(t, &self.c.place);
+                        self.vars[id].refers = self.c.refers(&held);
                         self.objects.retain(|o| *o != text);
                         if self.c.is_class(&self.c.ix.ty(t, &self.c.place)) {
                             self.objects.push(text);
@@ -347,11 +400,15 @@ impl<'a> Flow<'a, '_, '_, '_> {
                     self.expr(e);
                 }
                 self.ret_at = s.span();
+                if self.deferred.is_some() {
+                    self.c.refuse(s.span(), "a `defer` cannot have a `return` in it".into());
+                }
                 self.leaves();
                 self.at = None;
             }
             Stmt::Break { label, .. } => {
                 let l = label.map(|l| self.text(l));
+                self.jumps(s.span(), "break", l);
                 let at = self.at.take();
                 let to = match l {
                     Some(l) => self.exits.iter_mut().rev().find(|(n, _, _)| *n == Some(l)),
@@ -361,11 +418,16 @@ impl<'a> Flow<'a, '_, '_, '_> {
                     states.push(at);
                 }
             }
-            Stmt::Continue { .. } => self.at = None,
+            Stmt::Continue { label, .. } => {
+                self.jumps(s.span(), "continue", label.map(|l| self.text(l)));
+                self.at = None;
+            }
             Stmt::Defer { body, .. } => {
                 // It runs later; what it sets is not set yet.
                 let before = self.at.clone();
+                let was = self.deferred.replace(self.exits.len());
                 self.scoped(body);
+                self.deferred = was;
                 self.at = before;
             }
             Stmt::Switch { scrutinee, arms, span } => self.switch(*span, scrutinee, arms),
@@ -373,6 +435,26 @@ impl<'a> Flow<'a, '_, '_, '_> {
             Stmt::Empty(_) | Stmt::YieldReturn { .. } | Stmt::YieldBreak { .. } | Stmt::Error(_) => {}
         }
         // `goto`-like leaving by a call that does not come back is in `expr`.
+    }
+
+    /// N43: a `break` or a `continue` has a loop around it to leave.
+    fn jumps(&mut self, at: Span, word: &str, label: Option<&str>) {
+        // (A mixin's is of the loop that it is put into.)
+        if self.c.in_mixin() {
+            return;
+        }
+        let to = match label {
+            Some(l) => self.exits.iter().rposition(|(n, _, _)| *n == Some(l)),
+            None => self.exits.iter().enumerate().rposition(|(i, (_, is_loop, _))| *is_loop && !(word == "continue" && self.switches.contains(&i))),
+        };
+        match (to, label) {
+            (None, Some(l)) => self.c.refuse(at, format!("`{word} {l}`: nothing around it is called `{l}`")),
+            (None, None) => self.c.refuse(at, format!("`{word}` has no loop around it to leave")),
+            (Some(n), _) if self.deferred.is_some_and(|d| n < d) => {
+                self.c.refuse(at, format!("a `defer` cannot have a `{word}` in it that leaves it"));
+            }
+            _ => {}
+        }
     }
 
     /// The innermost loop or block ends: its `break`s meet here.
@@ -386,9 +468,14 @@ impl<'a> Flow<'a, '_, '_, '_> {
 
     /// `name: while (…)`
     fn label_of(&self, s: Span) -> Option<&'a str> {
-        let b = self.c.src.get(..s.lo as usize)?.trim_end().strip_suffix(':')?.trim_end();
+        let b = crate::lower::before_comments(self.c.src.get(..s.lo as usize)?)?.trim_end();
         let i = b.rfind(|c: char| !c.is_alphanumeric() && c != '_').map_or(0, |i| i + 1);
         let before = b[..i].trim_end();
+        // (A line's comment before it.)
+        let before = match before.rfind('\n').map_or(before, |n| &before[n + 1..]) {
+            l if l.contains("//") => "",
+            _ => before,
+        };
         // (`case x:` before a block is no label.)
         (!b[i..].is_empty() && (before.is_empty() || before.ends_with([';', '{', '}', ':', '/', ')']))).then_some(&b[i..])
     }
@@ -399,6 +486,7 @@ impl<'a> Flow<'a, '_, '_, '_> {
         let mut out: Unset = None;
         let mut falls: Unset = None;
         // `break` in an arm leaves the `switch`.
+        self.switches.push(self.exits.len());
         self.exits.push((self.label_of(span), true, Vec::new()));
         let mut default = false;
         let mut dots = false;
@@ -434,6 +522,7 @@ impl<'a> Flow<'a, '_, '_, '_> {
             out = meet(out, start);
         }
         self.at = out;
+        self.switches.pop();
         self.leave();
     }
 
@@ -496,8 +585,23 @@ impl<'a> Flow<'a, '_, '_, '_> {
     /// The place an assignment writes to.
     fn target(&mut self, e: &'a Expr) {
         match e {
-            Expr::Ident(s) => self.set(self.c.text(*s)),
+            Expr::Ident(s) => {
+                let n = self.c.text(*s);
+                if self.fields.is_empty() || self.scope.iter().any(|(m, _)| *m == n) { self.set(n) } else { self.set_own(n) }
+            }
+            Expr::This(_) => self.filled(),
+            Expr::Member { base, name, .. } if matches!(**base, Expr::This(_)) && !self.fields.is_empty() => self.set_own(self.c.text(*name)),
             Expr::Paren { inner, .. } => self.target(inner),
+            // `n.x = 1` and `a[0] = 1` through a reference write to what it
+            // refers to, so it needs its value first.
+            Expr::Member { base, .. } | Expr::Index { base, .. } if self.referred(base).is_some() => {
+                if let Expr::Index { args, .. } = e {
+                    args.iter().for_each(|a| self.expr(a));
+                }
+                if let Some(s) = self.referred(base) {
+                    self.read_as(s, true);
+                }
+            }
             // A struct filled in field by field: as if all at once.
             Expr::Member { base, .. } => self.target(base),
             Expr::Index { base, args, .. } => {
@@ -506,6 +610,37 @@ impl<'a> Flow<'a, '_, '_, '_> {
             }
             Expr::Tuple { elems, .. } => elems.iter().for_each(|a| self.target(a)),
             e => self.expr(e),
+        }
+    }
+
+    /// The variable that `e` is, or is a part of, where that is a class's, a
+    /// pointer or an array.
+    fn referred(&self, e: &'a Expr) -> Option<Span> {
+        match e {
+            Expr::Ident(s) => {
+                let n = self.text(*s);
+                let id = self.scope.iter().rev().find(|(m, _)| *m == n)?.1?;
+                self.vars[id].refers.then_some(*s)
+            }
+            Expr::Paren { inner, .. } => self.referred(inner),
+            Expr::Member { base, .. } | Expr::Index { base, .. } => self.referred(base),
+            _ => None,
+        }
+    }
+
+    /// N43: what the right side of an `&&` or a `||` declared (the names from
+    /// `n` on) has no value where that side was not read. (Upstream refuses
+    /// to declare anything there.)
+    fn skipped(&mut self, n: usize, at: &mut Unset) {
+        let Some(at) = at else { return };
+        for (name, id) in &mut self.scope[n..] {
+            let id = *id.get_or_insert_with(|| {
+                self.vars.push(Var { name, at: self.ret_at, reported: false, touched: false, done: false, refers: false });
+                self.vars.len() - 1
+            });
+            if !at.contains(&id) {
+                at.push(id);
+            }
         }
     }
 
@@ -522,9 +657,11 @@ impl<'a> Flow<'a, '_, '_, '_> {
                 (b, a)
             }
             Expr::Binary { op: BinOp::And, lhs, rhs, .. } => {
-                let (yes, no) = self.cond(lhs);
+                let (yes, mut no) = self.cond(lhs);
                 self.at = yes.clone();
+                let n = self.scope.len();
                 let (yes2, no2) = self.cond(rhs);
+                self.skipped(n, &mut no);
                 if self.in_if {
                     return (yes2, meet(no, no2));
                 }
@@ -534,9 +671,11 @@ impl<'a> Flow<'a, '_, '_, '_> {
                 (yes2, meet(no, no2))
             }
             Expr::Binary { op: BinOp::Or, lhs, rhs, .. } => {
-                let (yes, no) = self.cond(lhs);
+                let (mut yes, no) = self.cond(lhs);
                 self.at = no;
+                let n = self.scope.len();
                 let (yes2, no) = self.cond(rhs);
+                self.skipped(n, &mut yes);
                 (meet(yes, yes2), no)
             }
             e => {
@@ -650,6 +789,16 @@ impl<'a> Flow<'a, '_, '_, '_> {
                 if matches!(word, "nameof" | "comptype" | "decltype" | "rettype" | "default" | "typeof" | "sizeof" | "alignof" | "strideof") {
                     return;
                 }
+                if !self.fields.is_empty()
+                    && match &**callee {
+                        Expr::Ident(s) => self.c.own_method(self.c.text(*s)),
+                        Expr::Generic { .. } => true,
+                        Expr::Member { base, .. } => matches!(**base, Expr::This(_) | Expr::Base(_)),
+                        _ => false,
+                    }
+                {
+                    self.filled();
+                }
                 match &**callee {
                     // A method's name, unless it is a variable.
                     Expr::Generic { .. } => {}
@@ -658,7 +807,12 @@ impl<'a> Flow<'a, '_, '_, '_> {
                     Expr::Member { base, .. } => self.receiver(base),
                     c => self.expr(c),
                 }
-                args.iter().for_each(|a| self.expr(a));
+                for a in args {
+                    match a {
+                        Expr::Ident(s) if self.c.after_word(*s, "var") || self.c.after_word(*s, "let") => self.declare(self.c.text(*s)),
+                        a => self.expr(a),
+                    }
+                }
                 let n = match &**callee {
                     Expr::Ident(s) => self.text(*s),
                     Expr::Member { name, .. } => self.text(*name),
@@ -670,6 +824,7 @@ impl<'a> Flow<'a, '_, '_, '_> {
             }
             Expr::MixinCall { callee, args, .. } => {
                 // It may set what it is given, and it may not come back.
+                self.filled();
                 for a in args {
                     match a {
                         Expr::Ident(s) => self.set(self.c.text(*s)),
@@ -689,13 +844,19 @@ impl<'a> Flow<'a, '_, '_, '_> {
                 self.expr(base);
                 args.iter().for_each(|a| self.expr(a));
             }
+            Expr::This(_) => self.filled(),
             Expr::Member { base, .. } => match &**base {
+                Expr::This(_) => {}
                 // Upstream does not look at the object a member is read of.
                 Expr::Ident(s) if self.is_object(*s) => self.read_as(*s, true),
                 b => self.receiver(b),
             },
             Expr::Prefix { kw, operand, .. } => match kw {
                 PrefixKw::Out => self.out(operand),
+                PrefixKw::Ref | PrefixKw::Mut if !self.fields.is_empty() => {
+                    self.expr(operand);
+                    self.target(operand);
+                }
                 PrefixKw::Sizeof | PrefixKw::Alignof | PrefixKw::Strideof | PrefixKw::Typeof | PrefixKw::Nameof | PrefixKw::Comptype | PrefixKw::Default => {}
                 PrefixKw::New | PrefixKw::Scope | PrefixKw::Append | PrefixKw::Box => self.made(operand),
                 _ => self.expr(operand),
@@ -725,7 +886,7 @@ impl<'a> Flow<'a, '_, '_, '_> {
                 }
             }
             // It runs later, or elsewhere.
-            Expr::Lambda { .. } => {}
+            Expr::Lambda { span, params, body } => self.lambda(*span, params, body),
             Expr::Interp { parts, .. } => {
                 for p in parts {
                     if let InterpPart::Hole(h) = p {
@@ -745,6 +906,37 @@ impl<'a> Flow<'a, '_, '_, '_> {
     /// Whether the name is a variable that holds an object.
     fn is_object(&self, s: Span) -> bool {
         self.objects.contains(&self.text(s))
+    }
+
+    /// N43: a lambda copies the variables that it reads where it is made, so
+    /// they have their values by then. (One with a `[&]` before it refers to
+    /// them, and may come first.)
+    fn lambda(&mut self, span: Span, params: &'a [Span], body: &'a Stmt) {
+        let src = self.c.src;
+        let listed = src.get(..span.lo as usize).is_none_or(|b| b.trim_end().ends_with(']'));
+        let head = self.text(span).split("=>").next().unwrap_or("").trim_start();
+        if listed || head.starts_with('[') || params.is_empty() && !matches!(head.trim_end(), "" | "()") {
+            return;
+        }
+        let Some(at) = self.at.clone() else { return };
+        let fields = std::mem::replace(&mut self.fields, 0..0);
+        let outs = std::mem::take(&mut self.outs);
+        let exits = std::mem::take(&mut self.exits);
+        let switches = std::mem::take(&mut self.switches);
+        let deferred = self.deferred.take();
+        let marks: Vec<(bool, bool)> = self.vars.iter().map(|v| (v.touched, v.done)).collect();
+        let ret_at = self.ret_at;
+        self.at = Some(at.iter().copied().filter(|v| !fields.contains(v)).collect());
+        let n = self.scope.len();
+        params.iter().for_each(|p| self.declare(self.c.text(*p)));
+        self.within(|f| f.stmt(body));
+        self.scope.truncate(n);
+        for (v, (touched, done)) in self.vars.iter_mut().zip(marks) {
+            (v.touched, v.done) = (touched, done);
+        }
+        self.ret_at = ret_at;
+        (self.fields, self.outs, self.exits) = (fields, outs, exits);
+        (self.switches, self.deferred, self.at) = (switches, deferred, Some(at));
     }
 
     /// What is after `new`: a type, with arguments.

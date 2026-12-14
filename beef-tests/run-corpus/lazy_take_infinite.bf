@@ -6,7 +6,7 @@
 class Program {
 	[Coroutine]
 	public static List<int32> Naturals() {
-		var i = 0;
+		int32 i = 0;
 		while (true) {
 			i = i + 1;
 			yield return i;

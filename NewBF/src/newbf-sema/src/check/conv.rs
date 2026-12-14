@@ -130,7 +130,7 @@ impl<'a> Index<'a> {
                     if self.is_typed_prim(*i) && within == Some(*i) {
                         return Maybe;
                     }
-                    if ops { self.by_operator(v, to) } else { No }
+                    if ops { self.by_operator(v, to, false) } else { No }
                 }
                 _ => Maybe,
             },
@@ -152,14 +152,14 @@ impl<'a> Index<'a> {
                 Ty::Prim(_) => No,
                 Ty::Sized(..) => Maybe,
                 Ty::Named(..) if name(from) == "String" && **inner == Ty::Prim(Prim::C8) => Yes,
-                Ty::Named(..) if ops => self.by_operator(v, to),
+                Ty::Named(..) if ops => self.by_operator(v, to, false),
                 _ => No,
             },
             Ty::Array(a, _) => match from {
                 Ty::Null => Yes,
                 Ty::Array(b, _) if a.is_unknown() || b.is_unknown() => Maybe,
                 Ty::Array(..) | Ty::Prim(_) | Ty::Ptr(_) => No,
-                Ty::Named(..) if ops => self.by_operator(v, to),
+                Ty::Named(..) if ops => self.by_operator(v, to, false),
                 Ty::Sized(..) | Ty::Tuple(_) | Ty::Nullable(_) | Ty::Named(..) => No,
                 _ => Maybe,
             },
@@ -171,7 +171,7 @@ impl<'a> Index<'a> {
             Ty::Tuple(a) => match from {
                 Ty::Tuple(b) if a.len() != b.len() => No,
                 Ty::Tuple(_) => Maybe,
-                Ty::Named(..) if ops => self.by_operator(v, to),
+                Ty::Named(..) if ops => self.by_operator(v, to, false),
                 Ty::Named(..) | Ty::Prim(_) | Ty::Ptr(_) | Ty::Array(..) => No,
                 _ => Maybe,
             },
@@ -205,6 +205,11 @@ impl<'a> Index<'a> {
             },
             (Ty::Sized(a, _), _) => self.ptr_conv(a, to),
             (Ty::Named(a, _), Ty::Named(b, _)) if self.derives(*a, *b) == Yes => Yes,
+            (Ty::Tuple(a), Ty::Tuple(b)) => {
+                let each = |(a, b): (&(_, Ty), &(_, Ty))| self.converts(&Val::of(a.1.clone()), &b.1, None) == No;
+                if a.len() != b.len() || a.iter().zip(b.iter()).any(each) { No } else { Maybe }
+            }
+            (Ty::Tuple(_), Ty::Prim(_)) | (Ty::Prim(_), Ty::Tuple(_)) => No,
             (Ty::Tuple(_), _) | (_, Ty::Tuple(_)) => Maybe,
             // (How a function's `ref` parameters are written is not kept.)
             (Ty::Fn { .. }, _) | (_, Ty::Fn { .. }) => Maybe,
@@ -236,6 +241,45 @@ impl<'a> Index<'a> {
         if sure { No } else { Maybe }
     }
 
+    /// N43: whether `t`, which is or derives from a `b`, is only a `b` of
+    /// other arguments than `args` (a `Box<float>` is no `IFace<int>`).
+    pub fn of_others(&self, t: &Ty, b: usize, args: &[Ty]) -> bool {
+        if args.is_empty() || !args.iter().all(is_plain) {
+            return false;
+        }
+        let (mut todo, mut seen, mut other) = (vec![t.clone()], Vec::new(), false);
+        while let Some(t) = todo.pop() {
+            let Ty::Named(i, a) = &t else { continue };
+            if *i == b {
+                if **a == *args || !a.iter().all(is_plain) || a.len() != args.len() {
+                    return false;
+                }
+                other = true;
+                continue;
+            }
+            if seen.contains(&t) || seen.len() > 60 {
+                continue;
+            }
+            let d = &self.decls[*i];
+            for p in &d.parts {
+                let mut at = self.place_in(*i, *p);
+                let src = self.src(p.file);
+                at.decl = d.outer;
+                let names = p.td.generic_params.iter().map(|g| g.name.text(src));
+                let map: Vec<(&str, Ty)> = names.chain(d.gps.iter().copied()).zip(a.iter().chain(a.iter()).cloned()).collect();
+                at.gps.extend(d.gps.iter().copied());
+                for base in &p.td.bases {
+                    match self.resolve(base, &at) {
+                        Found::Ty(t) => todo.push(t.subst(&map)),
+                        _ => return false,
+                    }
+                }
+            }
+            seen.push(t);
+        }
+        other
+    }
+
     fn to_named(&self, v: &Val, to: &Ty, id: usize, args: &Rc<[Ty]>, within: Option<usize>, ops: bool) -> Tri {
         let d = &self.decls[id];
         let corlib = !self.files[d.file].user;
@@ -251,7 +295,7 @@ impl<'a> Index<'a> {
             if d.is(TypeKind::Interface) {
                 return Maybe;
             }
-            return if ops { self.by_operator(v, to) } else { No };
+            return if ops { self.by_operator(v, to, false) } else { No };
         }
         if *from == Ty::Null {
             // (`Type` is a class upstream and a struct here; a `StringView`
@@ -261,8 +305,16 @@ impl<'a> Index<'a> {
             } else if corlib || !ops {
                 Maybe
             } else {
-                self.by_operator(v, to)
+                self.by_operator(v, to, false)
             };
+        }
+        if corlib
+            && d.name == "Index"
+            && let Ty::Named(f, _) = from
+            && *f != id
+            && !self.is_typed_prim(*f)
+        {
+            return No;
         }
         // The types the corlib builds in.
         if corlib
@@ -293,7 +345,7 @@ impl<'a> Index<'a> {
                     if same {
                         return Maybe;
                     }
-                    return if ops { self.by_operator(v, to) } else { No };
+                    return if ops { self.by_operator(v, to, false) } else { No };
                 }
                 let fd = &self.decls[*f];
                 // One `Result` of another, without its error.
@@ -302,6 +354,9 @@ impl<'a> Index<'a> {
                 }
                 let derives = self.derives(*f, id);
                 if derives == Yes {
+                    if d.is(TypeKind::Interface) && self.of_others(from, id, args) {
+                        return if ops { self.by_operator(v, to, false) } else { No };
+                    }
                     return Yes;
                 }
                 // (An interface implemented by what the compiler writes.)
@@ -312,7 +367,7 @@ impl<'a> Index<'a> {
                 if within == Some(id) && self.is_typed_prim(id) && self.is_typed_prim(*f) {
                     return Maybe;
                 }
-                derives_or(derives, if ops { self.by_operator(v, to) } else { No })
+                derives_or(derives, if ops { self.by_operator(v, to, false) } else { No })
             }
             Ty::Prim(p) => {
                 if self.is_typed_prim(id) {
@@ -326,19 +381,24 @@ impl<'a> Index<'a> {
                 if d.is(TypeKind::Interface) {
                     return Maybe;
                 }
-                if ops { self.by_operator(v, to) } else { No }
+                if ops { self.by_operator(v, to, false) } else { No }
             }
             Ty::Array(..) if d.name == "IEnumerator" && !self.files[d.file].user => No,
             Ty::Array(..) | Ty::Ptr(_) if d.is(TypeKind::Interface) => Maybe,
             Ty::Array(..) | Ty::Ptr(_) | Ty::Tuple(_) | Ty::Nullable(_) | Ty::Sized(..) => {
-                if ops { self.by_operator(v, to) } else { No }
+                if ops { self.by_operator(v, to, false) } else { No }
             }
             _ => Maybe,
         }
     }
 
     /// A conversion operator of either type, or of a type they derive from.
-    fn by_operator(&self, v: &Val, to: &Ty) -> Tri {
+    /// Whether it is an operator for sure that makes a `to` of `v`.
+    pub fn converted_by(&self, v: &Val, to: &Ty) -> bool {
+        self.by_operator(v, to, false) == Yes
+    }
+
+    fn by_operator(&self, v: &Val, to: &Ty, cast: bool) -> Tri {
         let mut best = No;
         for owner in [&v.ty, to] {
             let Ty::Named(id, _) = owner else { continue };
@@ -352,8 +412,7 @@ impl<'a> Index<'a> {
                         let Member::Method { modifiers, return_ty, name, generic_params, params, .. } = m else { continue };
                         let Some(rest) = name.text(src).strip_prefix("operator") else { continue };
                         if !rest.trim_start().starts_with(|c: char| c.is_alphabetic() || c == '_' || c == '(')
-                            || has(modifiers, Modifier::Explicit)
-                            || rest.contains("explicit")
+                            || !cast && (has(modifiers, Modifier::Explicit) || rest.contains("explicit"))
                         {
                             continue;
                         }
@@ -369,7 +428,13 @@ impl<'a> Index<'a> {
                             Some(p) => self.conv(v, &ty(&p.ty), None, false),
                             None => Maybe,
                         };
-                        let gives = self.conv(&Val::of(ty(return_ty)), to, None, false);
+                        let ret = ty(return_ty);
+                        // (A cast of what it gives: between numbers, enums and pointers.)
+                        let plain = |t: &Ty| !matches!(t, Ty::Named(i, _) if self.decls[*i].is(TypeKind::Class));
+                        let gives = match self.conv(&Val::of(ret.clone()), to, None, false) {
+                            No if cast && plain(&ret) && plain(to) && !matches!((&ret, to), (Ty::Named(..), Ty::Prim(_)) if self.is_corlib(&ret, "Span") || self.is_corlib(&ret, "StringView")) => Maybe,
+                            g => g,
+                        };
                         match takes.and(gives) {
                             Yes => return Yes,
                             Maybe => best = Maybe,
@@ -404,21 +469,28 @@ impl<'a> Index<'a> {
                 let (da, db) = (&self.decls[*a], &self.decls[*b]);
                 if !da.is(TypeKind::Class) || !db.is(TypeKind::Class) {
                     // A class is not a struct.
-                    if da.is(TypeKind::Class) && db.is_value() && !v.lit {
-                        return if self.has_conversions(*a) || self.has_conversions(*b) { Maybe } else { No };
+                    if da.is(TypeKind::Class) && db.is_value() && (!v.lit || db.is(TypeKind::Enum) && self.files[db.file].user) {
+                        return if self.by_operator(v, to, true) != No { Maybe } else { No };
                     }
                     return Maybe;
                 }
-                if a == b || self.derives(*b, *a) != No || self.has_conversions(*a) || self.has_conversions(*b) {
+                if a == b || self.derives(*b, *a) != No || self.by_operator(v, to, true) != No {
                     return Maybe;
                 }
                 No
             }
+            (Ty::Named(..), Ty::Array(..) | Ty::Ptr(_)) if self.is_corlib(&v.ty, "String") && !v.lit && !matches!(to, Ty::Ptr(_)) => {
+                if self.by_operator(v, to, true) != No { Maybe } else { No }
+            }
             (Ty::Named(a, _), Ty::Prim(_)) if self.decls[*a].is(TypeKind::Class) => {
-                if self.has_conversions(*a) { Maybe } else { No }
+                if self.by_operator(v, to, true) != No { Maybe } else { No }
+            }
+            (Ty::Tuple(_), Ty::Prim(_) | Ty::Ptr(_) | Ty::Array(..)) => No,
+            (Ty::Tuple(_), Ty::Named(b, _)) if self.decls[*b].is(TypeKind::Class) && !self.is_corlib(to, "Object") => {
+                if self.by_operator(v, to, true) != No { Maybe } else { No }
             }
             (Ty::Prim(_), Ty::Named(b, _)) if self.decls[*b].is(TypeKind::Class) => {
-                if self.has_conversions(*b) { Maybe } else { No }
+                if self.by_operator(v, to, true) != No { Maybe } else { No }
             }
             _ => Maybe,
         }
@@ -435,6 +507,16 @@ impl<'a> Index<'a> {
                     })
                 })
         })
+    }
+}
+
+/// Whether nothing in `t` is unknown or a type parameter.
+fn is_plain(t: &Ty) -> bool {
+    match t {
+        Ty::Prim(_) => true,
+        Ty::Named(_, a) => a.iter().all(is_plain),
+        Ty::Array(of, _) | Ty::Ptr(of) | Ty::Nullable(of) => is_plain(of),
+        _ => false,
     }
 }
 

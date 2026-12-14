@@ -35,7 +35,9 @@ class String {
 	public this(String s, int offset, int length) : this(StringView(s).Substring(offset, length)) { }
 	public this(char8* s, int length) : this(StringView(s, length)) { }
 	public this(char8[] s, int offset, int length) : this(StringView(s, offset, length)) { }
+	public this(Span<char8> s) : this(StringView(s.Ptr, s.Length)) { }
 	public this(char8 c, int count) : this(count) { for (int i = 0; i < count; i++) { this.Append(c); } }
+	public this(params StringView[] strs) : this() { for (int i = 0; i < strs.Count; i++) { StringView v = strs[i]; this.Append(v); } }
 	public this(StringView s) {
 		int n = s.mLength;
 		this.mCapacity = n + 1;
@@ -305,6 +307,7 @@ class String {
 	public void Append(StringView s, int offset, int length) { this.Append(s.Substring(offset, length)); }
 	public void Append(char8* p, int length) { this.Append(StringView(p, length)); }
 	public void Append(char8 c, int count) { for (int i = 0; i < count; i++) { this.Append(c); } }
+	public void Append(char32 c, int count) { for (int i = 0; i < count; i++) { this.Append(c); } }
 	public void Remove(int start, int length) {
 		Runtime.Assert(start >= 0 && length >= 0 && start + length <= this.mLength, "String.Remove: the range is not in the text");
 		if (this.mCapacity == 0) { this.Grow(); }
@@ -338,6 +341,7 @@ class String {
 	public int IndexOf(StringView find, int start) { return StringView(this).IndexOf(find, start, false); }
 	public int IndexOf(StringView find, bool ignoreCase) { return StringView(this).IndexOf(find, 0, ignoreCase); }
 	public int IndexOf(StringView find, int start, bool ignoreCase) { return StringView(this).IndexOf(find, start, ignoreCase); }
+	public static bool Equals(String a, String b, StringComparison how = .Ordinal) { return a == null || b == null ? a == null && b == null : StringView(a).Equals(StringView(b), how); }
 	public bool Equals(StringView other, StringComparison how) { return StringView(this).Equals(other, how); }
 	public bool StartsWith(StringView other, StringComparison how) { return StringView(this).StartsWith(other, how); }
 	public bool EndsWith(StringView other, StringComparison how) { return StringView(this).EndsWith(other, how); }
@@ -361,8 +365,10 @@ class String {
 
 	public void Append(int n) {
 		if (n < 0) {
+			// (N43: `-int64.MinValue` is itself.)
 			this.Append('-');
-			this.AppendDigits(-n);
+			if (n <= -10) { this.AppendDigits(-(n / 10)); }
+			this.Append('0' + -(n % 10));
 		} else {
 			this.AppendDigits(n);
 		}

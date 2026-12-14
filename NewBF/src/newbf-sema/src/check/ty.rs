@@ -45,6 +45,7 @@ impl Prim {
             "ISigned" => signed || float,
             "IUnsigned" => unsigned,
             "ICharacter" => matches!(self, Prim::C8 | Prim::C16 | Prim::C32),
+            "IDisposable" => false,
             _ => return None,
         })
     }
@@ -155,13 +156,14 @@ impl Prim {
 
 /// The types of all the parameters of a function type that has a `ref` or an
 /// `out` one, for what `out var x` declares, and whether the last is a
-/// `params` one. It does not tell two types apart.
+/// `params` one; N43: a bit for each that a call writes `ref` or `out` for. It
+/// does not tell two types apart.
 #[derive(Clone, Debug)]
-pub struct Outs(pub Rc<[Ty]>, pub bool);
+pub struct Outs(pub Rc<[Ty]>, pub bool, pub u32);
 
 impl Default for Outs {
     fn default() -> Self {
-        Outs(Rc::new([]), false)
+        Outs(Rc::new([]), false, 0)
     }
 }
 
@@ -251,7 +253,7 @@ impl Ty {
             Ty::Tuple(e) => Ty::Tuple(e.iter().map(|(n, t)| (n.clone(), t.subst(map))).collect()),
             Ty::Fn { dlg, ret, params, outs } => {
                 let all = |l: &[Ty]| l.iter().map(|t| t.subst(map)).collect();
-                Ty::Fn { dlg: *dlg, ret: sub(ret), params: all(params), outs: Outs(all(&outs.0), outs.1) }
+                Ty::Fn { dlg: *dlg, ret: sub(ret), params: all(params), outs: Outs(all(&outs.0), outs.1, outs.2) }
             }
             _ => self.clone(),
         }
@@ -368,6 +370,10 @@ pub(super) struct Index<'a> {
     /// N42: the project of the code that is read: what others declare that it
     /// does not depend on is not there for it.
     pub from: std::cell::Cell<u16>,
+    /// N43: what is left of the steps of a constant's calls, and how many of
+    /// them are in one another (eval.rs).
+    pub steps: std::cell::Cell<u32>,
+    pub calls: std::cell::Cell<u32>,
     /// Member positions by name, for each type met.
     members: std::cell::RefCell<HashMap<usize, Rc<HashMap<&'a str, Vec<(usize, usize)>>>>>,
 }
@@ -561,6 +567,13 @@ impl<'a> Index<'a> {
                 .copied()
                 .filter(|&i| self.decls[i].td().is_some() && self.decls[i].gps.len() == part.td.generic_params.len())
                 .collect();
+            // (The corlib's extensions are of its own types, and a program's
+            // of its own first.)
+            let side = |i: usize| self.files[self.decls[i].file].user == self.files[part.file].user;
+            let mut all = all;
+            if all.iter().any(|&i| side(i)) {
+                all.retain(|&i| side(i));
+            }
             // Of several types of that name: the one in the same place.
             let here: Vec<usize> =
                 all.iter().copied().filter(|&i| self.decls[i].ns == ns && self.decls[i].outer == outer).collect();
@@ -765,6 +778,20 @@ impl<'a> Index<'a> {
         self.by_name.get(name)?.iter().copied().find(|&i| !self.files[self.decls[i].file].user && self.decls[i].outer.is_none())
     }
 
+    /// The type whose name is `n` but for capital letters.
+    pub fn like_type(&self, n: &str) -> Option<&str> {
+        self.decls.iter().map(|d| d.name).find(|d| d.eq_ignore_ascii_case(n) && *d != n)
+    }
+
+    /// The member of `t` whose name is `n` but for capital letters.
+    pub fn like_member(&self, t: &Ty, n: &str) -> Option<&'a str> {
+        let Ty::Named(id, _) = t else { return None };
+        self.bases_deep(*id).into_iter().chain([*id]).flat_map(|i| &self.decls[i].parts).find_map(|p| {
+            let src = self.src(p.file);
+            p.td.members.iter().filter_map(|m| member_name(m, src)).find(|m| m.eq_ignore_ascii_case(n) && *m != n)
+        })
+    }
+
     /// Whether anything, a type parameter or a primitive type is called `n`.
     pub fn is_named(&self, n: &str) -> bool {
         self.by_name.contains_key(n) || Prim::of(n).is_some() || self.decls.iter().any(|d| d.gps.contains(&n))
@@ -787,6 +814,21 @@ impl<'a> Index<'a> {
     /// The type around `id` and `id` itself, inside out.
     pub fn chain(&self, id: Option<usize>) -> impl Iterator<Item = usize> + '_ {
         std::iter::successors(id, |&i| self.decls[i].outer)
+    }
+
+    /// N43: the type declared before `id`, with its name and in its place.
+    pub fn twin_of(&self, id: usize) -> Option<usize> {
+        let d = &self.decls[id];
+        let project = |i: usize| self.files[self.decls[i].file].project;
+        self.by_name.get(d.name)?.iter().copied().take_while(|&i| i < id).find(|&i| {
+            let o = &self.decls[i];
+            o.td().is_some() && self.files[o.file].user && o.ns == d.ns && o.outer == d.outer && o.gps.len() == d.gps.len() && project(i) == project(id)
+        })
+    }
+
+    /// N43: the declaration that `name` with `n` arguments is, at `at`.
+    pub fn found(&self, name: &str, n: usize, at: &Place<'a>) -> Option<usize> {
+        self.lookup(name, n, at).ok()
     }
 
     /// The type whose `name` with `n` arguments is meant at `at`.
@@ -815,9 +857,24 @@ impl<'a> Index<'a> {
         loop {
             let here: Vec<usize> = tops.iter().copied().filter(|&i| *self.decls[i].ns == *ns).collect();
             match here[..] {
+                // N43: (`using Shop;` has a `List` before the corlib's.)
+                [i] if !self.files[self.decls[i].file].user => {
+                    let mut own = tops.iter().copied().filter(|&o| self.files[self.decls[o].file].user && self.uses(at.file, &at.ns, &self.decls[o].ns));
+                    return match (own.next(), own.next()) {
+                        (None, _) => Ok(i),
+                        (Some(o), None) => Ok(o),
+                        _ => Err(Found::Maybe),
+                    };
+                }
                 [i] => return Ok(i),
                 [] => {}
-                _ => return Err(Found::Maybe),
+                // N43: the program's own, beside one that this corlib keeps
+                // in the top level: each means its own.
+                _ => {
+                    let side = self.files[at.file].user;
+                    let own: Vec<usize> = here.into_iter().filter(|&i| self.files[self.decls[i].file].user == side).collect();
+                    return if let [i] = own[..] { Ok(i) } else { Err(Found::Maybe) };
+                }
             }
             match ns.rfind('.') {
                 Some(k) => ns = &ns[..k],
@@ -856,6 +913,34 @@ impl<'a> Index<'a> {
             here && (**u == *ns || ns.strip_suffix(&**u).is_some_and(|r| r.ends_with('.')))
         });
         (!around && !used).then_some(ns)
+    }
+
+    /// N43: two namespaces of the program that have a type `name`, where `at`
+    /// is in neither, and whether `using` names both.
+    pub fn one_of_two(&self, name: &str, n: usize, at: &Place<'a>) -> Option<(&str, &str, bool)> {
+        if at.gps.contains(&name) || !matches!(self.lookup(name, n, at), Err(Found::Maybe)) {
+            return None;
+        }
+        // (A namespace of that name may be what is meant.)
+        if self.decls.iter().any(|d| d.ns.split('.').any(|s| s == name)) {
+            return None;
+        }
+        let all: Vec<usize> = self.by_name.get(name)?.iter().copied().filter(|&i| self.decls[i].gps.len() == n).collect();
+        let own = |&i: &usize| {
+            let d = &self.decls[i];
+            self.files[d.file].user && d.outer.is_none() && !d.ns.is_empty()
+        };
+        if all.len() < 2 || !all.iter().all(own) || self.chain(at.decl).any(|i| self.decls[i].gps.contains(&name)) {
+            return None;
+        }
+        let used: Vec<usize> = all.iter().copied().filter(|&i| self.uses(at.file, &at.ns, &self.decls[i].ns)).collect();
+        let pick = match used.len() {
+            0 => &all,
+            1 => return None,
+            _ => &used,
+        };
+        let (a, b) = (&*self.decls[pick[0]].ns, &*self.decls[pick[1]].ns);
+        (a != b).then_some((a, b, !used.is_empty()))
     }
 
     /// Whether `using ns;` stands where `at`, a namespace of `file`, sees it.
@@ -908,6 +993,18 @@ impl<'a> Index<'a> {
 
     /// Its base class (or base struct), with its own type parameters in it.
     pub fn base_class(&self, id: usize) -> Option<Ty> {
+        // (N43: `class O : O.Inner` asks for itself.)
+        thread_local!(static ASKED: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) });
+        if ASKED.with(|a| a.borrow().contains(&id)) {
+            return None;
+        }
+        ASKED.with(|a| a.borrow_mut().push(id));
+        let base = self.base_class_of(id);
+        ASKED.with(|a| a.borrow_mut().pop());
+        base
+    }
+
+    fn base_class_of(&self, id: usize) -> Option<Ty> {
         let td = self.decls[id].td()?;
         let at = Place { decl: self.decls[id].outer, ..self.place_of(id) };
         let at = Place { gps: self.decls[id].gps.clone(), ..at };
@@ -987,6 +1084,10 @@ impl<'a> Index<'a> {
                 outs: Outs(
                     if params.iter().any(|p| self.by_ref(p, src)) { params.iter().map(|p| (*sub(p)).clone()).collect() } else { Rc::new([]) },
                     params.last().is_some_and(|p| src[..p.span().lo as usize].trim_end().ends_with("params")),
+                    params.iter().take(32).enumerate().fold(0, |m, (i, p)| {
+                        let before = src[..p.span().lo as usize].trim_end();
+                        m | u32::from(before.ends_with("ref") || before.ends_with("out")) << i
+                    }),
                 ),
             },
             Type::Computed { kind: newbf_parser::ComputedKind::Decltype, expr, span } => {
@@ -1136,7 +1237,15 @@ impl<'a> Index<'a> {
                 }
                 around = around.rfind('.').map_or("", |i| &around[..i]);
             }
-            of(&ns).map(|i| (k, i))
+            // N43: `System.Pool`, which this corlib keeps in the top level.
+            let ours = || {
+                let mut it = ids.iter().copied().filter(|&i| {
+                    let d = &self.decls[i];
+                    d.outer.is_none() && d.gps.len() == arity(k) && !self.files[d.file].user
+                });
+                it.next().filter(|_| names[0] == "System" && it.next().is_none())
+            };
+            of(&ns).or_else(ours).map(|i| (k, i))
         })
     }
 
@@ -1207,6 +1316,9 @@ impl<'a> Index<'a> {
                     outs: Outs(
                         if params.iter().any(by_ref) { params.iter().map(|p| t(&p.ty)).collect() } else { Rc::new([]) },
                         params.last().is_some_and(|p| matches!(p.modifier, Some((newbf_parser::ParamModifier::Params, _)))),
+                        params.iter().take(32).enumerate().fold(0, |m, (i, p)| {
+                            m | u32::from(matches!(p.modifier, Some((newbf_parser::ParamModifier::Ref | newbf_parser::ParamModifier::Out, _)))) << i
+                        }),
                     ),
                 })
             }
@@ -1385,7 +1497,11 @@ impl<'a> Index<'a> {
             Expr::Paren { inner, .. } => of(inner),
             Expr::Char(s) => Some(crate::lower::decode_char_literal(text(*s)) as i128),
             Expr::Cast { ty, operand, .. } => match self.ty(ty, place) {
-                Ty::Prim(p) if p.is_int() => of(operand).filter(|n| p.holds(*n)),
+                Ty::Prim(p) if p.is_int() => match crate::lower::strip_parens(operand) {
+                    Expr::Float(s) => Some(crate::lower::parse_float(text(*s)) as i128),
+                    _ => of(operand),
+                }
+                .filter(|n| p.holds(*n)),
                 _ if matches!(ty, Type::Var { .. }) => of(operand),
                 Ty::Named(i, _) if self.is_typed_prim(i) => of(operand),
                 _ => None,
@@ -1419,6 +1535,15 @@ impl<'a> Index<'a> {
                     _ => None,
                 }
             }
+            // N43: `Count(3)`, and `cBig ? 8 : 4`.
+            Expr::Call { callee, args, .. } => {
+                let args = args.iter().map(of).collect::<Option<Vec<_>>>()?;
+                self.const_call(callee, &args, place, depth)
+            }
+            Expr::Ternary { cond, then, els, .. } => match self.truth(cond, place, local, depth + 1)? {
+                true => of(then),
+                false => of(els),
+            },
             Expr::Ident(s) => {
                 if let Some(k) = local(text(*s)) {
                     return k;
@@ -1483,6 +1608,15 @@ impl<'a> Index<'a> {
             Ty::Const(n) => n.to_string(),
             Ty::Meta(t) => self.show(t),
             Ty::Event(t) => format!("Event<{}>", self.show(t)),
+        }
+    }
+
+    /// Whether a value of `t` is a reference for sure.
+    pub fn is_class_like(&self, t: &Ty) -> bool {
+        match t {
+            Ty::Array(..) => true,
+            Ty::Named(id, _) => self.decls[*id].is_ref(),
+            _ => false,
         }
     }
 

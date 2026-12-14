@@ -250,4 +250,21 @@ namespace System.Threading
 			return Sub<T>(ref location, (T)1);
 		}
 	}
+
+	// N43: a variable another thread writes, as upstream's Threading/Volatile.bf.
+	static class Volatile
+	{
+		public static T Read<T>(ref T location)
+		{
+			T value = location;
+			Interlocked.Fence();
+			return value;
+		}
+
+		public static void Write<T>(ref T location, T value)
+		{
+			Interlocked.Fence();
+			location = value;
+		}
+	}
 }

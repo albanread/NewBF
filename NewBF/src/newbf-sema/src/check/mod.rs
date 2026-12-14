@@ -23,7 +23,9 @@
 
 mod access;
 mod conv;
+mod cycles;
 mod decl;
+mod eval;
 mod flow;
 mod infer;
 mod ops;
@@ -140,8 +142,9 @@ pub fn take_warnings() -> Vec<String> {
     WARNINGS.with(|w| std::mem::take(&mut *w.borrow_mut()))
 }
 
-/// Check the program's files against what the language allows.
-pub(crate) fn check(prelude: &[(&str, &str)], units: &[CompUnit], files: &[SourceFile<'_>]) -> (Vec<Refusal>, Vec<Edit>) {
+/// Check the program's files against what the language allows. `true`: and
+/// nothing more can be read of it (`cycles.rs`).
+pub(crate) fn check(prelude: &[(&str, &str)], units: &[CompUnit], files: &[SourceFile<'_>]) -> (Vec<Refusal>, Vec<Edit>, bool) {
     let mut ix = ty::Index::default();
     for ((name, src), unit) in prelude.iter().zip(units) {
         ix.add_file(name, src, unit, false, 0);
@@ -150,13 +153,18 @@ pub(crate) fn check(prelude: &[(&str, &str)], units: &[CompUnit], files: &[Sourc
         ix.add_file(f.name, f.src, f.unit, true, crate::projects::project_of(f.file));
     }
     ix.finish();
+    let endless = cycles::cycles(&ix);
+    if !endless.is_empty() {
+        return (endless, Vec::new(), true);
+    }
     let mut c = infer::Checker::new(&ix);
     for at in prelude.len()..prelude.len() + files.len() {
         c.file(at, &files[at - prelude.len()].unit.items);
     }
     crate::lower::set_vias(std::mem::take(&mut c.vias));
     WARNINGS.with(|w| *w.borrow_mut() = std::mem::take(&mut c.warnings));
-    c.finish()
+    let (refused, edits) = c.finish();
+    (refused, edits, false)
 }
 
 /// What the pass alone says of a program, for `newbf-tests`' `check_stats`.

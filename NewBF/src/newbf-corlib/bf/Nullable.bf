@@ -57,6 +57,12 @@ namespace System
 			if (mHasValue) { str.AppendF("{}", mValue); } else { str.Clear(); }
 		}
 
+		public int GetHashCode()
+		{
+			if (!mHasValue) { return 0; }
+			return mValue.GetHashCode();
+		}
+
 		public T GetValueOrDefault()
 		{
 			return mValue;

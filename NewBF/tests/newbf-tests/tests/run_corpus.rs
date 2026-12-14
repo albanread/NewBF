@@ -501,7 +501,7 @@ fn constructor_arguments_that_fit_nothing_are_a_diagnostic() {
     let files = [SourceFile { file: FileId(0), src, unit: &unit, name: "ctor.bf" }];
     let (_module, emit) = newbf_comptime::run_emission(&files).expect("emission returns Ok");
     assert!(
-        emit.diagnostics.iter().any(|d| d.contains("ctor.bf:7") && d.contains("no constructor of the type takes these arguments")),
+        emit.diagnostics.iter().any(|d| d.contains("ctor.bf:7") && d.contains("`Box` takes 1 argument, not 2")),
         "{:?}",
         emit.diagnostics
     );

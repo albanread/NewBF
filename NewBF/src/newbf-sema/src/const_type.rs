@@ -15,13 +15,15 @@
 //! `comptype(F(…))`, with `F` a static method of the same type whose body
 //! only returns `typeof(X)`, is `X`.
 //!
+//! N43: the type's extensions are copied with it.
+//!
 //! Not done: a struct value written out (`const .(1, 2)`), `SpecializedGenericType` reflection (the
 //! copy is a type of its own, and its name shows in `GetFullName`).
 
 use crate::fxmap::{HashMap, HashSet};
 
 use newbf_lexer::{FileId, Keyword, Token, TokenKind, lex};
-use newbf_parser::{CompUnit, Expr, Item, Member, MethodBody, Modifier, PrefixKw, Stmt, TypeDecl, TypeKind};
+use newbf_parser::{CompUnit, Expr, Item, Member, MethodBody, Modifier, PrefixKw, Stmt, TypeDecl, TypeKind, WhereClause};
 
 type Edits = Vec<(usize, usize, String)>;
 
@@ -36,6 +38,7 @@ struct CgType {
     gparams: Vec<String>,
     is_const: Vec<bool>,
     wheres: Vec<(usize, usize)>,
+    within: Vec<(usize, usize)>,
 }
 
 /// `var x = new T(…);` and `let y = 5;` as fields: the `var` becomes the type
@@ -220,11 +223,18 @@ pub(crate) fn const_type_edits(inputs: &[(&str, &CompUnit)]) -> Vec<Edits> {
     if types.is_empty() {
         return out;
     }
+    let mut exts: HashMap<String, Vec<CgType>> = HashMap::default();
+    for (fi, (src, unit)) in inputs.iter().enumerate() {
+        if src.contains("extension") && types.keys().any(|n| src.contains(n.as_str())) {
+            each_type(&unit.items, &mut |td| index_extension(td, src, fi, &types, &mut exts));
+        }
+    }
     let mut want: Vec<Want> = Vec::new();
     for (fi, (src, unit)) in inputs.iter().enumerate() {
         if types.keys().any(|n| src.contains(n.as_str())) {
             let mut consts = Consts::default();
             const_names(&unit.items, src, "", &mut consts);
+            local_consts(src, &mut consts);
             refs(src, &types, &consts, &mut out[fi], &mut want);
         }
     }
@@ -247,10 +257,13 @@ pub(crate) fn const_type_edits(inputs: &[(&str, &CompUnit)]) -> Vec<Edits> {
         if made.len() > 1000 || !made.insert((t.file, t.lo, w.new_name.clone())) {
             continue;
         }
-        let text = clone_text(t, inputs[t.file].0, &w, &out[t.file]);
-        let mut inner = Vec::new();
-        refs(&text, &types, &Consts::default(), &mut inner, &mut want);
-        out[t.file].push((t.hi, t.hi, format!(" {}", apply(&text, inner))));
+        let theirs = exts.get(&w.name).into_iter().flatten().filter(|e| e.is_const == t.is_const);
+        for t in std::iter::once(t).chain(theirs) {
+            let text = clone_text(t, inputs[t.file].0, &w, &out[t.file]);
+            let mut inner = Vec::new();
+            refs(&text, &types, &Consts::default(), &mut inner, &mut want);
+            out[t.file].push((t.hi, t.hi, format!(" {}", apply(&text, inner))));
+        }
     }
     out
 }
@@ -273,18 +286,38 @@ pub(crate) fn each_type<'a>(items: &'a [Item], f: &mut dyn FnMut(&'a TypeDecl)) 
     }
 }
 
+/// `where N : const int`.
+pub(crate) fn is_const_where(w: &WhereClause, src: &str) -> bool {
+    w.constraints.first().is_some_and(|first| {
+        let between = src.get(w.name.hi as usize..first.span().lo as usize).unwrap_or("");
+        between.split(|c: char| !c.is_alphanumeric()).any(|t| t == "const")
+    })
+}
+
+/// N43: `extension A<T, C>` of one of `types`: its parameters are constants
+/// where the type's are, whether it says so again or not.
+fn index_extension(td: &TypeDecl, src: &str, fi: usize, types: &HashMap<String, Vec<CgType>>, out: &mut HashMap<String, Vec<CgType>>) {
+    if td.generic_params.is_empty() || td.kind != TypeKind::Extension {
+        return;
+    }
+    if let Some(of) = types.get(td.name.text(src)).and_then(|v| v.iter().find(|t| t.gparams.len() == td.generic_params.len())) {
+        index_as(td, src, fi, of.is_const.clone(), out);
+    }
+}
+
 fn index_type(td: &TypeDecl, src: &str, fi: usize, out: &mut HashMap<String, Vec<CgType>>) {
     if td.generic_params.is_empty() || td.kind == TypeKind::Extension {
         return;
     }
+    index_as(td, src, fi, vec![false; td.generic_params.len()], out);
+}
+
+fn index_as(td: &TypeDecl, src: &str, fi: usize, mut is_const: Vec<bool>, out: &mut HashMap<String, Vec<CgType>>) {
     let gparams: Vec<String> = td.generic_params.iter().map(|g| g.name.text(src).to_string()).collect();
-    let mut is_const = vec![false; gparams.len()];
     let mut wheres = Vec::new();
     for w in &td.constraints {
         let Some(gi) = gparams.iter().position(|g| g == w.name.text(src)) else { continue };
-        let Some(first) = w.constraints.first() else { continue };
-        let between = src.get(w.name.hi as usize..first.span().lo as usize).unwrap_or("");
-        if !between.split(|c: char| !c.is_alphanumeric()).any(|t| t == "const") {
+        if !is_const_where(w, src) {
             continue;
         }
         is_const[gi] = true;
@@ -306,6 +339,14 @@ fn index_type(td: &TypeDecl, src: &str, fi: usize, out: &mut HashMap<String, Vec
         gparams,
         is_const,
         wheres,
+        within: td
+            .members
+            .iter()
+            .filter_map(|m| match m {
+                Member::Nested(n) if n.constraints.iter().any(|w| is_const_where(w, src)) => Some((n.span.lo as usize, n.span.hi as usize)),
+                _ => None,
+            })
+            .collect(),
     });
 }
 
@@ -356,6 +397,40 @@ fn const_names(items: &[Item], src: &str, path: &str, out: &mut Consts) {
         match it {
             Item::Namespace { body: Some(body), .. } => const_names(body, src, path, out),
             Item::Type(td) => of_type(td, src, path, out),
+            _ => {}
+        }
+    }
+}
+
+/// N43: the integer constants declared in a body, from there to the end of
+/// the block.
+fn local_consts(src: &str, out: &mut Consts) {
+    if !src.contains("const ") {
+        return;
+    }
+    let toks: Vec<Token> = lex(src, FileId(0)).into_iter().filter(|t| !t.kind.is_trivia()).collect();
+    // The entries of each open block.
+    let mut open: Vec<Vec<usize>> = Vec::new();
+    for (i, t) in toks.iter().enumerate() {
+        match t.kind {
+            TokenKind::LBrace => open.push(Vec::new()),
+            TokenKind::RBrace => {
+                for k in open.pop().unwrap_or_default() {
+                    out.0[k].1 = t.span.lo as usize;
+                }
+            }
+            TokenKind::Keyword(Keyword::Const)
+                if let Some([_, name, eq]) = toks.get(i + 1..i + 4)
+                    && name.kind == TokenKind::Ident
+                    && eq.kind == TokenKind::Assign
+                    && let Some(len) = toks[i + 4..].iter().position(|t| t.kind == TokenKind::Semicolon)
+                    && let Some(v) = const_value(&toks[i + 4..i + 4 + len], src)
+                    && v.parse::<i64>().is_ok()
+                    && let Some(here) = open.last_mut() =>
+            {
+                here.push(out.0.len());
+                out.0.push((t.span.lo as usize, src.len(), vec![(name.span.text(src).to_string(), v)]));
+            }
             _ => {}
         }
     }
@@ -606,6 +681,8 @@ fn clone_text(t: &CgType, src: &str, w: &Want, done: &Edits) -> String {
     let mut edits: Edits = vec![(t.name.0, t.name.1, w.new_name.clone())];
     edits.push((t.glist.0, t.glist.1, if kept.is_empty() { String::new() } else { format!("<{}>", kept.join(", ")) }));
     edits.extend(t.wheres.iter().map(|&(lo, hi)| (lo, hi, String::new())));
+    // N43: a type nested in it with constants of its own is copied by itself.
+    edits.extend(t.within.iter().map(|&(lo, hi)| (lo, hi, String::new())));
     // `comptype` folds inside the type.
     edits.extend(done.iter().filter(|(lo, hi, _)| lo < hi && *lo >= t.lo && *hi <= t.hi && src[*lo..].starts_with("comptype")).cloned());
     let body = &src[t.lo..t.hi];

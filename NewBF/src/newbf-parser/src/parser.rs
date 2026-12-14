@@ -116,6 +116,8 @@ struct Parser<'a> {
     after_is: bool,
     /// N12: a trailing `mut` was seen after the last method's signature.
     saw_trailing_mut: Option<Span>,
+    /// Inside the list of one `case A, B(int b);`.
+    in_cases: bool,
 }
 
 /// Snapshot of parser state used by speculative parses.
@@ -163,6 +165,7 @@ impl<'a> Parser<'a> {
             in_field_init: false,
             after_is: false,
             saw_trailing_mut: None,
+            in_cases: false,
             trivia,
         }
     }
@@ -468,7 +471,8 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
-        if !any_decl || !self.eat(TokenKind::RParen) || self.diagnostics.len() != save.diag_len {
+        // (N43: one is no tuple: `*((int*)p) = 5`.)
+        if !any_decl || elems.len() < 2 || !self.eat(TokenKind::RParen) || self.diagnostics.len() != save.diag_len {
             self.restore(save);
             return None;
         }
@@ -1019,7 +1023,7 @@ impl<'a> Parser<'a> {
     fn can_be_generic_base(e: &Expr) -> bool {
         matches!(
             e,
-            Expr::Ident(_) | Expr::Member { .. } | Expr::Generic { .. }
+            Expr::Ident(_) | Expr::DotIdent { .. } | Expr::Member { .. } | Expr::Generic { .. }
         )
     }
 
@@ -1103,6 +1107,16 @@ impl<'a> Parser<'a> {
             }
         }
         names
+    }
+
+    /// N43: `(int x) => x`: upstream's lambdas have names only.
+    fn lambda_params_are_names(&mut self, lo: u32, elems: &[Expr]) {
+        let from = self.toks[..self.pos].iter().rposition(|t| t.span.lo == lo).unwrap_or(self.pos);
+        let names = self.toks[from..self.pos].windows(2).all(|w| w[0].kind != TokenKind::Ident || w[1].kind != TokenKind::Ident);
+        if names && elems.iter().all(|e| matches!(e, Expr::Ident(_))) {
+            return;
+        }
+        self.error("the parameters of a lambda are names without types, as `(x, y) => x + y`");
     }
 
     /// Consume an object/collection initializer `{ a = 1, b, … }`, returning each
@@ -1371,6 +1385,9 @@ impl<'a> Parser<'a> {
                 self.skip_capture_clause();
                 if self.at(TokenKind::LBrace) {
                     self.block_expr(span.lo)
+                } else if matches!(self.kind(), TokenKind::Semicolon | TokenKind::RParen | TokenKind::Comma) {
+                    self.error("an array's values are written `scope .(1, 2)`, `new .(1, 2)`, or `.(1, 2)` for an `int[2]`");
+                    Expr::Error(span)
                 } else {
                     self.unary()
                 }
@@ -1378,6 +1395,11 @@ impl<'a> Parser<'a> {
             // Block expression: `{ stmts; result }` used in expression
             // position (an `if` condition, an argument, an assignment RHS).
             // Consumed and dropped for now; placeholder primary stands in.
+            TokenKind::LBrace if self.lists_values() => {
+                self.error("an array's values are written `scope .(1, 2)`, `new .(1, 2)`, or `.(1, 2)` for an `int[2]`");
+                self.skip_block();
+                Expr::Error(span)
+            }
             TokenKind::LBrace => self.block_expr(span.lo),
             // `?` — Beef "uninitialized" placeholder (e.g. `int x = ?;`).
             TokenKind::Question => {
@@ -1605,6 +1627,7 @@ impl<'a> Parser<'a> {
             }
             self.expect(TokenKind::RParen, "`)` to close tuple literal");
             if self.at(TokenKind::FatArrow) {
+                self.lambda_params_are_names(lo, &elems);
                 return self.lambda_body(lo, Self::lambda_param_names(&elems));
             }
             return Expr::Tuple {
@@ -1615,6 +1638,7 @@ impl<'a> Parser<'a> {
         self.expect(TokenKind::RParen, "`)` to close parenthesized expression");
         // `(x) => …` — single-param lambda.
         if self.at(TokenKind::FatArrow) {
+            self.lambda_params_are_names(lo, std::slice::from_ref(&inner));
             return self.lambda_body(lo, Self::lambda_param_names(std::slice::from_ref(&inner)));
         }
         // (N42: `((f))()`, which the check pass may make of `(f)()`.)
@@ -1955,6 +1979,8 @@ impl<'a> Parser<'a> {
                 self.bump();
                 Stmt::Empty(s)
             }
+            TokenKind::Keyword(Keyword::Throw | Keyword::Try | Keyword::Goto) => self.not_beef(),
+            TokenKind::Ident if self.nth_kind(1) == TokenKind::LParen && self.of_another_language() => self.not_beef(),
             TokenKind::Keyword(Keyword::If) => self.if_stmt(),
             TokenKind::Keyword(Keyword::While) => self.while_stmt(),
             TokenKind::Keyword(Keyword::Do) | TokenKind::Keyword(Keyword::Repeat) => {
@@ -2234,6 +2260,16 @@ impl<'a> Parser<'a> {
             return None;
         }
         let next = self.nth_kind(1);
+        // N43: `int a[3];`
+        if next == TokenKind::LBracket && consume_semi {
+            self.bump();
+            self.error("the size of an array goes with the type, before the name: `int[3] a`, `int[] a`");
+            while !matches!(self.kind(), TokenKind::Semicolon | TokenKind::RBrace | TokenKind::Eof) {
+                if self.at(TokenKind::LBrace) { self.skip_block() } else { _ = self.bump() }
+            }
+            self.eat(TokenKind::Semicolon);
+            return Some(Stmt::Empty(self.finish(lo)));
+        }
         if !matches!(
             next,
             TokenKind::Assign | TokenKind::Semicolon | TokenKind::Comma | TokenKind::RParen
@@ -2969,6 +3005,112 @@ impl<'a> Parser<'a> {
         if decls.len() == 1 { decls.remove(0) } else { Stmt::Locals { span: self.finish(lo), decls } }
     }
 
+    /// N43: `foreach (var x in xs)`, `lock (x) {`.
+    fn of_another_language(&self) -> bool {
+        match self.cur().span.text(self.src) {
+            "foreach" => {
+                matches!(self.nth_kind(2), TokenKind::Keyword(Keyword::Var | Keyword::Let))
+                    || self.nth_kind(2) == TokenKind::Ident && self.nth_kind(3) == TokenKind::Ident
+            }
+            "lock" => self.after_parens(1) == TokenKind::LBrace,
+            _ => false,
+        }
+    }
+
+    /// N43: `{1, 2}`, where a block would have statements.
+    fn lists_values(&self) -> bool {
+        let mut depth = 0;
+        for k in 0.. {
+            match self.nth_kind(k) {
+                TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace => depth += 1,
+                TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace if depth == 1 => return false,
+                TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace => depth -= 1,
+                TokenKind::Comma if depth == 1 => return true,
+                TokenKind::Semicolon if depth == 1 => return false,
+                TokenKind::Eof => return false,
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// What follows the parentheses that the `n`th token opens.
+    fn after_parens(&self, n: usize) -> TokenKind {
+        let mut depth = 0;
+        for k in n.. {
+            match self.nth_kind(k) {
+                TokenKind::LParen => depth += 1,
+                TokenKind::RParen if depth == 1 => return self.nth_kind(k + 1),
+                TokenKind::RParen => depth -= 1,
+                TokenKind::Eof => break,
+                _ => {}
+            }
+        }
+        TokenKind::Eof
+    }
+
+    /// N43: a statement that Beef does not have, and what it has instead.
+    #[cold]
+    #[inline(never)]
+    fn not_beef(&mut self) -> Stmt {
+        let at = self.cur().span;
+        let word = at.text(self.src);
+        self.error(match word {
+            "throw" => "Beef has no exceptions: return a `Result<T>`, as in `return .Err;`, or stop with `Runtime.FatalError(\"…\")`",
+            "try" => "Beef has no exceptions, so no `try`: ask the `Result` that a method gives, as in `if (f() case .Err)`",
+            "goto" => "Beef has no `goto`: `break NAME;` and `continue NAME;` leave a loop that is written `NAME: for (…)`",
+            "foreach" => "Beef writes `for (let x in xs)`, and not `foreach`",
+            _ => "Beef has no `lock`: write `using (monitor.Enter()) { … }` with a `Monitor`",
+        });
+        self.bump();
+        match word {
+            "throw" | "goto" => {
+                while !matches!(self.kind(), TokenKind::Semicolon | TokenKind::RBrace | TokenKind::Eof) {
+                    self.bump();
+                }
+                self.eat(TokenKind::Semicolon);
+            }
+            "try" => {
+                self.skip_block();
+                while matches!(self.cur().span.text(self.src), "catch" | "finally") {
+                    self.bump();
+                    self.skip_parens();
+                    self.skip_block();
+                }
+            }
+            _ => {
+                self.skip_parens();
+                return self.stmt();
+            }
+        }
+        Stmt::Empty(at)
+    }
+
+    fn skip_parens(&mut self) {
+        self.skip_between(TokenKind::LParen, TokenKind::RParen);
+    }
+
+    fn skip_block(&mut self) {
+        self.skip_between(TokenKind::LBrace, TokenKind::RBrace);
+    }
+
+    fn skip_between(&mut self, open: TokenKind, close: TokenKind) {
+        let mut depth = 0;
+        while self.kind() != TokenKind::Eof {
+            if self.at(open) {
+                depth += 1;
+            } else if depth == 0 {
+                return;
+            } else if self.at(close) {
+                depth -= 1;
+            }
+            self.bump();
+            if depth == 0 {
+                return;
+            }
+        }
+    }
+
     fn expr_stmt(&mut self) -> Stmt {
         let lo = self.start();
         let expr = self.expr();
@@ -3287,6 +3429,13 @@ impl<'a> Parser<'a> {
                         }
                     } else {
                         let size = Box::new(self.expr());
+                        if self.at(TokenKind::Comma) {
+                            // N43: `bool[8, 12]`
+                            self.error("an array of a fixed size has one size: write `T[8][12]` for an array of arrays, or `T[,]` for one made with `new T[8, 12]`");
+                            while self.eat(TokenKind::Comma) {
+                                self.expr();
+                            }
+                        }
                         self.expect(TokenKind::RBracket, "`]` to close sized-array");
                         Type::Sized {
                             span: self.finish(lo),
@@ -4089,6 +4238,11 @@ impl<'a> Parser<'a> {
             return self.enum_case(lo, attributes);
         }
 
+        let in_cases = std::mem::take(&mut self.in_cases);
+        if in_cases && kind == TypeKind::Enum && self.at(TokenKind::Ident) && self.nth_kind(1) == TokenKind::LParen {
+            return self.enum_case(lo, attributes);
+        }
+
         // C-style enum value: `Name [= value],` / `Name [= value];`
         // (no `case` keyword — common in real-world Beef enums).
         if kind == TypeKind::Enum && self.at(TokenKind::Ident) {
@@ -4103,7 +4257,9 @@ impl<'a> Parser<'a> {
                 } else {
                     None
                 };
-                let _ = self.eat(TokenKind::Comma) || self.eat(TokenKind::Semicolon);
+                let comma = self.eat(TokenKind::Comma);
+                self.in_cases = in_cases && comma;
+                let _ = comma || self.eat(TokenKind::Semicolon);
                 return Member::EnumCase {
                     span: self.finish(lo),
                     attributes,
@@ -4327,6 +4483,8 @@ impl<'a> Parser<'a> {
         if self.at_kw(Keyword::This) && self.nth_kind(1) == TokenKind::LBracket {
             let name = self.bump().span;
             let index_params = self.bracketed_params();
+            // N43: `T* this[int i] mut => …;`
+            let is_mut = self.mut_before_arrow();
             let accessors = if self.eat(TokenKind::LBrace) {
                 let mut accs = Vec::new();
                 while !self.at(TokenKind::RBrace) && !self.at(TokenKind::Eof) {
@@ -4345,7 +4503,7 @@ impl<'a> Parser<'a> {
                 vec![Accessor {
                     span: acc_span,
                     attributes: Vec::new(),
-                    modifiers: Vec::new(),
+                    modifiers: is_mut.into_iter().collect(),
                     kind: AccessorKind::Get,
                     body: MethodBody::Expr(e),
                 }]
@@ -4454,6 +4612,8 @@ impl<'a> Parser<'a> {
         // Explicit-interface indexer: `Ret IFoo.this[params] { … }`.
         if self.at(TokenKind::LBracket) {
             let index_params = self.bracketed_params();
+            // N43: `T* this[int i] mut => …;`
+            let is_mut = self.mut_before_arrow();
             let accessors = if self.eat(TokenKind::LBrace) {
                 let mut accs = Vec::new();
                 while !self.at(TokenKind::RBrace) && !self.at(TokenKind::Eof) {
@@ -4472,7 +4632,7 @@ impl<'a> Parser<'a> {
                 vec![Accessor {
                     span: acc_span,
                     attributes: Vec::new(),
-                    modifiers: Vec::new(),
+                    modifiers: is_mut.into_iter().collect(),
                     kind: AccessorKind::Get,
                     body: MethodBody::Expr(e),
                 }]
@@ -4537,7 +4697,9 @@ impl<'a> Parser<'a> {
                 }
             }
             // Expression-bodied property: `Type Name => expr;`
-            TokenKind::FatArrow => {
+            // (N43: `Type Name mut => expr;` as well.)
+            TokenKind::FatArrow | TokenKind::Keyword(Keyword::Mut) if self.at(TokenKind::FatArrow) || self.nth_kind(1) == TokenKind::FatArrow => {
+                let is_mut = self.mut_before_arrow();
                 self.bump();
                 let e = self.expr();
                 let accessor_span = self.finish(lo);
@@ -4551,7 +4713,7 @@ impl<'a> Parser<'a> {
                     accessors: vec![Accessor {
                         span: accessor_span,
                         attributes: Vec::new(),
-                        modifiers: Vec::new(),
+                        modifiers: is_mut.into_iter().collect(),
                         kind: AccessorKind::Get,
                         body: MethodBody::Expr(e),
                     }],
@@ -4586,7 +4748,9 @@ impl<'a> Parser<'a> {
                     }
                     let elo = self.cur().span.lo;
                     let ename = self.bump().span;
+                    let was = std::mem::replace(&mut self.in_field_init, true);
                     let einit = if self.eat(TokenKind::Assign) { Some(self.expr()) } else { None };
+                    self.in_field_init = was;
                     let edtor = self.field_dtor();
                     extras.push(Member::Field {
                         span: self.finish(elo),
@@ -4653,7 +4817,9 @@ impl<'a> Parser<'a> {
     }
 
     fn enum_case(&mut self, lo: u32, attributes: Vec<Attribute>) -> Member {
-        self.bump(); // case
+        if self.at_kw(Keyword::Case) {
+            self.bump();
+        }
         let name = if self.at(TokenKind::Ident) {
             self.bump().span
         } else {
@@ -4671,7 +4837,9 @@ impl<'a> Parser<'a> {
             None
         };
         // Beef enum cases are terminated by `,`, `;`, or just the next `case`.
-        let _ = self.eat(TokenKind::Comma) || self.eat(TokenKind::Semicolon);
+        // (N43: `case A(int a), B(int b);`: after a `,` a name is a case.)
+        self.in_cases = self.eat(TokenKind::Comma);
+        let _ = self.in_cases || self.eat(TokenKind::Semicolon);
         Member::EnumCase {
             span: self.finish(lo),
             attributes,
@@ -4816,6 +4984,11 @@ impl<'a> Parser<'a> {
             Keyword::This => ParamModifier::This,
             _ => return None,
         })
+    }
+
+    /// The `mut` of `int P mut => …;`.
+    fn mut_before_arrow(&mut self) -> Option<(Modifier, Span)> {
+        (self.at_kw(Keyword::Mut) && self.nth_kind(1) == TokenKind::FatArrow).then(|| (Modifier::Mut, self.bump().span))
     }
 
     fn accessor(&mut self) -> Accessor {
@@ -5031,6 +5204,7 @@ impl<'a> Parser<'a> {
             in_field_init: false,
             after_is: false,
             saw_trailing_mut: None,
+            in_cases: false,
             trivia: Vec::new(),
         };
         let e = sub.expr();

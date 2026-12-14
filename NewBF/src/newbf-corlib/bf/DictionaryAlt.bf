@@ -5,16 +5,11 @@
 // of them is compiled without this file.
 extension Dictionary<K, V> {
 	int FindAlt<A>(A key) {
-		int h = key.GetHashCode();
-		h = (h ^ (h >> 16)) % this.mCap;
-		if (h < 0) { h = h + this.mCap; }
-		int i = h;
-		for (int n = 0; n < this.mCap; n++) {
-			int32 st = this.mState[i];
-			if (st == 0) { return -1; }
-			if (st == 1 && this.mKeys[i] == key) { return i; }
-			i = i + 1;
-			if (i == this.mCap) { i = 0; }
+		int32 h = this.Hashed(key.GetHashCode());
+		int32 i = this.mHead[h & (this.mCap - 1)];
+		while (i >= 0) {
+			if (this.mHash[i] == h && this.mKeys[i] == key) { return i; }
+			i = this.mNext[i];
 		}
 		return -1;
 	}
@@ -63,20 +58,9 @@ extension Dictionary<K, V> {
 		int i = this.FindAlt<A>(key);
 		bool isNew = i < 0;
 		if (isNew) {
-			if ((this.mUsed + 1) * 4 > this.mCap * 3) { this.Grow(); }
-			int h = key.GetHashCode();
-			h = (h ^ (h >> 16)) % this.mCap;
-			if (h < 0) { h = h + this.mCap; }
-			i = h;
-			while (this.mState[i] == 1) {
-				i = i + 1;
-				if (i == this.mCap) { i = 0; }
-			}
-			if (this.mState[i] == 0) { this.mUsed = this.mUsed + 1; }
-			this.mState[i] = 1;
+			i = this.Link(this.Hashed(key.GetHashCode()));
 			this.mKeys[i] = default(K);
 			this.mValues[i] = default(V);
-			this.mCount = this.mCount + 1;
 		}
 		keyPtr = this.mKeys + i;
 		valuePtr = this.mValues + i;

@@ -573,6 +573,7 @@ impl<'ctx> Codegen<'ctx, '_> {
                         None => self
                             .struct_types
                             .get(id.0 as usize)
+                            .filter(|st| f.field_index < st.count_fields())
                             .and_then(|st| self.target_data.offset_of_element(st, f.field_index))
                             .unwrap_or(0),
                     };

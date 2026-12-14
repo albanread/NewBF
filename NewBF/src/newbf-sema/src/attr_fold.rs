@@ -14,15 +14,37 @@
 //! N42: of a receiver that is not a `typeof` (or a local holding one) the
 //! helper asks at run time: `field.GetCustomAttribute<A>()` of a `FieldInfo`,
 //! a `MethodInfo` or a `Type` goes through every place of the program that
-//! carries an `A`. (Not those of a generic type.)
+//! carries an `A`.
+//!
+//! N43: those of a generic type too, which the type's full name tells; and
+//! `GetCustomAttributes<A>()`, whose helper puts each into the corlib's
+//! `CustomAttributes<A>`.
 
 use newbf_parser::{Expr, Item, Member, MethodBody, TypeDecl};
 
 use crate::using_fwd::{UsingIndex, join};
 
+#[derive(Clone, Copy, PartialEq)]
+enum Asks {
+    Has,
+    One,
+    All,
+}
+
+impl Asks {
+    fn of(name: &str) -> Option<Asks> {
+        Some(match name {
+            "HasCustomAttribute" => Asks::Has,
+            "GetCustomAttribute" => Asks::One,
+            "GetCustomAttributes" => Asks::All,
+            _ => return None,
+        })
+    }
+}
+
 pub(crate) fn attr_edits(items: &[Item], src: &str, fi: usize, ix: &UsingIndex) -> Vec<(usize, usize, String)> {
     let mut out = Vec::new();
-    if !src.contains("CustomAttribute<") {
+    if !src.contains("CustomAttribute<") && !src.contains("CustomAttributes<") {
         return out;
     }
     walk_items(items, src, fi, "", ix, &mut out);
@@ -82,14 +104,14 @@ fn type_edits(td: &TypeDecl, src: &str, fi: usize, prefix: &str, ix: &UsingIndex
             _ => continue,
         };
         let (bspan, found) = {
-            let mut found: Vec<(u32, u32, String, String, bool)> = Vec::new();
+            let mut found: Vec<(u32, u32, String, String, Asks)> = Vec::new();
             let mut f = |x: &Expr| -> bool {
                 if let Expr::Call { span, callee, args, .. } = x
                     && args.is_empty()
                     && let Expr::Generic { base: gb, args: gargs, .. } = &**callee
                     && let Expr::Member { base: recv, name, conditional: false, .. } = &**gb
                     && let [aty] = gargs.as_slice()
-                    && matches!(name.text(src), "GetCustomAttribute" | "HasCustomAttribute")
+                    && let Some(asks) = Asks::of(name.text(src))
                 {
                     let recv_ty = match &**recv {
                         Expr::TypeOf { ty, .. } => Some(ty.span().text(src).to_string()),
@@ -97,7 +119,7 @@ fn type_edits(td: &TypeDecl, src: &str, fi: usize, prefix: &str, ix: &UsingIndex
                         e => Some(format!("\u{2}{}", e.span().text(src))),
                     };
                     if let Some(rt) = recv_ty {
-                        found.push((span.lo, span.hi, rt, aty.span().text(src).to_string(), name.text(src) == "HasCustomAttribute"));
+                        found.push((span.lo, span.hi, rt, aty.span().text(src).to_string(), asks));
                     }
                     return false;
                 }
@@ -120,7 +142,8 @@ fn type_edits(td: &TypeDecl, src: &str, fi: usize, prefix: &str, ix: &UsingIndex
             continue;
         }
         let locals = typeof_locals(bspan.text(src));
-        for (lo, hi, recv, aty, is_has) in found {
+        for (lo, hi, recv, aty, asks) in found {
+            let is_has = asks == Asks::Has;
             let known = match (recv.strip_prefix('\u{1}'), recv.strip_prefix('\u{2}')) {
                 (Some(local), _) => locals.iter().rev().find(|(n, _)| n == local).map(|(_, t)| t.clone()),
                 (_, Some(_)) => None,
@@ -130,7 +153,12 @@ fn type_edits(td: &TypeDecl, src: &str, fi: usize, prefix: &str, ix: &UsingIndex
                 let helper = format!("__newbf_attr_{fi}_{lo}");
                 let want = aty.rsplit('.').next().unwrap_or(&aty).trim();
                 let new = if ix.resolve(&path, &aty).is_some_and(|k| ix.is_class(&k)) { "new " } else { "" };
-                let (ret, none) = if is_has { ("bool".to_string(), "false") } else { (format!("Result<{aty}>"), ".Err") };
+                let (ret, none) = match asks {
+                    Asks::Has => ("bool".to_string(), "false"),
+                    Asks::One => (format!("Result<{aty}>"), ".Err"),
+                    Asks::All => (format!("CustomAttributes<{aty}>"), "__all"),
+                };
+                let first = if asks == Asks::All { format!(" var __all = {ret}();") } else { String::new() };
                 let mut of = [String::new(), String::new(), String::new()];
                 for (ty, member, a) in ix.carriers(want) {
                     let i = member.map_or(0, |(m, _)| 1 + m as usize);
@@ -139,18 +167,24 @@ fn type_edits(td: &TypeDecl, src: &str, fi: usize, prefix: &str, ix: &UsingIndex
                         "return true;".to_string()
                     } else {
                         let named: String = a.named.iter().map(|(n, v)| format!("__a.{n} = {v}; ")).collect();
-                        format!("var __a = {new}{aty}({}); {named}return .Ok(__a);", a.pos.join(", "))
+                        let give = if asks == Asks::All { "__all.Add(__a);" } else { "return .Ok(__a);" };
+                        format!("var __a = {new}{aty}({}); {named}{give}", a.pos.join(", "))
                     };
-                    of[i].push_str(&format!(" if (__t == typeof({ty}){name}) {{ {body} }}"));
+                    let is = if ty.ends_with('<') {
+                        format!("__t.GetFullName(.. scope String()).StartsWith(\"{ty}\")")
+                    } else {
+                        format!("__t == typeof({ty})")
+                    };
+                    of[i].push_str(&format!(" if ({is}{name}) {{ {body} }}"));
                 }
                 let [types, fields, methods] = of;
-                helpers.push_str(&format!(" static {ret} {helper}(Type __t) {{{types} return {none}; }}"));
+                helpers.push_str(&format!(" static {ret} {helper}(Type __t) {{{first}{types} return {none}; }}"));
                 for (of, checks) in [("FieldInfo", fields), ("MethodInfo", methods)] {
                     if checks.is_empty() && !src.contains(if of == "FieldInfo" { "GetField" } else { "GetMethod" }) {
                         continue;
                     }
                     helpers.push_str(&format!(
-                        " static {ret} {helper}({of} __m) {{ Type __t = __m.DeclaringType; StringView __n = __m.Name;{checks} return {none}; }}"
+                        " static {ret} {helper}({of} __m) {{ Type __t = __m.DeclaringType; StringView __n = __m.Name;{first}{checks} return {none}; }}"
                     ));
                 }
                 let recv_hi = lo as usize + recv.len() - 1;
@@ -162,26 +196,29 @@ fn type_edits(td: &TypeDecl, src: &str, fi: usize, prefix: &str, ix: &UsingIndex
             let Some(key) = key else { continue };
             let Some(info) = ix.info(&key) else { continue };
             let want = aty.rsplit('.').next().unwrap_or(&aty).trim().to_string();
-            let attr = info.attrs.iter().find(|a| a.name == want || format!("{}Attribute", a.name) == want);
+            let mut attrs = info.attrs.iter().filter(|a| a.name == want || format!("{}Attribute", a.name) == want).peekable();
+            let attr = attrs.peek();
             if is_has {
                 out.push((lo as usize, hi as usize, if attr.is_some() { "true" } else { "false" }.to_string()));
                 continue;
             }
             let helper = format!("__newbf_attr_{fi}_{lo}");
-            let body = match attr {
-                None => "return .Err;".to_string(),
-                Some(a) => {
-                    let akey = ix.resolve(&path, &aty);
-                    let new = if akey.as_deref().is_some_and(|k| ix.is_class(k)) { "new " } else { "" };
-                    let mut b = format!("var __a = {new}{aty}({}); ", a.pos.join(", "));
-                    for (n, v) in &a.named {
-                        b.push_str(&format!("__a.{n} = {v}; "));
-                    }
-                    b.push_str("return .Ok(__a);");
-                    b
+            let new = if ix.resolve(&path, &aty).is_some_and(|k| ix.is_class(&k)) { "new " } else { "" };
+            let make = |a: &crate::using_fwd::AttrText| {
+                let mut b = format!("var __a = {new}{aty}({}); ", a.pos.join(", "));
+                for (n, v) in &a.named {
+                    b.push_str(&format!("__a.{n} = {v}; "));
                 }
+                b
             };
-            helpers.push_str(&format!(" static Result<{aty}> {helper}() {{ {body} }}"));
+            let (ret, body) = if asks == Asks::All {
+                let each: String = attrs.map(|a| format!("{{ {}__all.Add(__a); }} ", make(a))).collect();
+                (format!("CustomAttributes<{aty}>"), format!("var __all = CustomAttributes<{aty}>(); {each}return __all;"))
+            } else {
+                let body = attrs.next().map_or("return .Err;".to_string(), |a| make(a) + "return .Ok(__a);");
+                (format!("Result<{aty}>"), body)
+            };
+            helpers.push_str(&format!(" static {ret} {helper}() {{ {body} }}"));
             out.push((lo as usize, hi as usize, format!("{helper}()")));
         }
     }

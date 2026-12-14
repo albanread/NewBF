@@ -188,7 +188,7 @@ struct UInt32 {
 
 struct Int64 {
 	public const int64 MaxValue = 9223372036854775807;
-	public const int64 MinValue = -9223372036854775807 - 1;
+	public const int64 MinValue = -9223372036854775808;
 	public static void ToString(int64 self, String outStr) { NumberFormat.FormatInt(outStr, (int64)self, false, 64, ""); }
 	public static void ToString(int64 self, String outStr, String format) { NumberFormat.FormatInt(outStr, (int64)self, false, 64, format); }
 	public static Result<int64, ParseError> Parse(StringView s) {
@@ -222,7 +222,7 @@ struct Int64 {
 // N31: `Int` / `UInt` (int, uint): their limits, as upstream's.
 struct Int {
 	public const int MaxValue = 9223372036854775807;
-	public const int MinValue = -9223372036854775807 - 1;
+	public const int MinValue = -9223372036854775808;
 	public static Result<int, ParseError> Parse(StringView s) {
 		int64 v = 0;
 		switch (NumberFormat.ParseInt(s, true, out v)) {
@@ -317,7 +317,11 @@ struct Float {
 	public static bool IsNaN(float self) { return self != self; }
 	public static bool IsInfinity(float self) { return self == PositiveInfinity || self == NegativeInfinity; }
 	public static bool IsFinite(float self) { return !(self != self) && !(self == PositiveInfinity || self == NegativeInfinity); }
-	public static bool IsNegative(float self) { return BitConverter.Convert<float, int32>(self) < 0; }
+	// N43: false of -0.0f, which `double`'s says is negative: as upstream.
+	public static bool IsNegative(float self) { return self < 0; }
+	public static bool IsPositiveInfinity(float self) { return self == PositiveInfinity; }
+	public static bool IsNegativeInfinity(float self) { return self == NegativeInfinity; }
+	public static bool IsSubnormal(float self) { return self != 0 && self < 1.17549435E-38f && self > -1.17549435E-38f; }
 	public static void ToString(float self, String outStr) { NumberFormat.FormatFloat(outStr, (double)self, 32, ""); }
 	public static void ToString(float self, String outStr, String format) { NumberFormat.FormatFloat(outStr, (double)self, 32, format); }
 	public static void ToString(float self, String outStr, String format, IFormatProvider provider) { NumberFormat.FormatFloat(outStr, (double)self, 32, format); }
@@ -342,6 +346,9 @@ struct Double {
 	public static bool IsInfinity(double self) { return self == PositiveInfinity || self == NegativeInfinity; }
 	public static bool IsFinite(double self) { return !(self != self) && !(self == PositiveInfinity || self == NegativeInfinity); }
 	public static bool IsNegative(double self) { return BitConverter.Convert<double, int64>(self) < 0; }
+	public static bool IsPositiveInfinity(double self) { return self == PositiveInfinity; }
+	public static bool IsNegativeInfinity(double self) { return self == NegativeInfinity; }
+	public static bool IsSubnormal(double self) { return self != 0 && self < 2.2250738585072014E-308 && self > -2.2250738585072014E-308; }
 	public static void ToString(double self, String outStr) { NumberFormat.FormatFloat(outStr, (double)self, 64, ""); }
 	public static void ToString(double self, String outStr, String format) { NumberFormat.FormatFloat(outStr, (double)self, 64, format); }
 	public static void ToString(double self, String outStr, String format, IFormatProvider provider) { NumberFormat.FormatFloat(outStr, (double)self, 64, format); }
@@ -374,10 +381,20 @@ enum NumberStyles {
 	case AllowLeadingWhite = 1;
 	case AllowTrailingWhite = 2;
 	case AllowLeadingSign = 4;
+	case AllowTrailingSign = 8;
+	case AllowParentheses = 0x10;
+	case AllowDecimalPoint = 0x20;
+	case AllowThousands = 0x40;
+	case AllowExponent = 0x80;
+	case AllowCurrencySymbol = 0x100;
 	case AllowHexSpecifier = 0x200;
+	case Hex = 0x400;
 	case Integer = 7;
 	case Number = 0x6F;
-	case HexNumber = 0x203;
+	case Float = 0xA7;
+	case Currency = 0x17F;
+	case Any = 0x1FF;
+	case HexNumber = 0x603;
 }
 
 enum ParseError {

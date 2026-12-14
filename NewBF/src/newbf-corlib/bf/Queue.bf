@@ -36,6 +36,10 @@ class Queue<T> {
 		set { Runtime.Assert((uint)index < (uint)mCount, "Queue index out of range"); *At(index) = value; }
 	}
 
+	public ref T Front { get { Runtime.Assert(mCount != 0, "The queue is empty"); return ref *At(0); } }
+	public ref T Back { get { Runtime.Assert(mCount != 0, "The queue is empty"); return ref *At(mCount - 1); } }
+	public void CopyTo(Span<T> span) { for (int i = 0; i < mCount; i++) { span.mPtr[i] = *At(i); } }
+
 	public void Enqueue(T item) { Add(item); }
 	public void Add(T item) {
 		if (mCount == mCap) { Grow(); }

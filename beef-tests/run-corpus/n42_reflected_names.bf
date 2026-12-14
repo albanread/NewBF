@@ -22,7 +22,7 @@ class Program {
         Twice("s"); Twice(1.5f); Twice(1);
         return Seen.Done(
             "F F M M V W get_P get_P set_P set_P \n" +
-            "F F M M V W get_P get_P set_P set_P \n" +
+            "M V F F M M V W get_P get_P set_P set_P \n" +
             "mB mB prop__P \n" +
             "3 3 1 M B\n" +
             "2 1\n" +

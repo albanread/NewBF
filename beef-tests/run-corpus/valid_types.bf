@@ -87,7 +87,7 @@ namespace P1
 
 namespace P2
 {
-	interface IShape { float Area { get; } void Scale(float by); StringView Name => "shape"; }
+	interface IShape { float Area { get; } void Scale(float by) mut; StringView Name => "shape"; }
 	struct Square : IShape
 	{
 		public float mSide;

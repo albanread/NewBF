@@ -2,7 +2,7 @@
 // N7: Dictionary hashing through GetHashCode for any key type (int64,
 // String, a user struct with its own GetHashCode and ==, a class by
 // reference), Keys / Values, and HashSet<T>.
-struct Pt {
+struct Pt : IHashable {
 	public int32 x;
 	public int32 y;
 	public int GetHashCode() { return x * 31 + y; }
