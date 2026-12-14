@@ -1163,6 +1163,24 @@ impl<'a, 'x> Checker<'a, 'x> {
 
     // ── statements ──────────────────────────────────────────────────
 
+    /// Whether `s` is refused, in an `[IgnoreErrors]` block: it is taken out.
+    fn is_mistaken(&mut self, s: &'a Stmt) -> bool {
+        let (out, edits) = (self.out.len(), self.edits.len());
+        let seen = self.seen.clone();
+        self.stmt(s);
+        let bad = self.out[out..].iter().any(|r| !r.unsure);
+        self.out.truncate(out);
+        self.fault = None;
+        self.locals.iter_mut().for_each(|l| l.fault = l.fault.filter(|&f| f < out));
+        self.edits.truncate(edits);
+        self.twin_edits.retain(|t| t.0.end <= edits);
+        self.seen = seen;
+        if bad {
+            self.put(s.span(), ";".into());
+        }
+        bad
+    }
+
     pub fn stmt(&mut self, s: &'a Stmt) {
         self.fault = None;
         if self.quiet == 0 {
@@ -1173,11 +1191,15 @@ impl<'a, 'x> Checker<'a, 'x> {
                 let n = self.locals.len();
                 let b = self.before(*span);
                 let ignored = b.ends_with(']') && b.rfind('[').is_some_and(|i| b[i..].contains("IgnoreErrors"));
-                self.quiet += ignored as u32;
                 for s in stmts {
+                    // N45: a statement with a mistake does nothing there.
+                    if ignored && self.quiet == 0 && matches!(s, Stmt::Expr { .. }) && self.is_mistaken(s) {
+                        continue;
+                    }
+                    self.quiet += ignored as u32;
                     self.stmt(s);
+                    self.quiet -= ignored as u32;
                 }
-                self.quiet -= ignored as u32;
                 self.locals.truncate(n);
             }
             Stmt::Expr { expr, span } => {
@@ -6024,7 +6046,12 @@ impl<'a, 'x> Checker<'a, 'x> {
                             return Val::unknown();
                         }
                         let all = self.ix.methods(&on, n);
-                        let m = if all.len() > m.len() { all } else { m };
+                        let mut m = if all.len() > m.len() { all } else { m };
+                        // (N45: a static method has no object for the others.)
+                        let free = |m: &Mem<'a>| has(modifiers(m.m), Modifier::Static);
+                        if self.method.is_static && !self.method.nested && m.iter().any(free) {
+                            m.retain(free);
+                        }
                         (*s, self.as_cands(m, &targs))
                     }
                     None => {
@@ -8505,6 +8532,9 @@ impl<'a, 'x> Checker<'a, 'x> {
                             }
                         } else if let Some(Ty::Named(_, x)) = self.seen_as(&t, b, 0) {
                             a.iter().zip(x.iter()).for_each(|(a, b)| bind_to(a, b, &c.gps, &mut out));
+                        } else if self.ix.is_corlib(&t, "StringView") && self.ix.decls[b].name == "Span" && a.len() == 1 {
+                            // (Upstream's `StringView` is a `Span<char8>`.)
+                            bind_to(&a[0], &Ty::Prim(Prim::C8), &c.gps, &mut out);
                         }
                     }
                 }

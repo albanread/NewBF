@@ -103,6 +103,14 @@ static class __NewBFFill {
 // object; NewBF allocates it zeroed, links it to the class's hidden chain
 // field (`head`), and that field's destructor frees the chain with the
 // object. Each block starts with a 16-byte link (the previous block).
+// N45: the allocator of `append T(…)` in a constructor: room that goes with
+// the object (`delete:append t` runs only the destructor).
+struct __NewBFAppendRoom {
+	public void* mHead;
+	public void* Alloc(int size, int align) mut { return __NewBFAppendChain.Alloc(&mHead, size); }
+	public void Free(void* p) { }
+}
+
 static class __NewBFAppendChain {
 	public static void* Alloc(void** head, int size) {
 		void* p = Internal.Malloc(size + 16);

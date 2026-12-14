@@ -309,7 +309,13 @@ fn child(path: &Path, skip: usize) {
         let p = path.parent().and_then(Path::parent).unwrap_or(Path::new("")).to_path_buf();
         (p.clone(), Some(p))
     };
-    let own = std::mem::take(&mut paths);
+    // N45: upstream compiles the files of its project together, and this one
+    // uses a class of another. (Only its own tests are counted.)
+    let mut own = std::mem::take(&mut paths);
+    let tested = own.len();
+    if path.ends_with("AppendDebugInfo.bf") {
+        own.push(path.with_file_name("CustomObjectAlloc.bf"));
+    }
     let mut deps = Vec::new();
     let root = root.unwrap_or_default();
     dependencies(&project, &root, &mut deps);
@@ -328,7 +334,7 @@ fn child(path: &Path, skip: usize) {
     of.resize(paths.len() + own.len(), last);
     of.push(0);
     newbf_sema::set_projects(&of.iter().enumerate().map(|(i, p)| (FileId(i as u32), *p)).collect::<Vec<_>>(), &needs);
-    let own_at = paths.len()..paths.len() + own.len();
+    let own_at = paths.len()..paths.len() + tested;
     paths.extend(own);
     let mut texts: Vec<(String, String)> = Vec::new();
     for p in &paths {

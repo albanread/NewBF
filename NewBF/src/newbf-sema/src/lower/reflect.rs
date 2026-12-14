@@ -68,7 +68,7 @@ fn query_fn(name: &str, answers: &[(i128, String)], invoke: Option<&dyn Fn(&mut 
         case(&mut fb, *what, &|fb| match global.strip_prefix(TEXT) {
             Some(text) => Value::str(text.to_string()),
             None => match global.strip_prefix(CALL) {
-                Some(f) => fb.call(f, Vec::new(), IrType::Ptr),
+                Some(f) => fb.call(f, vec![Value::Param(2)], IrType::Ptr),
                 None => fb.global_addr(global.clone()),
             },
         });
@@ -229,9 +229,9 @@ fn create_fn(structs: &StructTable, m: &mut Module, emitted: &HashSet<String>, i
     }
     let name = format!("{}$create", structs.prefixes[i]);
     let none = HashMap::default();
-    let fb = FunctionBuilder::new(name.clone(), Vec::new(), IrType::Ptr);
+    let fb = FunctionBuilder::new(name.clone(), vec![IrParam { name: Some("room".to_string()), ty: IrType::Ptr }], IrType::Ptr);
     let mut lw = Lowerer::new(fb, IrType::Ptr, &none, structs, &[], None, "", &mut m.alloc_sites);
-    let p = lw.create_object(id);
+    let p = lw.create_object(id, Value::Param(0));
     lw.ret(Some(p));
     let f = lw.fb.finish();
     m.add_function(f);

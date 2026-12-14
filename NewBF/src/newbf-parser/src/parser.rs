@@ -3802,7 +3802,7 @@ impl<'a> Parser<'a> {
                 generic_params,
                 bases,
                 constraints,
-                members: primary.take().map(|pp| primary_ctor_members(pp, name)).unwrap_or_default(),
+                members: primary.take().map(|pp| primary_ctor_members(pp, name, self.src)).unwrap_or_default(),
             };
         }
         let members = if self.eat(TokenKind::LBrace) {
@@ -3820,7 +3820,7 @@ impl<'a> Parser<'a> {
         self.expect(TokenKind::RBrace, "`}` to close type body");
         let mut members = members;
         if let Some(pp) = primary.take() {
-            members.splice(0..0, primary_ctor_members(pp, name));
+            members.splice(0..0, primary_ctor_members(pp, name, self.src));
         }
         TypeDecl {
             span: self.finish(lo),
@@ -5714,7 +5714,7 @@ fn is_name_path(e: &Expr) -> bool {
 
 /// N15: a primary constructor `struct S : this(int a, int b)` declares a
 /// public field per parameter and a constructor assigning them.
-fn primary_ctor_members(params: Vec<Param>, at: Span) -> Vec<Member> {
+fn primary_ctor_members(params: Vec<Param>, at: Span, src: &str) -> Vec<Member> {
     let mut out = Vec::new();
     let mut stmts = Vec::new();
     for p in &params {
@@ -5722,7 +5722,12 @@ fn primary_ctor_members(params: Vec<Param>, at: Span) -> Vec<Member> {
         out.push(Member::Field {
             span: p.span,
             attributes: Vec::new(),
-            modifiers: vec![(Modifier::Public, p.span)],
+            modifiers: {
+                // N45: `this(readonly int a)`.
+                let before = src.get(p.span.lo as usize..p.ty.span().lo as usize).unwrap_or("");
+                let keeps = before.split_whitespace().any(|w| w == "readonly");
+                std::iter::once(Modifier::Public).chain(keeps.then_some(Modifier::ReadOnly)).map(|m| (m, p.span)).collect()
+            },
             ty: p.ty.clone(),
             name,
             init: None,

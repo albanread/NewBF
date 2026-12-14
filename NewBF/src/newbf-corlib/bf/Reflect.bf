@@ -214,6 +214,22 @@ namespace System
 			return .Ok(Internal.UnsafeCastToObject(p));
 		}
 
+		// The same in room that `alloc` gives: `delete:alloc` takes it back.
+		public Result<Object> CreateObject(IRawAllocator alloc)
+		{
+			if (!IsObject || mQuery == null) return .Err;
+			void* room = alloc.Alloc(mSize, 16);
+			Internal.MemSet(room, 0, mSize);
+			let ask = (function void*(int32, void*, void*, void*))mQuery;
+			void* p = ask(ReflectCalls.cCreate, room, null, null);
+			if (p == null)
+			{
+				alloc.Free(room);
+				return .Err;
+			}
+			return .Ok(Internal.UnsafeCastToObject(p));
+		}
+
 		public void GetFullName(String strBuffer)
 		{
 			void* p = ReflectCalls.Ask(mQuery, ReflectCalls.cName);

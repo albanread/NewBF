@@ -265,6 +265,8 @@ struct StructTable {
     abstracts: HashSet<StructId>,
     /// N40: what a value struct's `[CRepr]`, `[Packed(n)]` and `[Align(n)]` say.
     reprs: HashMap<StructId, Repr>,
+    /// N45: the fields with an `[Align(n)]` of their own.
+    field_aligns: HashMap<(StructId, String), u64>,
     /// N42: the program's own classes and structs whose fields upstream puts in
     /// the order that leaves the least room between them: those that say
     /// neither `[Ordered]` nor `[CRepr]` nor `[Packed]`.
@@ -382,6 +384,12 @@ struct StructTable {
     gen_alts: HashMap<GenMKey, Vec<String>>,
     /// N35: the number of value arguments of the call being collected.
     gen_nargs: std::cell::Cell<Option<usize>>,
+    /// N45: calls of a generic method that the class given has none of: its
+    /// interfaces may (name, type arguments, class, number of arguments).
+    late_gen: Vec<(String, Vec<IrType>, StructId, Option<usize>)>,
+    /// N45: the generic methods of interfaces that are called: each class
+    /// that has the interface needs its own.
+    iface_gens: Vec<(StructId, String, Vec<IrType>)>,
     /// N35: the `Span<T>` structs some delegate type takes as its `params`.
     params_fn_spans: RefCell<HashSet<StructId>>,
     /// Int-backed enums: enum name -> (case name -> value). An enum type lowers to
@@ -1195,6 +1203,31 @@ impl StructTable {
                 &mut monos2,
                 &[],
             );
+        }
+        // N45: and the generic methods that interfaces declare: an interface's
+        // own body, and those of each type that has the interface.
+        let mut dispatched = 0;
+        loop {
+            let late = std::mem::take(&mut t.late_gen);
+            if late.is_empty() && dispatched == t.iface_gens.len() {
+                break;
+            }
+            for (name, tys, owner, nargs) in late {
+                let found = inherited_gen_owner(Some(owner), &name, &gmethods, &t);
+                let of = found.filter(|_| gmethods.contains_key(&(found, name.clone())));
+                if of.is_some() || is_interface(&t, owner) {
+                    t.gen_nargs.set(nargs);
+                    record_method_inst_tys(&name, tys, &generics, &gmethods, &mut t, &mut seen, &mut monos2, &[], of);
+                }
+            }
+            while let Some((iface, name, tys)) = t.iface_gens.get(dispatched).cloned() {
+                dispatched += 1;
+                for c in t.types_with(iface) {
+                    if gmethods.contains_key(&(Some(c), name.clone())) {
+                        record_method_inst_tys(&name, tys.clone(), &generics, &gmethods, &mut t, &mut seen, &mut monos2, &[], Some(c));
+                    }
+                }
+            }
         }
         // N6: a generic-method monomorph first resolvable here (a field
         // receiver, a generic owner) now collects the instantiations its own
@@ -2017,6 +2050,10 @@ fn may_be_a(t: &StructTable, ty: IrType, name: &str) -> bool {
     if known.iter().any(|k| matches!(k, StructKind::Interface)) {
         return true;
     }
+    // (Upstream's `StringView` is a `Span<char8>`.)
+    if name == "Span" && matches!(ty.plain(), IrType::Struct(s) if t.by_name.get("StringView") == Some(&s)) {
+        return true;
+    }
     if known.is_empty() {
         // (A generic type with no instance: this is none. By the names that
         // such have, an interface or a type parameter may be meant.)
@@ -2357,6 +2394,18 @@ fn register_aliases(items: &[Item], src: &str, fi: usize, t: &mut StructTable) {
 }
 
 impl StructTable {
+    /// N45: each class that has the interface `iface`, itself or of a base, and
+    /// each struct, in the order of their numbers.
+    fn types_with(&self, iface: StructId) -> Vec<StructId> {
+        let lists = |c: StructId| {
+            std::iter::successors(Some(c), |c| self.bases[c.0 as usize]).any(|c| {
+                self.iface_bases.get(c.0 as usize).is_some_and(|v| v.contains(&iface))
+                    || self.struct_ifaces.get(&c).is_some_and(|v| v.contains(&iface))
+            })
+        };
+        (0..self.defs.len() as u32).map(StructId).filter(|c| !is_interface(self, *c) && lists(*c)).collect()
+    }
+
     /// N29: if `ty` names an alias template, its target, the target's source
     /// and the environment that binds the template's parameters: the alias's
     /// own from the last segment's arguments, its owners' from the owner
@@ -3082,7 +3131,7 @@ fn placed(t: &StructTable, id: StructId) -> Placed {
         return found;
     }
     let nb = own_fields_from(t, id);
-    let of: Vec<(u64, u64)> = t.defs[id.0 as usize].fields[nb..].iter().map(|f| ty_layout(t, f.ty)).collect();
+    let of: Vec<(u64, u64)> = t.defs[id.0 as usize].fields[nb..].iter().map(|f| field_layout(t, id, f)).collect();
     // (Of one alignment, there is nothing to move.)
     let moves = t.own_order.contains(&id) && of.iter().any(|f| f.1 != of[0].1) && {
         let start = t.bases[id.0 as usize].map_or(0, |b| base_end(t, b));
@@ -3090,7 +3139,7 @@ fn placed(t: &StructTable, id: StructId) -> Placed {
     };
     let found = match moves {
         true => Placed::Moved,
-        false if of.iter().any(|f| round_up(f.0, f.1) != f.0) => Placed::Closer,
+        false if !t.field_aligns.is_empty() && t.field_aligns.keys().any(|k| k.0 == id) || of.iter().any(|f| round_up(f.0, f.1) != f.0) => Placed::Closer,
         false => Placed::InOrder,
     };
     t.moved.borrow_mut().insert(id, (count, found));
@@ -3214,6 +3263,28 @@ fn payload_field(t: &StructTable, id: StructId, disc: i64, j: usize) -> u32 {
     (t.defs[id.0 as usize].fields.len() + cases[..k].iter().map(|c| c.2.len()).sum::<usize>() + j) as u32
 }
 
+/// What `[Align(16)]` or `[Align(alignof(T))]` says.
+fn align_arg(e: &Expr, src: &str, t: &StructTable, env: TyEnv) -> Option<u64> {
+    match strip_parens(e) {
+        Expr::Int(s) => Some(parse_int(s.text(src)) as u64),
+        Expr::SizeOf { ty, kw, .. } => {
+            let (size, align) = ty_layout(t, lower_ty_env(ty, src, t, env));
+            Some(match kw {
+                PrefixKw::Alignof => align,
+                PrefixKw::Sizeof => size,
+                _ => round_up(size, align),
+            })
+        }
+        _ => None,
+    }
+}
+
+/// [`ty_layout`] of a field of `id`.
+fn field_layout(t: &StructTable, id: StructId, f: &FieldDef) -> (u64, u64) {
+    let (s, a) = ty_layout(t, f.ty);
+    if t.field_aligns.is_empty() { (s, a) } else { (s, t.field_aligns.get(&(id, f.name.clone())).copied().unwrap_or(a)) }
+}
+
 fn round_up(n: u64, a: u64) -> u64 {
     n.div_ceil(a.max(1)) * a.max(1)
 }
@@ -3286,21 +3357,21 @@ fn struct_layout(t: &StructTable, id: StructId) -> newbf_ir::ExplicitLayout {
     let own = &fields[nb..];
     let mut size = start;
     let repr = t.reprs.get(&id).copied().unwrap_or_default();
-    let ty_layout = |t: &StructTable, ty: IrType| {
-        let (s, a) = ty_layout(t, ty);
+    let field = |t: &StructTable, f: &FieldDef| {
+        let (s, a) = field_layout(t, id, f);
         (s, repr.packed.map_or(a, |p| a.min(p)))
     };
     if t.unions.contains(&id) {
-        let a = own.iter().map(|f| ty_layout(t, f.ty).1).max().unwrap_or(1);
+        let a = own.iter().map(|f| field(t, f).1).max().unwrap_or(1);
         let off = round_up(start, a);
         for f in own {
-            let (fs, fa) = ty_layout(t, f.ty);
+            let (fs, fa) = field(t, f);
             offsets.push(off);
             size = size.max(off + fs);
             align = align.max(fa);
         }
     } else if placed(t, id) != Placed::InOrder {
-        let of: Vec<(u64, u64)> = own.iter().map(|f| ty_layout(t, f.ty)).collect();
+        let of: Vec<(u64, u64)> = own.iter().map(|f| field(t, f)).collect();
         offsets.resize(nb + of.len(), 0);
         // What follows a struct may lie in the room at that one's end: a store
         // of a struct writes its fields and no more. (A pass over the LLVM IR
@@ -3319,7 +3390,7 @@ fn struct_layout(t: &StructTable, id: StructId) -> newbf_ir::ExplicitLayout {
     } else {
         let mut off = start;
         for f in own {
-            let (fs, fa) = ty_layout(t, f.ty);
+            let (fs, fa) = field(t, f);
             off = round_up(off, fa);
             offsets.push(off);
             size = size.max(off + fs);
@@ -3662,6 +3733,13 @@ fn resolve_itable_impl(
     if let Some(Some(default_sym)) = t.idefaults[iface.0 as usize].get(k) {
         return default_sym.clone();
     }
+    // N45: a body that another interface of the class gives.
+    for of in &t.iface_bases[class.0 as usize] {
+        let given = t.imethods[of.0 as usize].iter().zip(&t.idefaults[of.0 as usize]);
+        if let Some(sym) = given.filter(|((n, s), _)| n == name && s.params[1..] == *formals && abi_sig_matches(s, isig)).find_map(|(_, d)| d.clone()) {
+            return sym;
+        }
+    }
     // (4) Unresolved: no slot. `check` refuses a class of the program that
     // leaves an interface's method out (N39).
     String::new()
@@ -3744,6 +3822,14 @@ fn fill_iface_members(files: &[SourceFile<'_>], monos: &MonoList<'_>, t: &mut St
     }
     let named = t.iface_param_names.take();
     t.param_names.extend(named);
+    for (id, slots) in &mut own {
+        slots.retain(|(n, sig, _)| {
+            if !sig.is_instance {
+                t.methods[id.0 as usize].entry(n.clone()).or_default().push(sig.clone());
+            }
+            sig.is_instance
+        });
+    }
     // Flatten transitively (base-interface methods first), memoized by id.
     let ids: Vec<StructId> = own.keys().copied().collect();
     let mut composed: IfaceComposed = HashMap::default();
@@ -3870,14 +3956,15 @@ fn iface_own_slots(
             let is_static = modifiers
                 .iter()
                 .any(|(mo, _)| matches!(mo, Modifier::Static));
-            if is_static || !generic_params.is_empty() {
+            // (N45: a static one with a body is a method of the interface's own.)
+            if is_static && matches!(body, MethodBody::None) || !generic_params.is_empty() {
                 continue;
             }
             let nm = name.text(src).to_string();
             // Full this-leading MethodSig: `this : Ref(iface_id)`, then the
             // explicit params; ret/params via lower_ty_env (Func$-widened in
             // value positions, matching the class-method path).
-            let mut ps = vec![IrType::Ref(id)];
+            let mut ps = if is_static { Vec::new() } else { vec![IrType::Ref(id)] };
             for p in params {
                 ps.push(param_ir_ty(p, src, t, env));
             }
@@ -3891,7 +3978,14 @@ fn iface_own_slots(
             // (N44: each overload its own; the first body was every one's.)
             let mut sym = format!("{}{}", t.prefixes[id.0 as usize], nm);
             let elems = param_elems(params, src, t, env);
-            for more in [type_codes(&ps[1..]), elem_codes(&elems)] {
+            // N45: what an extension of the interface gives a body to.
+            if !matches!(body, MethodBody::None)
+                && let Some(one) = slots.iter_mut().find(|s| s.0 == nm && s.1.params == ps && s.1.elems == elems && s.2.is_none())
+            {
+                one.2 = Some(one.1.full_name.clone());
+                continue;
+            }
+            for more in [type_codes(&ps[usize::from(!is_static)..]), elem_codes(&elems)] {
                 if slots.iter().any(|s| s.1.full_name == sym) {
                     sym = format!("{sym}${more}");
                 }
@@ -3907,7 +4001,7 @@ fn iface_own_slots(
                 full_name: sym,
                 ret: lower_value_ty(return_ty, src, t, env),
                 params: ps,
-                is_instance: true,
+                is_instance: !is_static,
                 variadic,
                 // (N42: for a lambda among the arguments.)
                 param_fn_sigs: params.iter().map(|p| param_fn_sig(p, src, t, env)).collect(),
@@ -4015,6 +4109,12 @@ fn collect_iface_bases(files: &[SourceFile<'_>], monos: &MonoList<'_>, exts: &Ge
     }
     for f in files {
         collect_iface_bases_items(&f.unit.items, f.src, t, &iface_links);
+    }
+    // (N45: an interface's own list: `fill_iface_members` makes it again.)
+    for (id, of) in &iface_links {
+        if t.iface_bases[id.0 as usize].is_empty() {
+            of.iter().for_each(|b| add_iface_flat(*b, &iface_links, &mut t.iface_bases[id.0 as usize]));
+        }
     }
     // N29: `extension T : IFace { }` adds IFace to T (comptime's
     // `EmitAddInterface` writes such a unit), after T's own list.
@@ -4570,6 +4670,59 @@ fn prim_struct_of(t: IrType) -> Option<&'static str> {
         IrType::Int { signed: false, .. } => "UInt64",
         _ => return None,
     })
+}
+
+/// N45: a generic method of an interface, called on a value of the interface:
+/// that of the class the object is of, else the interface's own body.
+fn emit_gen_dispatch(mono: &GenMethodMono, own: usize, this_ty: Option<IrType>, structs: &StructTable, m: &mut Module) {
+    let Some(iface) = mono.owner.filter(|o| this_ty.is_some() && is_interface(structs, *o)) else { return };
+    let tys: Vec<IrType> = mono.env[mono.env.len() - own..].iter().map(|(_, t)| *t).collect();
+    let key = |of: StructId| (Some(of), mono.name.clone(), type_codes(&tys));
+    let Some(sig) = structs.gen_method_sigs.get(&key(iface)) else { return };
+    let theirs: Vec<(StructId, StructId, &MethodSig)> = structs
+        .types_with(iface)
+        .into_iter()
+        .filter_map(|c| {
+            let at = std::iter::successors(Some(c), |c| structs.bases[c.0 as usize]).find_map(|c| structs.gen_method_sigs.get(&key(c)))?;
+            let object = if matches!(structs.kinds[c.0 as usize], StructKind::Ref) { c } else { *structs.boxes.get(&c)? };
+            (at.is_instance && at.ret == sig.ret && at.params.len() == sig.params.len()).then_some((c, object, at))
+        })
+        .collect();
+    let body = m.funcs.iter_mut().rfind(|f| f.name == mono.sym);
+    if theirs.is_empty() && body.is_some() {
+        return;
+    }
+    let dflt = format!("{}$own", mono.sym);
+    let has_body = body.map(|f| f.name = dflt.clone()).is_some();
+    let params = sig.params.iter().map(|t| IrParam { name: None, ty: *t }).collect();
+    let mut fb = FunctionBuilder::new(mono.sym.clone(), params, sig.ret);
+    let header = fb.load(Value::Param(0), IrType::Ptr);
+    let rest = |this: Value| std::iter::once(this).chain((1..sig.params.len()).map(|i| Value::Param(i as u32))).collect::<Vec<_>>();
+    for (c, object, at) in theirs {
+        let (yes, no) = (fb.create_block("is"), fb.create_block("next"));
+        let vt = fb.global_addr(classvdata_name(&structs.prefixes[object.0 as usize]));
+        let is = fb.cmp(CmpPred::Eq, header.clone(), vt);
+        fb.cond_br(is, yes, no);
+        fb.switch_to(yes);
+        let this = if c == object { Value::Param(0) } else { fb.field_addr(Value::Param(0), object, 1) };
+        let r = fb.call(at.full_name.clone(), rest(this), sig.ret);
+        fb.ret((sig.ret != IrType::Void).then_some(r));
+        fb.switch_to(no);
+    }
+    let r = if has_body {
+        fb.call(dflt, rest(Value::Param(0)), sig.ret)
+    } else {
+        fb.trap(false);
+        match sig.ret {
+            t @ IrType::Struct(_) => {
+                let at = fb.alloca(t);
+                fb.load(at, t)
+            }
+            t => zero_of(t),
+        }
+    };
+    fb.ret((sig.ret != IrType::Void).then_some(r));
+    m.add_function(fb.finish());
 }
 
 /// N23: the `$boxthunk`s `mint_struct_boxes` named: each calls the struct's
@@ -5128,7 +5281,32 @@ fn inherited_gen_owner(owner: Option<StructId>, name: &str, gmethods: &GenMethod
         }
         at = t.bases.get(id.0 as usize).copied().flatten();
     }
-    owner
+    owner.and_then(|o| iface_gen_owner(o, t, &|i| gmethods.contains_key(&(Some(i), name.to_string())))).or(owner)
+}
+
+/// N45: the interface of the class `owner` that `has` a generic method with a
+/// body, where the class itself has none of the name.
+fn iface_gen_owner(owner: StructId, t: &StructTable, has: &dyn Fn(StructId) -> bool) -> Option<StructId> {
+    if !matches!(t.kinds[owner.0 as usize], StructKind::Ref) && !is_interface(t, owner) {
+        return None;
+    }
+    let mut all: Vec<StructId> = Vec::new();
+    for c in std::iter::successors(Some(owner), |c| t.bases[c.0 as usize]) {
+        all.extend(t.iface_bases.get(c.0 as usize).into_iter().flatten());
+    }
+    if is_interface(t, owner) {
+        all.extend(&t.iface_bases[owner.0 as usize]);
+    }
+    let mut k = 0;
+    while k < all.len() {
+        if has(all[k]) {
+            return Some(all[k]);
+        }
+        let more: Vec<StructId> = t.iface_bases[all[k].0 as usize].iter().copied().filter(|b| !all.contains(b)).collect();
+        all.extend(more);
+        k += 1;
+    }
+    None
 }
 
 /// Record the monomorph a generic-method call `Name<Args>(...)` demands under a
@@ -5153,7 +5331,8 @@ fn record_method_inst<'a>(
     // Look up the `(owner, name)` bucket and pick the overload whose type-param
     // arity matches the call's type-args (mirrors `pick_overload`'s arity
     // discrimination; a single owner can carry same-named overloads).
-    let Some(&(member, _)) = gmethods.get(&(owner, name.to_string())).and_then(|v| {
+    let all = gmethods.get(&(owner, name.to_string())).or_else(|| gmethods.get(&(None, name.to_string())));
+    let Some(&(member, _)) = all.and_then(|v| {
         v.iter().find(|(m, _)| {
             matches!(m, Member::Method { generic_params, .. } if generic_params.len() == targs.len())
         })
@@ -5237,6 +5416,15 @@ fn record_method_inst_tys<'a>(
 ) {
     let nargs = t.gen_nargs.take();
     let owner = inherited_gen_owner(owner, name, gmethods, t);
+    // N45: the class may have it of an interface, which is known later.
+    if let Some(o) = owner
+        && (matches!(t.kinds[o.0 as usize], StructKind::Ref) || is_interface(t, o))
+        && !gmethods.contains_key(&(owner, name.to_string()))
+        && gmethods.contains_key(&(None, name.to_string()))
+    {
+        t.late_gen.push((name.to_string(), argtys, o, nargs));
+        return;
+    }
     let mut sole = false;
     let Some((decl, &(member, mdecl_src))) = gmethods.get(&(owner, name.to_string())).and_then(|v| {
         let of_count: Vec<(usize, &(&Member, &str))> = v
@@ -5438,6 +5626,9 @@ fn record_method_inst_tys<'a>(
             param_fn_sigs: fn_param_sigs,
             defaults: param_default_texts(params, mdecl_src), ins: in_params(params), elems: param_elems(params, mdecl_src, t, &env), mutates: false },
     );
+    if let Some(o) = owner.filter(|o| is_instance && is_interface(t, *o)) {
+        t.iface_gens.push((o, name.to_string(), argtys));
+    }
     t.gen_method_monos.push(GenMethodMono {
         owner,
         sym: mangled,
@@ -5993,7 +6184,7 @@ fn collect_insts_gen_call<'a>(
         // else `None` (the retained bare-cross-class static bucket — e.g.
         // `list_hof.bf`'s `Map`/`Filter`/`Fold`). Must match the call
         // site's rule exactly (see `bare_gen_owner`).
-        let owner = bare_gen_owner(cur_owner, name, gmethods);
+        let owner = bare_gen_owner(cur_owner, name, gmethods, t);
         record_method_inst(name, args, src, generics, gmethods, t, seen, monos, env, owner);
     } else if let Expr::Member { name, base: mbase, .. } = base {
         let mname = name.text(src);
@@ -6011,7 +6202,7 @@ fn collect_insts_gen_call<'a>(
         if ns_path(mbase, src, t) {
             record_inst(mname, args, src, generics, gmethods, t, seen, monos, env);
             // `B.MethodT<float>()`: a global's generic method, called bare.
-            let owner = bare_gen_owner(cur_owner, mname, gmethods);
+            let owner = bare_gen_owner(cur_owner, mname, gmethods, t);
             record_method_inst(mname, args, src, generics, gmethods, t, seen, monos, env, owner);
         }
         // First try a *qualified static* call `Type.Method<Args>(…)`: the
@@ -6278,7 +6469,7 @@ fn collect_insts_expr<'a>(
                 } else if let Some(tys) = infer_targs(name, args, src, t, env, &lookup) {
                     match &**callee {
                         Expr::Ident(_) => {
-                            let owner = bare_gen_owner(cur_owner, name, gmethods);
+                            let owner = bare_gen_owner(cur_owner, name, gmethods, t);
                             record_method_inst_tys(name, tys, generics, gmethods, t, seen, monos, env, owner);
                         }
                         Expr::Member { base: mbase, .. } => {
@@ -6390,9 +6581,12 @@ fn bare_gen_owner(
     cur_owner: Option<StructId>,
     name: &str,
     gmethods: &GenMethodDecls,
+    t: &StructTable,
 ) -> Option<StructId> {
     match cur_owner {
         Some(id) if gmethods.contains_key(&(Some(id), name.to_string())) => Some(id),
+        // (N45: in an interface, it may be of one that this one lists.)
+        Some(id) if is_interface(t, id) => Some(id),
         _ => None,
     }
 }
@@ -7971,10 +8165,7 @@ fn fill_members_at(
             let mut repr = Repr::default();
             for a in &td.attributes {
                 let n = a.name.span().text(src);
-                let arg = match a.args.first() {
-                    Some(Expr::Int(s)) => Some(parse_int(s.text(src)) as u64),
-                    _ => None,
-                };
+                let arg = a.args.first().and_then(|e| align_arg(e, src, t, env));
                 match n.rsplit('.').next().unwrap_or(n) {
                     "CRepr" => repr.c = true,
                     "Packed" => repr.packed = arg.or(a.args.is_empty().then_some(1)),
@@ -7984,6 +8175,17 @@ fn fill_members_at(
             }
             if repr != Repr::default() {
                 t.reprs.insert(id, repr);
+            }
+        }
+        for m in &td.members {
+            if let Member::Field { name, attributes, .. } = m {
+                for a in attributes {
+                    if matches!(a.name.span().text(src), "Align" | "AlignAttribute")
+                        && let Some(n) = a.args.first().and_then(|e| align_arg(e, src, t, env))
+                    {
+                        t.field_aligns.insert((id, name.text(src).to_string()), n);
+                    }
+                }
             }
         }
         // N20: `struct B : A` — a value struct over another value struct
@@ -12047,6 +12249,7 @@ fn collect_append_edits(td: &TypeDecl, src: &str, cx: &mut GenCx, edits: &mut Ve
     for m in &td.members {
         let Member::Constructor { body: MethodBody::Block(b), .. } = m else { continue };
         let mut found: Vec<(Span, String, String)> = Vec::new();
+        let mut objects: Vec<Span> = Vec::new();
         let mut f = |x: &'_ Expr| -> bool {
             if let Expr::Prefix { span, kw: PrefixKw::Append, operand, .. } = x
                 && let Expr::Index { base, args, .. } = &**operand
@@ -12056,24 +12259,37 @@ fn collect_append_edits(td: &TypeDecl, src: &str, cx: &mut GenCx, edits: &mut Ve
                 found.push((*span, text(base.span()).to_string(), text(n.span()).to_string()));
                 return false;
             }
+            // N45: `append T(args)`, an object in the owner's own room.
+            if let Expr::Prefix { span, kw: PrefixKw::Append, operand, .. } = x
+                && matches!(&**operand, Expr::Call { .. } | Expr::Initializer { .. })
+                && text(*span).starts_with("append")
+            {
+                objects.push(*span);
+            }
             true
         };
         for_each_stmt_expr(b, &mut |x| walk_exprs(x, &mut f));
+        for sp in objects {
+            used = true;
+            edits.push(SrcEdit { lo: sp.lo as usize, hi: sp.lo as usize + 6, text: format!("new:{field}") });
+        }
         for (sp, t, n) in found {
             used = true;
             edits.push(SrcEdit {
                 lo: sp.lo as usize,
                 hi: sp.hi as usize,
-                text: format!("(({t}*)__NewBFAppendChain.Alloc(&{field}, ({n}) * strideof({t})))"),
+                text: format!("(({t}*)__NewBFAppendChain.Alloc(&{field}.mHead, ({n}) * strideof({t})))"),
             });
         }
     }
     if used {
         cx.next += 1;
+        // (First, so that it is destroyed after the fields that point into it.)
+        let open = td.name.hi as usize + src[td.name.hi as usize..].find('{').map_or(0, |n| n + 1);
         edits.push(SrcEdit {
-            lo: close - 1,
-            hi: close - 1,
-            text: format!(" void* {field} = null ~ __NewBFAppendChain.Free(_); "),
+            lo: open,
+            hi: open,
+            text: format!(" __NewBFAppendRoom {field} ~ __NewBFAppendChain.Free(_.mHead); "),
         });
     }
 }
@@ -13602,6 +13818,7 @@ fn lower_all(all: &[SourceFile<'_>]) -> Module {
             ) {
                 m.add_function(func);
             }
+            emit_gen_dispatch(mono, method_tparams, this_ty, &structs, &mut m);
         }
     }
     // N39: what follows is in no monomorph (its names went to a `Dictionary`).
@@ -17663,6 +17880,8 @@ struct Lowerer<'a> {
     custom_alloc: Option<(Value, StructId)>,
     /// N42: the mixin call that the pending `new` has its room from.
     mixin_alloc: Option<(Span, String)>,
+    /// N45: the struct that was made last, as a value, and where it was made.
+    made_in: Option<(Value, Value)>,
     /// N42: the frame of the statement of an `if` or a loop without braces.
     no_braces: Option<usize>,
     /// N42: the labels around, each with its `scope_allocs` frame.
@@ -17789,6 +18008,7 @@ impl<'a> Lowerer<'a> {
             file_name: file_name.to_string(),
             custom_alloc: None,
             mixin_alloc: None,
+            made_in: None,
             no_braces: None,
             frame_labels: Vec::new(),
             mixin_targs: Vec::new(),
@@ -18398,6 +18618,8 @@ impl<'a> Lowerer<'a> {
                     || self.methods.contains_key(name)
                     || self.local_fns.contains_key(name)
                     || self.fn_sigs.contains_key(name)
+                    // (N45: in an interface, its own.)
+                    || self.cur_type.is_some_and(|c| is_interface(self.structs, c) && plain(c))
                 {
                     return None;
                 }
@@ -20434,7 +20656,10 @@ impl<'a> Lowerer<'a> {
                     }
                     _ => None,
                 };
-                let slot = self.fb.alloca(slot_ty);
+                // N45: `S s = .(1);` is made where `s` is (`&this`).
+                let made = self.made_in.take().filter(|(v, _)| matches!(slot_ty, IrType::Struct(_)) && init_ty == Some(slot_ty) && init_val.as_ref() == Some(v));
+                let init_val = if made.is_some() { None } else { init_val };
+                let slot = made.map_or_else(|| self.fb.alloca(slot_ty), |m| m.1);
                 // Coerce the initializer to the slot's type before storing —
                 // otherwise e.g. `int32 x = 0` stores an i64 literal into a
                 // 4-byte slot, overrunning the stack (a store's width follows
@@ -23617,6 +23842,11 @@ impl<'a> Lowerer<'a> {
                     && let Some((addr, IrType::Struct(id))) = self.lvalue(base, src)
                     && matches!(self.structs.kinds[id.0 as usize], StructKind::Value)
                 {
+                    // N45: where it is: `&this` is there, and what is `?` stays.
+                    if !args.iter().any(|a| a.span().text(src).contains(base.span().text(src))) {
+                        self.construct_at(addr, id, args, src);
+                        return (Value::Const(Const::Undef(IrType::Void)), IrType::Void);
+                    }
                     let (v, t) = self.construct_value_struct(id, args, src);
                     let v = self.coerce(v, t, IrType::Struct(id));
                     self.fb.store(addr, v);
@@ -24198,14 +24428,14 @@ impl<'a> Lowerer<'a> {
                 operand,
                 qualifier: Some(q),
                 ..
-            } if q.text(src) != "append" => {
+            } => {
                 if let Some(msg) = self.alloc_qualifier_diag(*q, src, false) {
                     self.diag_at(*q, src, &msg);
                 }
                 // N22: `delete:alloc obj` runs the destructors, then gives the
                 // memory back with `alloc.Free(obj)`; `delete:null obj` only
                 // runs the destructors.
-                let alloc = if q.text(src) == "null" { None } else { self.custom_allocator(*q, src) };
+                let alloc = if matches!(q.text(src), "null" | "append") { None } else { self.custom_allocator(*q, src) };
                 let (v, t) = self.expr(operand, src);
                 let done = self.skip_if_null(&v);
                 if let IrType::Ref(id) = t
@@ -31483,7 +31713,15 @@ impl<'a> Lowerer<'a> {
         } else {
             self.expr(&Expr::Ident(q), src)
         };
-        let IrType::Ref(cid) = t else { return None };
+        let (v, cid) = match t {
+            IrType::Ref(cid) => (v, cid),
+            // N45: an allocator that is a struct: its methods take its place.
+            IrType::Struct(cid) if !self.structs.is_func(cid) && !qn.starts_with('(') => match self.lvalue(&Expr::Ident(q), src) {
+                Some((at, IrType::Struct(_))) => (at, cid),
+                _ => return None,
+            },
+            _ => return None,
+        };
         ["AllocObject", "AllocTyped", "Alloc", "Free"]
             .iter()
             .any(|n| self.alloc_method_any(cid, n).is_some())
@@ -32965,10 +33203,21 @@ impl<'a> Lowerer<'a> {
         self.emit_field_inits(p, id);
     }
 
-    /// N43: `new C()` of `Type.CreateObject`.
-    fn create_object(&mut self, id: StructId) -> Value {
+    /// N43: `new C()` of `Type.CreateObject`. (N45: in `room`, cleared, where an
+    /// allocator gave one.)
+    fn create_object(&mut self, id: StructId, room: Value) -> Value {
+        let from = self.fb.current_block();
+        let make_b = self.fb.create_block("room.make");
+        let join_b = self.fb.create_block("room.join");
+        let none = self.fb.cmp(CmpPred::Eq, room.clone(), Value::Const(Const::Null));
+        self.fb.cond_br(none, make_b, join_b);
+        self.fb.switch_to(make_b);
         let size = self.object_size(id);
-        let p = self.heap_alloc(size, AllocKind::Object(id), IrType::Ref(id), None);
+        let own = self.heap_alloc(size, AllocKind::Object(id), IrType::Ref(id), None);
+        let made = self.fb.current_block();
+        self.fb.br(join_b);
+        self.fb.switch_to(join_b);
+        let p = self.fb.phi(vec![(from, room), (made, own)], IrType::Ref(id));
         self.make_object(p.clone(), id);
         match self.structs.ctor_for(id, 0) {
             Some(c) if self.structs.ctor_chained.contains(&c.full_name) => {}
@@ -33755,6 +34004,14 @@ impl<'a> Lowerer<'a> {
         // N10: a value struct starts all-zero (Beef's rule); field
         // initializers and the ctor then overwrite what they set.
         self.fb.store(slot.clone(), Value::Const(Const::Zero(ty)));
+        self.construct_at(slot.clone(), id, args, src);
+        let v = self.fb.load(slot.clone(), ty);
+        self.made_in = Some((v.clone(), slot));
+        (v, ty)
+    }
+
+    /// The same in `slot`, with what is there.
+    fn construct_at(&mut self, slot: Value, id: StructId, args: &[Expr], src: &str) {
         self.emit_field_inits(slot.clone(), id);
         // TA-6 fork (§3.7, mirrors TA-5/TA-3): the hot path is "no pending args" —
         // a single O(args) syntactic scan gates the two-phase machinery. With no
@@ -33789,9 +34046,8 @@ impl<'a> Lowerer<'a> {
                 self.diag_at(sp, src, "no constructor of the type takes these arguments");
             }
         } else {
-            self.run_plain_ctor(slot.clone(), id, args, src);
+            self.run_plain_ctor(slot, id, args, src);
         }
-        (self.fb.load(slot, ty), ty)
     }
 
     /// A target-typed `.{ field = value }` initializer against a known `target`
@@ -35195,7 +35451,11 @@ impl<'a> Lowerer<'a> {
             // bucket (bare cross-class static, e.g. `list_hof.bf`'s `Map`).
             Expr::Ident(_) => {
                 let first = self.gen_owner_override.take();
-                let sig = [first, self.cur_type, None]
+                let of_iface = self
+                    .cur_type
+                    .filter(|c| is_interface(self.structs, *c))
+                    .and_then(|c| iface_gen_owner(c, self.structs, &|i| lookup_sig(self.structs, Some(i)).is_some()));
+                let sig = [first, self.cur_type, of_iface, None]
                     .into_iter()
                     .filter(|o| first.is_none() || *o == first)
                     .find_map(|o| lookup_sig(self.structs, o))?;
@@ -35245,7 +35505,11 @@ impl<'a> Lowerer<'a> {
                         if let Some(s) = lookup_sig(self.structs, Some(of)) {
                             break s;
                         }
-                        of = self.structs.bases[of.0 as usize]?;
+                        of = match self.structs.bases[of.0 as usize] {
+                            Some(b) => b,
+                            // N45: or one that an interface has a body for.
+                            None => iface_gen_owner(owner, self.structs, &|i| lookup_sig(self.structs, Some(i)).is_some())?,
+                        };
                     };
                     if !sig.is_instance {
                         return None;
@@ -35886,6 +36150,21 @@ impl<'a> Lowerer<'a> {
             let r = self.call_fn_value(fp, call_args, ret, &ptys, base.span(), src);
             return (r, ret);
         }
+        // N45: `T.M(1)`, a static method that only an interface of `T` has a
+        // body for.
+        if let Some(of) = self.static_call_owner(base, src)
+            && let Some(sig) = self.iface_static(of, mname, &arg_tys)
+        {
+            let given = arg_vals.len();
+            let mut call_args: Vec<Value> = match sig.variadic {
+                Some(elem) => self.pack_variadic_args(&sig.params, elem, arg_vals),
+                None => arg_vals.into_iter().zip(&sig.params).map(|((v, t), p)| self.coerce(v, t, *p)).collect(),
+            };
+            if sig.variadic.is_none() {
+                self.append_defaults(&sig, given, &mut call_args);
+            }
+            return (self.fb.call(sig.full_name, call_args, sig.ret), sig.ret);
+        }
         // Unresolved — arguments were already evaluated for their effects.
         // N7: a diagnostic, never a silent `undef`.
         let sp = base.span();
@@ -35972,6 +36251,24 @@ impl<'a> Lowerer<'a> {
     }
 
     /// N40: the interface of `id` that gives `name` a body.
+    fn iface_static(&self, id: StructId, name: &str, args: &[IrType]) -> Option<MethodSig> {
+        let mut all: Vec<StructId> = Vec::new();
+        for c in std::iter::successors(Some(id), |c| self.structs.bases[c.0 as usize]) {
+            all.extend(self.structs.struct_ifaces.get(&c).unwrap_or(&self.structs.iface_bases[c.0 as usize]));
+        }
+        let mut k = 0;
+        while k < all.len() {
+            let of = all[k].0 as usize;
+            if let Some(sig) = self.structs.methods[of].get(name).and_then(|c| pick_overload_dflt(c, args, true)).filter(|s| !s.is_instance) {
+                return Some(sig.clone());
+            }
+            let more: Vec<StructId> = self.structs.iface_bases[of].iter().copied().filter(|b| !all.contains(b)).collect();
+            all.extend(more);
+            k += 1;
+        }
+        None
+    }
+
     fn iface_with_default(&self, id: StructId, name: &str) -> Option<StructId> {
         let mut cur = Some(id);
         while let Some(c) = cur {
@@ -36726,6 +37023,24 @@ impl<'a> Lowerer<'a> {
     }
 
     fn assign(&mut self, op: AssignOp, target: &Expr, value: &Expr, src: &str) -> (Value, IrType) {
+        // N45: a field's initial `S s = .(1);` is made where the field is.
+        if matches!(op, AssignOp::Assign)
+            && let Expr::Call { callee, args, .. } = value
+            && self.fb.name().contains("$finit")
+            && let Some((at, ty @ IrType::Struct(id))) = self.lvalue(target, src)
+            && matches!(self.structs.kinds[id.0 as usize], StructKind::Value)
+            && !self.structs.enum_cases.contains_key(&id)
+            && !self.structs.sized_info.contains_key(&id)
+            && nullable_inner(self.structs, ty).is_none()
+            && match &**callee {
+                Expr::DotIdent { name, .. } => name.text(src) == ".",
+                Expr::Ident(n) => self.structs.ty_of(n.text(src)) == Some(ty) && !self.has_method(n.text(src)),
+                _ => false,
+            }
+        {
+            self.construct_at(at, id, args, src);
+            return (Value::Const(Const::Undef(IrType::Void)), IrType::Void);
+        }
         if self.structs.has_vias
             && let Some(t) = self.without_via(target, src)
         {
