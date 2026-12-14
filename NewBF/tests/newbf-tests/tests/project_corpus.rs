@@ -49,7 +49,7 @@ fn one(dir: &Path) {
     for (name, src) in &texts {
         for (i, line) in src.lines().enumerate() {
             let Some((_, want)) = line.split_once("// refuse: ") else { continue };
-            let at = format!("{name}:{}: ", i + 1);
+            let at = format!("{name}:{}:", i + 1);
             match got.iter().position(|d| d.starts_with(&at) && d.contains(want.trim())) {
                 Some(k) => drop(got.remove(k)),
                 None => wrong.push(format!("{at}not refused: {}", line.trim())),

@@ -5,6 +5,8 @@
 static class Debug {
 	public static void Assert(bool cond) { if (!cond) { Runtime.FatalError("Assert failed"); } }
 	public static void Assert(bool cond, String msg) { if (!cond) { Runtime.FatalError(msg); } }
+	// (N47: NewBF's objects do not tell where they are made.)
+	public static void AssertNotStack(Object obj) { }
 	public static void FatalError(String msg) { Runtime.FatalError(msg); }
 	public static void Write(String s) { Console.Error.Write(s); }
 	public static void WriteLine(String s) { Console.Error.WriteLine(s); }

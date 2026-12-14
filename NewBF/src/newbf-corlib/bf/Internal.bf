@@ -9,6 +9,8 @@ class Internal {
 	// N21: upstream's names for the C allocator.
 	[LinkName("malloc")] public static extern void* StdMalloc(int size);
 	[LinkName("free")] public static extern void StdFree(void* ptr);
+	public static void FatalError(String error, int32 stackOffset = 0) { Runtime.FatalError(error); }
+	public static int32 CStrLen(char8* str) { int32 n = 0; while (str[n] != '\0') { n++; } return n; }
 	[LinkName("memcpy")] public static extern void* MemCpy(void* dest, void* src, int n);
 	[LinkName("memmove")] public static extern void* MemMove(void* dest, void* src, int n);
 	[LinkName("memset")] static extern void* c_memset(void* dest, int32 val, int n);

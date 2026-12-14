@@ -322,6 +322,13 @@ struct Float {
 	public static bool IsPositiveInfinity(float self) { return self == PositiveInfinity; }
 	public static bool IsNegativeInfinity(float self) { return self == NegativeInfinity; }
 	public static bool IsSubnormal(float self) { return self != 0 && self < 1.17549435E-38f && self > -1.17549435E-38f; }
+	// (N47: a NaN is before all others.)
+	public static int CompareTo(float self, float value) {
+		if (self < value) { return -1; }
+		if (self > value) { return 1; }
+		if (self == value) { return 0; }
+		return self != self ? (value != value ? 0 : -1) : 1;
+	}
 	public static void ToString(float self, String outStr) { NumberFormat.FormatFloat(outStr, (double)self, 32, ""); }
 	public static void ToString(float self, String outStr, String format) { NumberFormat.FormatFloat(outStr, (double)self, 32, format); }
 	public static void ToString(float self, String outStr, String format, IFormatProvider provider) { NumberFormat.FormatFloat(outStr, (double)self, 32, format); }
@@ -349,6 +356,13 @@ struct Double {
 	public static bool IsPositiveInfinity(double self) { return self == PositiveInfinity; }
 	public static bool IsNegativeInfinity(double self) { return self == NegativeInfinity; }
 	public static bool IsSubnormal(double self) { return self != 0 && self < 2.2250738585072014E-308 && self > -2.2250738585072014E-308; }
+	// (N47: a NaN is before all others.)
+	public static int CompareTo(double self, double value) {
+		if (self < value) { return -1; }
+		if (self > value) { return 1; }
+		if (self == value) { return 0; }
+		return self != self ? (value != value ? 0 : -1) : 1;
+	}
 	public static void ToString(double self, String outStr) { NumberFormat.FormatFloat(outStr, (double)self, 64, ""); }
 	public static void ToString(double self, String outStr, String format) { NumberFormat.FormatFloat(outStr, (double)self, 64, format); }
 	public static void ToString(double self, String outStr, String format, IFormatProvider provider) { NumberFormat.FormatFloat(outStr, (double)self, 64, format); }

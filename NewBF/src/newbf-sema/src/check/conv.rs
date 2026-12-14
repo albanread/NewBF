@@ -551,6 +551,58 @@ impl<'a> Index<'a> {
         best
     }
 
+    /// N47: the generic conversion operator that takes `v` to `to` where no
+    /// other does (`Rect<T> operator implicit<T2>(Rect<T2> r)`): the type it
+    /// is in, and what its type parameters are.
+    pub fn generic_conversion(&self, v: &Val, to: &Ty, cast: bool) -> Option<(Ty, Vec<Ty>)> {
+        let own = |t: &Ty| matches!(t, Ty::Named(i, _) if self.files[self.decls[*i].file].user);
+        if v.ty.is_unknown() || to.is_unknown() || !own(&v.ty) && !own(to) {
+            return None;
+        }
+        for owner in [to, &v.ty] {
+            let Ty::Named(i, args) = owner else { continue };
+            if !own(owner) {
+                continue;
+            }
+            // (A cast of `struct K : uint64` to what it is underneath, or
+            // back, calls no operator: its own is written with that cast.)
+            let other = if owner == to { &v.ty } else { to };
+            if cast && self.is_typed_prim(*i) && self.bases(*i).iter().flatten().any(|b| b == other) {
+                continue;
+            }
+            let map: Vec<(&str, Ty)> = self.decls[*i].gps.iter().copied().zip(args.iter().cloned()).collect();
+            for p in &self.decls[*i].parts {
+                let src = self.src(p.file);
+                for m in &p.td.members {
+                    let Member::Method { modifiers, return_ty, name, generic_params, params, .. } = m else { continue };
+                    let ([param], false) = (&params[..], generic_params.is_empty()) else { continue };
+                    if !converts_by_name(name.text(src)) || !cast && (has(modifiers, Modifier::Explicit) || name.text(src).contains("explicit")) {
+                        continue;
+                    }
+                    let gps: Vec<&str> = generic_params.iter().map(|g| g.name.text(src)).collect();
+                    let mut place = self.place_in(*i, *p);
+                    place.gps.extend(gps.iter().copied());
+                    let ty = |t| match self.resolve(t, &place) {
+                        Found::Ty(t) => t.subst(&map),
+                        _ => Ty::Unknown,
+                    };
+                    let (takes, gives) = (ty(&param.ty), ty(return_ty));
+                    let mut bound = Vec::new();
+                    super::infer::bind_to(&takes, &v.ty, &gps, &mut bound);
+                    super::infer::bind_to(&gives, to, &gps, &mut bound);
+                    if takes.subst(&bound) == v.ty
+                        && gives.subst(&bound) == *to
+                        && let Some(tys) = gps.iter().map(|g| bound.iter().find(|b| b.0 == *g).map(|b| b.1.clone())).collect()
+                        && self.by_operator(v, to, cast) != Yes
+                    {
+                        return Some((owner.clone(), tys));
+                    }
+                }
+            }
+        }
+        None
+    }
+
     /// Whether a cast `(to)v` can be right: not between two classes neither
     /// of which derives from the other.
     pub fn casts(&self, v: &Val, to: &Ty) -> Tri {
@@ -586,7 +638,11 @@ impl<'a> Index<'a> {
                 if self.by_operator(v, to, true) != No { Maybe } else { No }
             }
             (Ty::Tuple(_), Ty::Prim(_) | Ty::Ptr(_) | Ty::Array(..)) => No,
-            (Ty::Ptr(t), Ty::Array(..)) if **t != Ty::Void => No,
+            (Ty::Ptr(_), Ty::Array(..)) => No,
+            // N47: a pointer is no object: `Internal.UnsafeCastToObject` is for that.
+            (Ty::Ptr(_), Ty::Named(b, _)) if self.decls[*b].td().is_some() && !self.decls[*b].is(TypeKind::Enum) => {
+                if self.by_operator(v, to, true) != No { Maybe } else { No }
+            }
             // N45: no number is a `bool`, nor a `bool` a number.
             (Ty::Prim(a), Ty::Prim(b)) if (*a == Prim::Bool) != (*b == Prim::Bool) => No,
             (Ty::Prim(_), Ty::Array(..) | Ty::Fn { .. } | Ty::Tuple(_) | Ty::Sized(..)) => No,
@@ -637,4 +693,9 @@ fn derives_or(d: Tri, o: Tri) -> Tri {
 fn is_iface_name(n: &str) -> bool {
     let mut c = n.chars();
     c.next() == Some('I') && c.next().is_some_and(|c| c.is_ascii_uppercase())
+}
+
+/// Whether a method called `name` is a conversion operator.
+pub(crate) fn converts_by_name(name: &str) -> bool {
+    name.strip_prefix("operator").is_some_and(|r| r.trim_start().starts_with(|c: char| c.is_alphabetic() || c == '_' || c == '('))
 }

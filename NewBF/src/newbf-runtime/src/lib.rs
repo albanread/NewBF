@@ -45,7 +45,7 @@ pub use threads::*;
 #[cfg(windows)]
 pub use crash_dump::ensure_stack_overflow_reserve_this_thread;
 pub use crash_dump::{
-    install_crash_handler, newbf_install_crash_handler, set_fault_message, note_free, note_memory_guard_installed,
+    install_crash_handler, newbf_install_crash_handler, limit_comptime, set_fault_message, note_free, note_memory_guard_installed,
     update_guard_metrics,
 };
 
@@ -525,6 +525,8 @@ pub fn corlib_seam_symbols() -> Vec<(&'static str, usize)> {
         ("newbf_path_delete", newbf_path_delete as *const () as usize),
         ("newbf_path_move", newbf_path_move as *const () as usize),
         ("newbf_path_time", newbf_path_time as *const () as usize),
+        ("newbf_path_readonly", newbf_path_readonly as *const () as usize),
+        ("newbf_dir_enter", newbf_dir_enter as *const () as usize),
         ("newbf_dir_create", newbf_dir_create as *const () as usize),
         ("newbf_dir_open", newbf_dir_open as *const () as usize),
         ("newbf_dir_next", newbf_dir_next as *const () as usize),
@@ -753,6 +755,42 @@ pub unsafe extern "C" fn newbf_path_kind(p: *const u8, len: i32) -> i32 {
         Some(_) => 1,
         None => 0,
     }
+}
+
+/// N47: whether nobody may write to a path: 0 or 1, or an error code; `set`
+/// 0 or 1 makes it so first.
+///
+/// # Safety
+/// `p` must point to `len` readable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn newbf_path_readonly(p: *const u8, len: i32, set: i32) -> i64 {
+    let Some(path) = path_of(p, len) else { return -3 };
+    let of = || -> std::io::Result<i64> {
+        let mut mode = std::fs::metadata(&path)?.permissions();
+        if set >= 0 && mode.readonly() != (set != 0) {
+            #[cfg(unix)]
+            {
+                // (For the owner alone: `set_readonly(false)` is for everybody.)
+                use std::os::unix::fs::PermissionsExt;
+                mode.set_mode(if set != 0 { mode.mode() & !0o222 } else { mode.mode() | 0o200 });
+            }
+            #[cfg(not(unix))]
+            mode.set_readonly(set != 0);
+            std::fs::set_permissions(&path, mode.clone())?;
+        }
+        Ok(i64::from(mode.readonly()))
+    };
+    of().unwrap_or_else(|e| io_code(&e))
+}
+
+/// N47: make a directory the current one: 0, or an error code.
+///
+/// # Safety
+/// `p` must point to `len` readable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn newbf_dir_enter(p: *const u8, len: i32) -> i64 {
+    let Some(path) = path_of(p, len) else { return -3 };
+    std::env::set_current_dir(path).map_or_else(|e| io_code(&e), |()| 0)
 }
 
 /// Delete a file (`dir == 0`) or an empty directory: 0, or an error code.

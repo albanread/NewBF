@@ -30,7 +30,7 @@ impl<'a> Cycles<'a, '_> {
         let f = &self.ix.files[file];
         let line = crate::lower::line_of(f.src, at);
         if !self.out.iter().any(|r| r.file == f.name && r.line == line) {
-            self.out.push(Refusal { file: f.name.to_string(), line, message, unsure: false, after: Vec::new() });
+            self.out.push(Refusal { file: f.name.to_string(), line, message, unsure: false, after: Vec::new(), near: crate::places::near(f.src, at.lo) });
         }
     }
 

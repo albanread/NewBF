@@ -308,7 +308,7 @@ fn find_calls(e: &Expr, src: &str, methods: &HashMap<String, Vec<CgMethod>>, out
         let (lo, hi, replace) = match whole {
             None => (name_sp.lo as usize, name_sp.hi as usize, "\u{1}".to_string()),
             Some((span, base)) => {
-                let bt = &src[base.span().lo as usize..name_sp.lo as usize];
+                let bt = src.get(base.span().lo as usize..name_sp.lo as usize).unwrap_or("");
                 let r = if rest.is_empty() { format!("{bt}\u{1}") } else { format!("{bt}\u{1}<{}>", rest.join(", ")) };
                 (span.lo as usize, span.hi as usize, r)
             }
@@ -398,7 +398,8 @@ fn clone_text(m: &CgMethod, src: &str, new_name: &str, values: &[String]) -> Str
         text.push_str(&t);
         cur = hi;
     }
-    text.push_str(&src[cur..m.hi]);
+    // (N47: in a half-written one the last may go past its end.)
+    text.push_str(src.get(cur..m.hi).unwrap_or(""));
     // One line, so the lines after the method keep their numbers.
     text.replace(['\n', '\r'], " ")
 }

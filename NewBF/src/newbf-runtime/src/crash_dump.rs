@@ -301,11 +301,32 @@ fn format_dump<const N: usize>(
 pub fn set_fault_message(m: Option<String>) {
     install_crash_handler();
     let new = m.map_or(core::ptr::null_mut(), |m| Box::into_raw(Box::new(m)));
+    let mut since = FAULT_SINCE.lock().unwrap_or_else(|e| e.into_inner());
+    *since = std::time::Instant::now();
     let old = FAULT_MESSAGE.swap(new, core::sync::atomic::Ordering::SeqCst);
     if !old.is_null() {
         // SAFETY: made by `Box::into_raw` above, and no longer reachable.
         drop(unsafe { Box::from_raw(old) });
     }
+}
+
+/// When `FAULT_MESSAGE` was last set. (Held while it changes; a fault, which
+/// may take no lock, does without.)
+static FAULT_SINCE: std::sync::LazyLock<std::sync::Mutex<std::time::Instant>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::time::Instant::now()));
+
+/// N47: from here on, a method of the program that the compiler runs and that
+/// goes on for longer than `limit` ends the process as a fault does.
+pub fn limit_comptime(limit: std::time::Duration) {
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            let since = FAULT_SINCE.lock().unwrap_or_else(|e| e.into_inner());
+            if since.elapsed() > limit && runs_comptime() {
+                end_with_fault_message("it did not end in time");
+            }
+        }
+    });
 }
 
 static FAULT_MESSAGE: core::sync::atomic::AtomicPtr<String> = core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());

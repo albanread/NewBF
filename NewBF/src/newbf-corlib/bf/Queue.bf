@@ -114,3 +114,11 @@ struct QueueEnumerator<T> : IEnumerator<T> {
 	public void Remove() mut { mQueue.RemoveAt(mIndex); mIndex = mIndex - 1; }
 	public void Dispose() { }
 }
+
+extension Queue<T> where T : delete {
+	// N47: its items are deleted, and it is empty.
+	public void ClearAndDeleteItems() {
+		for (var item in this) { delete item; }
+		this.Clear();
+	}
+}

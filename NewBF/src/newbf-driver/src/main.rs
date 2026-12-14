@@ -46,6 +46,17 @@ enum Command {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
+    /// Tell the mistakes of a .bf file or directory, each as
+    /// `file:line:column: error: …`, and make nothing of it (N47). A program
+    /// that is half-written is checked as far as it can be read. Exits with 1
+    /// where there is an error.
+    Check {
+        /// Path to a `.bf` source file or a directory.
+        input: String,
+        /// In this process: what `check` starts for itself.
+        #[arg(long, hide = true)]
+        here: bool,
+    },
     /// Start the REPL (the JIT). Lands in phase 3.
     Repl,
     /// Dump the token stream for a .bf file (the lexer phase report).
@@ -140,6 +151,7 @@ fn main() {
             newbf_sema::set_bounds_checks(cfg!(debug_assertions));
             run(&input)
         }
+        Some(Command::Check { input, here }) => check(&input, here),
         Some(Command::Repl) => {
             eprintln!("repl: not yet implemented (SPRINTS.md phase 3)");
         }
@@ -215,6 +227,10 @@ fn sources(input: &str, who: &str) -> Vec<std::path::PathBuf> {
             Ok(Some(w)) => {
                 w.set();
                 paths = w.files;
+                if paths.is_empty() {
+                    eprintln!("{who}: the project at {input} has no Beef in it (no `src`, or it is a `CustomBuild`)");
+                    std::process::exit(1);
+                }
             }
             Ok(None) => newbf_sema::bf_files(root, &mut paths),
             Err(e) => {
@@ -276,6 +292,51 @@ fn dump_defs(input: &str) {
         eprintln!("{}..{}: {}", d.span.lo, d.span.hi, d.message);
     }
     if !program.diagnostics.is_empty() {
+        std::process::exit(1);
+    }
+}
+
+/// What a check that came to its end says before the mistakes: above it is
+/// what the program's own methods wrote.
+const CHECKED: &str = "\u{1}checked\n";
+
+/// How long a `[Comptime]` method may run in a check.
+const COMPTIME_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+fn check(input: &str, here: bool) {
+    let mut files = Vec::new();
+    for path in sources(input, "check") {
+        match std::fs::read_to_string(&path) {
+            Ok(s) => files.push((path.display().to_string(), s)),
+            Err(e) => {
+                eprintln!("check: cannot read {}: {e}", path.display());
+                std::process::exit(1);
+            }
+        }
+    }
+    // (The program's `[Comptime]` methods run in the process that checks it:
+    // one that faults, or has no end, ends that one and not this.)
+    if !here && let Ok(exe) = std::env::current_exe() {
+        let told = std::process::Command::new(exe).args(["check", "--here", "--", input]).output();
+        if let Ok(o) = told {
+            let text = String::from_utf8_lossy(&o.stdout);
+            if let Some(i) = text.rfind(CHECKED) {
+                print!("{}", &text[i + CHECKED.len()..]);
+                std::process::exit(o.status.code().unwrap_or(1));
+            }
+            println!("{}", newbf_comptime::ended(&files, &String::from_utf8_lossy(&o.stderr)));
+            std::process::exit(1);
+        }
+    }
+    newbf_runtime::limit_comptime(COMPTIME_LIMIT);
+    let all = newbf_comptime::check(&files);
+    if here {
+        print!("{CHECKED}");
+    }
+    for m in &all {
+        println!("{m}");
+    }
+    if all.iter().any(|m| !m.warning) {
         std::process::exit(1);
     }
 }

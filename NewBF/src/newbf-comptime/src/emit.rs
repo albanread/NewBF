@@ -306,7 +306,17 @@ pub fn run_emission_with(
     // N4: lowering diagnostics (an unresolved bare name) join the stream the
     // driver and the harnesses already report and fail on.
     outcome.diagnostics.append(&mut module.diagnostics);
+    place(&mut outcome, base);
     Ok((module, outcome))
+}
+
+/// N47: give each message its column, the warnings too.
+pub(crate) fn place(outcome: &mut EmitOutcome, base: &[SourceFile<'_>]) {
+    let mut warned = newbf_sema::take_warnings();
+    let errors = outcome.diagnostics.len();
+    outcome.diagnostics.append(&mut warned);
+    newbf_sema::with_columns(&mut outcome.diagnostics, base);
+    newbf_sema::set_warnings(outcome.diagnostics.split_off(errors));
 }
 
 /// The shared fixpoint loop, parameterized by the generator-runner so tests can
@@ -314,7 +324,7 @@ pub fn run_emission_with(
 /// **divergent / growing** text each round, to exercise the round/byte caps
 /// without depending on a non-deterministic JIT'd generator). Production calls
 /// it with [`run_generators`] (which JITs the real generators in a sandbox).
-fn run_emission_inner(
+pub(crate) fn run_emission_inner(
     base: &[SourceFile<'_>],
     config: &EmitConfig,
     mut run_gens: impl FnMut(&IrModule) -> Result<Vec<(i32, String)>, String>,
@@ -630,7 +640,7 @@ fn owner_id_to_qual(module: &IrModule) -> HashMap<i32, String> {
 /// address via `add_absolute_symbol` **before** the lookup (so the absolute
 /// definition wins over the process-search generator, no duplicate-def error).
 /// Returns the drained `(owner_id, text)` emissions.
-fn run_generators(module: &IrModule) -> Result<Vec<(i32, String)>, String> {
+pub(crate) fn run_generators(module: &IrModule) -> Result<Vec<(i32, String)>, String> {
     use newbf_ir::{FunctionBuilder, IrType, Value};
 
     // Deterministic generator order (owner qual name, then symbol) so the

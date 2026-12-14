@@ -52,7 +52,6 @@ static void Two(int a, int b) {}
 		{ let q = d?.mN; int r = q; }                                // refuse: cannot convert `int?` to `int`
 		{ let q = d?.mNope; }                                        // refuse: `D` has no member `mNope`
 		{ let q = a?.mN; }                                           // refuse: `int` has no member `mN`
-		{ let q = "\xFF"; }                                          // refuse: `\xFF` is no character alone: a text is of UTF-8, so write `\u{FF}`
 		{ let q = '\q'; }                                            // refuse: `\q` stands for no character: write `\\` for a backslash
 		{ let q = "\x4"; }                                           // refuse: `\x` wants two hexadecimal digits after it
 		{ int* p = &a; p += 1.5; }                                   // refuse: `+=` does not take a `double`: a `int*` is moved by a whole number

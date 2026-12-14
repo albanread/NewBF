@@ -2,9 +2,16 @@
 //! `BeefSpace.toml`, as much of them as says which files a program is made of.
 //!
 //! A project is a folder with a `BeefProj.toml`; its files are those in its
-//! `src` (or in all of it, where it has none), and `Dependencies` names the
-//! projects it uses. Where one of those is, the workspace's `Projects` says, or
-//! it is a folder of its name beside this one, or in it. `corlib` is ours.
+//! `src` (or in all of it, where it has none, but for what another project's
+//! folder holds), and `Dependencies` names the projects it uses. Where one of
+//! those is, the workspace's `Projects` says, or it is a folder of its name
+//! beside this one, or in it. `corlib` is ours.
+//!
+//! N47: the workspace is the one in the folder the program is read from, or the
+//! nearest above it that has the project. What none of them has is looked for in
+//! the folders that the environment variable `NEWBF_LIBS` lists, at any depth, as
+//! upstream looks in its `BeefLibs` (`UnversionedLibDirs` of its
+//! `BeefConfig.toml`). A project of the kind `CustomBuild` has no Beef in it.
 
 use std::path::{Path, PathBuf};
 
@@ -33,15 +40,17 @@ impl Workspace {
                 find(dir, start.trim_matches('"')).ok_or_else(|| format!("the project {start} is not in {}", dir.display()))?
             }
         };
-        let mut all = Found::default();
+        let mut all = Found { spaces: spaces_above(&dir), libs: libraries(), ..Default::default() };
         all.add(&dir, None)?;
         let mut w = Workspace { files: Vec::new(), of: Vec::new(), needs: vec![Vec::new()] };
         if all.done.len() > 60 {
             return Err(format!("{} projects: NewBF takes 60 at most", all.done.len()));
         }
         for (i, (dir, needs)) in all.done.into_iter().enumerate() {
-            let src = dir.join("src");
-            bf_files(if src.is_dir() { &src } else { &dir }, &mut w.files);
+            if !custom(&dir) {
+                let src = dir.join("src");
+                if src.is_dir() { bf_files(&src, &mut w.files) } else { own_files(&dir, &mut w.files) }
+            }
             w.of.resize(w.files.len(), i as u16 + 1);
             w.needs.push(needs);
         }
@@ -60,6 +69,10 @@ impl Workspace {
 struct Found {
     done: Vec<(PathBuf, Vec<u16>)>,
     open: Vec<PathBuf>,
+    /// The folders above with a workspace, the nearest first.
+    spaces: Vec<PathBuf>,
+    /// The folders of libraries.
+    libs: Vec<PathBuf>,
 }
 
 impl Found {
@@ -75,20 +88,65 @@ impl Found {
         self.open.push(dir.clone());
         let text = std::fs::read_to_string(named(&dir, "BeefProj.toml").unwrap_or_else(|| dir.join("BeefProj.toml"))).map_err(|e| format!("{}: {e}", dir.join("BeefProj.toml").display()))?;
         let mut needs = Vec::new();
-        for (name, at) in table(&text, "Dependencies") {
+        // (What a build of other languages needs is none of ours.)
+        for (name, at) in if custom(&dir) { Vec::new() } else { table(&text, "Dependencies") } {
             if matches!(name.as_str(), "corlib" | "minlib") {
                 continue;
             }
             let there = path_of(&at).map(|p| dir.join(p)).filter(|d| named(d, "BeefProj.toml").is_some());
             let dep = there
                 .or_else(|| find(&dir, &name))
+                .or_else(|| self.spaces.iter().find_map(|up| find(up, &name)))
                 .or_else(|| dir.parent().and_then(|up| find(up, &name)))
-                .ok_or_else(|| format!("{}: the project `{name}` it depends on is not in this workspace", dir.join("BeefProj.toml").display()))?;
+                .or_else(|| self.libs.iter().find_map(|l| library(l, &name, 0)))
+                .ok_or_else(|| {
+                    format!(
+                        "{}: the project `{name}` it depends on is not in this workspace, nor in a folder of libraries (`NEWBF_LIBS` names those)",
+                        dir.join("BeefProj.toml").display()
+                    )
+                })?;
             needs.push(self.add(&dep, Some(&dir))?);
         }
         self.done.push((dir, needs));
         Ok(self.done.len() as u16)
     }
+}
+
+/// The folders from `dir` up that have a `BeefSpace.toml`.
+fn spaces_above(dir: &Path) -> Vec<PathBuf> {
+    let Ok(dir) = dir.canonicalize() else { return Vec::new() };
+    dir.ancestors().filter(|d| named(d, "BeefSpace.toml").is_some()).map(Path::to_path_buf).collect()
+}
+
+/// The folders that `NEWBF_LIBS` lists.
+fn libraries() -> Vec<PathBuf> {
+    std::env::var_os("NEWBF_LIBS").map_or(Vec::new(), |l| std::env::split_paths(&l).filter(|p| !p.as_os_str().is_empty()).collect())
+}
+
+/// The project in the folder `name` at some depth in `dir`, the nearest first.
+fn library(dir: &Path, name: &str, depth: u32) -> Option<PathBuf> {
+    let here = dir.join(name);
+    if named(&here, "BeefProj.toml").is_some() {
+        return Some(here);
+    }
+    let mut inner: Vec<PathBuf> = std::fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+    inner.sort();
+    inner.iter().filter(|_| depth < 6).find_map(|d| library(d, name, depth + 1))
+}
+
+/// Whether the project in `dir` is built by commands of its own.
+fn custom(dir: &Path) -> bool {
+    let text = named(dir, "BeefProj.toml").and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
+    value(&text, "TargetType").is_some_and(|t| t.trim_matches('"') == "CustomBuild")
+}
+
+/// The `.bf` files of a project without a `src`: those of the projects in it are
+/// their own.
+fn own_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let mut all = Vec::new();
+    bf_files(dir, &mut all);
+    let theirs = |p: &Path| p.ancestors().skip(1).take_while(|d| *d != dir).any(|d| named(d, "BeefProj.toml").is_some());
+    out.extend(all.into_iter().filter(|p| !theirs(p)));
 }
 
 /// The project `name` of the workspace in `dir`.
@@ -176,6 +234,52 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
         let names: Vec<_> = found.unwrap().unwrap().files.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
         assert_eq!(names, ["Main.bf,a8d", "Other,a8d", "Plain.bf"]);
+    }
+
+    /// `name` with a `BeefProj.toml` of `text` and a file of its own name in
+    /// its `src`.
+    fn project(root: &Path, name: &str, text: &str) {
+        let dir = root.join(name);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("BeefProj.toml"), text).unwrap();
+        std::fs::write(dir.join("src").join(format!("{}.bf", dir.file_name().unwrap().to_string_lossy())), "").unwrap();
+    }
+
+    fn names(w: Result<Option<Workspace>, String>) -> Result<Vec<String>, String> {
+        Ok(w?.unwrap().files.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect())
+    }
+
+    #[test]
+    fn a_project_of_the_workspace_above_and_of_the_libraries() {
+        let root = std::env::temp_dir().join(format!("newbf-above-{}", std::process::id()));
+        project(&root, "tools/deep/App", "Dependencies = {corlib = \"*\", Near = \"*\", Far = \"*\"}\n");
+        project(&root, "other/Near", "FileVersion = 1\n");
+        project(&root, "libs/sub/Far", "Dependencies = {Near = \"*\"}\n");
+        std::fs::write(root.join("BeefSpace.toml"), "Projects = {App = {Path = \"tools/deep/App\"}, Near = {Path = \"other/Near\"}}\n").unwrap();
+        let app = root.join("tools/deep/App");
+        let without = Workspace::of(&app).map(|_| ());
+        let mut found = Found { spaces: spaces_above(&app), libs: vec![root.join("libs")], ..Default::default() };
+        let all = found.add(&app, None);
+        let order: Vec<_> = found.done.iter().map(|d| d.0.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(without.is_err_and(|e| e.contains("`Far`") && e.contains("NEWBF_LIBS")));
+        assert_eq!(all, Ok(3));
+        assert_eq!(order, ["Near", "Far", "App"]);
+    }
+
+    #[test]
+    fn a_project_without_src_leaves_the_files_of_others() {
+        let root = std::env::temp_dir().join(format!("newbf-nosrc-{}", std::process::id()));
+        project(&root, "Tests", "FileVersion = 1\n");
+        std::fs::create_dir_all(root.join("more")).unwrap();
+        std::fs::write(root.join("more/Mine.bf"), "").unwrap();
+        std::fs::write(root.join("BeefProj.toml"), "FileVersion = 1\n").unwrap();
+        let mine = names(Workspace::of(&root));
+        std::fs::write(root.join("BeefProj.toml"), "Dependencies = {Nowhere = \"*\"}\n[Project]\nTargetType = \"CustomBuild\"\n").unwrap();
+        let custom = names(Workspace::of(&root));
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(mine.unwrap(), ["Mine.bf"]);
+        assert!(custom.unwrap().is_empty());
     }
 
     #[test]

@@ -46,6 +46,8 @@ pub(super) struct Local<'a> {
     nth: usize,
     /// N44: it is a mixin inside a method.
     mixin: Option<(&'a [Param], &'a Stmt)>,
+    /// N47: a local function, as it is written.
+    stmt: Option<&'a Stmt>,
 }
 
 struct Generic<'a> {
@@ -74,7 +76,7 @@ pub(super) struct Method {
 }
 
 /// What `gps` stand for in `p`, where a `v` is given.
-fn bind_to<'s>(p: &Ty, v: &Ty, gps: &[&'s str], out: &mut Vec<(&'s str, Ty)>) {
+pub(super) fn bind_to<'s>(p: &Ty, v: &Ty, gps: &[&'s str], out: &mut Vec<(&'s str, Ty)>) {
     match (p, v) {
         (Ty::Param(n), t) if !t.is_open() && !matches!(t, Ty::Null | Ty::Void) => {
             if let Some(g) = gps.iter().find(|g| ***g == **n) {
@@ -168,6 +170,8 @@ pub(super) struct Checker<'a, 'x> {
     /// says of what type that is.
     alone: bool,
     any_values: bool,
+    /// N47: the names that a `let` before the whole case declares.
+    worded: Vec<Span>,
     pub quiet: u32,
     /// Above zero: in the arguments of a `[Friend]` call, which it is for too.
     friend: u32,
@@ -211,6 +215,23 @@ pub(super) struct Untyped {
 const APART: &str = "__nbapart";
 
 /// N43: the name of `.Name`, `.Name(…)` (`.` itself of `.(…)`).
+/// The two that a ternary chooses from, or that `|`, `&` and `^` are between.
+fn cases_of(e: &Expr) -> Option<[&Expr; 2]> {
+    match e {
+        Expr::Ternary { then, els, .. } => Some([then, els]),
+        Expr::Binary { op: BinOp::BitOr | BinOp::BitAnd | BinOp::BitXor, lhs, rhs, .. } => Some([lhs, rhs]),
+        _ => None,
+    }
+}
+
+/// N47: the first name in `.A | .B` and `b ? .A : .B`.
+fn case_in(e: &Expr) -> Option<Span> {
+    cases_of(crate::lower::strip_parens(e))?.into_iter().find_map(|e| match crate::lower::strip_parens(e) {
+        Expr::DotIdent { name, .. } => Some(*name),
+        e => case_in(e),
+    })
+}
+
 fn dot_name(e: &Expr) -> Option<Span> {
     match e {
         Expr::Named { value, .. } => dot_name(value),
@@ -240,6 +261,15 @@ fn gives_literal(e: &Expr) -> bool {
         Expr::Binary { op: BinOp::Add, lhs, rhs, .. } => gives_literal(lhs) && gives_literal(rhs),
         Expr::Ternary { then, els, .. } => gives_literal(then) || gives_literal(els),
         _ => false,
+    }
+}
+
+/// The one `a?.b` of `a?.b.c`.
+fn first_asked(e: &Expr) -> Option<&Expr> {
+    match e {
+        Expr::Member { base, conditional: true, .. } => (!asks_null(base)).then_some(e),
+        Expr::Member { base, .. } => first_asked(base),
+        _ => None,
     }
 }
 
@@ -346,6 +376,7 @@ impl<'a, 'x> Checker<'a, 'x> {
             told: Default::default(),
             alone: false,
             any_values: false,
+            worded: Vec::new(),
             untyped: None,
             read: 0,
             fault: None,
@@ -752,7 +783,7 @@ impl<'a, 'x> Checker<'a, 'x> {
         let line = crate::lower::line_of(self.src, at);
         if self.seen.insert((self.place.file, line, message.clone())) {
             let file = self.ix.files[self.place.file].name.to_string();
-            self.out.push(Refusal { file, line, message, unsure, after: Vec::new() });
+            self.out.push(Refusal { file, line, message, unsure, after: Vec::new(), near: crate::places::near(self.src, at.lo) });
             self.fault = Some(self.out.len() - 1);
         }
     }
@@ -1155,7 +1186,9 @@ impl<'a, 'x> Checker<'a, 'x> {
         }
         let f = &self.ix.files[self.place.file];
         let at = Span::new(newbf_lexer::FileId(0), at, at);
-        self.warnings.push(format!("{}:{}: warning: {message}", f.name, crate::lower::line_of(f.src, at)));
+        let text = format!("{}:{}: warning: {message}", f.name, crate::lower::line_of(f.src, at));
+        crate::places::note(&text, crate::places::near(f.src, at.lo));
+        self.warnings.push(text);
     }
 
     pub fn bind(&mut self, name: &'a str, val: Val, kind: LocalKind) {
@@ -1163,7 +1196,7 @@ impl<'a, 'x> Checker<'a, 'x> {
             self.hidden.insert(name);
         }
         self.binds += 1;
-        self.locals.push(Local { nth: self.binds, name, val, kind, declared: false, made: false, lambda: false, counts: (0, usize::MAX), func: None, generic: None, fault: self.fault, at: 0, mixin: None });
+        self.locals.push(Local { nth: self.binds, name, val, kind, declared: false, made: false, lambda: false, counts: (0, usize::MAX), func: None, generic: None, fault: self.fault, at: 0, mixin: None, stmt: None });
     }
 
     /// N43: `T mF ~ delete _;`, where `_` is the field.
@@ -1233,6 +1266,23 @@ impl<'a, 'x> Checker<'a, 'x> {
                 self.locals.truncate(n);
             }
             Stmt::Expr { expr, span } => {
+                // N47: `a?.b.mEvent.Dispose();` is `{ if (let q = a) q.b.mEvent.Dispose(); }`
+                if let Expr::Call { callee, args, .. } = expr
+                    && let Expr::Member { base, .. } = &**callee
+                    && let Some(asks) = first_asked(base)
+                    && self.quiet == 0
+                    && let Ty::Event(of_event) = self.quietly(|c| c.expr(base, &Ty::Unknown)).ty
+                {
+                    let Expr::Member { base: of, name, .. } = asks else { return };
+                    self.quietly(|c| c.expr(expr, &Ty::Unknown));
+                    for (k, a) in args.iter().enumerate() {
+                        self.want(a, if k == 0 { &of_event } else { &Ty::Unknown });
+                    }
+                    self.put(Span { hi: span.lo, ..*span }, "{ if (let nb_asked = ".into());
+                    self.put(Span { lo: of.span().hi, hi: name.lo, ..*span }, ") nb_asked.".into());
+                    self.edit(self.with_semicolon(*span).hi, " }".into());
+                    return;
+                }
                 let said = self.out.len();
                 let v = self.expr(expr, &Ty::Unknown);
                 // N44: only a block that is a value, or a mixin, ends with a
@@ -1392,6 +1442,19 @@ impl<'a, 'x> Checker<'a, 'x> {
                 t @ Ty::Named(..) => self.gone_over(t),
                 _ => Ty::Unknown,
             };
+            // N47: `for (var f in mEvent)`
+            let elem = match &it.ty {
+                Ty::Event(d) if let Some(w) = self.written(d) => {
+                    self.wrap(iter.span(), format!("EventItems<{w}>(&"), ")");
+                    if ty.is_none()
+                        && let Some(at) = self.before(*name).strip_suffix("let").or_else(|| self.before(*name).strip_suffix("var"))
+                    {
+                        self.put(Span { lo: at.len() as u32, hi: at.len() as u32 + 3, ..*name }, w);
+                    }
+                    (**d).clone()
+                }
+                _ => elem,
+            };
             // (Lowering has no other way to know a character from a number.)
             let by_hand = matches!(it.ty, Ty::Named(..));
             if ty.is_none()
@@ -1403,6 +1466,8 @@ impl<'a, 'x> Checker<'a, 'x> {
                 self.put(Span { lo: at.len() as u32, hi: at.len() as u32 + 3, ..*name }, t);
             }
             let text = self.text(*name);
+            // (What is written around the body comes after what is in it.)
+            let mut late: Option<(Span, String)> = None;
             if text.starts_with('(') {
                 self.bind_tuple(*name, &elem, kind);
                 // N46: `(a, (b, c))` is `(a, t)`, with a `let (b, c) = t;` in
@@ -1420,7 +1485,7 @@ impl<'a, 'x> Checker<'a, 'x> {
                         }
                     }
                     let b = self.with_semicolon(body.span());
-                    self.wrap(b, format!("{{ {more}"), " }");
+                    late = Some((b, format!("{{ {more}")));
                 }
             } else {
                 if ty.is_some() && !by_ref && it.ty != Ty::Prim(Prim::Int) && self.quiet == 0 && !self.before(*name).ends_with('*') {
@@ -1440,7 +1505,7 @@ impl<'a, 'x> Checker<'a, 'x> {
                         // `for (var d in animals) { Dog d = (Dog)d; … }`
                         self.put(ty.span(), "var".into());
                         let b = self.with_semicolon(body.span());
-                        self.wrap(b, format!("{{ {t} {0} = ({t}){0}; ", self.text(*name)), " }");
+                        late = Some((b, format!("{{ {t} {0} = ({t}){0}; ", self.text(*name))));
                     }
                 }
                 // (A `ref` variable, or one that is a copy.)
@@ -1448,6 +1513,9 @@ impl<'a, 'x> Checker<'a, 'x> {
                 self.bind(text, Val::of(ty), kind);
             }
             self.round(body);
+            if let Some((b, open)) = late {
+                self.wrap(b, open, " }");
+            }
             self.locals.truncate(n);
     }
 
@@ -1518,6 +1586,9 @@ impl<'a, 'x> Checker<'a, 'x> {
     fn local_function(&mut self, s: &'a Stmt) {
         let Stmt::LocalFunction { return_ty, name, generic_params, params, body, .. } = s else { return };
             self.bind(self.text(*name), Val::unknown(), LocalKind::Var);
+            if let Some(l) = self.locals.last_mut() {
+                l.stmt = Some(s);
+            }
             let gps = self.place.gps.len();
             self.place.gps.extend(generic_params.iter().map(|g| g.name.text(self.src)));
             self.known_type(return_ty);
@@ -1813,7 +1884,7 @@ impl<'a, 'x> Checker<'a, 'x> {
                 }
             }
         }
-        let rest = &self.src[name.lo as usize..end as usize];
+        let rest = self.src.get(name.lo as usize..end as usize).unwrap_or("");
         let mut depth = 0;
         let Some(len) = rest.find(|c: char| {
             depth += i32::from(c == '(') - i32::from(c == ')');
@@ -1969,7 +2040,48 @@ impl<'a, 'x> Checker<'a, 'x> {
         }
     }
 
+    /// N47: the `let` or `var` before a whole case, `case let .Enter(a, b)`,
+    /// which the parser takes for what the case is of.
+    pub(super) fn word_before_case(&self, callee: &Expr) -> Option<Span> {
+        match callee {
+            Expr::Member { base, .. } => match &**base {
+                Expr::Ident(w) if matches!(self.text(*w), "let" | "var") => Some(*w),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// The names in `e` that a `let` before the whole case declares.
+    fn word_each(&mut self, e: &'a Expr, word: &str, to: &mut Vec<Span>) {
+        match e {
+            Expr::Ident(s) if !matches!(self.text(*s), "_" | "?" | "null" | "default" | "true" | "false") && !self.after_word(*s, "let") && !self.after_word(*s, "var") => {
+                self.put(Span { hi: s.lo, ..*s }, format!("{word} "));
+                to.push(*s);
+            }
+            Expr::Call { args, .. } => args.iter().for_each(|a| self.word_each(a, word, to)),
+            Expr::Tuple { elems, .. } => elems.iter().for_each(|a| self.word_each(a, word, to)),
+            _ => {}
+        }
+    }
+
     fn pattern(&mut self, p: &'a Expr, on: &Ty) {
+        if let Expr::Call { callee, args, .. } = p
+            && let Some(w) = self.word_before_case(callee)
+        {
+            let word = self.text(w).to_string();
+            let mut names = Vec::new();
+            args.iter().for_each(|a| self.word_each(a, &word, &mut names));
+            self.put(w, String::new());
+            let was = std::mem::replace(&mut self.worded, names);
+            self.pattern_of(p, on);
+            self.worded = was;
+        } else {
+            self.pattern_of(p, on);
+        }
+    }
+
+    fn pattern_of(&mut self, p: &'a Expr, on: &Ty) {
         match p {
             Expr::Call { callee, args, .. } => {
                 let name = match &**callee {
@@ -2015,10 +2127,15 @@ impl<'a, 'x> Checker<'a, 'x> {
             Expr::Ident(s) => {
                 if self.after_word(*s, "let") {
                     self.bind(self.text(*s), Val::of(on.clone()), LocalKind::Let);
-                } else if self.after_word(*s, "var") {
+                } else if self.after_word(*s, "var") || self.worded.contains(s) {
                     self.bind(self.text(*s), Val::of(on.clone()), LocalKind::Var);
                 } else if let Some(n) = self.name_after(*s) {
-                    self.bind(n, Val::unknown(), LocalKind::Var);
+                    // (N47: `case .Ok(int len)` of an `int`: lowering reads `var len`.)
+                    let same = matches!(on, Ty::Prim(p) if p.name() == self.text(*s)) || self.written(on).as_deref() == Some(self.text(*s));
+                    if same {
+                        self.put(*s, "var".into());
+                    }
+                    self.bind(n, if same { Val::of(on.clone()) } else { Val::unknown() }, LocalKind::Var);
                 } else if self.quiet == 0 && matches!(on, Ty::Prim(_)) && self.text(*s) != "?" && self.text(*s) != "_" {
                     // N45: `case someName:` of another type was never met.
                     if self.binds_method(p) && self.names_no_value(p) {
@@ -2037,6 +2154,7 @@ impl<'a, 'x> Checker<'a, 'x> {
             Expr::Paren { inner, .. } => self.pattern(inner, on),
             _ => {
                 // (`case .B:` takes one with any values.)
+                self.tell_casts(p, on);
                 let was = std::mem::replace(&mut self.any_values, matches!(p, Expr::DotIdent { .. } | Expr::Member { .. }));
                 let v = self.expr(p, on);
                 self.any_values = was;
@@ -2188,7 +2306,7 @@ impl<'a, 'x> Checker<'a, 'x> {
         let words = |t: &str, w: &str| t.split(|c: char| !c.is_alphanumeric() && c != '_').any(|x| x == w);
         let gives = before.ends_with("=>") || before.ends_with("return");
         let ok = words(&said, "ref")
-            || gives && (self.method.nested || self.of.is_none_or(|m| has(modifiers(m), Modifier::Ref) || words(&self.src[m.span().lo as usize..e.span().lo as usize], "ref")));
+            || gives && (self.method.nested || self.of.is_none_or(|m| has(modifiers(m), Modifier::Ref) || words(self.src.get(m.span().lo as usize..e.span().lo as usize).unwrap_or(""), "ref")));
         if !ok {
             let t = self.ix.show(to);
             self.refuse(*span, format!("a `ref` is wanted only where the variable or the parameter is a `ref {t}` too: leave `ref` out here"));
@@ -2245,6 +2363,14 @@ impl<'a, 'x> Checker<'a, 'x> {
                 continue;
             }
             let at = a.span();
+            // (`F<T>(T value, T usual)`: the enum that another argument is.)
+            let told = if matches!(t, Ty::Param(_)) && self.names_cases(a) {
+                let same = |j: usize| c.tys.get(j + first) == Some(&t) && matches!(&vals[j].ty, Ty::Named(id, _) if self.ix.decls[*id].is(TypeKind::Enum));
+                (0..vals.len()).find(|&j| j != k && same(j)).map(|j| vals[j].ty.clone())
+            } else {
+                None
+            };
+            self.name_cases(a, told.as_ref().unwrap_or(&t));
             if let Some(w) = self.by_enum(v, &t) {
                 self.wrap(at, format!("({w})("), ")");
             } else if let Some(by) = self.enum_made(v, &t, false) {
@@ -2301,6 +2427,12 @@ impl<'a, 'x> Checker<'a, 'x> {
             (Ty::Nullable(t), _) => t,
             (t, _) => t,
         };
+        if v.ty != *to
+            && let Some((owner, tys)) = self.ix.generic_conversion(v, to, cast)
+        {
+            let tys: Option<Vec<String>> = tys.iter().map(|t| self.written(t)).collect();
+            return Some(format!("{}.{}<{}>", self.written(&owner)?, crate::hook_fold::CONVERT, tys?.join(", ")));
+        }
         if !self.ix.own_enum(to) || v.ty == *to || v.k == Some(0) || matches!(v.ty, Ty::Null) || v.ty.is_unknown() {
             return None;
         }
@@ -2493,7 +2625,7 @@ impl<'a, 'x> Checker<'a, 'x> {
             Ty::Prim(_) | Ty::Tuple(_) => Val::of(Ty::Nullable(Rc::new(v.ty))),
             Ty::Named(i, _) if self.ix.decls[*i].is_value() => Val::of(Ty::Nullable(Rc::new(v.ty))),
             Ty::Named(i, _) if self.ix.decls[*i].is_ref() => v,
-            Ty::Ptr(_) | Ty::Array(..) | Ty::Fn { .. } | Ty::Nullable(_) | Ty::Void => v,
+            Ty::Ptr(_) | Ty::Array(..) | Ty::Fn { .. } | Ty::Nullable(_) | Ty::Void | Ty::Event(_) => v,
             _ => Val::unknown(),
         }
     }
@@ -3117,6 +3249,28 @@ impl<'a, 'x> Checker<'a, 'x> {
             Val::of(Ty::Prim(Prim::Bool))
     }
 
+    /// N47: writes out the `(.)` of `(.)x`, or of the parts of `(.)x + 2`,
+    /// where lowering does not know what is wanted.
+    fn tell_casts(&mut self, e: &Expr, want: &Ty) {
+        match crate::lower::strip_parens(e) {
+            // (`case (.)default` says itself what it is.)
+            Expr::Cast { ty, operand, .. } if self.text(ty.span()) == "." && !want.is_open() && self.text(operand.span()) != "default" => {
+                if let Some(t) = self.written(want) {
+                    self.put(ty.span(), t);
+                }
+            }
+            Expr::Binary { op, lhs, rhs, .. } if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod | BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor) => {
+                self.tell_casts(lhs, want);
+                self.tell_casts(rhs, want);
+            }
+            Expr::Ternary { then, els, .. } => {
+                self.tell_casts(then, want);
+                self.tell_casts(els, want);
+            }
+            _ => {}
+        }
+    }
+
     /// `{ …; v }`
     #[inline(never)]
     fn block_value(&mut self, e: &'a Expr, want: &Ty) -> Val {
@@ -3298,7 +3452,7 @@ impl<'a, 'x> Checker<'a, 'x> {
             }
             UnOp::AddrOf => {
                 let v = self.expr(operand, &Ty::Unknown);
-                if v.ty.is_unknown() || matches!(v.ty, Ty::Fn { .. }) { Val::unknown() } else { Val::of(Ty::Ptr(Rc::new(v.ty))) }
+                if v.ty.is_unknown() && !matches!(v.ty, Ty::Param(_)) || matches!(v.ty, Ty::Fn { .. }) { Val::unknown() } else { Val::of(Ty::Ptr(Rc::new(v.ty))) }
             }
             UnOp::FromEnd => {
                 self.expr(operand, &Ty::Unknown);
@@ -3430,6 +3584,11 @@ impl<'a, 'x> Checker<'a, 'x> {
             }
             BinOp::Is => {
                 let v = self.expr(lhs, &Ty::Unknown);
+                if self.text(rhs.span()) == "TypeInstance" && self.ix.is_corlib(&v.ty, "Type") {
+                    self.wrap(lhs.span(), "(TypeInstances.Of(".into(), ") != null)");
+                    self.put(Span { lo: lhs.span().hi, ..rhs.span() }, String::new());
+                    return Val::of(Ty::Prim(Prim::Bool));
+                }
                 let mut t = self.elem_type(rhs);
                 let mut hi = rhs.span().hi;
                 // (`n is int?`, which the parser leaves the `?` out of.)
@@ -3491,6 +3650,13 @@ impl<'a, 'x> Checker<'a, 'x> {
                 if matches!(t, Ty::Prim(_)) || matches!(t, Ty::Named(i, _) if self.ix.decls[i].is_value()) {
                     let t = self.ix.show(&t);
                     self.refuse(rhs.span(), format!("`as {t}` gives `null` where it is none, and a `{t}` cannot be that: write `as {t}?`"));
+                }
+                // N47: `t as TypeInstance`: a `TypeInstance` is a `Type` to
+                // lowering, which is asked whether it is such a one.
+                if self.text(rhs.span()) == "TypeInstance" && self.ix.is_corlib(&v.ty, "Type") {
+                    self.wrap(lhs.span(), "TypeInstances.Of(".into(), ")");
+                    self.put(Span { lo: lhs.span().hi, ..rhs.span() }, String::new());
+                    return Val::of(v.ty);
                 }
                 return if self.is_class(&t) || matches!(t, Ty::Nullable(_) | Ty::Array(..)) { Val::of(t) } else { Val::unknown() };
             }
@@ -3598,6 +3764,11 @@ impl<'a, 'x> Checker<'a, 'x> {
         let worked = |e: &Expr| matches!(crate::lower::lambda_core(e), Expr::Binary { .. });
         self.alone = (compares || alone && want.is_unknown()) && worked(lhs);
         let l = self.expr(lhs, side);
+        // N47: `mFunc != 0`: a `function` is a number underneath.
+        if matches!(op, BinOp::Eq | BinOp::Ne) && matches!(l.ty, Ty::Fn { dlg: false, .. }) && matches!(rhs, Expr::Int(_)) && self.text(rhs.span()) == "0" {
+            self.put(rhs.span(), "null".into());
+            return Val::of(Ty::Prim(Prim::Bool));
+        }
         // N43: `v < .One(3)`, `v + .Unit` of a struct or class.
         if let Some(n) = dot_name(rhs)
             && self.text(n) != "."
@@ -4008,6 +4179,9 @@ impl<'a, 'x> Checker<'a, 'x> {
                 return Val::of(t.ty);
             }
         };
+        if matches!(t.ty, Ty::Prim(_)) {
+            self.tell_casts(value, &t.ty);
+        }
         let v = self.expr(value, &t.ty);
         // `n.Size += .(1, 1)` of a property or an indexer.
         if self.quiet == 0
@@ -4179,10 +4353,12 @@ impl<'a, 'x> Checker<'a, 'x> {
                 vals.push(self.want(a, &Ty::Prim(Prim::Int)));
                 continue;
             }
+            self.tell_casts(a, if whole { &Ty::Prim(Prim::Int) } else { &want });
             let v = self.expr(a, &want);
             if whole
                 && self.quiet == 0
-                && (matches!(&v.ty, Ty::Prim(p) if p.is_char()) && !v.constant || matches!(v.ty, Ty::Nullable(_) | Ty::Ptr(_)) || self.ix.is_corlib(&v.ty, "Type"))
+                // (N47: a character is as good an index as a number.)
+                && (matches!(v.ty, Ty::Nullable(_) | Ty::Ptr(_)) || self.ix.is_corlib(&v.ty, "Type"))
             {
                 let m = self.no_conversion(&v, &Ty::Prim(Prim::Int));
                 self.refuse(a.span(), m);
@@ -4363,7 +4539,7 @@ impl<'a, 'x> Checker<'a, 'x> {
         let v = self.expr(made, want);
         self.lambda(&[], body, &Ty::Fn { dlg: true, ret: Rc::new(Ty::Void), params: Rc::new([]), outs: super::ty::Outs::default() });
         let word = if matches!(kw, PrefixKw::New) { "new" } else { "scope" };
-        let head = &self.src[made.span().lo as usize..operand.span().lo as usize];
+        let head = self.src.get(made.span().lo as usize..operand.span().lo as usize).unwrap_or("");
         let cap = head.find('[').map_or("", |i| head[i..].trim_end());
         // (The mark: it has captures to free even where it has none.)
         let lo = made.span().lo;
@@ -4829,6 +5005,14 @@ impl<'a, 'x> Checker<'a, 'x> {
             && self.before(*name).ends_with("..")
         {
             self.quietly(|c| c.call_gives(*span, callee, args, &Ty::Unknown));
+            // N47: `String s = scope .()..Append(t);`
+            if let (Expr::Call { callee: made, .. }, Ty::Named(id, _)) = (&**base, want)
+                && matches!(&**made, Expr::DotIdent { name, .. } if self.text(*name) == ".")
+                && self.ix.decls[*id].is_ref()
+                && let Some(w) = self.written(want)
+            {
+                self.put(made.span(), w);
+            }
             return self.create(base, want);
         }
         match operand {
@@ -5076,10 +5260,6 @@ impl<'a, 'x> Checker<'a, 'x> {
             t = &t[i + 1..];
             match newbf_lexer::text::escape_char(t) {
                 Some((_, n)) => t = &t[n..],
-                None if newbf_lexer::text::escape_value(t).is_some() => {
-                    let e = t.get(..3).unwrap_or(t);
-                    return self.refuse(s, format!("`\\{e}` is no character alone: a text is of UTF-8, so write `\\u{{{}}}`", &e[1..]));
-                }
                 None => return self.no_escape(s, t),
             }
         }
@@ -5339,6 +5519,24 @@ impl<'a, 'x> Checker<'a, 'x> {
         }
     }
 
+    /// N47: `F(b ? .A : .None)` and `F(.A | .B)`, read before it was known
+    /// which `F` it is.
+    fn name_cases(&mut self, e: &Expr, want: &Ty) {
+        let e = crate::lower::strip_parens(e);
+        for e in cases_of(e).into_iter().flatten() {
+            match crate::lower::strip_parens(e) {
+                Expr::DotIdent { name, span } => self.say_enum(*span, *name, want),
+                e => self.name_cases(e, want),
+            }
+        }
+    }
+
+    /// Whether [`Self::name_cases`] would find one.
+    fn names_cases(&self, e: &Expr) -> bool {
+        let e = crate::lower::strip_parens(e);
+        cases_of(e).into_iter().flatten().any(|e| matches!(crate::lower::strip_parens(e), Expr::DotIdent { .. }) || self.names_cases(e))
+    }
+
     fn write_enum(&mut self, at: Span, name: Span, want: &Ty) {
         let want = match want {
             Ty::Nullable(t) => t,
@@ -5410,6 +5608,19 @@ impl<'a, 'x> Checker<'a, 'x> {
                 Val::of(self.member_ty(&m))
             }
             None => {
+                // N47: of the types around it, as upstream looks on.
+                let around: Vec<usize> = self.ix.chain(self.ix.decls[*id].outer).collect();
+                for o in around {
+                    let of = Ty::Named(o, [].into());
+                    let m = self.ix.members(&of, self.text(name)).0.first().cloned();
+                    if let Some(m) = m.filter(|m| self.ix.decls[o].gps.is_empty() && matches!(m.m, Member::Field { .. } | Member::Property { .. }) && has(modifiers(m.m), Modifier::Static))
+                        && let Some(text) = self.written(&of)
+                    {
+                        self.accessible(&m, name, &of);
+                        self.edit(name.lo - 1, text);
+                        return Val::of(self.member_ty(&m));
+                    }
+                }
                 self.no_dot(name, *id, want);
                 Val::unknown()
             }
@@ -5458,7 +5669,9 @@ impl<'a, 'x> Checker<'a, 'x> {
     // ── names ───────────────────────────────────────────────────────
 
     pub fn find_local(&self, name: &str) -> Option<&Local<'a>> {
-        self.locals.iter().rev().find(|l| l.name == name)
+        let find = |n: &str, skip: usize| self.locals.iter().rev().filter(|l| l.name == n).nth(skip);
+        // (N47: `@x` is the `x` that the last one hides.)
+        find(name, 0).or_else(|| find(name.strip_prefix('@')?, 1))
     }
 
     /// N44: an instance method of an enum whose cases have no values: its
@@ -6197,8 +6410,7 @@ impl<'a, 'x> Checker<'a, 'x> {
                     // (One of several local functions goes by its arguments.)
                     let alike = self.locals.iter().filter(|l| l.name == n).count();
                     if l.func.is_some() && alike > 1 {
-                        self.args(args);
-                        return Val::unknown();
+                        return self.local_overload(n, args, span);
                     }
                     let (need, most) = l.counts;
                     if let Some((takes, gives)) = l.func.clone() {
@@ -6377,6 +6589,23 @@ impl<'a, 'x> Checker<'a, 'x> {
                     }
                     let v = self.call_value(base, &t, args);
                     return if *conditional { Val::unknown() } else { v };
+                }
+                // N47: `act.GetFuncPtr()`
+                if matches!(t, Ty::Fn { dlg: true, .. })
+                    && !*conditional
+                    && args.is_empty()
+                    && let Some((with, gives)) = match n {
+                        "GetFuncPtr" => {
+                            let of = vec![Ty::Ptr(Rc::new(Ty::Void))];
+                            Some(("FuncPtr", self.ix.generic_here(&["Result"], of, &self.place).unwrap_or(Ty::Unknown)))
+                        }
+                        "GetTarget" => Some(("Target", Ty::Ptr(Rc::new(Ty::Void)))),
+                        _ => None,
+                    }
+                {
+                    self.put(Span { hi: base.span().lo, ..base.span() }, format!("DelegateParts.{with}("));
+                    self.put(Span { lo: base.span().hi, ..span }, ")".into());
+                    return Val::of(gives);
                 }
                 // `pair.mF(1)`
                 if let Ty::Tuple(e) = &t
@@ -6895,7 +7124,7 @@ impl<'a, 'x> Checker<'a, 'x> {
             && self.ix.bases_deep(nearest).contains(&m.owner)
             && self.ix.own(nearest, &[], n).iter().any(|o| {
                 matches!((o.m, m.m), (Member::Method { params: a, generic_params, .. }, Member::Method { params: b, .. })
-                    if generic_params.is_empty() && a.len() >= args.len() && a.len() != b.len() || a.len() == b.len())
+                    if generic_params.is_empty() || a.len() == b.len())
             })
             && !cands.iter().any(|c| c.mem.owner == nearest && c.tys == cands[i].tys);
         if (hidden || shadowed)
@@ -7319,7 +7548,7 @@ impl<'a, 'x> Checker<'a, 'x> {
                 }
                 if w.is_unknown()
                     && fit.len() > 1
-                    && let Some(name) = dot_name(a)
+                    && let Some(name) = dot_name(a).or_else(|| case_in(a))
                     && let Some(t) = self.dot_means(cands, &fit, args, k, name, &vals)
                 {
                     w = t;
@@ -7928,6 +8157,8 @@ impl<'a, 'x> Checker<'a, 'x> {
                 _ => false,
             },
             Expr::Call { callee, args, .. } if matches!(&**callee, Expr::DotIdent { name, .. } if self.text(*name) == ".") => made(under, args, false),
+            // (N47: `b ? .A : .None`)
+            Expr::Ternary { then, els, .. } => [then, els].into_iter().map(|e| crate::lower::strip_parens(e)).any(|e| dot_name(e).is_some() && self.cannot_be(e, t)),
             Expr::SizeOf { .. } | Expr::OffsetOf { .. } => {
                 matches!(under, Ty::Prim(p) if !p.is_int() && !p.is_float()) || matches!(under, Ty::Named(i, _) if self.ix.is_typed_prim(*i))
             }
@@ -8001,6 +8232,44 @@ impl<'a, 'x> Checker<'a, 'x> {
             Tri::Yes => all,
             t => t,
         }
+    }
+
+    /// N47: a call of one of several local functions named `n`: chosen as one
+    /// of several methods is, and lowering told which.
+    fn local_overload(&mut self, n: &'a str, args: &'a [Expr], span: Span) -> Val {
+        let mut cands = Vec::new();
+        for l in self.locals.iter().filter(|l| l.name == n) {
+            let (Some(Stmt::LocalFunction { params, return_ty, generic_params, .. }), Some(m), Some(owner)) = (l.stmt, self.of, self.place.decl) else {
+                cands.clear();
+                break;
+            };
+            let Some(part) = self.ix.decls[owner].parts.iter().find(|p| p.file == self.place.file).copied().filter(|_| generic_params.is_empty()) else {
+                cands.clear();
+                break;
+            };
+            let tys = params.iter().map(|p| self.ix.ty(&p.ty, &self.place)).collect();
+            let ret = self.ix.ty(return_ty, &self.place);
+            cands.push(Cand { mem: Mem { m, owner, part, map: Vec::new() }, params, ret, tys, gps: Vec::new() });
+        }
+        if cands.is_empty() {
+            self.args(args);
+            return Val::unknown();
+        }
+        let vals = self.given(&cands, args);
+        let Some(i) = self.resolve_call(&cands, args, &vals, true, n, span) else { return Val::unknown() };
+        let c = &cands[i];
+        for (k, a) in args.iter().enumerate() {
+            if let Some(t) = c.tys.get(k) {
+                self.declare_out(a, t.clone(), true);
+            }
+        }
+        if let Some(a) = args.first() {
+            let tys: String = c.params.iter().map(|p| format!("{}|", self.text(p.ty.span()))).collect();
+            if !tys.contains(['\n', '/']) {
+                self.edit(a.span().lo, format!("/*@local:{tys}*/"));
+            }
+        }
+        Val::of(c.ret.clone())
     }
 
     /// N44: lowering is told which of several methods of the program is called,
@@ -8126,7 +8395,7 @@ impl<'a, 'x> Checker<'a, 'x> {
         for a in args {
             let Expr::Named { name, value, .. } = a else { continue };
             // (`v: => M`: up to the colon.)
-            let rest = &self.src[name.hi as usize..value.span().lo as usize];
+            let rest = self.src.get(name.hi as usize..value.span().lo as usize).unwrap_or("");
             let Some(colon) = rest.find(':') else { continue };
             self.put(Span { hi: name.hi + colon as u32 + 1, ..*name }, String::new());
             // (After what is written before the argument.)
@@ -8175,6 +8444,24 @@ impl<'a, 'x> Checker<'a, 'x> {
         }
     }
 
+    /// N47: a class's own method that takes the arguments goes before those of
+    /// its bases, however well they fit; an `override` is its base's.
+    fn nearest(&self, cands: &[Cand<'a>], ok: Vec<(usize, Tri)>) -> Vec<(usize, Tri)> {
+        let owner = |i: usize| cands[i].mem.owner;
+        if ok.len() < 2 || ok.iter().all(|(i, _)| owner(*i) == owner(ok[0].0)) {
+            return ok;
+        }
+        let over = |i: usize| has(modifiers(cands[i].mem.m), Modifier::Override);
+        let ours = |i: usize| self.ix.files[cands[i].mem.part.file].user && !self.ix.decls[owner(i)].is(TypeKind::Interface);
+        let Some(&(near, Tri::Yes)) = ok.iter().find(|(i, _)| !over(*i)) else { return ok };
+        if !ours(near) {
+            return ok;
+        }
+        let bases = self.ix.bases_deep(owner(near));
+        let below: Vec<usize> = ok.iter().map(|(i, _)| *i).filter(|&i| ours(i) && !over(i) && owner(i) != owner(near) && bases.contains(&owner(i))).collect();
+        ok.into_iter().filter(|(i, _)| !below.contains(i) && !(over(*i) && below.iter().any(|&b| cands[b].tys == cands[*i].tys))).collect()
+    }
+
     /// N45: of `F(int)` and `F<V>(V) where V : const int`, the second is for a
     /// constant, and the first for anything else.
     fn by_const(&self, cands: &[Cand<'a>], vals: &[Val], ok: Vec<(usize, Tri)>, args: &[Expr]) -> Vec<(usize, Tri)> {
@@ -8204,6 +8491,7 @@ impl<'a, 'x> Checker<'a, 'x> {
         let ok: Vec<(usize, Tri)> =
             fit.iter().map(|&i| (i, self.fit(&cands[i], args, vals))).filter(|(_, t)| *t != Tri::No).collect();
         let ok = self.by_const(cands, vals, ok, args);
+        let ok = self.nearest(cands, ok);
         match ok[..] {
             [(i, _)] => return Some(i),
             [] => {}
@@ -9694,7 +9982,7 @@ impl<'a, 'x> Checker<'a, 'x> {
             && matches!(**callee, Expr::This(_))
         {
             self.put(at(close + 1, c.span().hi as usize), String::new());
-            self.edit(b.span().lo + 1, format!(" __init{};", &src[callee.span().hi as usize..c.span().hi as usize]));
+            self.edit(b.span().lo + 1, format!(" __init{};", src.get(callee.span().hi as usize..c.span().hi as usize).unwrap_or("()")));
         }
         let names = params.iter().filter_map(|p| {
             let n = self.text(p.name?);

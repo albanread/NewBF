@@ -47,11 +47,15 @@ pub(crate) struct Refusal {
     /// The lines that use a variable made of what is wrong here: what
     /// lowering says of them comes of it.
     pub after: Vec<u32>,
+    /// The line as it was read, and where in it (`places.rs`).
+    pub near: Option<crate::places::Near>,
 }
 
 impl Refusal {
     pub fn text(&self) -> String {
-        format!("{}:{}: error: {}", self.file, self.line, newbf_ir::user_name(&self.message))
+        let text = format!("{}:{}: error: {}", self.file, self.line, newbf_ir::user_name(&self.message));
+        crate::places::note(&text, self.near.clone());
+        text
     }
 }
 
@@ -69,6 +73,7 @@ pub(crate) struct Edit {
     pub text: String,
 }
 
+pub(crate) use conv::converts_by_name;
 pub(crate) use newbf_parser::NOTE;
 
 /// N41: a field each thread has for itself.
@@ -141,6 +146,11 @@ pub(crate) fn warn(message: String) {
 /// `file:line: warning: …`. None of it keeps the program from being built.
 pub fn take_warnings() -> Vec<String> {
     WARNINGS.with(|w| std::mem::take(&mut *w.borrow_mut()))
+}
+
+/// Give them back, changed.
+pub fn set_warnings(all: Vec<String>) {
+    WARNINGS.with(|w| *w.borrow_mut() = all);
 }
 
 /// Check the program's files against what the language allows. `true`: and

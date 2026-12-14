@@ -99,8 +99,11 @@ class File {
 		if (h <= 0) { return .Err(.OpenError(FileIO.ErrOf(h))); }
 		char8* buf = Internal.Malloc(4096);
 		int64 n = FileIO.Read(h, buf, 4096);
+		// (N47: without the mark of UTF-8, as upstream's reader.)
+		int from = n >= 3 && (uint8)buf[0] == 0xEF && (uint8)buf[1] == 0xBB && (uint8)buf[2] == 0xBF ? 3 : 0;
 		while (n > 0) {
-			outText.Append(StringView(buf, n));
+			outText.Append(StringView(buf + from, n - from));
+			from = 0;
 			n = FileIO.Read(h, buf, 4096);
 		}
 		Internal.Free(buf);
@@ -243,16 +246,21 @@ class StreamReader {
 	int64 mHandle;
 	Stream mStream;
 	public bool mOwnsStream;
+	// N47: whether the mark of UTF-8 (EF BB BF) at the start is passed over.
+	protected bool mDetect;
+	protected TextCoding mCoding;
 	char8* mBuf;
 	int mPos;
 	int mLen;
 
 	public this() { this.mBuf = Internal.Malloc(4096); }
 	public this(Stream stream) : this() { this.mStream = stream; }
-	// (The text is UTF-8 whatever the encoding says, and the buffer's size is ours.)
-	public this(Stream stream, Encoding encoding, bool detectEncodingFromByteOrderMarks, int32 bufferSize, bool ownsStream = false) : this() {
+	// (The buffer's size is ours. No encoding is UTF-8.)
+	public this(Stream stream, TextCoding encoding, bool detectEncodingFromByteOrderMarks, int32 bufferSize, bool ownsStream = false) : this() {
 		this.mStream = stream;
 		this.mOwnsStream = ownsStream;
+		this.mCoding = encoding;
+		this.mDetect = detectEncodingFromByteOrderMarks;
 	}
 	public ~this() {
 		this.Close();
@@ -264,6 +272,7 @@ class StreamReader {
 		int64 h = FileIO.Open(path.Ptr, (int32)path.Length, 0);
 		if (h <= 0) { return .Err(FileIO.ErrOf(h)); }
 		this.mHandle = h;
+		this.mDetect = true;
 		this.mPos = 0;
 		this.mLen = 0;
 		return .Ok;
@@ -287,7 +296,9 @@ class StreamReader {
 	bool Fill() {
 		if (this.mPos < this.mLen) { return true; }
 		int64 n = 0;
-		if (this.mStream != null) {
+		if (this.mCoding != null) {
+			n = this.mCoding.Get(this.mStream, this.mBuf);
+		} else if (this.mStream != null) {
 			if (this.mStream.TryRead(Span<uint8>((uint8*)this.mBuf, 4096)) case .Ok(let got)) { n = got; }
 		} else if (this.mHandle > 0) {
 			n = FileIO.Read(this.mHandle, this.mBuf, 4096);
@@ -295,6 +306,13 @@ class StreamReader {
 		if (n <= 0) { return false; }
 		this.mPos = 0;
 		this.mLen = n;
+		if (this.mDetect) {
+			this.mDetect = false;
+			if (n >= 3 && (uint8)this.mBuf[0] == 0xEF && (uint8)this.mBuf[1] == 0xBB && (uint8)this.mBuf[2] == 0xBF) {
+				this.mPos = 3;
+				return this.Fill();
+			}
+		}
 		return true;
 	}
 
@@ -339,11 +357,12 @@ class StreamReader {
 	}
 }
 
-// N38: upstream's `System.Text.Encoding`, as far as a StreamWriter's
-// constructor names one: NewBF writes UTF-8 only.
-class Encoding {
-	static Encoding sUtf8 = new Encoding() ~ delete _;
-	public static Encoding UTF8 { get { return sUtf8; } }
+// N47: what a StreamReader and a StreamWriter ask of an encoding that is not
+// UTF-8 (Encoding.bf, which only a program that names one has).
+abstract class TextCoding {
+	public abstract Result<void> Put(StreamWriter to, StringView str);
+	// Text from `from`, of at most 4096 bytes; 0 at the end.
+	public abstract int Get(Stream from, char8* buf);
 }
 
 // N38: bytes in and out; N41: ported from upstream's IO/Stream.bf (Copyright
@@ -364,6 +383,11 @@ abstract class Stream {
 		return .Ok;
 	}
 	public abstract Result<int> TryRead(Span<uint8> data);
+	// (N47: upstream's FileStream alone waits no longer than that, at a pipe.)
+	public virtual Result<int, FileError> TryRead(Span<uint8> data, int timeoutMS) {
+		if (TryRead(data) case .Ok(let n)) { return .Ok(n); }
+		return .Err(.ReadError(.Unknown));
+	}
 	public abstract Result<int> TryWrite(Span<uint8> data);
 	public abstract Result<void> Close();
 	public virtual Result<void> Flush() { return .Ok; }
@@ -480,6 +504,14 @@ enum FileAccess {
 	Write = 2,
 	ReadWrite = 3
 }
+enum FileShare : int32 {
+	None = 0,
+	Read = 1,
+	Write = 2,
+	ReadWrite = 3,
+	Delete = 4,
+	Inheritable = 0x10
+}
 
 class FileStream : Stream {
 	int64 mHandle;
@@ -510,6 +542,11 @@ class FileStream : Stream {
 	}
 	public Result<void, FileOpenError> Open(StringView path, FileAccess access) { return OpenAs(path, 3, (int32)access); }
 	public Result<void, FileOpenError> Open(StringView path, FileMode mode, FileAccess access) {
+		return OpenAs(path, (int32)mode, (int32)access);
+	}
+	// N47: (a POSIX file is shared whatever is said.)
+	public Result<void, FileOpenError> Open(StringView path, FileAccess access, FileShare share, int bufferSize = 4096) { return OpenAs(path, 3, (int32)access); }
+	public Result<void, FileOpenError> Open(StringView path, FileMode mode, FileAccess access, FileShare share, int bufferSize = 4096) {
 		return OpenAs(path, (int32)mode, (int32)access);
 	}
 	public override Result<void> Close() {
@@ -562,10 +599,15 @@ class StreamWriter {
 
 	public bool AutoFlush;
 	public bool mOwnsStream;
+	protected TextCoding mCoding;
 	public Stream BaseStream { get { return this.mStream; } }
 
 	public this() { this.mHandle = 0; }
-	public this(Stream stream, Encoding encoding, int bufferSize, bool ownsStream = false) { this.mStream = stream; this.mOwnsStream = ownsStream; }
+	public this(Stream stream, TextCoding encoding, int bufferSize, bool ownsStream = false) {
+		this.mStream = stream;
+		this.mOwnsStream = ownsStream;
+		this.mCoding = encoding;
+	}
 	public ~this() { this.Close(); if (this.mOwnsStream) { delete this.mStream; } }
 
 	// (A file is written at once; a stream may keep some.)
@@ -591,7 +633,13 @@ class StreamWriter {
 		}
 	}
 
+	public Result<void> PutBytes(uint8* data, int n) {
+		if (this.mStream != null) { return this.mStream.TryWrite(Span<uint8>(data, n)) case .Ok ? .Ok : .Err; }
+		if (this.mHandle <= 0 || FileIO.Write(this.mHandle, (char8*)data, (int32)n) < 0) { return .Err; }
+		return .Ok;
+	}
 	public Result<void> Write(StringView s) {
+		if (this.mCoding != null) { return this.mCoding.Put(this, s); }
 		if (this.mStream != null) { return this.mStream.WriteStrUnsized(s); }
 		if (this.mHandle <= 0) { return .Err; }
 		if (FileIO.Write(this.mHandle, s.Ptr, (int32)s.Length) < 0) { return .Err; }
@@ -628,7 +676,7 @@ class Path {
 	}
 
 	public const char8 DirectorySeparatorChar = '/';
-	public const char8 AltDirectorySeparatorChar = '/';
+	public const char8 AltDirectorySeparatorChar = '\\';
 
 	static bool IsSep(char8 c) { return c == '/' || c == '\\'; }
 	static int NameStart(StringView path) {

@@ -17,7 +17,9 @@ pub struct Span {
 
 impl Span {
     pub fn new(file: FileId, lo: u32, hi: u32) -> Self {
-        Self { file, lo, hi }
+        // (N47: what is not there has no length: a name left out ends where
+        // the token before it does.)
+        Self { file, lo, hi: if hi < lo { lo } else { hi } }
     }
 
     pub fn len(self) -> u32 {

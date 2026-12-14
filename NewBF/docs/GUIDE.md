@@ -67,6 +67,30 @@ time). `NEWBF_SIG_LINT=full` adds N18's slower LLVM-side form of the check,
 which also sees through inlining. A debug build of NewBF also runs LLVM's
 verifier over every module.
 
+## Checking a program
+
+`newbf-driver check FILE|DIR` tells the mistakes of a program and makes nothing
+of it (N47): a line for each, sorted, and 1 as its exit code if one is an error.
+
+```
+prog.bf:3:11: error: cannot convert `String` to `int`
+```
+
+The numbers are the line and the column, in bytes from 1; `run`, `compile` and
+`dump-ir` give them too. It is meant for an editor, and so for half-written
+programs: what cannot be read is told (the first on each line; a missing `;` where
+the text before it ends), and the rest is
+checked as far as it was read. No `[Comptime]` method of such a program is run,
+and if one would have written a part of it, only what cannot be read is told.
+
+The check is done in a second process. A `[Comptime]` method that faults, or that
+runs for more than 10 s, is one mistake at its place, and then the only one told.
+In Rust it is `newbf_comptime::check(&[(name, text)])`, which is without that:
+there such a method ends the caller.
+
+`half_written` (in `tests/newbf-tests`) cuts the programs of a folder at many
+points, takes single tokens out, and checks what is left.
+
 ## What works
 
 **Console, strings, formatting** (`hello_console.bf`, `string_interp.bf`,
@@ -943,12 +967,87 @@ and `a ?? new .(3)` take the type of the other side (`joined_types.bf`).
   given to make its value (upstream's makes a `T` of its own). `OSVersion` says 5.0
   off Windows, as there.
 
+## Rules that N47 made upstream's
+
+They are what upstream's own libraries and Beefy2D use; each name is of a corpus
+program.
+
+- **Which overload**: a class's own method that takes the arguments goes before a
+  base's, though that one fits better (an `override` counts as its base's;
+  `n47_own_before_bases.bf`); `base.M(x)` finds the nearest base that has an `M`
+  for `x` (`n47_base_overloads.bf`). Local functions may be overloaded and call
+  each other (`n47_nearest_overloads.bf`).
+- **`(.)x`** knows its type as an index, a `case`, in a comparison and in an
+  overloaded call (`n47_casts_told.bf`). `x < default` is the `default` of `x`.
+- **Casts**: a pointer is cast to no object or array (an error; it gave a broken
+  object). A `function` may be compared with 0 (`n47_function_is_number.bf`).
+- **`Nullable<T>`** and `T?` are one type.
+- **Conversions**: `static Rect<T> operator implicit<T2>(Rect<T2> r)` is used
+  (`n47_generic_conversion.bf`). `base.ToString(s)` in an enum's own `ToString`
+  is the name of the case.
+- **`struct K : uint64`**: a cast to the number it is made of, or back, calls no
+  operator of its own; without a cast its `operator implicit` is called
+  (`n47_number_underneath.bf`).
+- **Events**: `a?.mEvent.Add(…)`, and `for (let d in mEvent)`
+  (`n47_of_events.bf`). `d.GetFuncPtr()` and `d.GetTarget()` of a delegate.
+- **Names**: `@x` is the `x` that an inner `var x;` hides; an alias may have the
+  name of the generic type that it stands for; a type declared in an `extension`
+  is the extended type's (`n47_enum_of_extension.bf`); a bare name is sought in
+  the types around.
+- **`fallthrough`** at the end of a `case`, and `Compiler.CallerLineNum` and the
+  like in a mixin (`n47_called_where.bf`).
+- **`"\xFF"`** is that byte. (Above 0x7F it was refused.)
+- **`[StaticHook]`** (`n47_static_hook.bf`): `[StaticHook(typeof(S))] struct Hook {}`
+  has, for each static method of `S` with the attribute, a field `sName` and a
+  `Name` that calls it where it is set.
+- **`TypeInstance`**: `t as TypeInstance`, its fields, `FieldInfo.MemberOffset`.
+- **Encodings** (`n47_encodings.bf`): `System.Text.Encoding` with `ASCII`, `UTF8`,
+  `UTF16` and those with a mark; a `StreamReader`, a `StreamWriter` and
+  `File.WriteAllText` use the one they are given. UTF-8's mark at the start of a
+  file is passed over. A UTF-16 file read without naming its encoding is bytes.
+- **A case that two enums have** (`.A | .B`, `b ? .A : .B`) is of the enum that
+  the overload, or another argument of the same `T`, says (`n47_cases_told.bf`).
+- **`new:alloc T()`** of a static allocator, in a local function and in a lambda.
+- **`@x.Remove()`** in a loop over a dictionary's `Keys` and `Values`, and
+  `@x.Remove()`, `@x.RemoveFast()` in `for (var x in ref list)`
+  (`n47_taken_out.bf`).
+- **Paths, folders, texts** (`n47_of_the_ide.bf`): `Path.Equals`,
+  `Path.WildcareCompare`, `Directory.Enumerate` with a pattern, `LastIndexOf` with
+  a start, the longer `String.Compare`, `String.StackSplit!`,
+  `Dictionary.TryAdd(key)`. `AppendF` and `Console.Error.WriteLine` answer with a
+  `Result`.
+- **Patterns**: `case let .A(x, y)` declares each name (`n47_let_before_case.bf`);
+  `case .Ok(int len)` (`n47_case_with_a_type.bf`); `p case .A(let x)` where `p`
+  points to the enum (`n47_case_through_pointer.bf`). A case that has the name of
+  a generic method is the case (`n47_case_named_like_method.bf`).
+- **Bodies and parameters**: `set => Mixin!(…)` (`n47_setter_is_a_mixin.bf`);
+  an `out T[] m` is an array in the body (`n47_out_array.bf`); `Swap!(a.P, b.P)`
+  of properties that give a place (`n47_swap_places.bf`); a generic local function
+  beside one that is not (`n47_generic_local_beside.bf`).
+- **Generic methods without an end**: one that calls itself with ever larger types
+  is an error at its line (the compiler did not end).
+
+Of upstream's runtime there are: `Platform`'s files, folders, times and processes
+(`BfpFile_…`, `BfpFindFileData_…`, `BfpProcess_…`), `Runtime.AddErrorHandler`,
+`UnbufferedFileStream`, `FileShare`. `GC.Mark` and the like may be called and do
+nothing. Left out: `Windows` (a program that uses it needs its own `#if
+BF_PLATFORM_WINDOWS`), memory-mapped files, and `Compiler`'s hooks that run while
+a type is made (`IOnTypeInit` of a program's own).
+
 ## Programs of several projects
 
 `newbf-driver run DIR` (and `compile`, `dump-…`) of a folder with a
 `BeefProj.toml` takes the files of its `src`, and those of each project that its
 `Dependencies` name (N46). A dependency is found by its `Path`, by the `Projects`
 of the workspace's `BeefSpace.toml`, or as a folder of its name beside this one.
+One without a place (`Beefy2D = "*"`) is also sought in the workspaces of the
+folders above, and then in the folders that the environment variable `NEWBF_LIBS`
+names (with `:` between them), as upstream has its `BeefLibs` (N47):
+
+```sh
+NEWBF_LIBS=/path/to/BeefLibs newbf-driver run MyGame
+```
+
 In a folder with a `BeefSpace.toml` alone, the `StartupProject` is meant. A folder
 with neither is one program, of every `.bf` in it, as before. Nothing else in
 those files is read yet (configurations, defines, the build's options).
@@ -1055,6 +1154,7 @@ the ROSLIN table.
 - `newbf_env_get`, `newbf_env_set`, `newbf_env_entry`, `newbf_exit` — runtime environment (EnvironmentMore.bf)
 - `newbf_clock_ticks`, `newbf_clock_offset` — runtime time of day and the local zone (DateTime.bf)
 - `newbf_path_move`, `newbf_path_time` — runtime renaming and the time of a file (FileMore.bf, FileTime.bf)
+- `newbf_path_readonly`, `newbf_dir_enter` — whether a file may be written, the current directory (FileRest.bf)
 - `newbf_path_kind`, `newbf_path_delete`, `newbf_known_path`, `newbf_program_arg`, `newbf_process_id` — runtime paths and the program's arguments (IO.bf, ProgramArgs.bf)
 - `newbf_random_64` — runtime random bits (Guid.bf)
 - `newbf_tick_micros`, `newbf_sleep_ms` — runtime clock (Diagnostics.bf, Random.bf, Threading.bf)
@@ -1452,7 +1552,7 @@ past the end stop a program only where the memory guard is on.
   - `x++` of an enum's own operator as a value, where `x` calls something;
   - an `Object` in a `(int, Object)?` or a `Result` of a tuple, from `(1, "a")`;
   - an array in an `Object`; Beef's own methods that end in `...`;
-  - `for (let d in ev)` of an event; `AppendF(culture, "{}", x)`;
+  - `AppendF(culture, "{}", x)`;
   - the reflection that upstream's own tests of it ask for: constructors in `GetMethods()`, `GetCustomAttributes()` without a type,
     const arguments by `GetGenericArg`, `GetGenericArgType` of a method;
   - a generic type or method used with both arrays and pointers that prints its

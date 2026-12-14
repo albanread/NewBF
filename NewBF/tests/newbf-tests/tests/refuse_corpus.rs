@@ -32,6 +32,10 @@ fn errors(src: &str, name: &str) -> BTreeMap<u32, Vec<String>> {
             .strip_prefix(&format!("{name}:"))
             .and_then(|r| r.split_once(':'))
             .unwrap_or_else(|| panic!("{name}: an error without its line: {d}"));
+        // (N47: and its column, which the line has.)
+        let col = message.split_once(':').and_then(|m| m.0.parse::<usize>().ok()).unwrap_or_else(|| panic!("an error without its column: {d}"));
+        let text = line.parse::<usize>().ok().and_then(|n| src.split('\n').nth(n - 1)).unwrap_or("");
+        assert!(col >= 1 && col <= text.len() + 1, "{d}");
         out.entry(line.parse().expect("a line number")).or_default().push(message.to_string());
     }
     out
@@ -54,8 +58,8 @@ fn refused_lines_are_refused_and_no_others() {
         let mut warned = newbf_sema::take_warnings();
         for (i, line) in src.lines().enumerate() {
             let Some((_, want)) = line.split_once("// warn: ") else { continue };
-            let at = format!("{name}:{}: warning: ", i + 1);
-            match warned.iter().position(|w| w.starts_with(&at) && w.contains(want.trim())) {
+            let at = format!("{name}:{}:", i + 1);
+            match warned.iter().position(|w| w.starts_with(&at) && w.contains(": warning: ") && w.contains(want.trim())) {
                 Some(k) => drop(warned.remove(k)),
                 None => wrong.push(format!("{at}not warned of: {}", line.trim())),
             }

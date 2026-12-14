@@ -143,3 +143,27 @@ extension List<T> where T : delete {
 		this.mCount = 0;
 	}
 }
+
+extension List<T> {
+	// N47: what `for (var x in ref list)` goes through where `@x` is taken out.
+	public ListRefEnumerator<T> GetRefEnumerator() { return ListRefEnumerator<T>(this); }
+}
+
+struct ListRefEnumerator<T> {
+	ListEnumerator<T> mAt;
+	List<T> mList;
+
+	public this(List<T> list) { mAt = ListEnumerator<T>(list); mList = list; }
+	public bool MoveNext() mut { return mAt.MoveNext(); }
+	public T* Current { get { return mList.Ptr + mAt.Index; } }
+	public int Index { get { return mAt.Index; } }
+	public int Count { get { return mList.Count; } }
+	public void Remove() mut { mAt.Remove(); }
+	public void RemoveFast() mut {
+		T* last = mList.Ptr + (mList.Count - 1);
+		mList.Ptr[mAt.Index] = *last;
+		mList.RemoveAt(mList.Count - 1);
+		mAt.mIndex--;
+	}
+	public void Dispose() { }
+}

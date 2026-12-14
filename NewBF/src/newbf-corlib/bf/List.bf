@@ -41,7 +41,20 @@ class List<T> : IEnumerable<T> {
 
 	public int Count() { return this.mCount; }
 	// N7: upstream's `Count` is a property; NewBF keeps the method beside it.
-	public int Count { get { return this.mCount; } }
+	// N47: what is new is zero.
+	public int Count
+	{
+		get { return this.mCount; }
+		set
+		{
+			if (value > this.mCount)
+			{
+				this.Reserve(value);
+				Internal.MemSet(this.mItems + this.mCount, 0, (value - this.mCount) * strideof(T));
+			}
+			this.mCount = value;
+		}
+	}
 	/// N25: the backing store (upstream's `Ptr`).
 	public T* Ptr { get { return this.mItems; } }
 	/// N25: a list converts to a span over its items (upstream's operator).

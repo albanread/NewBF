@@ -3,6 +3,11 @@
 // `String`). The names follow upstream Beef's System.Collections.Dictionary
 // (BeefLibs, MIT, Copyright (c) 2019 BeefyTech LLC). A program that names none
 // of them is compiled without this file.
+enum DictionaryAddResult<K, V> {
+	case Added(K* keyPtr, V* valuePtr);
+	case Exists(K* keyPtr, V* valuePtr);
+}
+
 extension Dictionary<K, V> {
 	int FindAlt<A>(A key) {
 		int32 h = this.Hashed(key.GetHashCode());
@@ -51,6 +56,14 @@ extension Dictionary<K, V> {
 		(K key, V value) pair = (this.mKeys[i], this.mValues[i]);
 		this.RemoveSlot(i);
 		return .Ok(pair);
+	}
+	// N47: `if (d.TryAdd(key) case .Added(let keyPtr, let valuePtr))`.
+	public typealias AddResult = DictionaryAddResult<K, V>;
+	public AddResult TryAdd(K key) {
+		K* keyPtr = null;
+		V* valuePtr = null;
+		if (this.TryAdd(key, out keyPtr, out valuePtr)) { return .Added(keyPtr, valuePtr); }
+		return .Exists(keyPtr, valuePtr);
 	}
 	// True when no key equals `key`: the key's place and the value's are then
 	// the caller's to fill in, the key with an equal one.

@@ -442,7 +442,7 @@ impl<'ctx> Codegen<'ctx, '_> {
     /// return a `ptr` to its first byte (a `char8*`). Same shape as `Const::Str`
     /// lowering, but reusable for metadata name strings.
     fn emit_cstr(&self, s: &str) -> PointerValue<'ctx> {
-        let arr = self.ctx.const_string(s.as_bytes(), true);
+        let arr = self.ctx.const_string(&newbf_ir::text_bytes(s), true);
         let g = self.module.add_global(arr.get_type(), None, ".str.meta");
         g.set_initializer(&arr);
         g.set_constant(true);
@@ -462,7 +462,7 @@ impl<'ctx> Codegen<'ctx, '_> {
         let init = ty.const_named_struct(&[
             class.into(),
             self.emit_cstr(s).into(),
-            int.const_int(s.len() as u64, false).into(),
+            int.const_int(newbf_ir::text_bytes(s).len() as u64, false).into(),
             int.const_zero().into(),
         ]);
         let g = self.module.add_global(ty, None, ".strlit");
@@ -1100,8 +1100,13 @@ impl<'ctx> Codegen<'ctx, '_> {
             Const::Str(s) => {
                 // A private, NUL-terminated `[N x i8]` constant; the value is
                 // a `ptr` to its first byte (a C `char*`).
-                let arr = self.ctx.const_string(s.as_bytes(), true);
+                let bytes = newbf_ir::text_bytes(s);
+                let arr = self.ctx.const_string(&bytes, true);
                 let g = self.module.add_global(arr.get_type(), None, ".str");
+                // N47: it may be a table of numbers (`table_of` of newbf-sema).
+                if bytes.len() >= 64 {
+                    g.set_alignment(16);
+                }
                 g.set_initializer(&arr);
                 g.set_constant(true);
                 g.set_linkage(inkwell::module::Linkage::Private);
@@ -1302,6 +1307,27 @@ impl<'ctx> Codegen<'ctx, '_> {
         }
     }
 
+    /// Whether `s` is a fixed-size array of numbers or pointers, or of such
+    /// arrays: there is no room between its elements or after them.
+    fn is_row(s: StructType<'ctx>) -> bool {
+        let Some(of) = s.get_field_type_at_index(0) else { return false };
+        let plain = match of {
+            BasicTypeEnum::StructType(inner) => Self::is_row(inner),
+            BasicTypeEnum::IntType(_) | BasicTypeEnum::FloatType(_) | BasicTypeEnum::PointerType(_) => true,
+            _ => false,
+        };
+        plain && s.get_field_types_iter().all(|t| t == of)
+    }
+
+    /// The constant that the struct `v` was loaded from, if it was.
+    fn table_loaded(&self, v: BasicValueEnum<'ctx>) -> Option<PointerValue<'ctx>> {
+        let BasicValueEnum::StructValue(s) = v else { return None };
+        let load = s.as_instruction().filter(|i| i.get_opcode() == inkwell::values::InstructionOpcode::Load)?;
+        let from = load.get_operand(0)?.value()?.into_pointer_value();
+        let name = from.get_name().to_str().ok()?;
+        (from.is_const() && name.starts_with(".str") && self.module.get_global(name)?.is_constant()).then_some(from)
+    }
+
     fn lower_inst(
         &self,
         kind: &InstKind,
@@ -1342,6 +1368,24 @@ impl<'ctx> Codegen<'ctx, '_> {
             InstKind::Store { ptr, val } => {
                 let p = self.as_ptr(self.value_of(ptr, results, llvm_fn)?);
                 let v = self.value_of(val, results, llvm_fn)?;
+                // N47: a table (a load of a constant) is copied whole: SROA and
+                // the selection of instructions took each element by itself, in
+                // time that grows with the square of them.
+                if let Some(table) = self.table_loaded(v) {
+                    let size = self.ctx.i64_type().const_int(self.target_data.get_abi_size(&v.get_type()), false);
+                    self.builder.build_memcpy(p, 1, table, 1, size).unwrap();
+                    return None;
+                }
+                // N47: so is a long array of zeros.
+                if matches!(val, Value::Const(Const::Zero(_)))
+                    && let BasicTypeEnum::StructType(s) = v.get_type()
+                    && s.count_fields() >= 32
+                    && Self::is_row(s)
+                {
+                    let size = self.ctx.i64_type().const_int(self.target_data.get_abi_size(&s), false);
+                    self.builder.build_memset(p, 1, self.ctx.i8_type().const_zero(), size).unwrap();
+                    return None;
+                }
                 let st = self.builder.build_store(p, v).unwrap();
                 if self.over_aligned(v.get_type()) {
                     st.set_alignment(1).unwrap();

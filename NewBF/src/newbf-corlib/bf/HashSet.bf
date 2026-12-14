@@ -119,6 +119,22 @@ class HashSet<T> {
 		entryPtr = &this.mItems[this.Find(item)];
 		return added;
 	}
+	// N47: the same, by the name that upstream has for it too.
+	public bool Add(T item, out T* entryPtr) { return this.TryAdd(item, out entryPtr); }
+	// N47: true when no item equals `item`: the place is the caller's to fill in
+	// with an equal one.
+	public bool TryAddAlt<A>(A item, out T* entryPtr) {
+		int32 h = this.Hashed(item.GetHashCode());
+		int32 i = this.mHead[h & (this.mCap - 1)];
+		while (i >= 0) {
+			if (this.mHash[i] == h && this.mItems[i] == item) { entryPtr = this.mItems + i; return false; }
+			i = this.mNext[i];
+		}
+		i = this.Link(h);
+		this.mItems[i] = default(T);
+		entryPtr = this.mItems + i;
+		return true;
+	}
 	public Result<T> GetAndRemove(T item) {
 		int i = this.Find(item);
 		if (i < 0) { return .Err; }
@@ -213,4 +229,12 @@ struct HashSetEnumerator<T> : IEnumerator<T> {
 	}
 	public T Current { get { return this.mItems[this.mIndex]; } }
 	public void Dispose() { }
+}
+
+extension HashSet<T> where T : delete {
+	// N47: its items are deleted, and it is empty.
+	public void ClearAndDelete() {
+		for (var item in this) { delete item; }
+		this.Clear();
+	}
 }

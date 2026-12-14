@@ -58,7 +58,8 @@ pub(crate) fn iface_ext_edits(inputs: &[(&str, &CompUnit)]) -> Vec<Edits> {
         let Some(close) = inputs[into].0[..hi].rfind('}') else { continue };
         let lo = ext.members.iter().map(|m| member_lo(m)).min().unwrap_or(0);
         let Some(end) = src[..ext.span.hi as usize].rfind('}') else { continue };
-        let text = &src[lo..end];
+        // (N47: nothing is between them where it is half-written.)
+        let text = src.get(lo..end).unwrap_or("");
         // (On one line, so that the lines after it keep their numbers.)
         let text = if text.contains("//") { format!("\n{text}\n") } else { text.replace('\n', " ") };
         let (a, b) = (ext.span.lo as usize, ext.span.hi as usize);
