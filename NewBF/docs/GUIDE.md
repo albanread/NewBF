@@ -800,8 +800,10 @@ and `a ?? new .(3)` take the type of the other side (`joined_types.bf`).
 ## Rules that N44 made upstream's
 
 - **No value yet**: a local function, a lambda and a local mixin are read where
-  they are first called: what they read must have its value by then, and what
-  they set is set from there on. A struct has its value once each of its fields
+  they are first called: what they read must have its value by then. What a
+  lambda with `[&]` or a local mixin sets is set from there on; what only a local
+  function sets is not, as there: give it a value where it is declared, or use
+  `out`. A struct has its value once each of its fields
   has (`n44_unset_filled.bf`).
 - **Constants** that have no room in their type (`cU16 + 1`,
   `int32.MaxValue + 1L`) are refused; `&+` goes round. So is arithmetic between a
@@ -835,6 +837,9 @@ and `a ?? new .(3)` take the type of the other side (`joined_types.bf`).
 - **`c ? a : b`**, with nothing wanted, is of the first one's type if the second
   converts to it, else of the second's; `null` of a `T?` stays null in
   `c ? n : 5` (it was 0; `n44_types_met.bf`).
+- **A lambda** is no number, enum or array, and no delegate with another number of
+  parameters (it gave its address). `Lazy<T>(.None, dlg)` takes the delegate that
+  makes the value second, after the mode, as there.
 - **`(int?)obj`** is null, or the value in the box (`n44_unbox_nullable.bf`).
 - **C functions that end in `...`** can be called: a small number goes as an
   `int32`, a `float` as a `double`, a `String` as its text. **A `String` where a

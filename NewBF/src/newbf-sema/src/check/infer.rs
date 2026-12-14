@@ -2294,6 +2294,9 @@ impl<'a, 'x> Checker<'a, 'x> {
                 {
                     self.bound = Some(expr.span().lo);
                 }
+                if self.quiet == 0 && !matches!(want, Ty::Fn { .. }) && self.no_lambda(e, want) {
+                    self.refuse(*span, format!("a lambda cannot be a `{}`", self.ix.show(want)));
+                }
                 self.lambda(params, body, want)
             }
             Expr::Named { value, .. } => self.expr(value, want),
@@ -7041,7 +7044,23 @@ impl<'a, 'x> Checker<'a, 'x> {
                 }
             }
             _ if by_ref => Tri::Maybe,
+            _ if self.no_lambda(&args[k], t) => Tri::No,
             _ => self.ix.converts(&vals[k], t, self.place.decl),
+        }
+    }
+
+    /// Whether `e` is a lambda that can be no `t`: a number, an enum or an
+    /// array is none (it got the lambda's address), nor is a delegate with
+    /// another number of parameters.
+    fn no_lambda(&self, e: &Expr, t: &Ty) -> bool {
+        let e = if let Expr::Named { value, .. } = e { &**value } else { e };
+        let Expr::Lambda { span, params, .. } = crate::lower::lambda_core(e) else { return false };
+        match t {
+            Ty::Prim(_) | Ty::Array(..) | Ty::Sized(..) | Ty::Tuple(_) => true,
+            Ty::Named(i, _) => self.ix.decls[*i].is(TypeKind::Enum),
+            // (`=> M` has those of `M`; a tuple after `params` is several.)
+            Ty::Fn { params: of, outs, .. } => !outs.1 && of.len() != params.len() && !self.text(*span).starts_with("=>"),
+            _ => false,
         }
     }
 
@@ -7234,6 +7253,10 @@ impl<'a, 'x> Checker<'a, 'x> {
             for k in 0..args.len() {
                 if self.suits(c, args, vals, k) == Tri::No {
                     let t = self.param_at(c, args, k);
+                    // (Said where the lambda was read.)
+                    if matches!(&t, Some(t) if self.no_lambda(&args[k], t)) {
+                        continue;
+                    }
                     let m = match t {
                         Some(t) if !self.by_ref_arg(&args[k]) => self.no_conversion(&vals[k], &t),
                         Some(t) => format!("`{name}` takes a `ref {}`, not a `ref {}`", self.ix.show(&t), self.ix.show(&vals[k].ty)),
@@ -7244,7 +7267,15 @@ impl<'a, 'x> Checker<'a, 'x> {
             }
             return Some(i);
         }
-        let given = vals.iter().map(|v| if v.ty.is_unknown() { "?".to_string() } else { self.ix.show(&v.ty) }).collect::<Vec<_>>();
+        let given = vals
+            .iter()
+            .zip(args)
+            .map(|(v, a)| match crate::lower::lambda_core(a) {
+                Expr::Lambda { params, .. } => format!("a lambda with {} parameter{}", params.len(), if params.len() == 1 { "" } else { "s" }),
+                _ if v.ty.is_unknown() => "?".to_string(),
+                _ => self.ix.show(&v.ty),
+            })
+            .collect::<Vec<_>>();
         self.refuse(span, format!("no `{name}` takes ({})", given.join(", ")));
         None
     }
