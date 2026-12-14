@@ -60,6 +60,9 @@ that's expensive to re-derive and invisible in a diff.
 - [2026-12-13-42](2026-12-13-42.md) — N42: hidden members, order of fields,
   overloads of lambdas and literals, mixins' scopes, names in conditions and
   patterns, const parameters inferred, `DateTime`, `Environment`, Linq.
+- [2026-12-14-47](2026-12-14-47.md) — N47: upstream's libraries and Beefy2D compile;
+  projects found in workspaces above and in `NEWBF_LIBS`; which overload is
+  nearer; `StaticHook`; encodings; constant tables; the IDE in a ninth of its time.
 - [2026-12-14-45](2026-12-14-45.md) — N45: the overload a value is for, values that
   do not convert, objects made in place, pointers in objects, static and generic
   methods of interfaces, enum constructors, constants as type arguments.
