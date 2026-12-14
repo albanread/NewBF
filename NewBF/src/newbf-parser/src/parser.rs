@@ -543,14 +543,8 @@ impl<'a> Parser<'a> {
             let after_alloc = self.pos > 0
                 && matches!(
                     self.toks[self.pos - 1].kind,
-                    TokenKind::Keyword(Keyword::Scope | Keyword::New) | TokenKind::Colon
+                    TokenKind::Keyword(Keyword::Scope | Keyword::New)
                 );
-            // (N45: but `F(f: => M)` names an argument.)
-            let named = self.pos > 2
-                && self.toks[self.pos - 1].kind == TokenKind::Colon
-                && self.toks[self.pos - 2].kind == TokenKind::Ident
-                && matches!(self.toks[self.pos - 3].kind, TokenKind::LParen | TokenKind::Comma);
-            let after_alloc = after_alloc && !named;
             let lam = self.lambda_body(lo, Vec::new());
             if !after_alloc
                 && let Expr::Lambda { body, .. } = &lam

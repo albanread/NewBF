@@ -167,7 +167,11 @@ impl<'a> Index<'a> {
             Ty::Sized(..) => match from {
                 Ty::Prim(_) | Ty::Ptr(_) | Ty::Null | Ty::Array(..) | Ty::Nullable(_) | Ty::Fn { .. } => No,
                 // (`int[2][3] n = .((1, 2, 3), …)`)
-                Ty::Tuple(_) => Maybe,
+                Ty::Tuple(b) => match to {
+                    Ty::Sized(_, Some(n)) if b.len() != *n as usize => No,
+                    Ty::Sized(t, _) if b.iter().any(|(_, e)| !e.is_unknown() && self.conv(&Val::of(e.clone()), t, within, ops) == No) => No,
+                    _ => Maybe,
+                },
                 // (A text's characters, in a `char8[3]` alone.)
                 _ if v.lit => if matches!(to, Ty::Sized(t, _) if matches!(**t, Ty::Prim(p) if p.is_char()) || t.is_unknown()) { Maybe } else { No },
                 Ty::Sized(_, Some(n)) if matches!(to, Ty::Sized(_, Some(m)) if n != m) => No,
@@ -349,7 +353,7 @@ impl<'a> Index<'a> {
             // takes the constant `null`.)
             return if d.is_ref() {
                 Yes
-            } else if corlib || !ops {
+            } else if corlib && !matches!(&*d.name, "Result" | "Range" | "ClosedRange" | "Index" | "IndexRange") || !ops {
                 Maybe
             } else {
                 self.by_operator(v, to, false)
@@ -545,6 +549,7 @@ impl<'a> Index<'a> {
             return No;
         }
         match (&v.ty, to) {
+            (_, Ty::Nullable(t)) if !matches!(v.ty, Ty::Nullable(_) | Ty::Null) => self.casts(v, t),
             (Ty::Named(a, _), Ty::Named(b, _)) => {
                 let (da, db) = (&self.decls[*a], &self.decls[*b]);
                 if !da.is(TypeKind::Class) || !db.is(TypeKind::Class) {

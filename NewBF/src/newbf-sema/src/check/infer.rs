@@ -153,6 +153,7 @@ pub(super) struct Checker<'a, 'x> {
     /// Above zero: nothing is reported.
     /// The tuple read next is a variable's whole value: its constants have the
     /// types they have alone.
+    whole_body: Option<u32>,
     plain_tuple: bool,
     /// N44: what the calls and sums in this statement gave when they were asked quietly:
     /// each link of `a.B().C().D()` asks for those before it more than once.
@@ -330,6 +331,7 @@ impl<'a, 'x> Checker<'a, 'x> {
             note_all: false,
             rounds: 0,
             plain_tuple: false,
+            whole_body: None,
             asked: Default::default(),
             binds: 0,
             told: Default::default(),
@@ -1151,6 +1153,7 @@ impl<'a, 'x> Checker<'a, 'x> {
                 self.flow(s, must_return);
             }
             MethodBody::Expr(e) => {
+                self.whole_body = Some(e.span().lo);
                 let ret = self.method.ret.clone().unwrap_or(Ty::Unknown);
                 if ret == Ty::Void { self.expr(e, &Ty::Unknown) } else { self.gives(e, &ret) };
             }
@@ -1387,6 +1390,14 @@ impl<'a, 'x> Checker<'a, 'x> {
                     }
                 }
                 Some(e) => {
+                    if self.method.nested
+                        && self.quiet == 0
+                        && matches!(ret, Ty::Fn { .. })
+                        && matches!(crate::lower::lambda_core(e), Expr::Lambda { .. })
+                        && let Some(t) = self.written(&ret)
+                    {
+                        self.wrap(e.span(), format!("(({t})("), "))");
+                    }
                     let v = self.gives(e, &ret);
                     if ret.is_unknown() {
                         self.method.rets.push(if v.ty == Ty::Null { Ty::Unknown } else { v.ty });
@@ -1825,6 +1836,13 @@ impl<'a, 'x> Checker<'a, 'x> {
                     self.bind(self.text(*s), Val::of(on.clone()), LocalKind::Var);
                 } else if let Some(n) = self.name_after(*s) {
                     self.bind(n, Val::unknown(), LocalKind::Var);
+                } else if self.quiet == 0 && matches!(on, Ty::Prim(_)) && self.text(*s) != "?" && self.text(*s) != "_" {
+                    // N45: `case someName:` of another type was never met.
+                    if self.binds_method(p) && self.names_no_value(p) {
+                        self.refuse(p.span(), format!("`=> {}` is a method, and cannot be a `{}`", self.text(*s), self.ix.show(on)));
+                    } else {
+                        self.want(p, on);
+                    }
                 }
             }
             Expr::CondDecl { ty, name, .. } => {
@@ -1840,7 +1858,10 @@ impl<'a, 'x> Checker<'a, 'x> {
                 let v = self.expr(p, on);
                 self.any_values = was;
                 let range = ["Range", "ClosedRange", "IndexRange"].iter().any(|n| self.ix.is_corlib(&v.ty, n));
-                if self.quiet == 0
+                if v.ty == Ty::Null && matches!(on, Ty::Prim(_)) {
+                    let m = self.no_conversion(&v, on);
+                    self.refuse(p.span(), m);
+                } else if self.quiet == 0
                     && !range
                     && self.ix.converts(&v, on, self.place.decl) == Tri::No
                     && self.ix.converts(&Val::of(on.clone()), &v.ty, self.place.decl) == Tri::No
@@ -1895,17 +1916,57 @@ impl<'a, 'x> Checker<'a, 'x> {
         if self.ref_for_value(e, to) {
             return Val::unknown();
         }
-        self.check(&v, to, e.span());
-        if self.ix.is_corlib(to, "Object") {
-            self.name_it(e, &v.ty);
+        if let Ty::Meta(t) = &v.ty
+            && !matches!(**t, Ty::Param(_) | Ty::Unknown | Ty::Const(_))
+            && matches!(e, Expr::Ident(_))
+            && !to.is_unknown()
+            && self.quiet == 0
+        {
+            self.refuse(e.span(), format!("`{}` is a type, and a value is wanted here: `typeof({0})` is one", self.text(e.span())));
+            return Val::unknown();
         }
+        // N45: `int[3] v = (1, 2, 3);`
+        if let (Ty::Sized(_, Some(n)), Expr::Tuple { elems, .. }) = (to, e)
+            && elems.len() != *n as usize
+            && !elems.last().is_some_and(|e| self.text(e.span()) == "?")
+        {
+            let (n, m) = (*n as usize, elems.len());
+            self.refuse(e.span(), if m < n { format!("too few elements, {} more are expected", n - m) } else { format!("too many elements, {} fewer are expected", m - n) });
+            return Val::unknown();
+        }
+        if matches!(to, Ty::Sized(..))
+            && matches!(e, Expr::Tuple { .. })
+            && matches!(v.ty, Ty::Tuple(_))
+            && self.ix.converts(&v, to, None) != Tri::No
+            && let Some(t) = self.written(to)
+        {
+            self.edit(e.span().lo, t);
+        }
+        self.check(&v, to, e.span());
+        self.as_object(e, &v, to);
         v
+    }
+
+    /// What is boxed has the name of its type with it.
+    fn as_object(&mut self, e: &'a Expr, v: &Val, to: &Ty) {
+        if !self.ix.is_corlib(to, "Object") {
+            return;
+        }
+        self.name_it(e, &v.ty);
+        // N45: not each place that takes an object looks what the number is.
+        if self.is_erased(&v.ty) && self.quiet == 0 {
+            self.wrap(e.span(), "((Object)(".into(), "))");
+        }
     }
 
     /// N45: [`Self::want`] of what a method gives: what is boxed for it is gone
     /// with the method. (`return maybe;` and `return M!();` gave such a box.)
     fn gives(&mut self, e: &'a Expr, to: &Ty) -> Val {
         let v = self.want(e, to);
+        let to = match to {
+            Ty::Named(_, a) if self.ix.is_corlib(to, "Result") && a.len() == 1 && v.ty != *to => &a[0],
+            to => to,
+        };
         if self.quiet == 0
             && (self.ix.is_corlib(to, "Object") || matches!(to, Ty::Named(i, _) if self.ix.decls[*i].is(TypeKind::Interface)))
             && (matches!(v.ty, Ty::Prim(_) | Ty::Nullable(_) | Ty::Tuple(_) | Ty::Sized(..)) || matches!(&v.ty, Ty::Named(i, _) if self.ix.decls[*i].is_value()))
@@ -1993,6 +2054,14 @@ impl<'a, 'x> Checker<'a, 'x> {
             // (A `$"…"` that is named is made before the call is known.)
             let v = if matches!((a, &args[k]), (Expr::Interp { .. }, Expr::Named { .. })) { &Val::of(self.ix.corlib_ty("String")) } else { v };
             self.chars_of(v, &t, at);
+        }
+        // (And of `params char8*[]`.)
+        if fixed < c.tys.len()
+            && let Some(Ty::Array(of, 1)) = c.tys.last()
+        {
+            for (a, v) in args.iter().zip(vals).skip(fixed.saturating_sub(first)) {
+                self.chars_of(v, of, a.span());
+            }
         }
     }
 
@@ -2150,7 +2219,8 @@ impl<'a, 'x> Checker<'a, 'x> {
             _ => return,
         };
         let before = self.before(e.span());
-        let arrow = before.strip_suffix("=>").is_some_and(|b| !b.trim_end().ends_with(')'));
+        // (N45: `static int P => M;` gives what `M` is, and binds nothing.)
+        let arrow = before.strip_suffix("=>").is_some_and(|b| !b.trim_end().ends_with(')')) && self.whole_body != Some(e.span().lo);
         if arrow || self.bound == Some(e.span().lo) || before.ends_with('&') {
             return;
         }
@@ -2329,7 +2399,7 @@ impl<'a, 'x> Checker<'a, 'x> {
             }
             // (N45: of a size no character and no enum is made.)
             Expr::OffsetOf { .. } | Expr::SizeOf { .. } | Expr::Prefix { kw: PrefixKw::Sizeof | PrefixKw::Alignof | PrefixKw::Strideof, .. }
-                if matches!(want, Ty::Prim(p) if p.is_char()) || matches!(want, Ty::Named(i, _) if self.ix.is_typed_prim(*i)) || matches!(want, Ty::Nullable(t) if matches!(&**t, Ty::Named(..))) =>
+                if matches!(want, Ty::Prim(p) if p.is_char()) || matches!(want, Ty::Named(..)) || matches!(want, Ty::Nullable(t) if !matches!(&**t, Ty::Prim(p) if p.is_int() && !p.is_char())) =>
             {
                 Val::of(Ty::Prim(Prim::Int))
             }
@@ -2593,17 +2663,69 @@ impl<'a, 'x> Checker<'a, 'x> {
                 self.text_choice(then, &a);
                 self.text_choice(els, &b);
             }
+            let is_default = |c: &Self, e: &Expr| matches!(e, Expr::Ident(s) if c.text(*s) == "default");
+            // N45: each is to be what is wanted, as far as it can; one that can
+            // not, nor is as the other, is what the whole is taken for.
+            let wanted = !want.is_unknown() && !want.is_open() && !matches!(want, Ty::Void | Ty::Param(_));
+            if wanted {
+                for (e, v, o) in [(then, &a, &b), (els, &b, &a)] {
+                    if !is_default(self, e)
+                        && (!v.ty.is_unknown() || v.ty == Ty::Null)
+                        && self.ix.converts(v, want, None) == Tri::No
+                        && (o.ty.is_unknown() || o.ty == Ty::Null || is_default(self, if std::ptr::eq(e, then) { els } else { then }) || self.ix.converts(v, &o.ty, None) == Tri::No || self.ix.converts(o, want, None) == Tri::No)
+                    {
+                        return Val { k: None, lit: false, ..v.clone() };
+                    }
+                }
+                let object = matches!(want, Ty::Named(i, _) if !self.ix.is_typed_prim(*i) && !self.ix.is_corlib(want, "String") && !self.ix.decls[*i].is(TypeKind::Enum));
+                let mut made = false;
+                let same = a.ty == b.ty && !is_default(self, then) && !is_default(self, els);
+                for (e, v) in [(then, &a), (els, &b)] {
+                    self.chars_of(v, want, e.span());
+                    if object && !same && v.ty != *want && v.ty != Ty::Null && (!v.ty.is_unknown() || matches!(v.ty, Ty::Tuple(_))) && !is_default(self, e)
+                        && match self.ix.converts(v, want, None) {
+                            Tri::Yes => true,
+                            Tri::Maybe => ["Object", "Span", "StringView"].iter().any(|n| self.ix.is_corlib(want, n)) && !matches!(v.ty, Ty::Ptr(_) | Ty::Fn { .. }),
+                            Tri::No => false,
+                        }
+                        && let Some(t) = self.written(want)
+                    {
+                        if self.ix.is_corlib(want, "Object") {
+                            self.name_it(e, &v.ty);
+                        }
+                        self.wrap(e.span(), format!("(({t})("), "))");
+                        made = true;
+                    }
+                }
+                // `b ? null : span`
+                for (e, v) in [(then, &a), (els, &b)] {
+                    if v.ty == Ty::Null && ["Span", "StringView"].iter().any(|n| self.ix.is_corlib(want, n)) && let Some(t) = self.written(want) {
+                        self.put(e.span(), format!("default({t})"));
+                        made = true;
+                    }
+                }
+                if made {
+                    for e in [then, els] {
+                        if is_default(self, e) && let Some(t) = self.written(want) {
+                            self.edit(e.span().hi, format!("({t})"));
+                        }
+                    }
+                    return Val::of(want.clone());
+                }
+            }
             // `b ? default : x`
             for (e, v) in [(then, &b), (els, &a)] {
                 if let Expr::Ident(s) = &**e
                     && self.text(*s) == "default"
-                    && !v.untyped
-                    && !matches!(v.ty, Ty::Nullable(_))
-                    && let Some(t) = self.written(&v.ty)
+                    && (wanted || !v.untyped && !matches!(v.ty, Ty::Nullable(_)))
+                    && let Some(t) = self.written(if wanted { want } else { &v.ty })
                 {
                     self.edit(s.hi, format!("({t})"));
-                    return v.clone();
+                    return if wanted { Val::of(want.clone()) } else { v.clone() };
                 }
+            }
+            if wanted && a.ty != b.ty && [&a, &b].iter().all(|v| v.ty != Ty::Null && !v.ty.is_unknown() && !matches!(v.ty, Ty::Named(..)) && self.ix.converts(v, want, None) == Tri::Yes) && matches!(want, Ty::Prim(_)) {
+                return Val::of(want.clone());
             }
             // N42: `b ? vec : 0`, where the struct is made of a number by
             // an operator of its own (as upstream, the second to the first
@@ -2799,7 +2921,11 @@ impl<'a, 'x> Checker<'a, 'x> {
             for s in stmts {
                 self.stmt(s);
             }
-            let v = value.as_ref().map_or_else(Val::unknown, |v| self.expr(v, want));
+            let mut v = value.as_ref().map_or_else(Val::unknown, |v| if want.is_unknown() || matches!(**v, Expr::Prefix { kw: PrefixKw::Ref, .. }) { self.expr(v, want) } else { self.want(v, want) });
+            if v.ty == Ty::Null && matches!(want, Ty::Nullable(_)) && let (Some(e), Some(t)) = (value, self.written(want)) {
+                self.put(e.span(), format!("default({t})"));
+                v = Val::of(want.clone());
+            }
             self.quiet -= ignored as u32;
             self.locals.truncate(n);
             Val::of(v.ty)
@@ -2826,6 +2952,7 @@ impl<'a, 'x> Checker<'a, 'x> {
                 let v = self.expr(e, &w);
                 if !w.is_unknown() {
                     self.check(&v, &w, e.span());
+                    self.as_object(e, &v, &w);
                 }
                 // (A constant takes the type it is used as.)
                 tys.push((name, if (v.untyped || v.lit) && !plain { Ty::Unknown } else { v.ty }));
@@ -3158,9 +3285,38 @@ impl<'a, 'x> Checker<'a, 'x> {
                 if !never_null && l.ty != Ty::Null && !dot {
                     self.no_common("??", lhs.span(), &Val { ty: has, ..l.clone() }, &r, want);
                 }
-                return match l.ty {
-                    Ty::Nullable(t) if *t == r.ty || matches!(rhs, Expr::DotIdent { .. }) => Val::of((*t).clone()),
-                    t if t == r.ty => Val::of(t),
+                // N45: `maybe ?? null` is `maybe`. (It was 0.)
+                if matches!(l.ty, Ty::Nullable(_)) && (r.ty == Ty::Null || matches!(rhs, Expr::Ident(s) if self.text(*s) == "default" && *want == l.ty)) {
+                    self.put(Span { lo: lhs.span().hi, ..rhs.span() }, String::new());
+                    return Val::of(l.ty);
+                }
+                let has = match l.ty.clone() {
+                    Ty::Nullable(t) if !matches!(r.ty, Ty::Nullable(_)) => (*t).clone(),
+                    t => t,
+                };
+                if dot || has == r.ty {
+                    return Val::of(has);
+                }
+                if never_null || has.is_unknown() || r.ty.is_unknown() && !(matches!(r.ty, Ty::Tuple(_)) || matches!(rhs, Expr::Ident(s) if self.text(*s) == "default")) {
+                    return Val::unknown();
+                }
+                self.chars_of(&r, &has, rhs.span());
+                if matches!(&has, Ty::Named(i, _) if !self.ix.is_corlib(&has, "String") && self.ix.decls[*i].is_ref()) && let Some(t) = self.written(&has) {
+                    if matches!(rhs, Expr::Ident(s) if self.text(*s) == "default") {
+                        self.edit(rhs.span().hi, format!("({t})"));
+                        return Val::of(has);
+                    }
+                    if r.ty != Ty::Null && !matches!(r.ty, Ty::Ptr(_) | Ty::Array(..) | Ty::Fn { .. }) && self.ix.converts(&r, &has, None) != Tri::No {
+                        if self.ix.is_corlib(&has, "Object") {
+                            self.name_it(rhs, &r.ty);
+                        }
+                        self.wrap(rhs.span(), format!("(({t})("), "))");
+                        return Val::of(has);
+                    }
+                }
+                return match (self.ix.converts(&r, &has, None), self.ix.converts(&Val::of(has.clone()), &r.ty, None)) {
+                    (Tri::Yes, _) => Val::of(has),
+                    (Tri::No, Tri::Yes) => Val::of(r.ty),
                     _ => Val::unknown(),
                 };
             }
@@ -3264,6 +3420,21 @@ impl<'a, 'x> Checker<'a, 'x> {
             let (a, b) = (self.ix.show(&l.ty), self.ix.show(&r.ty));
             self.refuse(lhs.span(), format!("no `{}` takes `{a}` and `{b}`", op.as_str()));
             return Val::unknown();
+        }
+        // N45: `n + null`, `n == null` and `n == p` took a 0 and an address.
+        if self.quiet == 0 {
+            let odd = |o: &Val, n: &Val| matches!(n.ty, Ty::Prim(_)) && (o.ty == Ty::Null || compares && matches!(o.ty, Ty::Ptr(_)) && n.k != Some(0));
+            if odd(&l, &r) || odd(&r, &l) {
+                let (a, b) = (self.ix.show(&l.ty), self.ix.show(&r.ty));
+                self.refuse(lhs.span(), format!("no `{}` takes `{a}` and `{b}`", op.as_str()));
+                return Val::unknown();
+            }
+            for e in [lhs, rhs] {
+                if self.binds_method(e) && self.names_no_value(e) && !compares {
+                    self.refuse(e.span(), format!("`=> {}` is a method, and `{}` takes values: call it with `()`", self.text(e.span()), op.as_str()));
+                    return Val::unknown();
+                }
+            }
         }
         // N44: `u + i` of a `uint64` and an `int`.
         let nothing = compares || alone && want.is_unknown();
@@ -3610,7 +3781,16 @@ impl<'a, 'x> Checker<'a, 'x> {
             AssignOp::Shr => BinOp::Shr,
             AssignOp::NullCoalesce => {
                 self.note_lambda(value, &t.ty);
-                self.expr(value, &t.ty);
+                // N45: (nothing looked at what was given.)
+                if !matches!(t.ty, Ty::Named(..) | Ty::Param(_)) && !t.ty.is_unknown() && !matches!(t.ty, Ty::Nullable(_) | Ty::Ptr(_) | Ty::Array(..) | Ty::Fn { .. })
+                    || matches!(&t.ty, Ty::Named(i, _) if self.ix.decls[*i].is_value())
+                {
+                    let t = self.ix.show(&t.ty);
+                    self.refuse(target.span(), format!("`??=` cannot follow a `{t}`, which is never null"));
+                    return Val::unknown();
+                }
+                let v = self.want(value, &t.ty);
+                self.chars_of(&v, &t.ty, value.span());
                 return Val::of(t.ty);
             }
         };
@@ -3625,6 +3805,11 @@ impl<'a, 'x> Checker<'a, 'x> {
             self.put(Span { hi: value.span().lo + 1, ..value.span() }, of);
         }
         self.shifts(bin, &t.ty, &v, value.span());
+        if matches!(t.ty, Ty::Prim(_)) && self.ix.is_corlib(&v.ty, "Type") {
+            let m = self.no_conversion(&v, &t.ty);
+            self.refuse(value.span(), m);
+            return Val::of(t.ty);
+        }
         // `d += 1` of an enum that declares `operator +`.
         if let Some((of, name, ..)) = self.ix.enum_operator(bin.as_str(), &[&t.ty, &v.ty])
             && let Some(of) = self.written(&of)
@@ -3774,7 +3959,21 @@ impl<'a, 'x> Checker<'a, 'x> {
             {
                 self.put(*span, t);
             }
-            vals.push(self.expr(a, &want));
+            // N45: an array is indexed by an `int`, or a range.
+            let whole = matches!(&b.ty, Ty::Array(..) | Ty::Sized(..) | Ty::Ptr(_));
+            if whole && (matches!(a, Expr::DotIdent { .. }) || matches!(crate::lower::lambda_core(a), Expr::Lambda { .. }) || self.binds_method(a) && self.names_no_value(a)) {
+                vals.push(self.want(a, &Ty::Prim(Prim::Int)));
+                continue;
+            }
+            let v = self.expr(a, &want);
+            if whole
+                && self.quiet == 0
+                && (matches!(&v.ty, Ty::Prim(p) if p.is_char()) && !v.constant || matches!(v.ty, Ty::Nullable(_) | Ty::Ptr(_)) || self.ix.is_corlib(&v.ty, "Type"))
+            {
+                let m = self.no_conversion(&v, &Ty::Prim(Prim::Int));
+                self.refuse(a.span(), m);
+            }
+            vals.push(v);
         }
         if let [c] = &cands[..] {
             self.enum_args(c, args, &vals, 0);
@@ -4236,6 +4435,18 @@ impl<'a, 'x> Checker<'a, 'x> {
             && !Self::variadic(c)
         {
             for (k, (v, a)) in vals.iter().zip(args).enumerate() {
+                // N45: `Give!(=> M)` of a `var`: an address came out of it.
+                let method = self.binds_method(a) && self.names_no_value(a);
+                let any = c.params.get(k).is_some_and(|p| p.ty.span().text(self.ix.src(c.mem.part.file)) == "var");
+                if any && (matches!(a, Expr::DotIdent { .. }) || v.ty == Ty::Null) {
+                    let t = self.text(a.span());
+                    self.refuse(a.span(), format!("`{t}` has no type of its own for a `var`: write its type before it"));
+                }
+                if any && (method || matches!(crate::lower::lambda_core(a), Expr::Lambda { .. }))
+                {
+                    let what = if method { "a method" } else { "a lambda" };
+                    self.refuse(a.span(), format!("{what} has no type of its own for a `var`: put it in a variable of a `function` or `delegate` type first"));
+                }
                 if let (Some(t), Some(p)) = (c.tys.get(k), c.params.get(k))
                     && p.modifier.is_none()
                     && !matches!(a, Expr::Named { .. })
@@ -4464,6 +4675,11 @@ impl<'a, 'x> Checker<'a, 'x> {
                         && let Some(w) = self.written(&t)
                     {
                         self.put(*span, w);
+                    }
+                    // N45: `scope .()` of an `int?`, a `function` and a `void*`.
+                    if matches!(&**callee, Expr::DotIdent { .. }) && matches!(t, Ty::Prim(_) | Ty::Nullable(_) | Ty::Fn { .. } | Ty::Sized(..) | Ty::Tuple(_) | Ty::Void | Ty::Ptr(_)) && !matches!(want, Ty::Ptr(w) if matches!(**w, Ty::Prim(_))) {
+                        self.refuse(*span, format!("`.` cannot be made here: what is wanted is a `{}`, and no object", self.ix.show(want)));
+                        return Val::unknown();
                     }
                     if matches!(t, Ty::Prim(_)) && !args.is_empty() {
                         self.refuse(*span, format!("`{}` takes no arguments here: `new {0}()` is one that is 0", self.ix.show(&t)));
@@ -4770,14 +4986,21 @@ impl<'a, 'x> Checker<'a, 'x> {
                 if names.is_empty()
                     && matches!(expr, Expr::Ident(_) | Expr::Member { .. })
                     && (arrow
-                        || matches!(want, Ty::Fn { params, .. } if !params.is_empty())
-                        || matches!(self.quietly(|c| c.expr(expr, &Ty::Unknown)).ty, Ty::Fn { .. })) =>
+                        || matches!(want, Ty::Fn { params, .. } if !params.is_empty()) && self.names_no_value(expr)) =>
             {
                 self.expr(expr, &Ty::Unknown);
                 self.same_shape(expr, want);
                 ret.clone()
             }
             Stmt::Expr { expr, .. } => {
+                // N45: `() => () => 7`
+                if matches!(ret, Ty::Fn { .. })
+                    && self.quiet == 0
+                    && matches!(crate::lower::lambda_core(expr), Expr::Lambda { .. })
+                    && let Some(t) = self.written(&ret)
+                {
+                    self.wrap(expr.span(), format!("(({t})("), "))");
+                }
                 if ret == Ty::Void { self.expr(expr, &Ty::Unknown) } else { self.gives(expr, &ret) }.ty
             }
             s => {
@@ -6736,6 +6959,27 @@ impl<'a, 'x> Checker<'a, 'x> {
     fn given(&mut self, cands: &[Cand<'a>], args: &'a [Expr]) -> Vec<Val> {
         let fit: Vec<usize> = (0..cands.len()).filter(|&i| self.takes(&cands[i], args)).collect();
         let mut vals = vec![Val::unknown(); args.len()];
+        // N45: a lambda where each overload takes a text, a number or an object:
+        // its address was written. (The program's own say so themselves.)
+        if self.quiet == 0 && fit.len() > 1 && fit.iter().all(|&i| !self.ix.files[cands[i].mem.part.file].user) {
+            for (k, a) in args.iter().enumerate() {
+                let core = crate::lower::lambda_core(a);
+                let method = self.binds_method(a) && self.names_no_value(a);
+                if !method && !matches!(core, Expr::Lambda { .. }) {
+                    continue;
+                }
+                let takes = |c: &Cand<'a>| match c.tys.get(k).or(c.tys.last()) {
+                    Some(Ty::Prim(_) | Ty::Array(..) | Ty::Nullable(_)) => false,
+                    Some(t @ Ty::Named(..)) => t.is_open() || !self.no_function(t) && !self.ix.is_corlib(t, "FormatArg"),
+                    Some(t) => !self.no_function(t),
+                    None => true,
+                };
+                if fit.iter().all(|&i| !takes(&cands[i])) {
+                    let what = if method { format!("`=> {}` is a method", self.text(a.span())) } else { "this is a lambda".to_string() };
+                    self.refuse(a.span(), format!("{what}, and no `{}` takes one", self.ix.decls[cands[fit[0]].mem.owner].name));
+                }
+            }
+        }
         self.tell(args);
         let lambda = |a: &Expr| match a {
             Expr::Named { value, .. } => matches!(crate::lower::lambda_core(value), Expr::Lambda { .. }),
@@ -6828,6 +7072,31 @@ impl<'a, 'x> Checker<'a, 'x> {
                     && matches!(&*of, Ty::Fn { .. })
                 {
                     w = (*of).clone();
+                }
+                // N45: what takes its type from where it goes, one of `params T[]`.
+                let mut item = None;
+                if w.is_unknown()
+                    && let [i] = fit[..]
+                    && Self::variadic(&cands[i])
+                    && cands[i].gps.is_empty()
+                    && k + 1 >= cands[i].tys.len()
+                    && let Some(Ty::Array(of, 1)) = cands[i].tys.last().map(|t| self.gone_over_span(t))
+                    && !of.is_unknown()
+                    && !of.is_open()
+                    && !matches!(*of, Ty::Param(_))
+                    && (matches!(crate::lower::lambda_core(v), Expr::Lambda { .. })
+                        || self.before(v.span()).ends_with("=>")
+                        || matches!(v, Expr::SizeOf { .. } | Expr::Prefix { kw: PrefixKw::Ref | PrefixKw::Sizeof, .. })
+                        || matches!(v, Expr::Cast { ty, .. } if self.text(ty.span()) == ".")
+                        || matches!(v, Expr::Prefix { kw: PrefixKw::New | PrefixKw::Scope, qualifier: None, .. } if self.text(v.span()).contains("box "))
+                        || matches!(v, Expr::Prefix { operand, .. } if matches!(&**operand, Expr::Call { callee, .. } if matches!(&**callee, Expr::DotIdent { name, .. } if self.text(*name) == ".")))
+                        || args.len() > cands[i].tys.len() && matches!(v, Expr::DotIdent { .. } | Expr::Call { .. } | Expr::Tuple { .. }))
+                {
+                    item = Some((*of).clone());
+                }
+                if let Some(of) = item {
+                    vals[k] = self.want(v, &of);
+                    continue;
                 }
                 // N42: `list.Add(() => 3)` of functions.
                 if last && !w.is_unknown() && matches!(crate::lower::lambda_core(v), Expr::Lambda { params, .. } if params.is_empty()) {
@@ -7420,11 +7689,14 @@ impl<'a, 'x> Checker<'a, 'x> {
 
     /// N45: `=> M`, a method without a call, that no `scope` makes a delegate of.
     fn binds_method(&self, e: &Expr) -> bool {
+        if self.whole_body == Some(e.span().lo) {
+            return false;
+        }
         matches!(e, Expr::Ident(_) | Expr::Member { .. } | Expr::Generic { .. })
             // (Not `int Count => mN;`.)
             && self.before(e.span()).strip_suffix("=>").is_some_and(|b| {
                 let b = b.trim_end();
-                b.ends_with(['=', '(', ',', ':', '?']) || b.ends_with("return") || b.ends_with("=>")
+                b.ends_with(['=', '(', ',', ':', '?', '{', '[', '+', '-', '*', '/', '%', '&', '|', '^', '<', '>']) || b.ends_with("return") || b.ends_with("=>") || b.ends_with("case")
             })
     }
 
@@ -8064,7 +8336,7 @@ impl<'a, 'x> Checker<'a, 'x> {
                 continue;
             }
             let boxes = |c: &Cand<'a>| {
-                let at = k.min(c.tys.len().saturating_sub(1));
+                let at = self.placed(c, args, k).map_or(k, |p| p.0).min(c.tys.len().saturating_sub(1));
                 let t = match c.tys.get(at) {
                     Some(Ty::Array(t, _)) if at + 1 == c.tys.len() && Self::variadic(c) => &**t,
                     Some(Ty::Named(_, a)) if at + 1 == c.tys.len() && Self::variadic(c) && !a.is_empty() => &a[0],
@@ -8082,7 +8354,7 @@ impl<'a, 'x> Checker<'a, 'x> {
                 // (What is boxed otherwise may be taken out again.)
                 Ty::Ptr(of) if named && (prints || matches!(name, "AppendF" | "Format")) => self.show_ptr(a, of),
                 Ty::Ptr(_) => {}
-                t if named || prints => self.name_it(a, t),
+                t if named || prints => self.name_it(if let Expr::Named { value, .. } = a { value } else { a }, t),
                 _ => {}
             }
         }
@@ -8882,6 +9154,10 @@ impl<'a, 'x> Checker<'a, 'x> {
             let iface = |t: &Ty| matches!(t, Ty::Named(i, _) if self.ix.decls[*i].is(TypeKind::Interface));
             self.name_texts(&cands, i, args, &vals);
             self.enum_args(&cands[i], args, &vals, 0);
+            // N45: (`this(Object o)` given a `char8` had a number.)
+            if !vals.iter().any(|v| matches!(v.ty, Ty::Array(..))) {
+                self.name_printed(&cands, chosen, args, &vals, span);
+            }
             if cands.iter().any(|c| c.tys.iter().any(iface)) {
                 for (k, a) in args.iter().enumerate() {
                     let Some(to) = self.param_at(&cands[i], args, k) else { continue };

@@ -9196,7 +9196,7 @@ fn collect_lambdas_stmt<'a>(
             ..
         } if lparams.len() == tparams.len() && !structs.in_template => {
             let name = format!("$lambda{}", structs.lambda_names.len());
-            let ret = lower_ty_env(return_ty, src, structs, &[]);
+            let ret = lower_value_ty(return_ty, src, structs, &[]);
             // Lambda params are untyped; the target `function R(P)` supplies the
             // types. Pair each captured param name with its target type.
             let param_pairs: Vec<(String, IrType)> = lparams
@@ -9205,7 +9205,7 @@ fn collect_lambdas_stmt<'a>(
                 .map(|(nspan, t)| {
                     (
                         nspan.text(src).to_string(),
-                        lower_ty_env(t, src, structs, &[]),
+                        lower_value_ty(t, src, structs, &[]),
                     )
                 })
                 .collect();
@@ -24489,6 +24489,17 @@ impl<'a> Lowerer<'a> {
                     return r;
                 }
                 let (v, vt) = self.expr(operand, src);
+                // N45: `(Object)'c'` is a boxed `char8`, as `Object o = 'c'` is.
+                if self.structs.object.is_some_and(|o| to == IrType::Ref(o))
+                    && (vt.is_int() || vt.is_float() || matches!(vt, IrType::Struct(_)))
+                    && !matches!(strip_parens(operand), Expr::Null(_) | Expr::DotIdent { .. } | Expr::Lambda { .. })
+                {
+                    self.note_arg_targs(&v, vt, operand, src);
+                    self.box_line = line_of(src, operand.span());
+                    if let Some(key) = self.box_key_expr(operand, vt, src) {
+                        return (self.box_value(v, vt, &key, None).0, to);
+                    }
+                }
                 // (A class's own conversion to another looks at no object.)
                 if !matches!((vt, to), (IrType::Ref(a), IrType::Ref(b)) if self.structs.has_class_conv && !self.class_is_a(a, b) && !self.class_is_a(b, a))
                     || self.user_conversion(vt, to, true).is_none()
@@ -37765,6 +37776,14 @@ impl<'a> Lowerer<'a> {
             return self.nullable_make(to, val, has);
         }
         // N13: out of a `Nullable<T>` (a cast `(int)n`): its value.
+        // N45: an `int?` is what a `Result<int?>` takes, null or not.
+        if nullable_inner(self.structs, from).is_some()
+            && let Some((sig, _)) = self.user_conversion(from, to, self.explicit_conv)
+            && sig.params[0] == from
+            && sig.ret == to
+        {
+            return self.fb.call(sig.full_name.clone(), vec![v], to);
+        }
         if let Some(inner) = nullable_inner(self.structs, from) {
             let (has, val) = self.nullable_parts(v, from);
             // N41: a cast of one without a value stops the program.
