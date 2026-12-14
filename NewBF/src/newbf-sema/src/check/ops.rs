@@ -542,7 +542,7 @@ impl<'a> Index<'a> {
             for _ in 0..20 {
                 let Ty::Named(i, args) = &at else { break };
                 let map: Vec<(&str, Ty)> = self.decls[*i].gps.iter().copied().zip(args.iter().cloned()).collect();
-                for p in &self.decls[*i].parts {
+                for p in self.decls[*i].parts.iter().filter(|p| self.in_sight(**p)) {
                     let src = self.src(p.file);
                     for m in &p.td.members {
                         let Member::Method { name, return_ty, params, generic_params, .. } = m else { continue };

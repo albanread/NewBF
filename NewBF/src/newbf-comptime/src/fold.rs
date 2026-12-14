@@ -230,6 +230,7 @@ fn eval_call(
     ret: IrType,
 ) -> Result<i64, String> {
     let mut m = module.clone();
+    crate::at_compile(&mut m);
     let mut wb = FunctionBuilder::new("$ct_eval", vec![], ret);
     let argv: Vec<Value> = args.iter().map(|(v, t)| Value::int(*v, *t)).collect();
     let r = wb.call(sym, argv, ret);

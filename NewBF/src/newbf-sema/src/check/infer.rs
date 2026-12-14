@@ -192,6 +192,10 @@ pub(super) struct Checker<'a, 'x> {
     /// N42: where the method of the last `=> M` is named.
     bound: Option<u32>,
     pub warnings: Vec<String>,
+    /// N46: where a name has had its project's mark (shared.rs).
+    pub marked: crate::fxmap::HashSet<(usize, u32)>,
+    /// N46: reading `: [NoExtension]this()`.
+    own_only: bool,
 }
 
 /// An expression whose type this pass did not find.
@@ -314,6 +318,8 @@ impl<'a, 'x> Checker<'a, 'x> {
             trial: None,
             bound: None,
             warnings: Vec::new(),
+            marked: Default::default(),
+            own_only: false,
             open_twins: Default::default(),
             same_read: Default::default(),
             first: ix.files.iter().position(|f| f.user).unwrap_or(0),
@@ -351,6 +357,10 @@ impl<'a, 'x> Checker<'a, 'x> {
     /// whatever a type given for `T` has of that name beside it.
     fn via(&mut self, p: &str, name: Span) {
         let n = self.text(name);
+        if self.quiet == 0 && self.ix.is_shared(n) {
+            let mems = self.asked_members(p, n);
+            self.mark_asked(&mems, name);
+        }
         if self.quiet > 0 || !self.ix.hidden.contains(n) {
             return;
         }
@@ -429,6 +439,10 @@ impl<'a, 'x> Checker<'a, 'x> {
             }
             self.edits.push(super::Edit { file, at, order, over: 0, text });
         }
+    }
+
+    pub(super) fn edit_at(&mut self, at: u32, text: String) {
+        self.edit(at, text);
     }
 
     /// Put `text` in the place of `e`.
@@ -828,6 +842,7 @@ impl<'a, 'x> Checker<'a, 'x> {
         if let Some((id, part)) = found {
             let was = std::mem::replace(&mut self.place, self.ix.place_in(id, part));
             self.type_rules(id, part);
+            self.mark_no_ctor(id, part);
             for m in &td.members {
                 self.member(m, id);
                 if let Member::Constructor { modifiers, span, .. } = m
@@ -853,6 +868,8 @@ impl<'a, 'x> Checker<'a, 'x> {
         self.outs.clear();
         self.fault = None;
         self.of = Some(m);
+        self.mark_declared(m, id);
+        self.mark_base_ctor(m, id);
         let mods = modifiers(m);
         let is_static = has(mods, Modifier::Static);
         let is_mut = has(mods, Modifier::Mut);
@@ -1305,6 +1322,15 @@ impl<'a, 'x> Checker<'a, 'x> {
         }
     }
 
+    /// The span of a statement with the `;` that follows it.
+    fn with_semicolon(&self, mut b: Span) -> Span {
+        let rest = self.src.get(b.hi as usize..).unwrap_or("");
+        if rest.trim_start().starts_with(';') {
+            b.hi += (rest.len() - rest.trim_start().len()) as u32 + 1;
+        }
+        b
+    }
+
     /// `for (T x in c)`
     #[inline(never)]
     fn for_each(&mut self, s: &'a Stmt) {
@@ -1379,6 +1405,23 @@ impl<'a, 'x> Checker<'a, 'x> {
             let text = self.text(*name);
             if text.starts_with('(') {
                 self.bind_tuple(*name, &elem, kind);
+                // N46: `(a, (b, c))` is `(a, t)`, with a `let (b, c) = t;` in
+                // the loop.
+                let inner = text.strip_prefix('(').and_then(|t| t.strip_suffix(')')).unwrap_or("");
+                if self.quiet == 0 && inner.contains('(') && matches!(elem, Ty::Tuple(_) | Ty::Unknown) {
+                    let word = if matches!(kind, LocalKind::Let) { "let" } else { "var" };
+                    let mut more = String::new();
+                    for (lo, part) in tuple_parts(inner) {
+                        let n = part.trim();
+                        if n.starts_with('(') {
+                            let at = name.lo + 1 + (lo + part.len() - part.trim_start().len()) as u32;
+                            self.put(Span { lo: at, hi: at + n.len() as u32, ..*name }, format!("__nbt{at}"));
+                            more.push_str(&format!("{word} {n} = __nbt{at}; "));
+                        }
+                    }
+                    let b = self.with_semicolon(body.span());
+                    self.wrap(b, format!("{{ {more}"), " }");
+                }
             } else {
                 if ty.is_some() && !by_ref && it.ty != Ty::Prim(Prim::Int) && self.quiet == 0 && !self.before(*name).ends_with('*') {
                     // (N43: a cast, as upstream: `for (Dog d in animals)`.)
@@ -1396,11 +1439,7 @@ impl<'a, 'x> Checker<'a, 'x> {
                     {
                         // `for (var d in animals) { Dog d = (Dog)d; … }`
                         self.put(ty.span(), "var".into());
-                        let mut b = body.span();
-                        let rest = self.src.get(b.hi as usize..).unwrap_or("");
-                        if rest.trim_start().starts_with(';') {
-                            b.hi += (rest.len() - rest.trim_start().len()) as u32 + 1;
-                        }
+                        let b = self.with_semicolon(body.span());
                         self.wrap(b, format!("{{ {t} {0} = ({t}){0}; ", self.text(*name)), " }");
                     }
                 }
@@ -1821,6 +1860,9 @@ impl<'a, 'x> Checker<'a, 'x> {
         let text = &rest[..end.map_or(rest.len(), |n| n + 1)];
         let inner = text.strip_prefix('(').unwrap_or(text);
         let inner = inner.strip_suffix(')').unwrap_or(inner);
+        if matches!(ty, Ty::Named(..) | Ty::Prim(_) | Ty::Array(..) | Ty::Ptr(_)) && self.quiet == 0 {
+            self.refuse(name, format!("the names in `{text}` want a tuple, and `{}` is none", self.ix.show(ty)));
+        }
         if inner.contains('(') {
             // A tuple in it.
             for (i, (lo, part)) in tuple_parts(inner).into_iter().enumerate() {
@@ -1840,10 +1882,6 @@ impl<'a, 'x> Checker<'a, 'x> {
         }
         let elems = match ty {
             Ty::Tuple(e) => Some(e.clone()),
-            Ty::Named(..) | Ty::Prim(_) | Ty::Array(..) | Ty::Ptr(_) if self.quiet == 0 => {
-                self.refuse(name, format!("the names in `{text}` want a tuple, and `{}` is none", self.ix.show(ty)));
-                None
-            }
             _ => None,
         };
         if let Some(e) = &elems
@@ -3588,6 +3626,16 @@ impl<'a, 'x> Checker<'a, 'x> {
         if let Some(v) = self.enum_binary(op, lhs, rhs, &l, &r) {
             return v;
         }
+        // N46: `n + Mode.B` is a `Mode`, as `Mode.B + n` is (it was a number).
+        if matches!(op, BinOp::Add | BinOp::Sub)
+            && matches!(l.ty, Ty::Prim(p) if p.is_int() && !p.is_char())
+            && matches!(&r.ty, Ty::Named(i, _) if self.ix.decls[*i].is(TypeKind::Enum) && self.ix.is_typed_prim(*i))
+            && let Some(t) = self.written(&r.ty)
+        {
+            self.wrap(Span { hi: rhs.span().hi, ..lhs.span() }, format!("(({t})("), "))");
+            return Val::of(r.ty);
+        }
+        self.unseen_operator(op.as_str(), lhs, rhs, &l.ty, &r.ty);
         // N43: `state == "open"`, where an operator of the enum makes one.
         if compares && op != BinOp::Compare {
             for (e, v, o) in [(rhs, &r, &l), (lhs, &l, &r)] {
@@ -6266,11 +6314,15 @@ impl<'a, 'x> Checker<'a, 'x> {
                     return Val::of(Ty::Void);
                 }
                 if let Ty::Event(d) = &b.ty
-                    && matches!((n, args), ("Add" | "Remove", [_] | [_, _]))
+                    && matches!((n, args), ("Add" | "AddFront" | "Contains", [_]) | ("Remove", [_] | [_, _]))
                 {
                     self.want(&args[0], d);
                     self.args(&args[1..]);
-                    return Val::unknown();
+                    return Val::of(match (n, self.ix.corlib_ty("Result")) {
+                        ("Contains", _) => Ty::Prim(Prim::Bool),
+                        ("Remove", Ty::Named(i, _)) => Ty::Named(i, [Ty::Void].into()),
+                        _ => Ty::Void,
+                    });
                 }
                 let t = match &b.ty {
                     Ty::Meta(t) => {
@@ -6497,6 +6549,14 @@ impl<'a, 'x> Checker<'a, 'x> {
                     return v;
                 }
                 // N42: attr_fold.rs writes these.
+                let of_param = n == "GetParamCustomAttribute" && args.len() == 1;
+                if of_param && let [of] = &targs[..] {
+                    self.expr(&args[0], &Ty::Prim(Prim::Int));
+                    return match self.ix.corlib_ty("Result") {
+                        Ty::Named(id, _) if self.ix.decls[id].gps.len() == 1 => Val::of(Ty::Named(id, [of.clone()].into())),
+                        _ => Val::unknown(),
+                    };
+                }
                 if m.is_empty() && matches!(n, "GetCustomAttribute" | "HasCustomAttribute" | "GetCustomAttributes") && args.is_empty() && let [of] = &targs[..] {
                     return match self.ix.corlib_ty(if n == "GetCustomAttributes" { "CustomAttributes" } else { "Result" }) {
                         _ if n == "HasCustomAttribute" => Val::of(Ty::Prim(Prim::Bool)),
@@ -6667,6 +6727,10 @@ impl<'a, 'x> Checker<'a, 'x> {
                     self.through_ptr = true;
                 }
             }
+        }
+        if self.mark_seen(&cands, &vals, name) {
+            let first = cands[0].ret.clone();
+            return if cands.iter().all(|c| c.ret == first && c.gps.is_empty()) { Val::of(first) } else { Val::unknown() };
         }
         let chosen = self.resolve_call(&cands, args, &vals, known, n, span);
         let opaque = if chosen.is_none() { self.opaque(&cands, args, &vals) } else { None };
@@ -7944,7 +8008,11 @@ impl<'a, 'x> Checker<'a, 'x> {
     fn pin(&mut self, cands: &[Cand<'a>], i: usize, vals: &[Val], args: &[Expr]) {
         let c = &cands[i];
         let Some(first) = args.first() else { return };
-        if self.quiet > 0 || cands.len() < 2 || !c.gps.is_empty() || !self.ix.files[c.mem.part.file].user || vals.iter().any(|v| v.ty.is_unknown()) {
+        // (N46: of the corlib's those that take a delegate beside an interface.)
+        let iface = |t: &Ty| matches!(t, Ty::Named(i, _) if self.ix.decls[*i].is(TypeKind::Interface));
+        let beside = || c.tys.iter().enumerate().any(|(k, t)| matches!(t, Ty::Fn { .. }) && cands.iter().any(|o| o.tys.get(k).is_some_and(iface)));
+        let ours = self.ix.files[c.mem.part.file].user || beside();
+        if self.quiet > 0 || cands.len() < 2 || !c.gps.is_empty() || !ours || vals.iter().any(|v| v.ty.is_unknown()) {
             return;
         }
         let src = self.ix.src(c.mem.part.file);
@@ -7978,6 +8046,18 @@ impl<'a, 'x> Checker<'a, 'x> {
         }
         let i = self.resolved(cands, args, vals, known, name, span)?;
         if self.quiet == 0 {
+            if name == "Assert"
+                && let Some(cond) = args.first()
+                && !self.ix.files[cands[i].mem.part.file].user
+                && self.ix.decls[cands[i].mem.owner].name == "Compiler"
+                && self.ix.truth(cond, &self.place, &|n| self.find_local(n).map(|l| l.val.k), 0) == Some(false)
+            {
+                let said = match args.get(1) {
+                    Some(Expr::Str(s)) => self.text(*s).trim_matches('"').to_string(),
+                    _ => "Assert failed".to_string(),
+                };
+                self.refuse(span, said);
+            }
             if Self::c_variadic(&cands[i]) {
                 self.c_rest(cands[i].params.len() - 1, args, vals, name);
             }
@@ -9421,7 +9501,11 @@ impl<'a, 'x> Checker<'a, 'x> {
     fn construct(&mut self, t: &Ty, args: &'a [Expr], span: Span) {
         let Ty::Named(id, targs) = t else { return self.args(args) };
         let d = &self.ix.decls[*id];
+        // (What is looked up here has the type's own alone.)
+        let root = std::mem::take(&mut self.own_only).then(|| self.ix.project(d.parts[0]));
+        let was = root.map(|p| self.ix.from.replace(p));
         let mems = self.ix.own(*id, targs, "$ctor");
+        was.map(|p| self.ix.from.set(p));
         let mems: Vec<Mem<'a>> =
             mems.into_iter().filter(|m| !has(modifiers(m.m), Modifier::Static) && !self.is_init_block(m)).collect();
         let user = self.ix.files[d.file].user;
@@ -9500,6 +9584,7 @@ impl<'a, 'x> Checker<'a, 'x> {
         {
             let m = cands[i].mem.clone();
             self.accessible(&m, span, t);
+            self.mark_ctor(&m, args, span);
             if let Some(last) = args.last()
                 && let Some(mark) = self.ctor_twin(&m)
             {
@@ -9571,7 +9656,7 @@ impl<'a, 'x> Checker<'a, 'x> {
     }
 
     /// Put `text` before the `)` that follows the byte `at`.
-    fn before_paren(&mut self, at: u32, text: String) {
+    pub(super) fn before_paren(&mut self, at: u32, text: String) {
         let after = self.src.get(at as usize..).unwrap_or("");
         if let Some(i) = after.find(|c: char| !c.is_whitespace())
             && after[i..].starts_with(')')
@@ -9626,7 +9711,7 @@ impl<'a, 'x> Checker<'a, 'x> {
     }
 
     /// `this { … }`, which every constructor runs first.
-    fn is_init_block(&self, m: &Mem<'a>) -> bool {
+    pub(super) fn is_init_block(&self, m: &Mem<'a>) -> bool {
         let Member::Constructor { params, body: MethodBody::Block(b), .. } = m.m else { return false };
         params.is_empty() && self.ix.src(m.part.file).get(..b.span().lo as usize).is_some_and(|s| s.trim_end().ends_with("this") || s.trim_end().ends_with('='))
     }
@@ -9644,6 +9729,7 @@ impl<'a, 'x> Checker<'a, 'x> {
             return self.args(args);
         }
         self.chaining = true;
+        self.own_only = matches!(**callee, Expr::This(_)) && self.before(*span).ends_with(']') && self.before(*span).rsplit('[').next().is_some_and(|a| a.contains("NoExtension"));
         self.construct(&t, args, *span);
         self.chaining = false;
     }

@@ -318,6 +318,7 @@ class NumberFormat {
 	public static function void(String, int64, double, int32, String) sMore;
 
 	public static void FormatInt(String outStr, int64 v, bool unsigned, int32 bits, String spec) {
+		if (spec == null) { NumberFormat.FormatInt(outStr, v, unsigned, bits, ""); return; }
 		char8 c = 'D';
 		if (spec.Length() > 0) { c = spec[0]; }
 		if (c == 'X' || c == 'x') {
@@ -334,6 +335,7 @@ class NumberFormat {
 	}
 
 	public static void FormatFloat(String outStr, double v, int32 bits, String spec) {
+		if (spec == null) { NumberFormat.FormatFloat(outStr, v, bits, ""); return; }
 		int32 prec = -1;
 		if (bits == 32) { prec = -2; }
 		if (spec.Length() > 0 && spec[0] == 'R') {

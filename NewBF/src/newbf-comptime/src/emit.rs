@@ -678,6 +678,7 @@ fn run_generators(module: &IrModule) -> Result<Vec<(i32, String)>, String> {
     }
     wb.ret(None);
     sandbox.add_function(wb.finish());
+    crate::at_compile(&mut sandbox);
 
     let t = std::time::Instant::now();
     let jit = OrcJit::from_ir_sandbox_entry(&sandbox, &["$ct_emit_run"])

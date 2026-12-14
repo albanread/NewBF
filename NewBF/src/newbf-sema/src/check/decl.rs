@@ -607,13 +607,17 @@ impl<'a> Checker<'a, '_> {
             // generator's later rounds say the same method with another body.)
             let before: Vec<Part<'a>> = self.ix.decls[id].parts.iter().copied().take_while(|p| !std::ptr::eq(p.td, part.td)).collect();
             let free = |p: &Part<'a>| p.td.kind == TypeKind::Extension && p.td.constraints.is_empty() && self.ix.files[p.file].user && self.ix.files[p.file].name != "<generated>";
-            if free(&part) && !has(modifiers(m), Modifier::New) && before.iter().any(|p| free(p) && self.same_in(m, id, part, *p).is_some_and(|o| o.span().text(self.ix.files[p.file].src) != self.text(m.span()))) {
+            if free(&part) && !has(modifiers(m), Modifier::New) && before.iter().any(|p| free(p) && self.ix.project(*p) == self.ix.project(part) && self.same_in(m, id, part, *p).is_some_and(|o| o.span().text(self.ix.files[p.file].src) != self.text(m.span()))) {
                 let (Member::Method { name, .. } | Member::Property { name, .. }) = m else { continue };
                 let message = format!("two extensions of `{}` declare `{}` with the same parameters", self.ix.decls[id].name, self.text(*name));
                 self.refuse(*name, message);
                 continue;
             }
             let Some((old, root)) = self.hidden_by(m, id, part) else { continue };
+            // (N46: one of another project has a name of its own: shared.rs.)
+            if self.told_apart(m, part) || self.told_apart(old, root) {
+                continue;
+            }
             let (Member::Method { name, modifiers: mods, .. } | Member::Property { name, modifiers: mods, .. }) = m else { continue };
             let (Member::Method { name: was, modifiers: old_mods, .. } | Member::Property { name: was, modifiers: old_mods, .. }) = old
             else {
@@ -663,7 +667,9 @@ impl<'a> Checker<'a, '_> {
         let named = |m: &&'a Member| matches!(m, Member::Method { name, .. } | Member::Property { name, .. } if self.text(*name) == n);
         let root = part.td.members.iter().filter(named).find_map(|m| self.root_of(m, id, part).map(|old| (old, self.ix.decls[id].parts[0])));
         let (_, hidden) = part.td.members.iter().filter(named).find_map(|m| self.hidden_by(m, id, part)).or(root)?;
-        let hidden = self.hidden_name(n, id, hidden);
+        let apart = part.td.members.iter().any(|m| self.told_apart(m, part) && matches!(self.hidden_by(m, id, part), Some((_, p)) if std::ptr::eq(p.td, hidden.td)));
+        let hidden = if apart { self.name_apart(n, id, hidden) } else { self.hidden_name(n, id, hidden) };
+        self.taken(lo + n.len() as u32);
         self.put(at, "this".into());
         self.put(Span { lo, hi: lo + n.len() as u32, ..at }, hidden);
         Some(self.this().ty)
@@ -863,7 +869,9 @@ impl<'a> Checker<'a, '_> {
         let f = &self.ix.files[o.file];
         let Some(td) = o.td() else { return };
         let at = format!("{}:{}", f.name, crate::lower::line_of(f.src, td.name));
-        self.refuse(part.td.name, format!("a type named `{}` has already been declared here, at {at}", d.name));
+        let apart = f.project != self.ix.files[d.file].project;
+        let more = if apart { " (by another project, whose types NewBF does not tell apart yet)" } else { "" };
+        self.refuse(part.td.name, format!("a type named `{}` has already been declared here, at {at}{more}", d.name));
     }
 
     /// The abstract methods of the bases that nobody wrote.

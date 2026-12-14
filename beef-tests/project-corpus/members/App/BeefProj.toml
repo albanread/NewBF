@@ -1,0 +1,6 @@
+FileVersion = 1
+Dependencies = {corlib = "*", Base = "*", Left = "*", Right = "*"}
+
+[Project]
+Name = "App"
+StartupObject = "Program"

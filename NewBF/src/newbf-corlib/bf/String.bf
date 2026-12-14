@@ -154,7 +154,10 @@ class String {
 	}
 
 	// Whether this string begins with `prefix` (byte-for-byte).
+	// N46: a null text is an empty one here, as upstream's StringView makes it.
+	public bool StartsWith(StringView prefix) { return StringView(this).StartsWith(prefix, .Ordinal); }
 	public bool StartsWith(String prefix) {
+		if (prefix === null) { return true; }
 		int n = prefix.Length();
 		if (n > this.mLength) { return false; }
 		for (int i = 0; i < n; i++) {
@@ -165,7 +168,9 @@ class String {
 	public bool StartsWith(char8 c) { return this.mLength > 0 && this.mPtr[0] == c; }
 	public bool EndsWith(char8 c) { return this.mLength > 0 && this.mPtr[this.mLength - 1] == c; }
 	// Whether this string ends with `suffix` (byte-for-byte).
+	public bool EndsWith(StringView suffix) { return StringView(this).EndsWith(suffix, .Ordinal); }
 	public bool EndsWith(String suffix) {
+		if (suffix === null) { return true; }
 		int n = suffix.Length();
 		if (n > this.mLength) { return false; }
 		int off = this.mLength - n;
@@ -181,7 +186,9 @@ class String {
 
 	// Index of the first occurrence of `needle` (byte-for-byte), or -1. The empty
 	// needle matches at 0. Naive O(n*m) scan — fine for the corlib slice.
+	public int IndexOf(StringView needle) { return StringView(this).IndexOf(needle, 0, false); }
 	public int IndexOf(String needle) {
+		if (needle === null) { return 0; }
 		int32 n = needle.Length();
 		if (n == 0) { return 0; }
 		for (int32 i = 0; i + n <= this.mLength; i++) {
@@ -438,6 +445,7 @@ class String {
 	}
 	// Append `this` to `outStr` (the ToString every formatter calls).
 	public void ToString(String outStr) { outStr.Append(this); }
+	public bool Contains(StringView needle) { return StringView(this).IndexOf(needle, 0, false) >= 0; }
 	public bool Contains(String needle) { return this.IndexOf(needle) >= 0; }
 	// In place: every occurrence of `find` becomes `replace` (upstream's
 	// `Replace(StringView, StringView)`).

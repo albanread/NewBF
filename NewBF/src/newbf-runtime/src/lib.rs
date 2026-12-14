@@ -34,8 +34,12 @@
 
 mod crash_dump;
 pub mod guard;
+mod process;
+mod socket;
 mod threads;
 
+pub use process::*;
+pub use socket::*;
 pub use threads::*;
 
 #[cfg(windows)]
@@ -540,6 +544,22 @@ pub fn corlib_seam_symbols() -> Vec<(&'static str, usize)> {
         ("newbf_env_set", newbf_env_set as *const () as usize),
         ("newbf_env_entry", newbf_env_entry as *const () as usize),
         ("newbf_exit", newbf_exit as *const () as usize),
+        ("newbf_socket_listen", newbf_socket_listen as *const () as usize),
+        ("newbf_socket_connect", newbf_socket_connect as *const () as usize),
+        ("newbf_socket_accept", newbf_socket_accept as *const () as usize),
+        ("newbf_socket_blocking", newbf_socket_blocking as *const () as usize),
+        ("newbf_socket_recv", newbf_socket_recv as *const () as usize),
+        ("newbf_socket_send", newbf_socket_send as *const () as usize),
+        ("newbf_socket_shutdown", newbf_socket_shutdown as *const () as usize),
+        ("newbf_socket_port", newbf_socket_port as *const () as usize),
+        ("newbf_socket_free", newbf_socket_free as *const () as usize),
+        ("newbf_process_start", newbf_process_start as *const () as usize),
+        ("newbf_process_stream", newbf_process_stream as *const () as usize),
+        ("newbf_process_wait", newbf_process_wait as *const () as usize),
+        ("newbf_process_kill", newbf_process_kill as *const () as usize),
+        ("newbf_process_number", newbf_process_number as *const () as usize),
+        ("newbf_process_free", newbf_process_free as *const () as usize),
+        ("newbf_process_there", newbf_process_there as *const () as usize),
         ("newbf_clock_ticks", newbf_clock_ticks as *const () as usize),
         ("newbf_clock_offset", newbf_clock_offset as *const () as usize),
     ]);

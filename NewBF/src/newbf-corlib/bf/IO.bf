@@ -249,6 +249,11 @@ class StreamReader {
 
 	public this() { this.mBuf = Internal.Malloc(4096); }
 	public this(Stream stream) : this() { this.mStream = stream; }
+	// (The text is UTF-8 whatever the encoding says, and the buffer's size is ours.)
+	public this(Stream stream, Encoding encoding, bool detectEncodingFromByteOrderMarks, int32 bufferSize, bool ownsStream = false) : this() {
+		this.mStream = stream;
+		this.mOwnsStream = ownsStream;
+	}
 	public ~this() {
 		this.Close();
 		Internal.Free(this.mBuf);

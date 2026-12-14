@@ -37,12 +37,15 @@ class __NewBFMethodApply {
 class __NewBFFieldApply {
 	public String mName = new .() ~ delete _;
 	public Type mDeclaringType;
+	public Type mFieldType;
 
-	public this(char8* name, Type declaringType) {
+	public this(char8* name, Type declaringType, Type fieldType) {
+		mFieldType = fieldType;
 		mName.Append(name);
 		mDeclaringType = declaringType;
 	}
 	public String Name { get { return mName; } }
 	public Type DeclaringType { get { return mDeclaringType; } }
+	public Type FieldType { get { return mFieldType; } }
 	public void ToString(String s) { s.Append(mName); }
 }

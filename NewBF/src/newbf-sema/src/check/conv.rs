@@ -274,8 +274,22 @@ impl<'a> Index<'a> {
                     _ => sure = false,
                 }
             }
+            // (N46: an interface of upstream's that NewBF has not, as
+            // `IHashable`, is no class and no struct.)
+            if !sure && !self.decls[b].is(TypeKind::Interface) {
+                sure = !self.unsure_base(i);
+                if !sure {
+                    return Maybe;
+                }
+            }
         }
         if sure { No } else { Maybe }
+    }
+
+    /// N46: whether something it derives from is not known, and may be more
+    /// than an interface.
+    fn unsure_base(&self, i: usize) -> bool {
+        self.parts_bases(i).any(|(src, b, t)| matches!(t, None | Some(Ty::Unknown)) && !is_iface_name(b.span().text(src)))
     }
 
     /// N43: whether `t`, which is or derives from a `b`, is only a `b` of
@@ -524,7 +538,7 @@ impl<'a> Index<'a> {
                         }
                     }
                 }
-                if self.bases(*i).iter().any(Option::is_none) {
+                if self.unsure_base(*i) {
                     best = Maybe;
                 }
                 match self.base_class(*i) {
@@ -589,7 +603,7 @@ impl<'a> Index<'a> {
 
     pub fn has_conversions(&self, id: usize) -> bool {
         self.bases_deep(id).into_iter().any(|i| {
-            self.bases(i).iter().any(Option::is_none)
+            self.unsure_base(i)
                 || self.decls[i].parts.iter().any(|p| {
                     let src = self.src(p.file);
                     p.td.members.iter().any(|m| {
@@ -617,4 +631,10 @@ fn derives_or(d: Tri, o: Tri) -> Tri {
         (No, No) => No,
         _ => Maybe,
     }
+}
+
+/// `IName`, as every interface of upstream's is called.
+fn is_iface_name(n: &str) -> bool {
+    let mut c = n.chars();
+    c.next() == Some('I') && c.next().is_some_and(|c| c.is_ascii_uppercase())
 }

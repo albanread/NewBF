@@ -19,6 +19,8 @@
 //! N43: those of a generic type too, which the type's full name tells; and
 //! `GetCustomAttributes<A>()`, whose helper puts each into the corlib's
 //! `CustomAttributes<A>`.
+//!
+//! N46: and `method.GetParamCustomAttribute<A>(i)`, of a parameter.
 
 use newbf_parser::{Expr, Item, Member, MethodBody, TypeDecl};
 
@@ -29,6 +31,8 @@ enum Asks {
     Has,
     One,
     All,
+    /// Of the parameter that the argument tells.
+    Param,
 }
 
 impl Asks {
@@ -37,6 +41,7 @@ impl Asks {
             "HasCustomAttribute" => Asks::Has,
             "GetCustomAttribute" => Asks::One,
             "GetCustomAttributes" => Asks::All,
+            "GetParamCustomAttribute" => Asks::Param,
             _ => return None,
         })
     }
@@ -107,13 +112,14 @@ fn type_edits(td: &TypeDecl, src: &str, fi: usize, prefix: &str, ix: &UsingIndex
             let mut found: Vec<(u32, u32, String, String, Asks)> = Vec::new();
             let mut f = |x: &Expr| -> bool {
                 if let Expr::Call { span, callee, args, .. } = x
-                    && args.is_empty()
                     && let Expr::Generic { base: gb, args: gargs, .. } = &**callee
                     && let Expr::Member { base: recv, name, conditional: false, .. } = &**gb
                     && let [aty] = gargs.as_slice()
                     && let Some(asks) = Asks::of(name.text(src))
+                    && args.len() == usize::from(asks == Asks::Param)
                 {
                     let recv_ty = match &**recv {
+                        e if asks == Asks::Param => Some(format!("\u{3}{}\u{3}{}", e.span().text(src), args[0].span().text(src))),
                         Expr::TypeOf { ty, .. } => Some(ty.span().text(src).to_string()),
                         Expr::Ident(n) => Some(format!("\u{1}{}", n.text(src))),
                         e => Some(format!("\u{2}{}", e.span().text(src))),
@@ -144,6 +150,26 @@ fn type_edits(td: &TypeDecl, src: &str, fi: usize, prefix: &str, ix: &UsingIndex
         let locals = typeof_locals(bspan.text(src));
         for (lo, hi, recv, aty, asks) in found {
             let is_has = asks == Asks::Has;
+            if asks == Asks::Param {
+                let [_, recv, at] = recv.splitn(3, '\u{3}').collect::<Vec<_>>()[..] else { continue };
+                let helper = format!("__newbf_attr_{fi}_{lo}");
+                let want = aty.rsplit('.').next().unwrap_or(&aty).trim();
+                let new = if ix.resolve(&path, &aty).is_some_and(|k| ix.is_class(&k)) { "new " } else { "" };
+                let mut checks = String::new();
+                for (ty, p) in ix.param_carriers(want) {
+                    let named: String = p.attr.named.iter().map(|(n, v)| format!("__a.{n} = {v}; ")).collect();
+                    checks.push_str(&format!(
+                        " if (__t == typeof({ty}) && __m.ParamCount == {} && __i == {} && __m.Name == \"{}\") {{ var __a = {new}{aty}({}); {named}return .Ok(__a); }}",
+                        p.count,
+                        p.at,
+                        p.name,
+                        p.attr.pos.join(", ")
+                    ));
+                }
+                helpers.push_str(&format!(" static Result<{aty}> {helper}(MethodInfo __m, int __i) {{ Type __t = __m.DeclaringType;{checks} return .Err; }}"));
+                out.push((lo as usize, hi as usize, format!("{helper}({recv}, {at})")));
+                continue;
+            }
             let known = match (recv.strip_prefix('\u{1}'), recv.strip_prefix('\u{2}')) {
                 (Some(local), _) => locals.iter().rev().find(|(n, _)| n == local).map(|(_, t)| t.clone()),
                 (_, Some(_)) => None,
@@ -155,7 +181,7 @@ fn type_edits(td: &TypeDecl, src: &str, fi: usize, prefix: &str, ix: &UsingIndex
                 let new = if ix.resolve(&path, &aty).is_some_and(|k| ix.is_class(&k)) { "new " } else { "" };
                 let (ret, none) = match asks {
                     Asks::Has => ("bool".to_string(), "false"),
-                    Asks::One => (format!("Result<{aty}>"), ".Err"),
+                    Asks::One | Asks::Param => (format!("Result<{aty}>"), ".Err"),
                     Asks::All => (format!("CustomAttributes<{aty}>"), "__all"),
                 };
                 let first = if asks == Asks::All { format!(" var __all = {ret}();") } else { String::new() };

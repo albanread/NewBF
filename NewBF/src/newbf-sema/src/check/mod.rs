@@ -28,6 +28,7 @@ mod decl;
 mod eval;
 mod flow;
 mod infer;
+mod shared;
 mod ops;
 mod ty;
 

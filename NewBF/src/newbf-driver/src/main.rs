@@ -202,34 +202,36 @@ fn main() {
     }
 }
 
-/// Collect `.bf` files: just `path` if it's a file, else every `.bf` under
-/// it (recursively). Returns paths sorted for deterministic FileIds.
-fn collect_bf(path: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
-    if path.is_dir() {
-        if let Ok(entries) = std::fs::read_dir(path) {
-            let mut children: Vec<_> = entries.flatten().map(|e| e.path()).collect();
-            children.sort();
-            for c in children {
-                collect_bf(&c, out);
-            }
-        }
-    } else if path.extension().and_then(|x| x.to_str()) == Some("bf") {
-        out.push(path.to_path_buf());
-    }
-}
-
-fn dump_defs(input: &str) {
+/// The `.bf` files of a program: `input` if it is a file; those of a folder's
+/// project and of what it depends on, each in a project of its own, where it has
+/// a `BeefProj.toml` (or a `BeefSpace.toml`); else every one under it.
+fn sources(input: &str, who: &str) -> Vec<std::path::PathBuf> {
     let root = std::path::Path::new(input);
     let mut paths = Vec::new();
     if root.is_file() {
         paths.push(root.to_path_buf());
     } else {
-        collect_bf(root, &mut paths);
+        match newbf_sema::Workspace::of(root) {
+            Ok(Some(w)) => {
+                w.set();
+                paths = w.files;
+            }
+            Ok(None) => newbf_sema::bf_files(root, &mut paths),
+            Err(e) => {
+                eprintln!("{who}: {e}");
+                std::process::exit(1);
+            }
+        }
     }
     if paths.is_empty() {
-        eprintln!("dump-defs: no .bf files at {input}");
+        eprintln!("{who}: no .bf files at {input}");
         std::process::exit(1);
     }
+    paths
+}
+
+fn dump_defs(input: &str) {
+    let paths = sources(input, "dump-defs");
 
     // Read + parse every file; keep sources and units alive for the borrow.
     let mut srcs: Vec<String> = Vec::with_capacity(paths.len());
@@ -279,17 +281,7 @@ fn dump_defs(input: &str) {
 }
 
 fn dump_ir(input: &str) {
-    let root = std::path::Path::new(input);
-    let mut paths = Vec::new();
-    if root.is_file() {
-        paths.push(root.to_path_buf());
-    } else {
-        collect_bf(root, &mut paths);
-    }
-    if paths.is_empty() {
-        eprintln!("dump-ir: no .bf files at {input}");
-        std::process::exit(1);
-    }
+    let paths = sources(input, "dump-ir");
 
     let mut srcs: Vec<String> = Vec::with_capacity(paths.len());
     for path in &paths {
@@ -359,17 +351,7 @@ fn dump_ir(input: &str) {
 }
 
 fn dump_llvm(input: &str) {
-    let root = std::path::Path::new(input);
-    let mut paths = Vec::new();
-    if root.is_file() {
-        paths.push(root.to_path_buf());
-    } else {
-        collect_bf(root, &mut paths);
-    }
-    if paths.is_empty() {
-        eprintln!("dump-llvm: no .bf files at {input}");
-        std::process::exit(1);
-    }
+    let paths = sources(input, "dump-llvm");
 
     let mut srcs: Vec<String> = Vec::with_capacity(paths.len());
     for path in &paths {
@@ -436,17 +418,7 @@ fn dump_llvm(input: &str) {
 }
 
 fn compile(input: &str, output: Option<&str>) {
-    let root = std::path::Path::new(input);
-    let mut paths = Vec::new();
-    if root.is_file() {
-        paths.push(root.to_path_buf());
-    } else {
-        collect_bf(root, &mut paths);
-    }
-    if paths.is_empty() {
-        eprintln!("compile: no .bf files at {input}");
-        std::process::exit(1);
-    }
+    let paths = sources(input, "compile");
 
     let t_all = std::time::Instant::now();
     let mut srcs: Vec<String> = Vec::with_capacity(paths.len());
@@ -597,17 +569,7 @@ fn compile(input: &str, output: Option<&str>) {
 /// `newbf-driver run`: the compile front end (parse errors fatal, comptime
 /// emission + folding), then the JIT rooted at the entry, then Main.
 fn run(input: &str) {
-    let root = std::path::Path::new(input);
-    let mut paths = Vec::new();
-    if root.is_file() {
-        paths.push(root.to_path_buf());
-    } else {
-        collect_bf(root, &mut paths);
-    }
-    if paths.is_empty() {
-        eprintln!("run: no .bf files at {input}");
-        std::process::exit(1);
-    }
+    let paths = sources(input, "run");
     let t_all = std::time::Instant::now();
     let mut srcs: Vec<String> = Vec::with_capacity(paths.len());
     for path in &paths {

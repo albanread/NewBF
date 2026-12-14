@@ -76,6 +76,16 @@ pub(crate) fn sees(from: u16, to: u16) -> bool {
     to == 0 || from == to || PROJECTS.with(|p| p.borrow().sees.get(from as usize).is_some_and(|s| s >> to & 1 == 1))
 }
 
+/// Whether the program is more than one project.
+pub(crate) fn several() -> bool {
+    PROJECTS.with(|p| p.borrow().sees.len() > 2)
+}
+
+/// The projects that `from` sees, a bit for each.
+pub(crate) fn seen_by(from: u16) -> u64 {
+    PROJECTS.with(|p| p.borrow().sees.get(from as usize).copied().unwrap_or(1)) | 1 | 1 << from.min(63)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

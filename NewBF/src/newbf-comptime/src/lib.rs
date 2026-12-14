@@ -36,3 +36,11 @@ pub use fold::fold_comptime;
 // Re-export the IR-side emit-job record so emission consumers (the driver,
 // CB-T3's sema integration) can name it via `newbf_comptime::EmitJob` too.
 pub use newbf_ir::EmitJob;
+
+/// N46: `Compiler.IsComptime` (CompilerMore.bf) of a module that is run while
+/// the program is compiled.
+pub(crate) fn at_compile(m: &mut newbf_ir::Module) {
+    if let Some(g) = m.globals.iter_mut().find(|g| g.name == "Compiler.sAtCompile") {
+        g.init = Some(newbf_ir::Const::Bool(true));
+    }
+}

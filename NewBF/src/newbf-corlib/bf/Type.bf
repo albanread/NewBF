@@ -84,6 +84,8 @@ struct Type {
 	public bool IsStruct { get { return (this.mFlags & (1 | 2 | 8 | 16 | 256 | 1024)) == 0; } }
 	public bool IsInterface { get { return (this.mFlags & 1024) != 0; } }
 	public bool IsPointer { get { return (this.mFlags & 16) != 0; } }
+	// (The type of a box is here that of what it holds.)
+	public bool IsBoxed { get { return false; } }
 	public bool IsArray { get { return (this.mFlags & 32) != 0; } }
 	public bool IsSizedArray { get { return (this.mFlags & 256) != 0; } }
 	public bool IsTuple { get { return (this.mFlags & 128) != 0; } }
