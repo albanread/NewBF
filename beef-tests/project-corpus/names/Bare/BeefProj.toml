@@ -1,0 +1,15 @@
+FileVersion = 1
+
+[Project]
+Name = "Bare"
+TargetType = "BeefLib"
+
+[Configs.Debug.macOS]
+PreprocessorMacros = ["NOT_CHOSEN"]
+
+[Configs.Quick.macOS]
+PreprocessorMacros = []
+[Configs.Quick.Linux64]
+PreprocessorMacros = []
+[Configs.Quick.Win64]
+PreprocessorMacros = []

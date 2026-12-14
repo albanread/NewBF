@@ -1,0 +1,9 @@
+FileVersion = 1
+Dependencies = {corlib = "*", "Lib" = "*"}
+
+[Project]
+Name = "Own-Tests"
+TargetType = "BeefLib"
+
+[Configs.Debug.Linux64]
+Other = "this is no list"

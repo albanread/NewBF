@@ -176,7 +176,7 @@ impl Server {
             return Json::Null;
         }
         let src = &f.text.src;
-        let Some(c) = edit::caret(src, h.at) else { return Json::Null };
+        let Some(c) = edit::caret(src, f.text.unit.span.file.0, h.at) else { return Json::Null };
         let text = edit::whole(&f.text.name, f.text.unit.span.file.0, src, &c);
         let word = c.word.clone();
         let among = c.before.among(src);
@@ -226,7 +226,7 @@ impl Server {
         let Some(h) = self.own(params) else { return Json::Null };
         let f = h.file();
         let src = &f.text.src;
-        let b = crate::scan::before(src, h.at as usize);
+        let b = edit::opened(src, f.text.unit.span.file.0, h.at);
         if b.quiet || f.deep.is_some() {
             return Json::Null;
         }

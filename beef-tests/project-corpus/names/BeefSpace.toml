@@ -1,0 +1,30 @@
+FileVersion = 1
+
+[Projects]
+App = {Path = "App"}
+Lib = {Path = "Lib"}
+Bare = {Path = "Bare"}
+Own-Tests = {Path = "Own-Tests"}
+
+[Workspace]
+StartupProject = "App"
+PreprocessorMacros = [
+	"EVERYWHERE", # in each project
+	"!LIB_GONE",
+]
+
+[Configs.Debug.macOS]
+PreprocessorMacros = ["ON_MAC", "ON_ONE"]
+[Configs.Debug.macOS.ConfigSelections]
+Bare = {Config = "Quick"}
+
+[Configs.Debug.Linux64]
+PreprocessorMacros = ["ON_LINUX", "ON_ONE"]
+ConfigSelections = {Bare = {Config = "Quick"}}
+
+[Configs.Debug.Win64]
+PreprocessorMacros = ["ON_WINDOWS", "ON_ONE"]
+ConfigSelections.Bare.Config = "Quick"
+
+[Configs.Release.Linux64]
+PreprocessorMacros = ["NOT_NOW"]

@@ -13,7 +13,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 static CHECKS: AtomicBool = AtomicBool::new(false);
 
 /// Whether the programs lowered from here on check their indices.
-/// `NEWBF_CHECKS=1` and `=0` in the environment go before it.
+/// `NEWBF_CHECKS=1` and `=0` in the environment go before it. N49: to be said
+/// before its files are read, too: `#if BF_RUNTIME_CHECKS` asks for it.
 pub fn set_bounds_checks(on: bool) {
     let on = match std::env::var("NEWBF_CHECKS").as_deref() {
         Ok("1") => true,
@@ -21,6 +22,7 @@ pub fn set_bounds_checks(on: bool) {
         _ => on,
     };
     CHECKS.store(on, Ordering::Relaxed);
+    newbf_parser::names::set_runtime_checks(on);
 }
 
 impl Lowerer<'_> {

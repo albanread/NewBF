@@ -7,6 +7,7 @@ description = "NewBF: the language server, for any editor that speaks the Langua
 
 [dependencies]
 newbf-lexer.workspace = true
+newbf-parser.workspace = true
 newbf-sema.workspace = true
 newbf-comptime.workspace = true
 newbf-runtime.workspace = true

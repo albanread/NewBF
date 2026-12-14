@@ -9,6 +9,7 @@
 //! The corlib is project 0, which everyone sees. A program is project 1, all
 //! of it, unless [`set_projects`] says otherwise.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
 
@@ -38,7 +39,16 @@ thread_local! {
 /// every project sees), and for each project those it names as dependencies:
 /// the projects are in the order of their dependencies, each after what it
 /// needs. Holds for the programs this thread lowers from here on.
+///
+/// N49: no project has names for `#if` of its own then; a caller that has them
+/// says so after this ([`crate::Workspace::set`] does both).
 pub fn set_projects(files: &[(FileId, u16)], needs: &[Vec<u16>]) {
+    newbf_parser::names::set_names(None, []);
+    set_seen(files, needs);
+}
+
+/// The same, of a program that is read already.
+pub(crate) fn set_seen(files: &[(FileId, u16)], needs: &[Vec<u16>]) {
     assert!(needs.len() <= 64, "more than 64 projects");
     let mut sees: Vec<u64> = Vec::with_capacity(needs.len());
     for (p, deps) in needs.iter().enumerate() {
@@ -56,15 +66,33 @@ pub(crate) fn set_files(corlib: usize, files: impl Iterator<Item = FileId>) {
     PROJECTS.with(|p| p.borrow_mut().anew = (corlib as u32, files.collect()));
 }
 
+/// The program's file that `file` is, or was written anew from; `None` for the
+/// corlib's.
+fn written(file: FileId) -> Option<FileId> {
+    if !ANEW.contains(&file.0) {
+        return Some(file);
+    }
+    let old = PROJECTS.with(|p| {
+        let anew = &p.borrow().anew;
+        (file.0 - ANEW.start).checked_sub(anew.0).and_then(|i| anew.1.get(i as usize).copied())
+    });
+    old.filter(|f| f.0 < ANEW.start)
+}
+
+/// N49: a text that stands in `file`, or that a method there writes, as it is
+/// compiled with the names that `#if` knows there; `Err` for what is wrong with
+/// its directives.
+pub fn live_text(text: &str, file: FileId) -> Result<Cow<'_, str>, String> {
+    let live = newbf_parser::live(text, written(file).unwrap_or(FileId(OWN_FILES)));
+    match live.errors.first() {
+        Some(e) => Err(format!("{}: {}", text[..e.span.lo as usize].matches('\n').count() + 1, e.message)),
+        None => Ok(live.text),
+    }
+}
+
 /// The project of a file.
 pub(crate) fn project_of(file: FileId) -> u16 {
-    if ANEW.contains(&file.0) {
-        let old = PROJECTS.with(|p| {
-            let anew = &p.borrow().anew;
-            (file.0 - ANEW.start).checked_sub(anew.0).and_then(|i| anew.1.get(i as usize).copied())
-        });
-        return old.filter(|f| f.0 < ANEW.start).map_or(0, project_of);
-    }
+    let Some(file) = written(file) else { return 0 };
     if file.0 >= OWN_FILES {
         return 0;
     }

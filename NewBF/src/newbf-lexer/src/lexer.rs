@@ -140,7 +140,13 @@ impl Lexer<'_> {
 
     fn preproc_line(&mut self) -> TokenKind {
         self.pos += 1; // consume '#'
-        while self.pos < self.b.len() && self.b[self.pos] != b'\n' {
+        let from = self.pos;
+        while self.pos < self.b.len() {
+            // (A `\` as the last of a line: the next one is of it.)
+            let last = |b: &[u8]| b.iter().rfind(|c| !matches!(c, b' ' | b'\t' | b'\r')) == Some(&b'\\');
+            if self.b[self.pos] == b'\n' && !last(&self.b[from..self.pos]) {
+                break;
+            }
             self.pos += 1;
         }
         TokenKind::PreprocLine

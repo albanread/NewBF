@@ -17,6 +17,7 @@ mod outline;
 mod saw;
 mod text;
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::sync::OnceLock;
 
@@ -40,15 +41,29 @@ pub struct Text {
     pub unit: CompUnit,
     /// What could not be read.
     pub unread: Vec<newbf_parser::Diagnostic>,
+    /// N49: what its `#warning`s say, and an `#if` without its end.
+    pub warned: Vec<newbf_parser::Diagnostic>,
+    /// The text without what `#if` leaves out, where that is another.
+    live: Option<String>,
     /// The namespace without whose `using` it is not there.
     wanted: &'static str,
 }
 
 impl Text {
-    /// `id`: another number for each file of a program, below 9000.
+    /// `id`: another number for each file of a program, below 9000. The names
+    /// that `#if` knows in it are those of that number now
+    /// (`newbf_parser::names`).
     pub fn read(name: String, src: String, id: u32) -> Text {
         let (unit, unread) = newbf_parser::parse_file(&src, FileId(id));
-        Text { name, src, unit, unread, wanted: "" }
+        let live = newbf_parser::live(&src, FileId(id));
+        let warned = live.warnings;
+        let live = matches!(live.text, Cow::Owned(_)).then(|| live.text.into_owned());
+        Text { name, src, unit, unread, warned, live, wanted: "" }
+    }
+
+    /// What the checker reads: it looks at what stands before and after a name.
+    fn live(&self) -> &str {
+        self.live.as_deref().unwrap_or(&self.src)
     }
 }
 
@@ -227,16 +242,16 @@ impl<'t> Program<'t> {
     fn index(&self, log: Log) -> Index<'t> {
         let project = |i: usize| self.of.get(i).copied().unwrap_or(1);
         let of: Vec<(FileId, u16)> = self.own.iter().enumerate().map(|(i, t)| (t.unit.span.file, project(i))).collect();
-        crate::projects::set_projects(&of, self.needs);
+        crate::projects::set_seen(&of, self.needs);
         let mut ix = Index::default();
         ix.log = Some(Box::new(log));
         static EMPTY: CompUnit = CompUnit { span: Span { file: FileId(0), lo: 0, hi: 0 }, items: Vec::new() };
         for t in corlib() {
             let there = t.wanted.is_empty() || self.own.iter().any(|f| f.src.contains(&format!("using {};", t.wanted)) && !f.src.contains(&format!("namespace {}", t.wanted)));
-            ix.add_file(&t.name, &t.src, if there { &t.unit } else { &EMPTY }, false, 0);
+            ix.add_file(&t.name, t.live(), if there { &t.unit } else { &EMPTY }, false, 0);
         }
         for (i, t) in self.own.iter().enumerate() {
-            ix.add_file(&t.name, &t.src, &t.unit, true, project(i));
+            ix.add_file(&t.name, t.live(), &t.unit, true, project(i));
         }
         ix.finish();
         ix
@@ -258,10 +273,14 @@ impl<'t> Program<'t> {
                 faults.push(Fault { file: (first + i) as u32, lo: lo as u32, message: d.message.clone(), warning: false, memory: false });
             }
         }
+        let unread = faults.len();
+        for (i, t) in self.own.iter().enumerate() {
+            faults.extend(t.warned.iter().map(|d| Fault { file: (first + i) as u32, lo: d.span.lo, message: d.message.clone(), warning: true, memory: false }));
+        }
         let endless = super::cycles::cycles(&ix);
         if !endless.is_empty() {
             faults.extend(endless.iter().filter_map(|r| self.fault(r)));
-            return Reading { faults: self.settled(faults), left: Vec::new(), names: self.names(&ix) };
+            return Reading { faults: self.settled(faults, unread), left: Vec::new(), names: self.names(&ix) };
         }
         if let Some(log) = &ix.log {
             log.until.set(Some(std::time::Instant::now() + 5 * LIMIT));
@@ -290,7 +309,7 @@ impl<'t> Program<'t> {
             }
         }
         let left = ix.log.as_ref().map_or(Vec::new(), |l| l.left.take());
-        Reading { faults: self.settled(faults), left, names: self.names(&ix) }
+        Reading { faults: self.settled(faults, unread), left, names: self.names(&ix) }
     }
 
     fn fault(&self, r: &super::Refusal) -> Option<Fault> {
@@ -317,10 +336,9 @@ impl<'t> Program<'t> {
 
     /// In their order, and of a line that cannot be read that alone; and of a
     /// fault no warning as well.
-    fn settled(&self, faults: Vec<Fault>) -> Vec<Fault> {
+    fn settled(&self, faults: Vec<Fault>, unread: usize) -> Vec<Fault> {
         let line = |f: &Fault| self.file(f.file).map_or(0, |t| t.src.get(..f.lo as usize).unwrap_or("").matches('\n').count());
         let mut out: Vec<(usize, Fault)> = Vec::new();
-        let unread = self.own.iter().map(|t| t.unread.len()).sum::<usize>();
         let mut lines: crate::fxmap::HashSet<(u32, usize)> = Default::default();
         let mut wrong: crate::fxmap::HashSet<(u32, usize)> = Default::default();
         for (k, f) in faults.into_iter().enumerate() {

@@ -364,6 +364,7 @@ version = "0.0.1"
 dependencies = [
  "newbf-comptime",
  "newbf-lexer",
+ "newbf-parser",
  "newbf-runtime",
  "newbf-sema",
 ]

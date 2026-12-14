@@ -11,6 +11,7 @@
 //! SPRINTS.md Sprint 03 for scope (expressions in full; statement core).
 
 mod ast;
+pub mod names;
 mod parser;
 mod preprocess;
 mod print;
@@ -24,6 +25,7 @@ pub use parser::{
     NOTE, parse_expr_at, parse_type_at,
     Diagnostic, parse_expr, parse_file, parse_file_with_trivia, parse_fragment, parse_type,
 };
+pub use preprocess::{Live, live, live_as};
 pub use print::{format_ast, format_expr, format_parse};
 
 #[cfg(test)]

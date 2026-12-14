@@ -1,0 +1,23 @@
+FileVersion = 1
+
+[Project]
+Name = "Lib"
+TargetType = "BeefLib"
+ProcessorMacros = ["LIB_ALWAYS", "LIB_GONE"]
+
+# One that lists its own has no DEBUG.
+[Configs.Debug.macOS]
+PreprocessorMacros = [
+	"LIB_OWN",
+	"LIB_MAC" # the last
+]
+
+[Configs.Debug.Linux64]
+PreprocessorMacros = [ "LIB_OWN",
+	"LIB_LINUX" ]
+
+[Configs.Debug.Win64]
+PreprocessorMacros = ["LIB_OWN", "LIB_WINDOWS"]
+
+[Configs.Release.macOS]
+PreprocessorMacros = ["LIB_RELEASE"]

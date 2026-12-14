@@ -38,8 +38,8 @@ use std::collections::{HashMap, HashSet};
 
 use newbf_ir::{InstKind, Module as IrModule};
 use newbf_llvm::OrcJit;
-use newbf_parser::{parse_file, CompUnit};
-use newbf_sema::{analyze, clear_mixin_texts, lower_program, set_mixin_text, SourceFile, MIXIN_JOB};
+use newbf_parser::{parse_file, CompUnit, Item, Member, TypeDecl, TypeKind};
+use newbf_sema::{analyze, clear_mixin_texts, live_text, lower_program, set_mixin_text, SourceFile, MIXIN_JOB};
 
 use newbf_lexer::FileId;
 
@@ -459,9 +459,19 @@ pub(crate) fn run_emission_inner(
             }
             if let Some(j) = job.take() {
                 total_emitted_bytes = total_emitted_bytes.saturating_add(text.len());
+                // N49: it is of the file whose method has the `Compiler.Mixin`.
+                let place = module.comptime_places.get(&j.symbol);
+                let of = files.iter().find(|f| place.is_some_and(|p| p.strip_prefix(f.name).is_some_and(|r| r.starts_with(':'))));
+                let text = match live_text(text, of.map_or(FileId(GENERATED_FILE_BASE), |f| f.file)) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        bad = Some(format!("comptime: the text of a `Compiler.Mixin` cannot be read: line {e}: {text}"));
+                        return false;
+                    }
+                };
                 let wrapped = format!("class __M {{ static void F() {{ {text}\n }} }}");
                 if parse_file(&wrapped, FileId(GENERATED_FILE_BASE)).1.is_empty() {
-                    set_mixin_text(&j.symbol, text.clone());
+                    set_mixin_text(&j.symbol, text.into_owned());
                     new_texts = true;
                 } else {
                     bad = Some(format!("comptime: the text of a `Compiler.Mixin` does not parse as statements: {text}"));
@@ -576,6 +586,13 @@ pub(crate) fn run_emission_inner(
             return Ok((final_module, EmitOutcome { rounds, diagnostics }));
         }
 
+        // N49: it has the names of the project whose type it is written in.
+        for (qual, text) in new_units.iter_mut().filter(|(_, t)| t.contains('#')) {
+            let of = declaring_file(&files, qual).unwrap_or(FileId(GENERATED_FILE_BASE));
+            let live = live_text(text, of).map_err(|e| format!("comptime: the text emitted for `{qual}` cannot be read: line {e}\n  emitted text: {text}"))?.into_owned();
+            *text = live;
+        }
+
         // Splice each new emission as an owned `extension Owner { … }` unit and
         // loop. A parse error in generated source aborts (a malformed emission is
         // an ordinary diagnostic, not a silent miscompile — comptime-breadth §3.4).
@@ -598,6 +615,45 @@ pub(crate) fn run_emission_inner(
             generated.push((unit_src, unit));
         }
     }
+}
+
+/// N49: the file that declares the type `qual` (`Ns.Outer.Inner<T>`), not in an
+/// extension of it.
+fn declaring_file(files: &[SourceFile<'_>], qual: &str) -> Option<FileId> {
+    fn join(before: &str, name: &str) -> String {
+        if before.is_empty() { name.to_string() } else { format!("{before}.{name}") }
+    }
+    fn is_it(t: &TypeDecl, src: &str, before: &str, want: &str) -> bool {
+        let name = join(before, t.name.text(src));
+        t.kind != TypeKind::Extension && name == want
+            || want.starts_with(&name) && t.members.iter().any(|m| matches!(m, Member::Nested(n) if is_it(n, src, &name, want)))
+    }
+    fn find(items: &[Item], src: &str, before: &str, want: &str) -> bool {
+        let mut before = before.to_string();
+        items.iter().any(|i| match i {
+            Item::Namespace { path, body, .. } => {
+                let name = join(&before, &path.span().text(src).replace(char::is_whitespace, ""));
+                match body {
+                    Some(items) => find(items, src, &name, want),
+                    // `namespace A;`: what comes after it is in it.
+                    None => {
+                        before = name;
+                        false
+                    }
+                }
+            }
+            Item::Type(t) => is_it(t, src, &before, want),
+            _ => false,
+        })
+    }
+    // Without its type arguments.
+    let mut deep = 0;
+    let mut want = qual.to_string();
+    want.retain(|c| {
+        deep += i32::from(c == '<') - i32::from(c == '>');
+        deep == 0 && c != '>' && !c.is_whitespace()
+    });
+    files.iter().find(|f| find(&f.unit.items, f.src, "", &want)).map(|f| f.file)
 }
 
 /// N35: added to a mixin job's index, the owner id that announces its text.

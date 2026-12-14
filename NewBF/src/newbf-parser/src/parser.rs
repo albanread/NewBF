@@ -144,7 +144,7 @@ impl<'a> Parser<'a> {
 
     fn new_inner(src: &'a str, file: FileId, keep_trivia: bool) -> Self {
         let lexed = lex(src, file);
-        let pre = crate::preprocess::preprocess(src, lexed);
+        let (pre, said) = crate::preprocess::preprocess(src, lexed, || crate::names::names_of(file), |_| {});
         let trivia: Vec<Token> = if keep_trivia {
             pre.iter().filter(|t| t.kind.is_trivia()).copied().collect()
         } else {
@@ -156,7 +156,7 @@ impl<'a> Parser<'a> {
             toks,
             file,
             pos: 0,
-            diagnostics: Vec::new(),
+            diagnostics: said.errors,
             splits: Vec::new(),
             suppress_init: false,
             extra_members: Vec::new(),
@@ -5384,7 +5384,13 @@ fn split_qualified_name(path: Type) -> Option<(Type, Span)> {
 pub fn parse_file(src: &str, file: FileId) -> (CompUnit, Vec<Diagnostic>) {
     let mut p = Parser::new(src, file);
     let unit = p.comp_unit();
-    (unit, p.diagnostics)
+    (unit, in_order(p.diagnostics))
+}
+
+/// (What is wrong with the directives is found before the rest.)
+fn in_order(mut all: Vec<Diagnostic>) -> Vec<Diagnostic> {
+    all.sort_by_key(|d| d.span.lo);
+    all
 }
 
 /// Parse a whole compilation unit, additionally returning the
@@ -5401,7 +5407,7 @@ pub fn parse_file(src: &str, file: FileId) -> (CompUnit, Vec<Diagnostic>) {
 pub fn parse_file_with_trivia(src: &str, file: FileId) -> (CompUnit, Vec<Token>, Vec<Diagnostic>) {
     let mut p = Parser::new_with_trivia(src, file);
     let unit = p.comp_unit();
-    (unit, p.trivia, p.diagnostics)
+    (unit, p.trivia, in_order(p.diagnostics))
 }
 
 /// Whether a call is in the chain `e`.
