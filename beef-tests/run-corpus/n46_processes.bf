@@ -1,6 +1,7 @@
 // expect: 42
 // N46: SpawnedProcess, ProcessStartInfo, Process: the three streams, the exit code,
-// the folder, the variables, a shell, and many at once.
+// the folder, the variables, a shell, and many at once. No program but /bin/sh and
+// what it has in itself, and tr: a small system has no /bin/pwd and no /bin/cat.
 using System;
 using System.IO;
 using System.Diagnostics;
@@ -45,7 +46,8 @@ class Program {
 			ProcessStartInfo info = scope .();
 			info.UseShellExecute = false;
 			info.RedirectStandardOutput = true;
-			info.SetFileName("/bin/pwd");
+			info.SetFileName("/bin/sh");
+			info.SetArguments("-c pwd");
 			info.SetWorkingDirectory("/");
 			SpawnedProcess p = scope .();
 			if (p.Start(info) case .Err) Out.Line("no start");
@@ -59,7 +61,8 @@ class Program {
 		{
 			ProcessStartInfo info = scope .();
 			info.UseShellExecute = false;
-			info.SetFileName("/bin/pwd");
+			info.SetFileName("/bin/sh");
+			info.SetArguments("-c pwd");
 			info.SetWorkingDirectory("/nonexistent_bf_spawn_test_dir");
 			SpawnedProcess p = scope .();
 			Out.Line(p.Start(info) case .Err);
@@ -102,9 +105,10 @@ class Program {
 			ProcessStartInfo info = scope .();
 			info.UseShellExecute = false;
 			info.RedirectStandardInput = true;
-			info.SetFileName("/bin/cat");
+			info.SetFileName("/bin/sh");
+			info.SetArguments("-c \"read x\"");
 			SpawnedProcess p = scope .();
-			p.Start(info).IgnoreError();
+			if (p.Start(info) case .Err) { Console.WriteLine("no start of sh, to wait for its input"); return 2; }
 			FileStream si = scope .();
 			p.AttachStandardInput(si).IgnoreError();
 			Out.Line(p.WaitFor(50));
@@ -126,7 +130,7 @@ class Program {
 			info.SetFileName("echo");
 			info.SetArguments("\"<$BF_WORD>\" | tr a-c A-C && exit 3");
 			SpawnedProcess p = scope .();
-			p.Start(info).IgnoreError();
+			if (p.Start(info) case .Err) { Console.WriteLine("no start of a shell"); return 3; }
 			FileStream so = scope .();
 			p.AttachStandardOutput(so).IgnoreError();
 			String o = scope .();
