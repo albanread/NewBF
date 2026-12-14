@@ -187,6 +187,8 @@ pub fn left_out_unless(file: &str) -> Option<&'static [&'static str]> {
         "RefCounted.bf" => &["RefCounted"],
         "ScopeCStr.bf" => &["ToScopeCStr"],
         "FormatObjects.bf" => &["params"],
+        // (N46: what only a hook of these two interfaces is given.)
+        "MethodApply.bf" => &["IComptimeMethodApply", "IOnFieldInit"],
         "FormatMore.bf" | "CharText.bf" => &[],
         "FormatOwn.bf" => &["IFormattable", ":Q}", "DateTime", "CultureInfo"],
         "Culture.bf" => &["CultureInfo"],
