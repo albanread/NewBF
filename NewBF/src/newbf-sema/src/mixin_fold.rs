@@ -27,7 +27,7 @@
 use crate::fxmap::HashMap;
 
 use newbf_lexer::FileId;
-use newbf_parser::{Attribute, CompUnit, Expr, Member, MethodBody, Modifier, Stmt, Type as AstType, TypeDecl};
+use newbf_parser::{Attribute, CompUnit, Expr, InterpPart, Member, MethodBody, Modifier, Stmt, Type as AstType, TypeDecl};
 
 use crate::const_type::each_type;
 use crate::lower::{decode_string_literal, for_each_stmt_expr, walk_exprs};
@@ -204,6 +204,24 @@ fn type_edits(
                 removal.push((lo, hi, nl));
             }
         });
+        // N45: and one in a lambda.
+        for_each_stmt_expr(b, &mut |e| {
+            walk_exprs(e, &mut |x| {
+                if let Expr::Lambda { body, .. } = x {
+                    place(body, &mut |lo, e| {
+                        if let Some((false, text)) = mixin_call(e, src)
+                            && e.span().lo as usize == lo
+                            && !out.iter().any(|o| o.0 == lo)
+                        {
+                            let hi = e.span().hi as usize;
+                            let hi = hi + usize::from(src[hi..].starts_with(';'));
+                            out.push((lo, hi, text + &"\n".repeat(src[lo..hi].matches('\n').count())));
+                        }
+                    });
+                }
+                true
+            });
+        });
         if let Some(n) = name
             && !texts.is_empty()
         {
@@ -231,12 +249,25 @@ fn mixin_call(e: &Expr, src: &str) -> Option<(bool, String)> {
     let lit = match arg {
         Expr::Prefix { operand, .. } => match &**operand {
             Expr::Call { callee, args, .. } if callee.span().text(src) == "String" && args.len() == 1 => &args[0],
+            e @ Expr::Interp { .. } => e,
             _ => return None,
         },
         other => other,
     };
-    let Expr::Str(sp) = lit else { return None };
-    let text = decode_string_literal(sp.text(src));
+    let text = match lit {
+        Expr::Str(sp) => decode_string_literal(sp.text(src)),
+        // N45: `scope $"b += {12};"`, as a copy of a method with a const
+        // parameter has it.
+        Expr::Interp { parts, .. } => {
+            let part = |p: &InterpPart| match p {
+                InterpPart::Lit(t) => Some(t.clone()),
+                InterpPart::Hole(e) if matches!(&**e, Expr::Int(_)) => Some(e.span().text(src).to_string()),
+                InterpPart::Hole(_) => None,
+            };
+            parts.iter().map(part).collect::<Option<String>>()?
+        }
+        _ => return None,
+    };
     let (_, diags) = newbf_parser::parse_file(&format!("class __M {{ static void F() {{ {text}\n }} }}"), FileId(0));
     if !diags.is_empty() {
         return None;

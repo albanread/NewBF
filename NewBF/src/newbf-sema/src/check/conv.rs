@@ -462,6 +462,7 @@ impl<'a> Index<'a> {
             Ty::Array(..) if d.is(TypeKind::Interface) => Maybe,
             // (A pointer to a struct goes in a box as the struct does.)
             Ty::Ptr(of) if d.is(TypeKind::Interface) => match &**of {
+                _ if d.name == "IHashable" && !self.files[d.file].user => Yes,
                 Ty::Named(f, _) if self.decls[*f].is_value() => self.derives(*f, id),
                 of if of.is_unknown() => Maybe,
                 _ => No,

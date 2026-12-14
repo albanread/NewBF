@@ -64,6 +64,26 @@ namespace System
 			}
 			return false;
 		}
+
+		// N45: where the `want` is that a `have` at `data` is, or points to;
+		// null where it is none. An object is the place of its reference.
+		public static void* Find(Type want, Type have, void* data)
+		{
+			if (want == null || have == null) return null;
+			if (Takes(want, have)) return data;
+			if (!have.IsPointer) return null;
+			String to = want.GetFullName(.. scope String());
+			String from = have.GetFullName(.. scope String());
+			to.Append("*");
+			return to == from ? *(void**)data : null;
+		}
+		public static void* Find(Type want, ref Object o)
+		{
+			if (o == null) return want != null && want.IsObject ? &o : null;
+			Type have = o.GetType();
+			return Find(want, have, have.IsObject ? &o : Data(o));
+		}
+		public static void* Find(Type want, ref Variant v) { return Find(want, v.mType, v.DataPtr); }
 	}
 
 	// A value with its type.
@@ -72,6 +92,9 @@ namespace System
 		public Type mType;
 		// The value, or its address when it is larger than this.
 		int[2] mData;
+		// N45: where it is, when it is not here; and whether that is its own.
+		void* mAt;
+		bool mOwned;
 		// Puts the value at an address in an object (N43).
 		function Object(void*) mBox;
 
@@ -86,7 +109,7 @@ namespace System
 		{
 			get
 			{
-				if (mType != null && SizeOf(mType) > sizeof(int) * 2) return (void*)mData[0];
+				if (mAt != null) return mAt;
 				return &mData;
 			}
 		}
@@ -97,9 +120,43 @@ namespace System
 			Variant v = .();
 			v.mType = type;
 			int size = SizeOf(type);
-			if (size > sizeof(int) * 2) v.mData[0] = (int)Internal.StdMalloc(size);
+			if (size > sizeof(int) * 2)
+			{
+				v.mAt = Internal.StdMalloc(size);
+				v.mOwned = true;
+			}
 			Internal.MemCpy(v.DataPtr, data, size);
 			return v;
+		}
+
+		// The `type` at `data` itself, which is changed with it.
+		public static Variant CreateReference(Type type, void* data)
+		{
+			Variant v = .();
+			v.mType = type;
+			v.mAt = data;
+			return v;
+		}
+
+		// A copy with a place of its own, which a `ref` parameter can change.
+		public static Variant CreateOwned<T>(T val)
+		{
+			T copy = val;
+			Variant v = .();
+			v.mType = typeof(T);
+			v.mAt = Internal.StdMalloc(sizeof(T));
+			v.mOwned = true;
+			Internal.MemCpy(v.mAt, &copy, sizeof(T));
+			v.mBox = => Box<T>;
+			return v;
+		}
+
+		// `Create(p)` of a pointer, which a call takes as what it points to.
+		// (The checks write this name.)
+		public static Variant __OfPointer<T>(T* val)
+		{
+			T* copy = val;
+			return CreateFromPtr(typeof(T*), &copy);
 		}
 
 		public static Variant Create<T>(T val)
@@ -143,8 +200,10 @@ namespace System
 
 		public void Dispose() mut
 		{
-			if (mType != null && SizeOf(mType) > sizeof(int) * 2) Internal.StdFree((void*)mData[0]);
+			if (mOwned) Internal.StdFree(mAt);
 			mType = null;
+			mAt = null;
+			mOwned = false;
 		}
 	}
 
@@ -307,17 +366,37 @@ namespace System
 		{
 			void* place = ReflectCalls.Ask(mQuery, ReflectCalls.cStatic);
 			if (place != null) return place;
-			if (target == null || !ReflectCalls.Takes(DeclaringType, target.GetType())) return null;
-			return (uint8*)ReflectCalls.Data(target) + mOffset;
+			if (target == null) return null;
+			Object o = target;
+			return In(ReflectCalls.Find(DeclaringType, ref o));
+		}
+		void* Place(Variant target)
+		{
+			void* place = ReflectCalls.Ask(mQuery, ReflectCalls.cStatic);
+			if (place != null) return place;
+			Variant v = target;
+			return In(ReflectCalls.Find(DeclaringType, ref v));
+		}
+		void* In(void* at)
+		{
+			if (at == null) return null;
+			uint8* of = (uint8*)at;
+			if (DeclaringType.IsObject) of = *(uint8**)at;
+			return of == null ? null : of + mOffset;
 		}
 
-		public Result<Variant> GetValue(Object target)
+		Result<Variant> ValueAt(void* p, bool own)
 		{
-			void* p = Place(target);
 			Type type = FieldType;
 			if (p == null || type == null) return .Err;
-			return .Ok(Variant.CreateFromPtr(type, p));
+			return .Ok(own ? Variant.CreateFromPtr(type, p) : Variant.CreateReference(type, p));
 		}
+
+		public Result<Variant> GetValue(Object target) => ValueAt(Place(target), true);
+		public Result<Variant> GetValue(Variant target) => ValueAt(Place(target), true);
+		// N45: the field itself, which a `ref` parameter changes.
+		public Result<Variant> GetValueReference(Object target) => ValueAt(Place(target), false);
+		public Result<Variant> GetValueReference(Variant target) => ValueAt(Place(target), false);
 
 		public Result<void> GetValue<T>(Object target, out T val)
 		{
@@ -336,21 +415,32 @@ namespace System
 			return .Ok(val);
 		}
 
+		Result<void> Put(void* p, void* from)
+		{
+			Type type = FieldType;
+			if (p == null || type == null || from == null) return .Err;
+			Internal.MemMove(p, from, type.IsObject ? sizeof(void*) : type.Size);
+			return .Ok;
+		}
 		public Result<void> SetValue(Object target, Object value)
 		{
-			void* p = Place(target);
-			Type type = FieldType;
-			if (p == null || type == null) return .Err;
-			if (value == null)
-			{
-				if (!type.IsObject) return .Err;
-				*(void**)p = null;
-				return .Ok;
-			}
-			if (!ReflectCalls.Takes(type, value.GetType())) return .Err;
-			if (type.IsObject) *(void**)p = Internal.UnsafeCastToPtr(value);
-			else Internal.MemCpy(p, ReflectCalls.Data(value), type.Size);
-			return .Ok;
+			Object o = value;
+			return Put(Place(target), ReflectCalls.Find(FieldType, ref o));
+		}
+		public Result<void> SetValue(Object target, Variant value)
+		{
+			Variant v = value;
+			return Put(Place(target), ReflectCalls.Find(FieldType, ref v));
+		}
+		public Result<void> SetValue(Variant target, Object value)
+		{
+			Object o = value;
+			return Put(Place(target), ReflectCalls.Find(FieldType, ref o));
+		}
+		public Result<void> SetValue(Variant target, Variant value)
+		{
+			Variant v = value;
+			return Put(Place(target), ReflectCalls.Find(FieldType, ref v));
 		}
 	}
 
@@ -381,39 +471,55 @@ namespace System
 			case NotCallable;
 		}
 
-		// Calls the method: `target` is the object (a boxed struct for a struct's
-		// method) or null for a static one. Each argument must be of its
-		// parameter's type; that of a `ref` is a box, whose value is changed.
+		// Calls the method: `target` is the object (a struct or a pointer to one
+		// for a struct's method) or null for a static one. Each argument must be
+		// of its parameter's type, or a pointer to that; a `ref` changes the box
+		// or what the pointer is to.
 		public Result<Variant, CallError> Invoke(Object target, params Object[] args)
 		{
-			if (ReflectCalls.Ask(mQuery, ReflectCalls.cCallable) == null) return .Err(.NotCallable);
 			if (args.Count != mParamCount || mParamCount > 16) return .Err(.ParamCount);
+			Object o = target;
+			void*[16] places = default;
+			Object[16] refs = default;
+			for (int32 i < mParamCount)
+			{
+				refs[i] = args[i];
+				places[i] = ReflectCalls.Find(GetParamType(i), ref refs[i]);
+				if (places[i] == null) return .Err(.InvalidArgument(i));
+			}
+			return Call(target == null ? null : ReflectCalls.Find(DeclaringType, ref o), &places);
+		}
+		// N45: the same of variants: `.()` for a static method.
+		public Result<Variant, CallError> Invoke(Variant target, params Variant[] args)
+		{
+			if (args.Count != mParamCount || mParamCount > 16) return .Err(.ParamCount);
+			Variant of = target;
+			void*[16] places = default;
+			Variant[16] copies = default;
+			for (int32 i < mParamCount)
+			{
+				copies[i] = args[i];
+				places[i] = ReflectCalls.Find(GetParamType(i), ref copies[i]);
+				if (places[i] == null) return .Err(.InvalidArgument(i));
+			}
+			return Call(of.mType == null ? null : ReflectCalls.Find(DeclaringType, ref of), &places);
+		}
+
+		Result<Variant, CallError> Call(void* target, void*[16]* places)
+		{
+			if (ReflectCalls.Ask(mQuery, ReflectCalls.cCallable) == null) return .Err(.NotCallable);
 			void* self = null;
 			if (!IsStatic)
 			{
-				if (target == null || !ReflectCalls.Takes(DeclaringType, target.GetType())) return .Err(.InvalidTarget);
-				self = ReflectCalls.Data(target);
-			}
-			void*[16] places = default;
-			void*[16] refs = default;
-			for (int32 i < mParamCount)
-			{
-				Type type = GetParamType(i);
-				Object arg = args[i];
-				if (type == null || (arg == null ? !type.IsObject : !ReflectCalls.Takes(type, arg.GetType()))) return .Err(.InvalidArgument(i));
-				if (type.IsObject)
-				{
-					refs[i] = Internal.UnsafeCastToPtr(arg);
-					places[i] = &refs[i];
-				}
-				else places[i] = ReflectCalls.Data(arg);
+				if (target == null) return .Err(.InvalidTarget);
+				self = DeclaringType.IsObject ? *(void**)target : target;
 			}
 			Type type = ReturnType;
 			int size = type == null ? 0 : (type.IsObject ? sizeof(void*) : type.Size);
 			int[16] small = default;
 			void* ret = size > sizeof(int) * 16 ? Internal.StdMalloc(size) : &small;
 			let call = (function void*(int32, void*, void*, void*))mQuery;
-			call(ReflectCalls.cInvoke, self, &places, ret);
+			call(ReflectCalls.cInvoke, self, places, ret);
 			Variant result = .();
 			if (type != null) result = Variant.CreateFromPtr(type, ret);
 			if (size > sizeof(int) * 16) Internal.StdFree(ret);

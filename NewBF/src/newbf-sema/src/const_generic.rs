@@ -43,6 +43,8 @@ struct CgMethod {
     /// `params T[C] x`: the parameter's index and `C`'s index in `gparams`.
     params_const: Option<(usize, usize)>,
     nparams: usize,
+    /// N45: the last takes any number (`params Span<T> rest`).
+    variadic: bool,
     /// N35: value parameters whose type is a const parameter (`C expr` with
     /// `where C : const String`): index, index in `gparams`, the type's and
     /// the name's range, the type behind `const`.
@@ -180,6 +182,7 @@ fn index_type(td: &TypeDecl, src: &str, fi: usize, out: &mut HashMap<String, Vec
                     wheres,
                     params_const,
                     nparams: params.len(),
+                    variadic: params.last().is_some_and(|p| matches!(p.modifier, Some((ParamModifier::Params, _)))),
                     vals,
                 });
             }
@@ -241,6 +244,11 @@ fn const_value(t: &AstType, src: &str) -> Option<String> {
 
 /// N35: the value of a const parameter given by a literal value argument.
 fn literal_value(e: &Expr, src: &str) -> Option<String> {
+    // (N45: `F((-4))`, as a copy has its `V`.)
+    let e = match e {
+        Expr::Paren { inner, .. } => inner,
+        e => e,
+    };
     let lit = match e {
         Expr::Unary { operand, .. } => &**operand,
         e => e,
@@ -283,7 +291,7 @@ fn find_calls(e: &Expr, src: &str, methods: &HashMap<String, Vec<CgMethod>>, out
                 continue;
             }
             values[gi] = Some((args.len() - pi).to_string());
-        } else if !m.vals.is_empty() && args.len() == m.nparams {
+        } else if !m.vals.is_empty() && (args.len() == m.nparams || m.variadic && args.len() + 1 >= m.nparams && m.vals.iter().all(|p| p.index + 1 < m.nparams)) {
             for p in &m.vals {
                 values[p.gi] = literal_value(&args[p.index], src);
             }
@@ -349,6 +357,24 @@ fn clone_text(m: &CgMethod, src: &str, new_name: &str, values: &[String]) -> Str
         let (lo, hi) = (m.lo + t.span.lo as usize, m.lo + t.span.hi as usize);
         if t.kind == TokenKind::LineComment {
             edits.push((lo, hi, " ".to_string()));
+            continue;
+        }
+        // N45: `{C}` in a `$"…"`.
+        if t.kind == TokenKind::InterpStr {
+            let mut text = src[lo..hi].to_string();
+            for (name, v) in &binds {
+                let hole = format!("{{{name}}}");
+                let mut from = 0;
+                while let Some(i) = text[from..].find(&hole).map(|i| from + i) {
+                    let twice = text[..i].len() - text[..i].trim_end_matches('{').len();
+                    from = i + hole.len();
+                    if twice % 2 == 0 {
+                        text.replace_range(i + 1..from - 1, v);
+                        from = i + v.len() + 2;
+                    }
+                }
+            }
+            edits.push((lo, hi, text));
             continue;
         }
         if t.kind != TokenKind::Ident || matches!(before, TokenKind::Dot | TokenKind::QuestionDot) {

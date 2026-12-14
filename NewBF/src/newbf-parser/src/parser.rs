@@ -3015,7 +3015,10 @@ impl<'a> Parser<'a> {
         let name = if self.at(TokenKind::LParen) {
             let pat = self.cur().span;
             self.bump(); // (
-            while !self.at(TokenKind::RParen) && !self.at(TokenKind::Eof) {
+            // (N45: `(a, (b, c))`, which the checks take apart.)
+            let mut deep = 0;
+            while !(deep == 0 && self.at(TokenKind::RParen)) && !self.at(TokenKind::Eof) && !self.at(TokenKind::Semicolon) {
+                deep += i32::from(self.at(TokenKind::LParen)) - i32::from(self.at(TokenKind::RParen));
                 self.bump();
             }
             self.expect(TokenKind::RParen, "`)` to close destructuring pattern");

@@ -527,3 +527,19 @@ struct __NewBFPointer {
 		NumberFormat.AppendHex(strBuffer, v & 0xFFFFFFFF, 8, true);
 	}
 }
+
+// N45: a pointer in an `Object` or an interface, as upstream's
+// System.Pointer<T>. The checks put it around the pointer. It has the
+// interfaces of a struct that it points to, which then act on that struct.
+struct __NewBFPtr<T> : IHashable {
+	public T* mVal;
+	char8* mType;
+	public static __NewBFPtr<T> Of(T* p, char8* type) { __NewBFPtr<T> r = .(); r.mVal = p; r.mType = type; return r; }
+	public static T* In(Object o) {
+		if (o == null) { return null; }
+		if (!(o is __NewBFPtr<T>)) { Runtime.FatalError("Unable to cast the object to a pointer of this type"); }
+		return ((__NewBFPtr<T>)o).mVal;
+	}
+	public int GetHashCode() { return (int)(void*)mVal; }
+	public override void ToString(String strBuffer) { __NewBFPointer((void*)mVal, mType).ToString(strBuffer); }
+}

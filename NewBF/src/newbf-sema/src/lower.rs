@@ -206,6 +206,8 @@ struct StructTable {
     /// N42: those of them that a struct has from its base, and the base that
     /// declares each: its methods are the ones the interface means.
     base_ifaces: HashMap<(StructId, StructId), StructId>,
+    /// N45: each `__NewBFPtr<S>` that has the interfaces of `S`.
+    ptr_ifaces: HashSet<StructId>,
     /// N23: value struct id -> its box class `S$box` (`$header`, `$value`),
     /// which implements the struct's interfaces through `$boxthunk`s.
     boxes: HashMap<StructId, StructId>,
@@ -387,6 +389,13 @@ struct StructTable {
     /// N45: calls of a generic method that the class given has none of: its
     /// interfaces may (name, type arguments, class, number of arguments).
     late_gen: Vec<(String, Vec<IrType>, StructId, Option<usize>)>,
+    /// N45: the methods of generic types' instances whose `where` clauses ask
+    /// for an interface, which are looked at again when it is known who has
+    /// which: the type, where the name is (its file and place), the method's
+    /// name and symbol.
+    unsure_methods: Vec<(StructId, u32, u32, String, String)>,
+    /// N45: every interface asked for counts as there.
+    assume_ifaces: std::cell::Cell<bool>,
     /// N45: the generic methods of interfaces that are called: each class
     /// that has the interface needs its own.
     iface_gens: Vec<(StructId, String, Vec<IrType>)>,
@@ -1257,6 +1266,20 @@ impl StructTable {
         //     `Member::Method` arm during the member fill above.
         fill_iface_members(files, &monos, &mut t);
         collect_iface_bases(files, &monos, &gexts, &mut t);
+        for (id, file, lo, name, sym) in std::mem::take(&mut t.unsure_methods) {
+            let absent = monos.iter().filter(|m| m.0 == id).any(|(_, decl, src, env)| {
+                let _sg = crate::scope::enter_decl(decl);
+                let of = |m: &&Member| matches!(m, Member::Method { name, .. } if name.file.0 == file && name.lo == lo);
+                decl.members.iter().find(of).is_some_and(|m| method_is_absent(decl, m, src, env, &t))
+            });
+            if absent {
+                t.absent_methods.insert((id, file, lo));
+                if let Some(all) = t.methods[id.0 as usize].get_mut(&name) {
+                    all.retain(|m| m.full_name != sym);
+                }
+                t.methods[id.0 as usize].retain(|_, v| !v.is_empty());
+            }
+        }
         mint_struct_boxes(&mut t);
         mint_enum_boxes(&mut t);
         t.lambda_ends = files.iter().any(|f| f.src.contains("__NewBFLambdaEnd.Of<"));
@@ -1675,6 +1698,13 @@ fn gen_shapes_of(gmethods: &GenMethodDecls) -> HashMap<String, Vec<GenShape>> {
             let Member::Method { generic_params, params, constraints, .. } = m else {
                 continue;
             };
+            // N45: `F<V>(V n) where V : const int` is written out by the
+            // checks for each constant; it is none for anything else.
+            if constraints.iter().any(|w| {
+                crate::const_type::is_const_where(w, src) && params.iter().any(|p| p.ty.span().text(src) == w.name.text(src))
+            }) {
+                continue;
+            }
             let from = generic_params
                 .iter()
                 .map(|gp| {
@@ -4225,6 +4255,19 @@ fn methods_up<'t>(t: &'t StructTable, id: StructId, name: &str) -> Option<&'t Ve
 fn mint_struct_boxes(t: &mut StructTable) {
     t.object = t.by_name.raw("Object").copied();
     inherit_struct_ifaces(t);
+    // N45: a pointer's are also those of the struct that it points to.
+    for (id, of, env) in t.monos.clone() {
+        let Some(&(_, IrType::Struct(to))) = env.first().filter(|_| of == "__NewBFPtr") else { continue };
+        for i in t.struct_ifaces.get(&to).cloned().unwrap_or_default() {
+            let have = t.struct_ifaces.entry(id).or_default();
+            if !have.contains(&i) {
+                have.push(i);
+                let of = t.base_ifaces.get(&(to, i)).copied().unwrap_or(to);
+                t.base_ifaces.insert((id, i), of);
+                t.ptr_ifaces.insert(id);
+            }
+        }
+    }
     let mut sids: Vec<StructId> = t.struct_ifaces.keys().copied().collect();
     let mut asked: HashSet<StructId> = HashSet::default();
     for (key, elem) in EXTRA_BOXES.with(|e| e.borrow().clone()) {
@@ -4401,6 +4444,18 @@ fn note_value_type((global, name, struct_id, size, flags): ValueTypeSpec) -> Str
     global
 }
 
+/// N45: the `Type` of the pointer that `ty` holds, as `typeof(int*)` makes it.
+fn pointer_type_spec(structs: &StructTable, ty: IrType) -> Option<ValueTypeSpec> {
+    let IrType::Struct(sid) = ty else { return None };
+    let (_, _, env) = structs.monos.iter().find(|m| m.0 == sid && m.1 == "__NewBFPtr")?;
+    let (key, name) = match env.first()?.1 {
+        IrType::Void => ("void".to_string(), "void".to_string()),
+        IrType::Ref(id) => (type_global_name(&structs.prefixes[id.0 as usize]), structs.defs[id.0 as usize].name.clone()),
+        t => value_type_spec(structs, t).map(|s| (s.0, newbf_ir::user_name(&s.1).into_owned()))?,
+    };
+    Some((format!("{key}*$vtype"), format!("{name}*"), None, 8, 16))
+}
+
 /// N36: `GetType()` of a box is the type of its value.
 fn note_box_types(structs: &StructTable, m: &mut Module) {
     let mut boxes: Vec<(&StructId, &(String, IrType))> = structs.box_vals.iter().collect();
@@ -4409,6 +4464,8 @@ fn note_box_types(structs: &StructTable, m: &mut Module) {
         let spec = if structs.enums.contains_key(key.as_str()) {
             enum_type_spec(structs, key)
         } else if let Some(spec) = named_type_spec(key) {
+            spec
+        } else if let Some(spec) = pointer_type_spec(structs, *ty) {
             spec
         } else {
             value_type_spec(structs, *ty).unwrap_or_else(|| (format!("{key}$vtype"), "delegate".to_string(), None, 16, 0))
@@ -4741,6 +4798,13 @@ fn emit_box_thunks(structs: &StructTable, m: &mut Module) {
                 let params = sig.params.iter().map(|t| IrParam { name: None, ty: *t }).collect();
                 let mut fb = FunctionBuilder::new(sig.full_name.clone(), params, sig.ret);
                 let mut p = fb.field_addr(Value::Param(0), bid, 1);
+                // (What a pointer points to.)
+                if let IrType::Struct(sid) = structs.defs[bid.0 as usize].fields[1].ty
+                    && structs.ptr_ifaces.contains(&sid)
+                    && sig.full_name.ends_with(&format!("$boxthunk${}", sid.0))
+                {
+                    p = fb.load(p, IrType::Ptr);
+                }
                 if let Some((en, ty)) = of_enum(&bid)
                     && !structs.enum_methods.raw(en).is_some_and(|ms| ms.iter().any(|m| m.sym == orig && m.is_mut))
                 {
@@ -8015,7 +8079,7 @@ fn fill_fields_at(
             }
             // N8: any other initializer runs in the type's `$finit`.
             else if let Some(e) = init
-                && (!is_default_expr(e, src) || matches!((e, ty), (Expr::Call { .. }, AstType::Nullable { .. })))
+                && (!is_default_expr(e, src) || matches!(e, Expr::Call { args, .. } if args.iter().any(|a| a.span().text(src) != ty.span().text(src))))
                 && !matches!(e, Expr::Ident(q) if q.text(src) == "?")
             {
                 t.field_init_dyn
@@ -8300,7 +8364,16 @@ fn fill_members_at(
                 if !generic_params.is_empty() {
                     continue;
                 }
+                let mut unsure = false;
                 if !env.is_empty() && method_is_absent(td, m, src, env, t) {
+                    let alone = |o: &Member| !matches!(o, Member::Method { name: n, .. } if n.text(src) == name.text(src) && n.lo != name.lo);
+                    if td.kind != TypeKind::Extension && td.members.iter().all(alone) {
+                        t.assume_ifaces.set(true);
+                        unsure = !method_is_absent(td, m, src, env, t);
+                        t.assume_ifaces.set(false);
+                    }
+                }
+                if !unsure && !env.is_empty() && method_is_absent(td, m, src, env, t) {
                     t.absent_methods.insert((id, name.file.0, name.lo));
                     continue;
                 }
@@ -8427,6 +8500,9 @@ fn fill_members_at(
                 if c_rest {
                     let ret = lower_value_ty(return_ty, src, t, env);
                     t.c_rest.insert(full_name.clone(), (ps[..ps.len() - 1].to_vec(), ret));
+                }
+                if unsure {
+                    t.unsure_methods.push((id, name.file.0, name.lo, nm.clone(), full_name.clone()));
                 }
                 let sig = MethodSig {
                     full_name,
@@ -8853,6 +8929,9 @@ fn iface_bound_is_met(b: &AstType, src: &str, env: TyEnv, arg: IrType, t: &Struc
         }
     }
     let IrType::Ref(iid) = lower_ty_env(b, src, t, env) else { return true };
+    if t.assume_ifaces.get() && is_interface(t, iid) {
+        return true;
+    }
     if !matches!(t.kinds[iid.0 as usize], StructKind::Interface) {
         return match arg {
             IrType::Ref(cid) => std::iter::successors(Some(cid), |c| t.bases[c.0 as usize]).any(|c| c == iid),
@@ -9036,7 +9115,7 @@ fn append_extension_fields(
             }
             // N9: any other initializer runs in this extension's `$finit$x…`.
             else if let Some(e) = init
-                && (!is_default_expr(e, src) || matches!((e, ty), (Expr::Call { .. }, AstType::Nullable { .. })))
+                && (!is_default_expr(e, src) || matches!(e, Expr::Call { args, .. } if args.iter().any(|a| a.span().text(src) != ty.span().text(src))))
                 && !matches!(e, Expr::Ident(q) if q.text(src) == "?")
             {
                 let suffix = ext_finit_suffix(td);
@@ -12810,7 +12889,7 @@ fn rewrite_generators(inputs: &[(&str, &CompUnit)]) -> Vec<(usize, String, CompU
     // N35 the mixins whose text must be computed, also in those copies.
     // N36: before them all, the types nested in generic ones become generic
     // themselves (nested_lift.rs); twice, for a type nested in such a type.
-    let stages: [fn(&[(&str, &CompUnit)]) -> Vec<Vec<(usize, usize, String)>>; 8] = [
+    let stages: [fn(&[(&str, &CompUnit)]) -> Vec<Vec<(usize, usize, String)>>; 9] = [
         |inputs| {
             let mut edits = crate::iface_ext::iface_ext_edits(inputs);
             for (into, e) in edits.iter_mut().zip(crate::iface_ext::prim_ext_edits(inputs)) {
@@ -12836,6 +12915,8 @@ fn rewrite_generators(inputs: &[(&str, &CompUnit)]) -> Vec<(usize, String, CompU
             edits
         },
         crate::const_generic::const_generic_edits,
+        // (N45: `Compiler.Mixin(scope $"b += {C};")` in such a copy.)
+        crate::mixin_fold::mixin_edits,
         |inputs| {
             crate::mixin_fold::computed_edits(inputs, &|name| {
                 let dot = format!(".{name}");
@@ -17750,6 +17831,8 @@ struct Lowerer<'a> {
     cast_name: Option<(Span, Option<String>)>,
     /// N42: a comparison of a `typeof` with that of a type that is no pointer.
     typeof_side: Option<Span>,
+    /// N45: the call that comes next is of a method that is not generic.
+    only_plain: bool,
     box_line: u32,
     left_early: bool,
     /// In-scope local (nested) functions: name → (emitted symbol, return type,
@@ -17965,6 +18048,7 @@ impl<'a> Lowerer<'a> {
             written_targs: None,
             cast_name: None,
             typeof_side: None,
+            only_plain: false,
             box_line: 0,
             left_early: false,
             local_fns: HashMap::default(),
@@ -23438,6 +23522,13 @@ impl<'a> Lowerer<'a> {
     #[allow(clippy::borrowed_box, clippy::ptr_arg)]
     fn call_expr(&mut self, e: &Expr, span: &Span, callee: &Box<Expr>, args: &Vec<Expr>, src: &str) -> (Value, IrType) {
             self.opaque_targs(callee, src);
+            if let Some(closer) = self.closer_plain(callee, src) {
+                let was = std::mem::replace(&mut self.only_plain, true);
+                let r = self.expr(&Expr::Call { span: *span, callee: Box::new(closer), args: args.clone() }, src);
+                self.only_plain = was;
+                return r;
+            }
+            let only_plain = std::mem::take(&mut self.only_plain);
             // N31: `f.Invoke(args)` on a `function`/`delegate` local or
             // parameter is `f(args)`.
             if let Expr::Member { base, name, conditional: false, .. } = &**callee
@@ -23756,7 +23847,9 @@ impl<'a> Lowerer<'a> {
             // (`Max(a, b)`): infer them from the arguments, exactly as the
             // collector did, unless an ordinary method of that name is in
             // reach (it wins, as a non-generic overload does upstream).
-            if let Some(r) = self.try_inferred_generic_call(callee, args, src) {
+            if !only_plain
+                && let Some(r) = self.try_inferred_generic_call(callee, args, src)
+            {
                 return r;
             }
             // N25: `Span<int32>(arr)` — a generic value struct called by
@@ -33765,6 +33858,7 @@ impl<'a> Lowerer<'a> {
             let t = targ_ty(a, src, self.structs, self.env);
             let is = |k: &str| match t {
                 IrType::Ptr => k == "ptr",
+                IrType::Struct(id) if self.is_tuple_struct(id) => k == "tuple",
                 IrType::Ref(id) | IrType::Struct(id) => self.structs.defs[id.0 as usize].name.split('$').next() == Some(k),
                 _ => false,
             };
@@ -33773,6 +33867,39 @@ impl<'a> Lowerer<'a> {
                 self.diag_at(base.span(), src, &format!("which `{n}` is meant here depends on what `{}` is, and there is a closer one for this type, which NewBF cannot choose here", a.span().text(src)));
             }
         }
+    }
+
+    /// N45: `F/*?typeof(T) == typeof(int)?F*/ /*!…*/<T>(v)`: the checks took the
+    /// `F` for any `T`, and there is an `F(int)`, which is meant where `T` is
+    /// `int` in this instance. (The comment is said to have it by its place.)
+    fn closer_plain(&mut self, callee: &Expr, src: &str) -> Option<Expr> {
+        let Expr::Generic { base, args, .. } = callee else { return None };
+        let end = args.first()?.span().lo as usize;
+        let before = src.get(..end)?.trim_end().strip_suffix('<')?.strip_suffix("*/")?;
+        let before = before[..before.rfind("/*!")?].strip_suffix("*/")?;
+        let from = before.rfind("/*?")? + 3;
+        let mut at = from;
+        for one in before[from..].split('|') {
+            let (met, name) = one.rsplit_once('?')?;
+            let (cond, _) = newbf_parser::parse_expr(met, FileId(0));
+            let was = self.typeof_side.replace(Span { lo: 0, hi: met.len() as u32, file: FileId(0) });
+            let holds = self.known_types(&cond, met);
+            self.typeof_side = was;
+            if holds == Some(true) && name == "!" {
+                let n = base.span().text(src);
+                self.diag_at(base.span(), src, &format!("which `{n}` is meant here depends on the types it is given, and there is a closer one for these, which NewBF cannot choose here"));
+                return None;
+            }
+            if holds == Some(true) {
+                let name = Span { lo: (at + met.len() + 1) as u32, hi: (at + met.len() + 1 + name.len()) as u32, ..base.span() };
+                return Some(match &**base {
+                    Expr::Member { span, base, conditional, .. } => Expr::Member { span: *span, base: base.clone(), name, conditional: *conditional },
+                    _ => Expr::Ident(name),
+                });
+            }
+            at += one.len() + 1;
+        }
+        None
     }
 
     /// N42: what a condition of `typeof(A) == typeof(B)` is, where both types
@@ -37301,6 +37428,10 @@ impl<'a> Lowerer<'a> {
     /// a property, an indexer) its field of the tuple.
     fn tuple_assign(&mut self, elems: &[Expr], value: &Expr, src: &str) -> (Value, IrType) {
         let (v, vt) = self.expr(value, src);
+        self.tuple_parts_assign(elems, v, vt, value, src)
+    }
+
+    fn tuple_parts_assign(&mut self, elems: &[Expr], v: Value, vt: IrType, value: &Expr, src: &str) -> (Value, IrType) {
         let IrType::Struct(id) = vt else {
             self.diag_at(value.span(), src, "a tuple assignment needs a tuple value");
             return (v, vt);
@@ -37331,6 +37462,10 @@ impl<'a> Lowerer<'a> {
                     self.bind(name.text(src), local, bt, pe);
                 }
                 Expr::Ident(n) if n.text(src) == "_" => {}
+                // N45: `(a, (b, c)) = t`
+                Expr::Tuple { elems, .. } => {
+                    self.tuple_parts_assign(elems, fv, fty, value, src);
+                }
                 other => {
                     let _ = self.assign_value(AssignOp::Assign, other, fv, fty, src);
                 }
@@ -37993,7 +38128,7 @@ impl<'a> Lowerer<'a> {
                 return self.box_value(v, t, &key, None).0;
             }
             if t == IrType::Ptr && !self.explicit_conv && !matches!(v, Value::Const(_)) {
-                self.diag_here("NewBF cannot box a pointer or an array into an `Object`");
+                self.diag_here("NewBF cannot box a pointer or an array into an `Object` here");
             }
             return v;
         }
