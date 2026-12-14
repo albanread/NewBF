@@ -383,6 +383,11 @@ mod tests {
         fn read(dir: &std::path::Path, ext: &str, out: &mut Vec<(String, String)>) {
             for e in std::fs::read_dir(dir).unwrap() {
                 let p = e.unwrap().path();
+                // (The language server lowers nothing: a name in it, or in its
+                // tests, is no call that the compiler makes.)
+                if p.ends_with("newbf-lsp") || p.ends_with("newbf-driver/tests/lsp.rs") {
+                    continue;
+                }
                 if p.is_dir() {
                     read(&p, ext, out);
                 } else if p.extension().and_then(|x| x.to_str()) == Some(ext) && !p.ends_with("newbf-corlib/src/lib.rs") {
