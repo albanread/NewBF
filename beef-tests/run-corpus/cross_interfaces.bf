@@ -52,7 +52,7 @@ class Program {
 		int8 ss = -127; ss >>= 1; T("ss", ss == -64);
 		uint8 no = 0x0F; T("not", (uint8)~no == 0xF0 && (no ^ 0xFF) == 0xF0);
 		int64 big = 0x7FFFFFFFFFFFFFFF; big++; T("big", big < 0);
-		T("cmpmix", (uint32)1 > (int32)-1 && (uint8)200 > 100 && (int8)-1 < (uint8)1);
+		T("cmpmix", (int64)(uint32)1 > (int32)-1 && (uint8)200 > 100 && (int8)-1 < (uint8)1);
 		float f0 = 3; int i0 = 2; T("fi", f0 / i0 == 1.5f && i0 / f0 < 0.67f && (int)(f0 * i0) == 6);
 		double dd = 1e15 + 0.5; T("dd", (int64)dd == 1000000000000000);
 		T("chm", (char8)('a' + 1) == 'b' && 'z' - 'a' == 25 && (int)'0' == 48);

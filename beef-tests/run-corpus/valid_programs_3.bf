@@ -240,7 +240,7 @@ namespace P4
 			v = (Level)((uint8)v + 8); if (v != .High) return 16;
 			Flags f = .A; f |= .C; if (f != (.A | .C) || !f.HasFlag(.C) || f.HasFlag(.B)) return 17;
 			f &= ~.A; if (f != .C || (f & .AB) != 0 || Flags.All != (.A | .B | .C)) return 18;
-			if (cI32 + 1 >= 0 || cI64 < 0 || cI16 != 16384 || cU16 + 1 != 65536) return 19;
+			if (cI32 + 1 >= 0 || cI64 < 0 || cI16 != 16384 || (int)cU16 + 1 != 65536) return 19;
 			float fl = 1; double d = 2; fl += 3; d *= fl; if (d != 8) return 20;
 			d = 7 / 2; if (d != 3) return 21;
 			d = 7 / 2.0; if (d != 3.5) return 22;

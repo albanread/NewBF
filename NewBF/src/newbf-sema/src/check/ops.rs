@@ -38,6 +38,20 @@ fn fold(op: BinOp, a: i128, b: i128) -> Option<i128> {
     })
 }
 
+/// N44: what the right side of `l op r` is wanted as, where the whole is
+/// wanted as `want`: what the left one is, or `want` where that is wider
+/// (upstream's `rightWantType`).
+pub fn right_want(op: BinOp, l: &Val, want: &Ty) -> Ty {
+    let Ty::Prim(a) = l.ty else { return want.clone() };
+    match want {
+        _ if matches!(op, BinOp::Shl | BinOp::Shr) => Ty::Unknown,
+        _ if l.untyped && !matches!(want, Ty::Prim(w) if l.k.is_some_and(|k| w.is_int() && w.holds(k))) => Ty::Unknown,
+        _ if l.untyped => want.clone(),
+        Ty::Prim(w) if w.is_int() && a.is_int() && w.size() > a.size() && matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul) => want.clone(),
+        _ => l.ty.clone(),
+    }
+}
+
 /// What an operator can do with a type that has none of its own.
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
@@ -50,6 +64,11 @@ enum Kind {
 }
 
 impl<'a> Index<'a> {
+    /// `a op b` of two constants.
+    pub fn folded(&self, op: BinOp, a: Option<i128>, b: Option<i128>) -> Option<i128> {
+        fold(op, a?, b?)
+    }
+
     /// `l op r`, where a value of type `want` is expected.
     pub fn binary(&self, op: BinOp, l: &Val, r: &Val, want: &Ty, within: Option<usize>) -> Val {
         if let Some(t) = self.by_symbol(op, l, r) {
@@ -86,12 +105,6 @@ impl<'a> Index<'a> {
 
     #[allow(clippy::too_many_arguments)]
     fn prims(&self, op: BinOp, l: &Val, a: Prim, r: &Val, b: Prim, want: &Ty, within: Option<usize>) -> Ty {
-        // N43: the 1 of `u - 1` is of the type of `u`. (Where an `Object` is
-        // wanted upstream has a `uint8` of it.)
-        let b = match r.k {
-            Some(k) if op == BinOp::Sub && *want == Ty::Void && r.untyped && !l.untyped && a.is_int() && a.holds(k) => a,
-            _ => b,
-        };
         if matches!(op, BinOp::Shl | BinOp::Shr) {
             // (A number alone is shifted as what is wanted.)
             return match want {
@@ -99,6 +112,31 @@ impl<'a> Index<'a> {
                 _ => l.ty.clone(),
             };
         }
+        // N44: a whole number alone is of the type that it is wanted as, and
+        // else of the other's, before all else (`FixIntUnknown`).
+        let alone = |v: &Val, of: Prim| v.untyped && of.is_int() && v.k.is_some_and(|k| of.holds(k));
+        let (mut a, mut b) = (a, b);
+        let mut open = (l.untyped, r.untyped);
+        let number = open.1;
+        if l.untyped != r.untyped {
+            if let Ty::Prim(w) = want
+                && alone(l, *w)
+            {
+                (a, open.0) = (*w, false);
+            }
+            if let Ty::Prim(w) = right_want(op, l, want)
+                && alone(r, w)
+            {
+                (b, open.1) = (w, false);
+            }
+            if open.0 && !open.1 && alone(l, b) {
+                (a, open.0) = (b, false);
+            } else if open.1 && !open.0 && alone(r, a) {
+                (b, open.1) = (a, false);
+            }
+        }
+        let typed = |v: &Val, p: Prim, open: bool| if v.untyped && !open { Val { ty: Ty::Prim(p), untyped: false, ..v.clone() } } else { v.clone() };
+        let (l, r) = (&typed(l, a, open.0), &typed(r, b, open.1));
         if a != b
             && let Ty::Prim(w) = want
             && (w.is_int() || w.is_float())
@@ -119,6 +157,9 @@ impl<'a> Index<'a> {
                     Ty::Prim(w) => w.is_signed() || a.is_char(),
                     // (Nothing is wanted.)
                     Ty::Void => true,
+                    // (Where an `Object` is wanted upstream has a `uint8` of
+                    // `u - 1`.)
+                    _ if number => return l.ty.clone(),
                     // (What was expected is not always known here.)
                     _ => return Ty::Unknown,
                 };
@@ -170,6 +211,57 @@ impl<'a> Index<'a> {
     /// the same; `None` when neither has one.
     /// N43: whether no `l op r` can be, whatever the values are: upstream's
     /// `PerformBinaryOperation`, where it fails for the types alone.
+    /// N44: whether `l op r` mixes numbers with and without a sign, or a
+    /// character and such a number, in a way that upstream has no operator
+    /// for, where `want` is wanted (`Ty::Void`: nothing is).
+    pub fn signs_clash(&self, op: BinOp, l: &Val, r: &Val, want: &Ty, within: Option<usize>) -> bool {
+        let (Ty::Prim(a), Ty::Prim(b)) = (&l.ty, &r.ty) else { return false };
+        let (mut a, mut b) = (*a, *b);
+        let whole = |p: Prim| p.is_int() || p.is_char();
+        if !whole(a) || !whole(b) || matches!(op, BinOp::Shl | BinOp::Shr) || l.untyped && r.untyped {
+            return false;
+        }
+        // (A constant is taken as what it fits in; a character one is not
+        // worked out here.)
+        let fits = |v: &Val, of: Prim| match v.k {
+            Some(k) => of.holds(k) || of.is_char() && k >= 0,
+            None => v.constant,
+        };
+        if l.untyped && fits(l, b) || r.untyped && fits(r, a) {
+            return false;
+        }
+        if l.untyped {
+            a = Prim::Int;
+        }
+        if r.untyped {
+            b = Prim::Int;
+        }
+        if a == b || a.size() == b.size() && a.is_signed() == b.is_signed() && a.is_char() == b.is_char() {
+            return false;
+        }
+        match want {
+            Ty::Void => {}
+            Ty::Prim(_) => {
+                if [l, r].iter().all(|v| self.converts(v, want, within) != Tri::No) {
+                    return false;
+                }
+            }
+            // (Not known: only a fraction has room for both.)
+            _ if a.size().max(b.size()) == 8 => {}
+            _ => return false,
+        }
+        let equality = matches!(op, BinOp::Eq | BinOp::Ne);
+        if fits(r, a) && (r.k.is_some() || r.constant) || equality && (fits(l, b) && (l.k.is_some() || l.constant)) {
+            return false;
+        }
+        let rank = |p: Prim| p.size() + if p.is_char() { 256 } else { 0 };
+        let (of, other) = if rank(b) > rank(a) || rank(b) == rank(a) && !b.is_signed() { (b, a) } else { (a, b) };
+        if of.is_char() && other.is_int() && matches!(op, BinOp::Add | BinOp::Sub) {
+            return false;
+        }
+        !of.is_signed() && other.is_signed()
+    }
+
     pub fn no_binary(&self, op: BinOp, l: &Ty, r: &Ty) -> bool {
         use Kind::*;
         // An enum and a number: only `e + 1`, `e - 1`, and `== 0`.
@@ -280,6 +372,7 @@ impl<'a> Index<'a> {
                 (Object, Whole | Real | Bool) | (Whole | Real | Bool, Object) => !self.is_corlib(l, "Object") && !self.is_corlib(r, "Object"),
                 (Object, Struct) | (Struct, Object) => !(self.converts(&Val::of(l.clone()), r, None) != Tri::No || self.converts(&Val::of(r.clone()), l, None) != Tri::No),
                 (Pointer, Real | Bool) | (Real | Bool, Pointer) => true,
+                (Bool, Whole | Real) | (Whole | Real, Bool) => true,
                 (Struct, Whole | Real | Bool | Pointer) | (Whole | Real | Bool | Pointer, Struct) => true,
                 _ => false,
             },

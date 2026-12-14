@@ -11,10 +11,10 @@ class Program {
 	static int32 One(uint8 x) { return x; }
 	public static int32 Main() {
 		uint16 a = 5; int16 b = -6; int32 c = 7; uint32 d = 4000000000;
-		var e = a + 2; var f = c * 2000000000; var g = a + b; var h = d + c; var i = a + d;
+		var e = a + 2; var f = c * 2000000000; var g = (int)a + b; var h = (int)d + c; var i = a + d;
 		if (sizeof(decltype(e)) != 2 || sizeof(decltype(f)) != 4 || sizeof(decltype(g)) != 8 || sizeof(decltype(i)) != 4) return 1;
 		if (f != 1115098112 || g != -1 || h != 4000000007) return 2;
-		if (d < c || c - d > 0) return 3;
+		if ((int64)d < c || (int64)c - d > 0) return 3;
 		if (e.GetType() != typeof(uint16) || g.GetType() != typeof(int) || e.GetType() == typeof(int32)) return 4;
 		Result<uint16> r0 = 123; Result<int16> r1 = 2000;
 		var s = r0 + 2; var t = r0 + r1;

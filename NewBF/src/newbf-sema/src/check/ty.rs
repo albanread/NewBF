@@ -139,7 +139,19 @@ impl Prim {
         }
     }
 
-    /// Whether the number `n` has room in it.
+    /// Whether the whole number `n` is one of its values.
+    pub fn has_room(self, n: i128) -> bool {
+        let (lo, hi) = self.ends();
+        self.is_float() || self == Prim::Bool || n >= lo && n <= hi
+    }
+
+    /// The least and the greatest whole number of it.
+    pub fn ends(self) -> (i128, i128) {
+        let bits = self.size() * 8;
+        if self.is_signed() { (-(1i128 << (bits - 1)), (1i128 << (bits - 1)) - 1) } else { (0, (1i128 << bits) - 1) }
+    }
+
+    /// Whether the number `n` has room in it, where one is wanted.
     pub fn holds(self, n: i128) -> bool {
         if !self.is_int() {
             return self.is_float() || n == 0 && self.is_char();

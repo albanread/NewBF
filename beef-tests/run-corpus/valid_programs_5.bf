@@ -123,11 +123,11 @@ namespace P3
 			if (a != cLow || b + 55 != cHigh || (int)c + 1 != 32768 || d != 65535 || e >= 0 || f < 1) return 1;
 			i += a; i -= c; i <<= 2; i >>= 1; i ^= 0xFF; i &= ~1; i |= 4; j /= 3; j %= 1000; if (j != 845) return 2;
 			b = (uint8)(b + 100); if (b != 44) return 3; b++; b += 10; b = (.)(b * 2); if (b != 110) return 4;
-			if (I8(5) + U16(6) + I64(7) != 18 || F(2) * D(3) != 6) return 5;
+			if ((int)I8(5) + U16(6) + I64(7) != 18 || F(2) * D(3) != 6) return 5;
 			char8 ch = 'a'; ch++; ch += 2; if (ch != 'd') return 6; int at = ch - 'a'; if (at != 3) return 7; char8 up = (char8)('A' + at); if (up != 'D') return 8; char8 dg = (.)('0' + 7); if (dg - '0' != 7) return 9;
 			float q = 3; double r = q / 2; q *= 2.5f; r += 1; int t = (int)r; if (t != 2 || q != 7.5f || (int)(q + 0.5f) != 8) return 10;
 			int32 w = (int32)g; int64 x = w + g; if (w != 0 || x != 1099511627776) return 11; uint32 hash = 5381; for (let k in "ab".RawChars) hash = ((hash << 5) + hash) ^ (uint32)k; if (hash != ((5381 * 33) ^ 97) * 33 ^ 98) return 12;
-			if (h != uint64.MaxValue || int32.MaxValue + 1L != 2147483648 || cBig != int64.MaxValue || cMask != uint.MaxValue || cK / 1000 != 4 || cHalf != 0.5f) return 13;
+			if (h != uint64.MaxValue || (int64)int32.MaxValue + 1L != 2147483648 || cBig != int64.MaxValue || cMask != uint.MaxValue || cK / 1000 != 4 || cHalf != 0.5f) return 13;
 			int cnt = 0; for (int32 k = 10; k > 0; k -= 3) cnt++; for (uint8 k < 5) cnt++; if (cnt != 9 || sTab[1] != -2 || sTab[2] != int16.MaxValue) return 14;
 			bool big = a < 0 && b > 100 || false; if (!big || (big ? 1 : 2) != 1 || !(5 <=> 3 > 0)) return 15; var m = Math.Max(3, 4) + Math.Abs(-5) - Math.Min(2, 1); if (m != 8) return 16;
 			char32 u = 'é'; if ((int)u != 0xE9) return 17; uint8[4] bytes = .(1, 2, 3, 0xFF); int32 sum = 0; for (let y in bytes) sum += y; if (sum != 261) return 18; return 0;
