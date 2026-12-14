@@ -11,8 +11,8 @@ extension String {
 	}
 
 	/// The texts one after another, `separator` between them.
-	public void Join(StringView separator, params StringView[] values) {
-		for (int i = 0; i < values.Count; i++) {
+	public void Join(StringView separator, params Span<StringView> values) {
+		for (int i = 0; i < values.Length; i++) {
 			if (i > 0) { this.Append(separator); }
 			this.Append(values[i]);
 		}
@@ -38,6 +38,20 @@ extension String {
 			first = false;
 			this.Append(values.Current);
 		}
+	}
+
+	/// N44: of any other enumerator (`dict.Keys`).
+	public void Join(StringView separator, IEnumerator<String> values) {
+		bool first = true;
+		while (values.GetNext() case .Ok(let v)) {
+			if (!first) { this.Append(separator); }
+			first = false;
+			this.Append(v);
+		}
+	}
+	/// N44: the texts of `objects`, one after another.
+	public void Concat(params Object[] objects) {
+		for (int i = 0; i < objects.Count; i++) { objects[i].ToString(this); }
 	}
 
 	public bool IsWhiteSpace { get { return StringView(this).IsWhiteSpace; } }

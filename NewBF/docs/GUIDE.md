@@ -877,6 +877,7 @@ the ROSLIN table.
 - `newbf_clock_ticks`, `newbf_clock_offset` — runtime time of day and the local zone (DateTime.bf)
 - `newbf_path_move`, `newbf_path_time` — runtime renaming and the time of a file (FileMore.bf, FileTime.bf)
 - `newbf_path_kind`, `newbf_path_delete`, `newbf_known_path`, `newbf_program_arg`, `newbf_process_id` — runtime paths and the program's arguments (IO.bf, ProgramArgs.bf)
+- `newbf_random_64` — runtime random bits (Guid.bf)
 - `newbf_tick_micros`, `newbf_sleep_ms` — runtime clock (Diagnostics.bf, Random.bf, Threading.bf)
 - `newbf_thread_new`, `newbf_thread_run`, `newbf_thread_join`, `newbf_thread_alive`, `newbf_thread_id`, `newbf_thread_background`, `newbf_thread_release`, `newbf_thread_yield` — runtime threads (Threading.bf)
 - `newbf_monitor_new`, `newbf_monitor_enter`, `newbf_monitor_exit`, `newbf_monitor_release` — runtime monitors (Threading.bf)

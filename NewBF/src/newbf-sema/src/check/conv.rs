@@ -406,6 +406,8 @@ impl<'a> Index<'a> {
                 if ops { self.by_operator(v, to, false) } else { No }
             }
             Ty::Array(..) if d.name == "IEnumerator" && !self.files[d.file].user => No,
+            // (N44: no array is one of a program's; the corlib's arrays list some.)
+            Ty::Array(..) if d.is(TypeKind::Interface) && self.files[d.file].user => No,
             Ty::Array(..) | Ty::Ptr(_) if d.is(TypeKind::Interface) => Maybe,
             Ty::Array(..) | Ty::Ptr(_) | Ty::Tuple(_) | Ty::Nullable(_) | Ty::Sized(..) => {
                 if ops { self.by_operator(v, to, false) } else { No }

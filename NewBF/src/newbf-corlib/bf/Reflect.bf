@@ -342,6 +342,9 @@ namespace System
 	{
 		public bool IsPublic { get { return ReflectCalls.Ask(mQuery, ReflectCalls.cPublic) != null; } }
 		public StringView Name { get { return StringView(mName); } }
+		// (N44: no list here holds either.)
+		public bool IsConstructor { get { return Name == "this"; } }
+		public bool IsDestructor { get { return Name == "~this"; } }
 		public int ParamCount { get { return mParamCount; } }
 		public Type ReturnType { get { return ReflectCalls.AskType(mQuery, ReflectCalls.cType); } }
 		public Type DeclaringType { get { return ReflectCalls.AskType(mQuery, ReflectCalls.cOwner); } }

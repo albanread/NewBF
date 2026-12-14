@@ -1365,6 +1365,9 @@ impl StructTable {
     /// N9: among the ctors of `id` taking `tys.len()` args, the one whose
     /// parameter types fit `tys` best (ties keep the first declared).
     fn ctor_for_tys(&self, id: StructId, tys: &[IrType]) -> Option<MethodSig> {
+        if let Some(c) = pinned(&self.ctors[id.0 as usize]).filter(|c| c.params.len() == tys.len() + 1) {
+            return Some(c.clone());
+        }
         let mut best: Option<(&MethodSig, i32)> = None;
         for c in &self.ctors[id.0 as usize] {
             if c.params.len() != tys.len() + 1 {
@@ -1410,6 +1413,9 @@ impl StructTable {
     }
 
     fn ctor_for_shapes(&self, id: StructId, arg_shapes: &[ArgShape], defaults: bool) -> Option<MethodSig> {
+        if let Some(c) = pinned(&self.ctors[id.0 as usize]).filter(|c| defaults || c.params.len() == arg_shapes.len() + 1) {
+            return Some(c.clone());
+        }
         let mut best: Option<(&MethodSig, i32)> = None;
         'ctor: for c in &self.ctors[id.0 as usize] {
             // Explicit params past the leading `this`; arity must match exactly.
@@ -5179,10 +5185,32 @@ fn record_method_inst_tys<'a>(
         // N39: of several, the only one whose `where` clauses these types meet
         // (a call in a generic method, whose `T` is known here only).
         if of_count.len() > 1 {
-            let mut met = of_count.iter().filter(|(_, (m, src))| generic_bounds_met(m, src, &argtys, t));
-            if let (Some(&one), None) = (met.next(), met.next()) {
+            let met: Vec<_> = of_count.iter().filter(|(_, (m, src))| generic_bounds_met(m, src, &argtys, t)).collect();
+            if let [one] = met[..] {
                 sole = true;
-                return Some(one);
+                return Some(*one);
+            }
+            // (N44: of those with the same parameters, the one that asks for
+            // all that the others do and more.)
+            let parts = |m: &Member, src: &str| match m {
+                Member::Method { params, constraints, .. } => (
+                    params.iter().map(|p| p.ty.span().text(src).trim().to_string()).collect::<Vec<_>>(),
+                    where_texts(constraints, src),
+                ),
+                _ => Default::default(),
+            };
+            let sigs: Vec<_> = met.iter().map(|(_, (m, src))| parts(m, src)).collect();
+            // (What constructors a class has is known in the second pass.)
+            if t.struct_ifaces.is_empty() && sigs.iter().any(|s| s.1.iter().any(|c| c.1 == "new")) {
+                return None;
+            }
+            if sigs.windows(2).all(|w| w[0].0 == w[1].0)
+                && let Some(k) = (0..sigs.len()).find(|&k| {
+                    (0..sigs.len()).all(|o| o == k || sigs[o].1.len() < sigs[k].1.len() && sigs[o].1.iter().all(|c| sigs[k].1.contains(c)))
+                })
+            {
+                sole = true;
+                return Some(*met[k]);
             }
             // (Which interfaces a type has is known in the second pass.)
             let takes = |m: &Member| match m {
@@ -8435,9 +8463,11 @@ fn generic_ext_env(ext: &TypeDecl, src: &str, mono_env: TyEnv) -> Vec<(String, I
 /// that are (upstream takes the one with the closer constraints).
 fn method_is_absent(td: &TypeDecl, m: &Member, src: &str, env: TyEnv, t: &StructTable) -> bool {
     let Member::Method { name, params, constraints, .. } = m else { return false };
-    if !constraints.is_empty() {
-        return !constraints.iter().all(|w| where_is_met(w, src, env, t));
+    if !constraints.iter().all(|w| where_is_met(w, src, env, t)) {
+        return true;
     }
+    // (N44: and of two that are met, the one that asks for more.)
+    let mine = where_texts(constraints, src);
     let same = |ps: &[AstParam]| {
         ps.len() == params.len()
             && ps.iter().zip(params).all(|(a, b)| a.ty.span().text(src).trim() == b.ty.span().text(src).trim())
@@ -8448,8 +8478,36 @@ fn method_is_absent(td: &TypeDecl, m: &Member, src: &str, env: TyEnv, t: &Struct
                 && generic_params.is_empty()
                 && n.text(src) == name.text(src)
                 && same(ps)
+                && (mine.is_empty() || {
+                    let its = where_texts(cs, src);
+                    its.len() > mine.len() && mine.iter().all(|c| its.contains(c))
+                })
                 && cs.iter().all(|w| where_is_met(w, src, env, t)))
     })
+}
+
+/// N44: each thing that `cs` asks, with the parameter it is asked of.
+fn where_texts(cs: &[newbf_parser::WhereClause], src: &str) -> Vec<(String, String)> {
+    cs.iter().flat_map(|w| w.constraints.iter().map(|c| (w.name.text(src).to_string(), c.span().text(src).trim().to_string()))).collect()
+}
+
+/// Whether the class `arg` has a constructor that takes nothing (no class: yes).
+fn has_new(arg: IrType, t: &StructTable) -> bool {
+    let IrType::Ref(id) = arg else { return true };
+    if !matches!(t.kinds[id.0 as usize], StructKind::Ref) {
+        return true;
+    }
+    let ctors = &t.ctors[id.0 as usize];
+    ctors.is_empty() || ctors.iter().any(|c| c.params.len() == 1 || c.defaults.iter().all(|d| d.is_some()))
+}
+
+/// N44: whether `where T : class` may be met by `arg` (an array and a pointer
+/// are one type here, and so are a delegate and a function).
+fn is_class_arg(arg: IrType, t: &StructTable) -> bool {
+    match arg {
+        IrType::Struct(id) => t.is_func(id),
+        _ => matches!(arg, IrType::Ref(_) | IrType::Ptr),
+    }
 }
 
 /// N35: `where T : new` (a class with a constructor that takes no
@@ -8465,13 +8523,13 @@ fn where_is_met(w: &newbf_parser::WhereClause, src: &str, env: TyEnv, t: &Struct
                 (have, _) => have.is_some(),
             };
         }
-        if c.span().text(src).trim() == "new"
-            && let IrType::Ref(id) = arg
-            && matches!(t.kinds[id.0 as usize], StructKind::Ref)
-        {
-            let ctors = &t.ctors[id.0 as usize];
-            return ctors.is_empty()
-                || ctors.iter().any(|c| c.params.len() == 1 || c.defaults.iter().all(|d| d.is_some()));
+        match c.span().text(src).trim() {
+            "class" if !is_class_arg(arg, t) => return false,
+            "struct" if matches!(arg, IrType::Ref(_)) => return false,
+            _ => {}
+        }
+        if c.span().text(src).trim() == "new" {
+            return has_new(arg, t);
         }
         iface_bound_is_met(c, src, env, arg, t)
     })
@@ -8486,8 +8544,9 @@ fn generic_bounds_met(m: &Member, src: &str, tys: &[IrType], t: &StructTable) ->
     constraints.iter().all(|w| {
         let Some((_, arg)) = env.iter().find(|(n, _)| n == w.name.text(src)) else { return true };
         w.constraints.iter().all(|c| match c.span().text(src).trim() {
-            "class" => matches!(arg, IrType::Ref(_)),
+            "class" => is_class_arg(*arg, t),
             "struct" => !matches!(arg, IrType::Ref(_)),
+            "new" => has_new(*arg, t),
             _ => iface_bound_is_met(c, src, &env, arg.plain(), t),
         })
     })
@@ -13367,6 +13426,13 @@ fn lower_all(all: &[SourceFile<'_>]) -> Module {
                     if matches!(arg, IrType::Struct(_)) && w.constraints.iter().any(other) {
                         return false;
                     }
+                    if w.constraints.iter().any(|c| match c.span().text(mdecl_src).trim() {
+                        "class" => !is_class_arg(arg, &structs),
+                        "struct" => matches!(arg, IrType::Ref(_)),
+                        _ => false,
+                    }) {
+                        return false;
+                    }
                     !matches!(arg, IrType::Ref(_)) || w.constraints.iter().all(|c| iface_bound_is_met(c, mdecl_src, &mono.env, arg, &structs))
                 })
             })
@@ -15107,6 +15173,9 @@ thread_local! {
     /// N40: the argument last read was written `params x`: a method that has
     /// a `params` there is meant.
     static PARAMS_GIVEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// N44: what the call whose arguments were last noted may be a call of,
+    /// where the check says which of several it is.
+    static PINNED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
     /// The types of the arguments of the call being resolved, and what those
     /// that are addresses point at (`Lowerer::note_arg_elems`).
     static ARG_ELEMS: RefCell<(Vec<IrType>, Vec<ParamElem>, Vec<Option<FnAlts>>)> =
@@ -15134,6 +15203,18 @@ fn pointers_to_classes(formal: &[IrType], given: &[ArgShape]) -> i32 {
                 && r.kinds.get(id.0 as usize).is_some_and(|k| !matches!(k, StructKind::Value)));
             formal.iter().zip(&a.1).filter(|(f, e)| matches!(e, Some((1, IrType::Int { bits: 8, .. }))) && no(f)).count() as i32
         })
+    })
+}
+
+/// N44: the one of `cands` that the check found, when it said so.
+fn pinned(cands: &[MethodSig]) -> Option<&MethodSig> {
+    if cands.len() < 2 {
+        return None;
+    }
+    PINNED.with(|p| {
+        let names = p.borrow();
+        let mut of = cands.iter().filter(|c| names.contains(&c.full_name));
+        of.next().filter(|_| of.next().is_none())
     })
 }
 
@@ -15503,8 +15584,10 @@ fn pick_overload<'s>(
     // program noted of its arguments is not about them (`String.Append` of a
     // name was the one of a `String` when that call had passed another pointer).
     let noted = ARG_ELEMS.with(|e| e.take());
+    let pins = PINNED.with(|p| p.take());
     let picked = pick_overload_noted(cands, arg_tys, members);
     ARG_ELEMS.with(|e| e.replace(noted));
+    PINNED.with(|p| p.replace(pins));
     picked
 }
 
@@ -15562,6 +15645,9 @@ fn pick_overload_shapes<'s>(
     let mut best: Option<(&MethodSig, i32)> = None;
     let fits_params = |c: &MethodSig| c.variadic.is_some() && c.params.len() - usize::from(c.is_instance) == arg_shapes.len();
     let only_params = !arg_shapes.is_empty() && PARAMS_GIVEN.with(|g| g.get()) && cands.iter().any(fits_params);
+    if let Some(one) = pinned(cands).filter(|c| members || !c.is_instance) {
+        return Some(one);
+    }
     'cand: for c in cands {
         if c.is_instance && !members || only_params && !fits_params(c) {
             continue;
@@ -27801,6 +27887,7 @@ impl<'a> Lowerer<'a> {
     /// N38: before an overload is chosen for `args`: what each that is an
     /// address points at.
     fn note_arg_elems(&self, args: &[Expr], tys: Vec<IrType>, src: &str) {
+        self.note_pin(args, src);
         let elems = args
             .iter()
             .zip(&tys)
@@ -27813,6 +27900,26 @@ impl<'a> Lowerer<'a> {
             .map(|(a, t)| if *t == func || *t == IrType::Ptr { self.fn_alts(a, src) } else { None })
             .collect();
         ARG_ELEMS.with(|e| *e.borrow_mut() = (tys, elems, fns));
+    }
+
+    /// N44: the methods that the check means with `/*@F:int[]|*/` before `args`.
+    fn note_pin(&self, args: &[Expr], src: &str) {
+        let pin = args
+            .first()
+            .and_then(|a| src[..a.span().lo as usize].strip_suffix("*/"))
+            .and_then(|s| s.rsplit_once("/*@"))
+            .filter(|(_, pin)| !pin.contains("*/"));
+        let names = pin.and_then(|(_, pin)| pin.split_once(':')).map(|(name, pin)| {
+            let n = pin.matches('|').count();
+            let is = |tys: &Vec<String>| tys.len() == n && pin.split('|').zip(tys.iter()).all(|(a, b)| a == b);
+            let called = |of: &str| match of.rfind(name) {
+                Some(at) if name.starts_with('$') => of[at + name.len()..].starts_with(|c: char| c.is_ascii_digit()),
+                Some(at) => of[..at].ends_with('.') && (of.len() == at + name.len() || of[at + name.len()..].starts_with(['$', '_'])),
+                None => false,
+            };
+            self.structs.param_enum_tys.iter().filter(|(of, tys)| is(tys) && called(of)).map(|(of, _)| of.clone()).collect()
+        });
+        PINNED.with(|p| p.replace(names.unwrap_or_default()));
     }
 
     /// N41: what the function value `a` takes: a lambda, the name of a method

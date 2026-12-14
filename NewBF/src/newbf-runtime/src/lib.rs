@@ -528,6 +528,7 @@ pub fn corlib_seam_symbols() -> Vec<(&'static str, usize)> {
         ("newbf_program_arg", newbf_program_arg as *const () as usize),
         ("newbf_known_path", newbf_known_path as *const () as usize),
         ("newbf_tick_micros", newbf_tick_micros as *const () as usize),
+        ("newbf_random_64", newbf_random_64 as *const () as usize),
         ("newbf_sleep_ms", newbf_sleep_ms as *const () as usize),
         ("newbf_console_write_error", newbf_console_write_error as *const () as usize),
         ("newbf_process_id", newbf_process_id as *const () as usize),
@@ -929,6 +930,16 @@ pub extern "C" fn newbf_tick_micros() -> i64 {
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     // Not 0 at the first call: a program may take it for "not started".
     START.get_or_init(std::time::Instant::now).elapsed().as_micros() as i64 + std::process::id() as i64 * 1000 + 1
+}
+
+/// N44: 64 bits that no other call gives (the system's random keys of a
+/// `HashMap`, hashed).
+#[unsafe(no_mangle)]
+pub extern "C" fn newbf_random_64() -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_i64(newbf_tick_micros());
+    h.finish()
 }
 
 #[unsafe(no_mangle)]

@@ -5997,12 +5997,19 @@ impl<'a, 'x> Checker<'a, 'x> {
             let v = self.quietly(|c| c.expr(operand, &Ty::Unknown));
             let last = |c: &&Cand<'a>| c.tys.len() == args.len() && c.gps.is_empty();
             if !cands.iter().filter(last).any(|c| Self::variadic(c) && self.same_array(&v.ty, &c.tys[args.len() - 1]))
-                && cands.iter().filter(last).any(|c| !Self::variadic(c) && self.same_array(&v.ty, &c.tys[args.len() - 1]))
+                && let Some(c) = cands.iter().filter(last).find(|c| !Self::variadic(c) && self.same_array(&v.ty, &c.tys[args.len() - 1]))
             {
+                let to = Some(&c.tys[args.len() - 1]).filter(|t| self.ix.is_corlib(t, "Span")).and_then(|t| self.written(t));
                 self.put(Span { hi: operand.span().lo, ..*span }, String::new());
+                if let Some(w) = to {
+                    self.wrap(operand.span(), format!("(({w})("), "))");
+                }
             }
         }
         self.name_printed(&cands, chosen, args, &vals, name);
+        if let Some(i) = chosen {
+            self.pin(&cands, i, &vals, args);
+        }
         // N43: `all.Add(Square())` in a loop: there is one box for every round.
         if let Some(i) = chosen
             && self.rounds > 0
@@ -6926,6 +6933,31 @@ impl<'a, 'x> Checker<'a, 'x> {
         }
     }
 
+    /// N44: lowering is told which of several methods of the program is called,
+    /// by the parameters that it is written with: `F(/*@F:int[]|*/a)`.
+    fn pin(&mut self, cands: &[Cand<'a>], i: usize, vals: &[Val], args: &[Expr]) {
+        let c = &cands[i];
+        let Some(first) = args.first() else { return };
+        if self.quiet > 0 || cands.len() < 2 || !c.gps.is_empty() || !self.ix.files[c.mem.part.file].user || vals.iter().any(|v| v.ty.is_unknown()) {
+            return;
+        }
+        let src = self.ix.src(c.mem.part.file);
+        let name = match c.mem.m {
+            Member::Method { name, .. } => name.text(src),
+            _ => "$ctor",
+        };
+        let mut text = format!("/*@{name}:");
+        for p in c.params {
+            let t = p.ty.span().text(src);
+            if t.contains(['.', '\n', '/']) {
+                return;
+            }
+            text.push_str(t);
+            text.push('|');
+        }
+        self.edit(first.span().lo, text + "*/");
+    }
+
     fn resolve_call(&mut self, cands: &[Cand<'a>], args: &'a [Expr], vals: &[Val], known: bool, name: &str, span: Span) -> Option<usize> {
         if cands.iter().any(|c| Self::c_variadic(c) && !matches!(c.mem.m, Member::Method { body: MethodBody::None, .. })) {
             self.refuse(span, format!("`{name}` takes `...`, which NewBF can call only where it is a C function (`VarArgs` is not here yet; `params` takes any number)"));
@@ -6937,13 +6969,21 @@ impl<'a, 'x> Checker<'a, 'x> {
                 self.c_rest(cands[i].params.len() - 1, args, vals, name);
             }
             self.by_place(&cands[i], args, name);
-            // N44: beside an `F(int)`, lowering takes an enum for its number.
+            // N44: beside an `F(int)`, lowering takes an enum for its number,
+            // and beside an `F(Span<T>)` a struct for another.
             if cands.len() > 1 && cands[i].gps.is_empty() {
                 for (k, a) in args.iter().enumerate() {
+                    if let (Some(to), Some(Val { ty: Ty::Array(..), .. })) = (cands[i].tys.get(k), vals.get(k))
+                        && self.ix.is_corlib(to, "Span")
+                        && !matches!(a, Expr::Prefix { kw: PrefixKw::Params, .. } | Expr::Named { .. })
+                        && cands.iter().any(|c| matches!(c.tys.get(k), Some(Ty::Named(i, _)) if matches!(self.ix.decls[*i].td(), Some(t) if matches!(t.kind, TypeKind::Interface | TypeKind::Class) || c.tys.get(k) != Some(to) && self.ix.is_corlib(&c.tys[k], "Span"))))
+                        && let Some(w) = self.written(to)
+                    {
+                        self.wrap(a.span(), format!("(({w})("), "))");
+                    }
                     if let (Some(to @ Ty::Named(f, _)), Some(Val { ty: Ty::Named(e, _), .. })) = (cands[i].tys.get(k), vals.get(k))
                         && self.ix.decls[*f].is(TypeKind::Interface)
-                        && self.ix.decls[*e].is(TypeKind::Enum)
-                        && self.ix.is_typed_prim(*e)
+                        && (self.ix.decls[*e].is(TypeKind::Enum) && self.ix.is_typed_prim(*e) || self.ix.decls[*e].is(TypeKind::Struct))
                         && let Some(w) = self.written(to)
                     {
                         self.wrap(a.span(), format!("(({w})("), "))");
@@ -8216,6 +8256,9 @@ impl<'a, 'x> Checker<'a, 'x> {
             self.refuse(args[0].span(), "`null` may be a `String` or a `char8*` here: write which, as `(String)null`".into());
         }
         let chosen = self.resolve_call(&cands, args, &vals, known, d.name, span);
+        if let Some(i) = chosen {
+            self.pin(&cands, i, &vals, args);
+        }
         // `this(params T[] all)`: lowering is given the array.
         if let Some(i) = chosen
             && Self::variadic(&cands[i])
