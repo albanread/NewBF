@@ -1335,11 +1335,27 @@ impl<'a, 'x> Checker<'a, 'x> {
     #[inline(never)]
     fn yields_one(&mut self, s: &'a Stmt) {
         let Stmt::YieldReturn { span, value } = s else { return };
-            if let Some(t @ (Ty::Prim(_) | Ty::Void | Ty::Ptr(_) | Ty::Array(..))) = self.method.ret.clone() {
-                let t = self.ix.show(&t);
-                self.refuse(*span, format!("`yield` gives the elements of a list, and this method returns `{t}`"));
+            // (N43: what returned an `IEnumerator<int>` stopped the program.)
+            let mut of = Ty::Unknown;
+            match self.method.ret.clone() {
+                None | Some(Ty::Unknown) => {}
+                Some(t) if self.ix.is_corlib(&t, "List") => {
+                    if let Ty::Named(_, a) = &t
+                        && let [t] = &a[..]
+                    {
+                        of = t.clone();
+                    }
+                }
+                Some(t) => {
+                    let m = if t == Ty::Void { "nothing".to_string() } else { format!("a `{}`", self.ix.show(&t)) };
+                    self.refuse(*span, format!("`yield` gives the elements of a `List<T>`, and this method returns {m}"));
+                }
             }
-            self.expr(value, &Ty::Unknown);
+            if of.is_unknown() {
+                self.expr(value, &of);
+            } else {
+                self.want(value, &of);
+            }
     }
 
     /// A function inside a method.
@@ -2384,6 +2400,10 @@ impl<'a, 'x> Checker<'a, 'x> {
                 }
             }
             self.locals.truncate(n);
+            if !matches!(want, Ty::Ptr(_)) {
+                self.text_choice(then, &a);
+                self.text_choice(els, &b);
+            }
             // `b ? default : x`
             for (e, v) in [(then, &b), (els, &a)] {
                 if let Expr::Ident(s) = &**e
@@ -2422,6 +2442,14 @@ impl<'a, 'x> Checker<'a, 'x> {
             }
             self.no_common("?:", cond.span(), &a, &b, want);
             self.join(a, b)
+    }
+
+    /// N43: `b ? "a" : "b"` inside another choice, or added to: lowering has
+    /// its characters where nothing asks for a `String`.
+    fn text_choice(&mut self, e: &'a Expr, v: &Val) {
+        if matches!(crate::lower::strip_parens(e), Expr::Ternary { .. }) && gives_literal(e) && self.ix.is_corlib(&v.ty, "String") {
+            self.wrap(e.span(), "((String)(".into(), "))");
+        }
     }
 
     /// `M!(…)`
@@ -3059,6 +3087,10 @@ impl<'a, 'x> Checker<'a, 'x> {
             return if matches!(v.ty, Ty::Prim(_)) { Val::of(Ty::Nullable(Rc::new(v.ty))) } else { Val::unknown() };
         }
         self.shifts(op, &l.ty, &r, rhs.span());
+        if op == BinOp::Add {
+            self.text_choice(lhs, &l);
+            self.text_choice(rhs, &r);
+        }
         if matches!(op, BinOp::Div | BinOp::Mod | BinOp::Shr) {
             self.settle(lhs, &l);
             if op != BinOp::Shr {

@@ -1497,7 +1497,11 @@ impl<'a> Index<'a> {
             Expr::Paren { inner, .. } => of(inner),
             Expr::Char(s) => Some(crate::lower::decode_char_literal(text(*s)) as i128),
             Expr::Cast { ty, operand, .. } => match self.ty(ty, place) {
-                Ty::Prim(p) if p.is_int() => of(operand).filter(|n| p.holds(*n)),
+                Ty::Prim(p) if p.is_int() => match crate::lower::strip_parens(operand) {
+                    Expr::Float(s) => Some(crate::lower::parse_float(text(*s)) as i128),
+                    _ => of(operand),
+                }
+                .filter(|n| p.holds(*n)),
                 _ if matches!(ty, Type::Var { .. }) => of(operand),
                 Ty::Named(i, _) if self.is_typed_prim(i) => of(operand),
                 _ => None,

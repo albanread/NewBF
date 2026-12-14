@@ -11931,6 +11931,18 @@ fn is_literal_init(e: &Expr) -> bool {
         // stayed null).
         Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Char(_) | Expr::Null(_) => true,
         Expr::Paren { inner, .. } => is_literal_init(inner),
+        // N43: `1.0f / 0.0f` (Primitives.bf was read twice for it).
+        Expr::Binary { op: AstBin::Add | AstBin::Sub | AstBin::Mul | AstBin::Div, lhs, rhs, .. } => {
+            fn real(e: &Expr) -> Option<bool> {
+                match e {
+                    Expr::Int(_) => Some(false),
+                    Expr::Float(_) => Some(true),
+                    Expr::Paren { inner, .. } | Expr::Unary { op: UnOp::Neg | UnOp::Pos, operand: inner, .. } => real(inner),
+                    _ => None,
+                }
+            }
+            matches!((real(lhs), real(rhs)), (Some(a), Some(b)) if a || b)
+        }
         // N43: what `const_field_literal` works out (`~5` was 0).
         Expr::Unary { op, operand, .. } => {
             let mut e = &**operand;
@@ -12393,6 +12405,37 @@ fn drop_members(members: &mut Vec<Member>, src: &str, names: &HashSet<&str>) {
     });
 }
 
+/// Read the corlib's files, without the methods `unused`. N43: in three
+/// threads, as that was a tenth of the time of a small program.
+fn parse_prelude(texts: &[&str], unused: &HashSet<&str>) -> Vec<CompUnit> {
+    let read = |from: usize, texts: &[&str]| -> Vec<CompUnit> {
+        texts
+            .iter()
+            .enumerate()
+            .map(|(i, src)| {
+                let mut unit = parse_file(src, FileId(10_000u32 + (from + i) as u32)).0;
+                drop_methods(&mut unit.items, src, unused);
+                unit
+            })
+            .collect()
+    };
+    let third = texts.iter().map(|t| t.len()).sum::<usize>() / 3;
+    let cut = |share: usize| {
+        let mut n = 0;
+        texts.iter().take_while(|t| { n += t.len(); n <= share }).count()
+    };
+    let (a, b) = (cut(third), cut(2 * third));
+    std::thread::scope(|s| {
+        let one = s.spawn(|| read(0, &texts[..a]));
+        let two = s.spawn(|| read(a, &texts[a..b]));
+        let three = read(b, &texts[b..]);
+        let mut all = one.join().expect("the corlib is read");
+        all.extend(two.join().expect("the corlib is read"));
+        all.extend(three);
+        all
+    })
+}
+
 pub fn lower_program(files: &[SourceFile<'_>], _program: &Program) -> Module {
     OBJECT_TEXTS.with(|c| c.borrow_mut().clear());
     LOWER_DIAGS.with(|d| d.borrow_mut().clear());
@@ -12437,20 +12480,18 @@ pub fn lower_program(files: &[SourceFile<'_>], _program: &Program) -> Module {
         let named = |w: &&str| files.iter().any(|f| f.src.contains(*w)) || more.iter().any(|m| m.contains(*w));
         newbf_corlib::UNUSED_METHODS.iter().copied().filter(|w| !named(w)).collect()
     };
-    let prelude_units: Vec<CompUnit> = prelude
+    let texts: Vec<&str> = prelude
         .iter()
-        .enumerate()
-        .map(|(i, ns)| {
+        .map(|ns| {
             let left_out = match ns.0 {
                 "FormatMore.bf" => !files.iter().any(|f| newbf_corlib::has_rare_format(f.src)),
                 "CharText.bf" => !files.iter().any(|f| newbf_corlib::has_wide_char(f.src)),
                 file => newbf_corlib::left_out_unless(file).is_some_and(|ws| !ws.iter().any(names)),
             };
-            let mut unit = parse_file(if left_out { "" } else { ns.1 }, FileId(10_000u32 + i as u32)).0;
-            drop_methods(&mut unit.items, ns.1, &unused);
-            unit
+            if left_out { "" } else { ns.1 }
         })
         .collect();
+    let prelude_units = parse_prelude(&texts, &unused);
     // N40: the types nested in generic ones first, so that the check knows
     // `Outer<int>.Cursor` from `Outer<float>.Cursor` (no line moves).
     let mut lifted: Vec<Option<(String, CompUnit)>> = files.iter().map(|_| None).collect();
@@ -20490,17 +20531,10 @@ impl<'a> Lowerer<'a> {
             // IT-T2 (R8): a raw `yield` reaching lowering means the eager
             // generator rewrite (`rewrite_generators`) did NOT consume it — i.e.
             // a `yield` in a method whose return type is not `List<E>` (the v1
-            // generator precondition). That is a USER error, not an internal
-            // invariant, so this arm is a DIAGNOSTIC (a stderr note), never
-            // `unreachable!`/`panic!` (which would turn user input into a compiler
-            // crash and fail the "no panics" verify gate). No IR is emitted — the
-            // statement is skipped, control falls through cleanly.
-            Stmt::YieldReturn { .. } | Stmt::YieldBreak { .. } => {
-                eprintln!(
-                    "newbf: `yield` outside a `List<E>`-returning generator — a generator \
-                     must declare a `List<E>` return type for v1 eager materialization; \
-                     this `yield` is ignored"
-                );
+            // generator precondition): a user's mistake, refused (N43: it was
+            // a note, and the program went on without the `yield`).
+            Stmt::YieldReturn { span, .. } | Stmt::YieldBreak { span, .. } => {
+                self.diag_at(*span, src, "`yield` gives the elements of the `List<T>` that its method returns, and this one returns none");
             }
             // local-function — not in the kernel yet. Skipped (no IR
             // emitted), never panicking.
@@ -22087,6 +22121,7 @@ impl<'a> Lowerer<'a> {
             },
             Expr::Prefix { kw: PrefixKw::Box, .. } => "`box` needs `new` or `scope` before it".to_string(),
             Expr::Prefix { operand, .. } | Expr::Unary { operand, .. } | Expr::Cast { operand, .. } => match strip_parens(operand) {
+                Expr::Ident(s) if s.text(src) == "_" => "`_` takes no value in Beef: write `out let NAME`".to_string(),
                 o @ (Expr::Member { .. } | Expr::Index { .. } | Expr::Ident(_)) => self.why_unknown(o, src),
                 _ => format!("NewBF cannot tell the value of `{}`", text(e.span())),
             },
@@ -38467,9 +38502,12 @@ fn const_field_literal(init: &Expr, fty: IrType, src: &str) -> Option<Const> {
                 e = inner;
             }
             match (op, e) {
-                (UnOp::Neg, Expr::Int(s)) => Some(Const::Int(-parse_int(s.text(src)), fty)),
-                (UnOp::Neg, Expr::Float(s)) => Some(Const::Float(-parse_float(s.text(src)), fty)),
-                (UnOp::Pos, Expr::Int(_) | Expr::Float(_)) => const_field_literal(e, fty, src),
+                (UnOp::Neg, Expr::Int(_) | Expr::Float(_) | Expr::Unary { .. }) => match const_field_literal(e, fty, src)? {
+                    Const::Int(v, t) => Some(Const::Int(-v, t)),
+                    Const::Float(v, t) => Some(Const::Float(-v, t)),
+                    _ => None,
+                },
+                (UnOp::Pos, Expr::Int(_) | Expr::Float(_) | Expr::Unary { .. }) => const_field_literal(e, fty, src),
                 (UnOp::Not, Expr::Bool(s)) => Some(Const::Bool(s.text(src) != "true")),
                 // (The number is of the field's type first, as upstream.)
                 (UnOp::BitNot, Expr::Int(s)) => {
@@ -38573,7 +38611,7 @@ pub(crate) fn parse_int(text: &str) -> i128 {
     i128::from_str_radix(&valid, radix).unwrap_or(0)
 }
 
-fn parse_float(text: &str) -> f64 {
+pub(crate) fn parse_float(text: &str) -> f64 {
     let cleaned: String = text.chars().filter(|c| *c != '_').collect();
     cleaned
         .trim_end_matches(['f', 'F', 'd', 'D'])

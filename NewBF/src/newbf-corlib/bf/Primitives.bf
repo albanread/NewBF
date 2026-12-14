@@ -188,7 +188,7 @@ struct UInt32 {
 
 struct Int64 {
 	public const int64 MaxValue = 9223372036854775807;
-	public const int64 MinValue = -9223372036854775807 - 1;
+	public const int64 MinValue = -9223372036854775808;
 	public static void ToString(int64 self, String outStr) { NumberFormat.FormatInt(outStr, (int64)self, false, 64, ""); }
 	public static void ToString(int64 self, String outStr, String format) { NumberFormat.FormatInt(outStr, (int64)self, false, 64, format); }
 	public static Result<int64, ParseError> Parse(StringView s) {
@@ -222,7 +222,7 @@ struct Int64 {
 // N31: `Int` / `UInt` (int, uint): their limits, as upstream's.
 struct Int {
 	public const int MaxValue = 9223372036854775807;
-	public const int MinValue = -9223372036854775807 - 1;
+	public const int MinValue = -9223372036854775808;
 	public static Result<int, ParseError> Parse(StringView s) {
 		int64 v = 0;
 		switch (NumberFormat.ParseInt(s, true, out v)) {

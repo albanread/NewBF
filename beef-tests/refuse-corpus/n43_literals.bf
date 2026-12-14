@@ -59,7 +59,7 @@ static void Two(int a, int b) {}
 		{ int* p = &a; int* r = &a; p -= r; }                        // refuse: `-=` does not take a `int*`: a `int*` is moved by a whole number
 		{ a <<= 70; }                                                // refuse: a `int` is not shifted by 70: it has 64 bits
 		{ a += null; }                                               // refuse: cannot convert `null` to `int`
-		{ yield return 3; }                                          // refuse: `yield` gives the elements of a list, and this method returns `int`
+		{ yield return 3; }                                          // refuse: `yield` gives the elements of a `List<T>`, and this method returns a `int`
 		return 0;
 	}
 
