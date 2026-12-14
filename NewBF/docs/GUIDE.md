@@ -91,6 +91,101 @@ there such a method ends the caller.
 `half_written` (in `tests/newbf-tests`) cuts the programs of a folder at many
 points, takes single tokens out, and checks what is left.
 
+## What `#if` knows
+
+A file begins with the names that upstream's would have (N49). Nothing has to be
+said for it: a program is a `Debug` build for the machine it is compiled on.
+
+```beef
+#if DEBUG && BF_PLATFORM_LINUX
+	Console.WriteLine("a debug build for Linux");
+#endif
+```
+
+**The compiler's**, of the target and of the code that is made:
+
+| name | defined |
+|---|---|
+| `BF_PLATFORM_LINUX`, `_MACOS`, `_WINDOWS` (`_IOS`, `_ANDROID`, `_WASM`, `_NONE`) | the one of the target |
+| `BF_MACHINE_X64`, `BF_MACHINE_AARCH64` (`_X86`, `_ARM`, `_WASM32`, `_WASM64`) | the one of the target |
+| `BF_64_BIT` or `BF_32_BIT` | by the target |
+| `BF_LITTLE_ENDIAN` | always |
+| `BF_LARGE_STRINGS` | on 64 bits: a `String`'s length is an `int` of 64 |
+| `BF_RUNTIME_CHECKS`, `BF_DYNAMIC_CAST_CHECK` | where indices and casts are checked (see "Index checks"): not in what `compile` makes |
+| `BF_TEST_BUILD` | in a configuration of tests |
+| `BF_DEPENDS_<PROJECT>` | in a project, for each that it depends on, through any number of steps: `BF_DEPENDS_CORLIB`, `BF_DEPENDS_MY_LIB` for `My-Lib` |
+
+Not defined, as it would not be true: `BF_LARGE_COLLECTIONS` (a `Dictionary` and a
+`HashSet` count in 32 bits), `BF_ENABLE_OBJECT_DEBUG_FLAGS`,
+`BF_ALLOW_HOT_SWAPPING`, `BF_ENABLE_REALTIME_LEAK_CHECK`, `BF_DEBUG_ALLOC`,
+`BF_HAS_VDATA_EXTENDER` (nothing here has those), and `BF_RUNTIME_DISABLE`,
+`BF_RUNTIME_REDUCED`, `BF_REFLECT_MINIMAL` (the runtime is all there).
+
+**The configuration's**: `DEBUG`, or `RELEASE`, or `TEST`, or `DEBUG` and
+`PARANOID`, by the word that is in its name.
+
+**A project's own**, from its `BeefProj.toml`; they hold in its files alone:
+
+```toml
+[Project]
+ProcessorMacros = ["ALWAYS"]        # in each configuration
+
+[Configs.Debug.Linux64]             # and macOS, Win64
+PreprocessorMacros = [
+	"DEBUG",                        # a list that is there has to say it itself
+	"WITH_SOUND",
+]
+```
+
+Where the list is there, if only `[]`, the configuration's names are not added.
+The workspace's `BeefSpace.toml` has them for every project, in `[Workspace]` and
+in `[Configs.Debug.Linux64]` (`PreprocessorMacros` both), and its
+`ConfigSelections = {Lib = {Config = "Release"}}` chooses another configuration
+for one project. `"!NAME"` takes a name away that came before it. In a test
+build only the project that is started is in `Test`, the others are in `Debug`.
+A name is the whole text, and a comma in it does not divide it: upstream's own
+`"DEBUG,HASGIT"` is one name that nobody can ask for.
+
+**The command line's** are for every file, and go before the subcommand or after
+it, but before the file:
+
+```sh
+newbf-driver run -D WITH_SOUND prog.bf     # or -DWITH_SOUND; -D '!DEBUG' takes one away
+newbf-driver compile --release MyGame      # --config Release
+newbf-driver check --config Test MyGame
+newbf-driver lsp -D WITH_SOUND
+```
+
+`--release` says which names there are, and that `run` does not check indices; the
+code is optimised the same without it.
+
+**A file's own** `#define` and `#undef` come first, hold from their line on, and
+for that file alone. What a `[Comptime]` method writes begins anew: text that is
+emitted into a type has the names of the project whose type it is, a
+`Compiler.Mixin`'s those of the project that it is written in.
+
+**Directives.** A condition has names, `true`, `false`, `!`, `&&`, `||` and
+parentheses. One that cannot be read is an error, and so are an `#else`, `#elif`
+or `#endif` without an `#if`, a directive that there is not (`#ifdef`), one that
+is not the first on its line, and `#error`. `#warning` and an `#if` without an
+`#endif` are warnings. In text that is left out nothing is looked at but `#if`
+and its kin. A `\` at the end of a directive's line joins the next one to it.
+
+**For another driver** there is `newbf_parser::names`. One that says nothing gets
+a `Debug` build for `NEWBF_TARGET`, or for this machine. What else it makes it
+says first, on the thread that compiles, before it looks for files:
+
+```rust
+use newbf_parser::names::{Build, set_build};
+set_build(Build { target: triple, config: "Release".into(), defines: vec!["WITH_SOUND".into()] });
+newbf_sema::set_bounds_checks(false);       // before the files are read, too
+let w = newbf_sema::Workspace::of(dir)?;    // then `w.set()`, as before
+```
+
+`Workspace::set` says which names each file has, and `parse_file` and all that
+reads after it ask for them by the file's number. A driver that has projects and no
+`Workspace` says them after `set_projects`, with `names::set_names`.
+
 ## An editor's server
 
 `newbf-driver lsp` is a language server (N48): it speaks the Language Server
@@ -137,6 +232,10 @@ of it, not what the disc has.
   (`GetEnumerator`), one that would then mean another, and where it is not known
   of some place which name it has. A name that a program has in a string, or asks
   for by reflection or as the text of an enum's case, stays as it is.
+- **What `#if` leaves out** is not there: no name in it is found, offered or
+  renamed, and nothing in it is a mistake (N49). Each file has the names of its
+  project, and what `lsp` got with `-D` and `--config`; a change of a
+  `BeefProj.toml` or a `BeefSpace.toml` holds when it is saved.
 - **Names that it does not know**: those in text that `#if` leaves out, members
   that a `[Comptime]` method writes, and in generic code the members of a type that
   no constraint tells. It says nothing of them.
@@ -1106,8 +1205,9 @@ NEWBF_LIBS=/path/to/BeefLibs newbf-driver run MyGame
 ```
 
 In a folder with a `BeefSpace.toml` alone, the `StartupProject` is meant. A folder
-with neither is one program, of every `.bf` in it, as before. Nothing else in
-those files is read yet (configurations, defines, the build's options).
+with neither is one program, of every `.bf` in it, as before. The names that the
+configurations define are read too ("What `#if` knows"); nothing else of them is
+yet (the build's options, `Enabled`, `TargetTriple`).
 
 A project sees the members of its own files and of those it depends on, through
 any number of steps. So two that do not see each other may add a field, a
