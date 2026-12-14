@@ -49,11 +49,15 @@ fn doc(uri: &str) -> Json {
 impl Client {
     /// A server in which nothing was said, and a folder of its own.
     fn raw() -> Client {
+        Client::raw_as(&["lsp"])
+    }
+
+    fn raw_as(args: &[&str]) -> Client {
         static N: AtomicU32 = AtomicU32::new(0);
         let dir = std::env::temp_dir().join(format!("newbf-lsp-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
         std::fs::create_dir_all(&dir).unwrap();
         let mut child = Command::new(env!("CARGO_BIN_EXE_newbf-driver"))
-            .arg("lsp")
+            .args(args)
             .env("XDG_CACHE_HOME", dir.join("cache"))
             .env_remove("NEWBF_CORLIB_DIR")
             .stdin(Stdio::piped())
@@ -1049,4 +1053,87 @@ class Program
     assert!(three.contains("\t\tcase .A: break;\n\t\tcase .B:\n\t\tcase .C:\n\t\t}\n"), "{three}");
     let mut c = Client::with(&three);
     assert_eq!(c.faults_of(1), Vec::<String>::new(), "{three}");
+}
+
+// ── 12. what `#if` leaves out ────────────────────────────────────────────
+
+/// A `BeefProj.toml` whose files have `names`, on every platform.
+fn project_with(names: &str) -> String {
+    ["macOS", "Linux64", "Win64"].map(|p| format!("[Configs.Debug.{p}]\nPreprocessorMacros = [\n\t{names}\n]\n")).concat()
+}
+
+#[test]
+fn names_of_the_branch_that_is_compiled() {
+    let src = "class A\n{\n#if NEW\n\tpublic static int Fresh() => 1;\n#else\n\tpublic static int Stale() => 2;\n#endif\n\tstatic int F() => Fresh();\n\tstatic int G() => A.Stale();\n}\n";
+    let mut c = Client::new();
+    let toml = c.file("P/BeefProj.toml", &project_with("\"NEW\""));
+    let a = c.file("P/src/A.bf", src);
+    c.open(&a, src);
+    let at = |what: &str| map([("textDocument", doc(&a)), ("position", position(src, src.rfind(what).unwrap()))]);
+    let look = |c: &mut Client| {
+        let found = |c: &mut Client, what| c.ask("textDocument/definition", at(what)).unwrap().at("range").at("start").at("line").num();
+        let offered = labels(&c.ask("textDocument/completion", at("Stale")).unwrap());
+        let symbols = c.ask("textDocument/documentSymbol", map([("textDocument", doc(&a))])).unwrap().to_string();
+        let has = |n: &str| (offered.iter().any(|o| o == n), symbols.contains(n));
+        (found(c, "Fresh"), found(c, "Stale"), has("Fresh"), has("Stale"))
+    };
+    let all = c.faults(&a, |f, _| !f.is_empty());
+    assert!(all.len() == 1 && all[0].starts_with("8:") && all[0].contains("Stale"), "{all:?}");
+    assert_eq!(look(&mut c), (Some(3), None, (true, true), (false, false)));
+    // The other branch, by a change of the project's settings.
+    c.file("P/BeefProj.toml", &project_with("\"OLD\""));
+    let changed = map([("uri", toml.into()), ("type", 2u32.into())]);
+    c.tell("workspace/didChangeWatchedFiles", map([("changes", vec![changed].into())]));
+    let all = c.faults(&a, |f, _| !f.is_empty() && !f[0].contains("Stale"));
+    assert!(all.len() == 1 && all[0].starts_with("7:") && all[0].contains("Fresh"), "{all:?}");
+    assert_eq!(look(&mut c), (None, Some(5), (false, false), (true, true)));
+}
+
+#[test]
+fn each_project_of_a_workspace_has_its_names() {
+    let mut c = Client::new();
+    c.file("W/BeefSpace.toml", "Projects = {App = {Path = \"App\"}, Lib = {Path = \"Lib\"}}\n[Workspace]\nStartupProject = \"App\"\n");
+    c.file("W/App/BeefProj.toml", "Dependencies = {corlib = \"*\", Lib = \"*\"}\n");
+    c.file("W/Lib/BeefProj.toml", &project_with("\"OWN\","));
+    c.file("W/Lib/src/Lib.bf", "public class Lib {\n#if OWN && !DEBUG\npublic static int Do() => 3;\n#endif\n}");
+    let src = "class App\n{\n#if DEBUG && !OWN && BF_DEPENDS_LIB\n\tint mX = Lib.Do();\n#else\n\tint mX = wrong;\n#endif\n\tint mY = Lib.No();\n}\n";
+    let app = c.file("W/App/src/App.bf", src);
+    c.open(&app, src);
+    // What the server sees at once, and what its check of the whole program does.
+    let all = c.faults(&app, |f, _| !f.is_empty());
+    assert!(all.len() == 1 && all[0].starts_with("7:"), "{all:?}");
+    c.whole(&app, 2, &src.replace("No()", "Do()"));
+    c.faults(&app, |f, v| f.is_empty() && v.num() == Some(2));
+    let hover = c.ask("textDocument/hover", map([("textDocument", doc(&app)), ("position", position(src, src.find("Do()").unwrap()))])).unwrap();
+    assert!(hover.to_string().contains("Do"), "{hover}");
+}
+
+#[test]
+fn the_command_line_of_the_server() {
+    let mut c = Client::raw_as(&["lsp", "-D", "ONE", "--release"]);
+    c.ask("initialize", map([])).unwrap();
+    c.tell("initialized", map([]));
+    // (Once by the server, and by the process that it starts for a check.)
+    let src = "class A {\n#if ONE && RELEASE && !DEBUG\n\tint mA = wrong;\n#endif\n\t[System.Comptime] static int F() {\n#if !ONE\n\t\treturn wrong;\n#endif\n\t\treturn 1;\n\t}\n\tint mB = F();\n}\n";
+    c.open(URI, src);
+    let all = c.faults(URI, |f, _| !f.is_empty());
+    assert!(all.len() == 1 && all[0].starts_with("2:"), "{all:?}");
+    c.whole(URI, 2, &src.replace("int mA = wrong", "int mA = 1"));
+    c.faults(URI, |f, v| f.is_empty() && v.num() == Some(2));
+}
+
+#[test]
+fn brackets_of_both_branches() {
+    offers("using System;\nclass P { int mOne;\n#if NO\n void F(int b) { G((b,\n#else\n void F(int a) {\n#endif\n |\n}\n}", &["a", "mOne"], &["b"]);
+    assert!(offered("#if DE|\n#endif\nclass P { }").is_empty());
+    let (_, a) = ask("signatureHelp", "class P { static void G(int a, int b) { }\nstatic void F() { G(\n#if NO\n 1, (2,\n#endif\n 3, |); } }");
+    assert_eq!(a.at("activeParameter").num(), Some(1), "{a}");
+}
+
+#[test]
+fn directives_that_are_wrong() {
+    let mut c = Client::with("#if DEBUG\n#warning mind this\n#elif\n#error not this\n#endif\n#endif\nclass A { }\n#frob\n#if true\n");
+    let all = c.faults_of(1);
+    let starts: Vec<&str> = all.iter().map(|f| f.split(": ").next().unwrap()).collect();
+    assert_eq!(starts, ["1:0-1:18 warning", "2:0-2:5 error", "5:0-5:6 error", "7:0-7:5 error", "8:0-8:8 warning"], "{all:?}");
 }

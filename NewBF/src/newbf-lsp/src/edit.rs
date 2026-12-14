@@ -19,9 +19,9 @@ pub struct Caret {
 }
 
 /// The name at the byte `at`, or where one would be; `None` in a comment, a
-/// string or a number.
-pub fn caret(src: &str, at: u32) -> Option<Caret> {
-    let before = before(src, at as usize);
+/// string or a number. `id` is that of the file.
+pub fn caret(src: &str, id: u32, at: u32) -> Option<Caret> {
+    let before = opened(src, id, at);
     if before.quiet {
         return None;
     }
@@ -33,6 +33,16 @@ pub fn caret(src: &str, at: u32) -> Option<Caret> {
         return None;
     }
     Some(Caret { lo, hi, word: src[lo as usize..at as usize].to_string(), before })
+}
+
+/// What is before the byte `at`. (N49: a bracket that `#if` leaves out is none.)
+pub fn opened(src: &str, id: u32, at: u32) -> Before {
+    let live = newbf_parser::live(src, FileId(id)).text;
+    let mut b = before(&live, at as usize);
+    // (In a directive itself there is nothing to ask.)
+    let line = src[..at as usize].rfind('\n').map_or(0, |i| i + 1)..at as usize;
+    b.quiet |= src[line.clone()].trim_start().starts_with('#') && live[line].trim().is_empty();
+    b
 }
 
 /// `src` with a name at the caret that stands for the one being written, read
@@ -112,7 +122,7 @@ mod tests {
     fn made(s: &str) -> String {
         let at = s.find('|').unwrap();
         let src = s.replacen('|', "", 1);
-        let c = caret(&src, at as u32).unwrap();
+        let c = caret(&src, 1, at as u32).unwrap();
         let t = whole("a.bf", 1, &src, &c);
         assert!(t.unread.is_empty(), "{}: {:?}", t.src, t.unread);
         t.src
@@ -149,11 +159,11 @@ mod tests {
     fn no_name_is_here() {
         for s in ["a = 12|;", "a = 1.|;", "a = 0x|;", "// a|", "\"a|\"", "'a|'"] {
             let at = s.find('|').unwrap() as u32;
-            assert!(caret(&s.replacen('|', "", 1), at).is_none(), "{s}");
+            assert!(caret(&s.replacen('|', "", 1), 1, at).is_none(), "{s}");
         }
         for s in ["a12|", "a[0].|", "1..|", "f(2).|", "a1.|", "|"] {
             let at = s.find('|').unwrap() as u32;
-            assert!(caret(&s.replacen('|', "", 1), at).is_some(), "{s}");
+            assert!(caret(&s.replacen('|', "", 1), 1, at).is_some(), "{s}");
         }
     }
 }

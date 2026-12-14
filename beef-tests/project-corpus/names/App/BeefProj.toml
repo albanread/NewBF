@@ -1,0 +1,7 @@
+FileVersion = 1
+Dependencies = {corlib = "*", Bare = "*", "Own-Tests" = "*"}
+
+[Project]
+Name = "App"
+StartupObject = "Program"
+ProcessorMacros = ["APP_OWN"]

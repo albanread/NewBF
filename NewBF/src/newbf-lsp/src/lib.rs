@@ -50,6 +50,12 @@ pub fn serve() -> i32 {
 /// Run `f` where a program that is deep in itself has room: the parser and the
 /// checker go down with it.
 fn on_a_big_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    // (What is made is said for a thread.)
+    let build = newbf_parser::names::build();
+    let f = move || {
+        newbf_parser::names::set_build(build);
+        f()
+    };
     let f = Arc::new(Mutex::new(Some(f)));
     for size in [1 << 30, 256 << 20, 64 << 20] {
         let f = f.clone();

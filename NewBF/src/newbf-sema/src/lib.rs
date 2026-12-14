@@ -49,6 +49,7 @@ mod nested_lift;
 mod by_addr;
 mod thread_statics;
 mod user_types;
+mod toml;
 mod workspace;
 
 pub use api::{ApiImport, ResolvedApi, discover_extern_methods, resolve_apis};
@@ -58,7 +59,7 @@ pub use check::{CheckReport, check_report, set_warnings, take_warnings};
 pub use intern::{Interner, Symbol};
 pub use lower::{MIXIN_JOB, clear_mixin_texts, lower_program, set_bounds_checks, set_mixin_text};
 pub use places::with_columns;
-pub use projects::set_projects;
+pub use projects::{live_text, set_projects};
 pub use workspace::{Workspace, bf_files, is_beef};
 pub use mixin_fold::COMPUTED as MIXIN_GENERATOR;
 pub use model::{

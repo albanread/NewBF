@@ -6,10 +6,54 @@
 //! the phase subcommands are stubs that land sprint by sprint.
 
 use clap::{Parser, Subcommand};
+use newbf_parser::names::{Build, host, set_build};
 
 /// Version banner. The LLVM backend is pinned but inactive until the
 /// LLVM sprint, so the banner advertises it as `pending`.
 const VERSION_BANNER: &str = concat!(env!("CARGO_PKG_VERSION"), " (LLVM 22.1, pending)");
+
+/// What is made (N49): for the names that `#if` knows.
+#[derive(clap::Args)]
+struct Made {
+    /// A name that `#if` is to know in every file, or with `!` before it one
+    /// that no project's settings are to define. May be given again.
+    #[arg(short = 'D', value_name = "NAME", global = true, value_parser = name_of)]
+    define: Vec<String>,
+    /// The configuration of the projects: `Debug`, `Release`, `Test`, or one of
+    /// their own.
+    #[arg(long, value_name = "NAME", global = true, default_value = "Debug")]
+    config: String,
+    /// The same as `--config Release`.
+    #[arg(long, global = true)]
+    release: bool,
+}
+
+impl Made {
+    fn build(&self, target: Option<String>) -> Build {
+        let usual = Build::default();
+        let config = if self.release { "Release" } else { &self.config };
+        Build { target: target.unwrap_or(usual.target), config: config.to_string(), defines: self.define.clone() }
+    }
+
+    /// What says the same to another driver.
+    fn args(&self) -> Vec<String> {
+        let mut all = vec!["--config".to_string(), self.build(None).config];
+        all.extend(self.define.iter().map(|d| format!("-D{d}")));
+        all
+    }
+
+    /// Whether this driver has a program check itself: a debug driver does, as
+    /// upstream's debug build.
+    fn checks(&self) -> bool {
+        cfg!(debug_assertions) && !self.build(None).config.contains("Release")
+    }
+}
+
+fn name_of(text: &str) -> Result<String, String> {
+    let name = text.strip_prefix('!').unwrap_or(text);
+    let word = name.chars().all(|c| c.is_alphanumeric() || c == '_') && name.chars().next().is_some_and(|c| !c.is_numeric());
+    if word { Ok(text.to_string()) } else { Err("a name is letters, digits and `_`; it has no value".into()) }
+}
 
 #[derive(Parser)]
 #[command(
@@ -19,6 +63,8 @@ const VERSION_BANNER: &str = concat!(env!("CARGO_PKG_VERSION"), " (LLVM 22.1, pe
     long_about = None
 )]
 struct Cli {
+    #[command(flatten)]
+    made: Made,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -136,6 +182,9 @@ fn main() {
     newbf_runtime::set_guard_mode(newbf_runtime::GuardMode::Stomp);
 
     let cli = Cli::parse();
+    // (What `run` makes is for here, whatever an object would be for.)
+    let here = matches!(cli.command, Some(Command::Run { .. })).then(host);
+    set_build(cli.made.build(here));
     match cli.command {
         None => {
             // Bare invocation prints the same banner as `--version`, so
@@ -151,11 +200,17 @@ fn main() {
             // N38: the debug driver's `run` also checks indices, as
             // upstream's debug build does. `NEWBF_CHECKS=1` (or 0) decides
             // for `run` and `compile`, whatever the driver.
-            newbf_sema::set_bounds_checks(cfg!(debug_assertions));
+            newbf_sema::set_bounds_checks(cli.made.checks());
             run(&input)
         }
-        Some(Command::Check { input, here }) => check(&input, here),
-        Some(Command::Lsp) => std::process::exit(newbf_lsp::serve()),
+        Some(Command::Check { input, here }) => {
+            newbf_sema::set_bounds_checks(cli.made.checks());
+            check(&input, here, &cli.made)
+        }
+        Some(Command::Lsp) => {
+            newbf_sema::set_bounds_checks(cli.made.checks());
+            std::process::exit(newbf_lsp::serve())
+        }
         Some(Command::Repl) => {
             eprintln!("repl: not yet implemented (SPRINTS.md phase 3)");
         }
@@ -307,7 +362,7 @@ const CHECKED: &str = "\u{1}checked\n";
 /// How long a `[Comptime]` method may run in a check.
 const COMPTIME_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
 
-fn check(input: &str, here: bool) {
+fn check(input: &str, here: bool, made: &Made) {
     let mut files = Vec::new();
     for path in sources(input, "check") {
         match std::fs::read_to_string(&path) {
@@ -321,7 +376,7 @@ fn check(input: &str, here: bool) {
     // (The program's `[Comptime]` methods run in the process that checks it:
     // one that faults, or has no end, ends that one and not this.)
     if !here && let Ok(exe) = std::env::current_exe() {
-        let told = std::process::Command::new(exe).args(["check", "--here", "--", input]).output();
+        let told = std::process::Command::new(exe).args(made.args()).args(["check", "--here", "--", input]).output();
         if let Ok(o) = told {
             let text = String::from_utf8_lossy(&o.stdout);
             if let Some(i) = text.rfind(CHECKED) {

@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use newbf_comptime::Mistake;
+use newbf_parser::names::{Names, set_names};
 
 use crate::json::{Json, map};
 
@@ -135,9 +136,12 @@ pub fn asked() -> Option<i32> {
     let number = |j: &Json| j.num().unwrap_or(0) as u16;
     let of: Vec<_> = program.at("of").list().iter().enumerate().map(|(i, p)| (newbf_lexer::FileId(i as u32), number(p))).collect();
     let needs: Vec<Vec<u16>> = program.at("needs").list().iter().map(|n| n.list().iter().map(number).collect()).collect();
+    let names: Vec<Names> = program.at("names").list().iter().map(|n| Names::of(n.list().iter().filter_map(Json::str))).collect();
+    let named: Vec<_> = of.iter().filter_map(|(f, p)| Some((*f, names.get(usize::from(*p))?.clone()))).collect();
     newbf_runtime::limit_comptime(COMPTIME);
     let made = crate::on_a_big_stack(move || {
         newbf_sema::set_projects(&of, &needs);
+        set_names(names.first().cloned(), named);
         newbf_comptime::check_as(&files, run)
     });
     let Some((mistakes, known)) = made else { return Some(1) };

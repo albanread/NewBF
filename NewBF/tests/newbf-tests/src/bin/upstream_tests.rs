@@ -21,6 +21,7 @@
 //! hang in one test costs that test only: the parent records it as failed and
 //! restarts the child after it.
 
+use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -29,6 +30,7 @@ use std::time::{Duration, Instant};
 use newbf_lexer::FileId;
 use newbf_llvm::{GuardMode, OrcJit};
 use newbf_parser::{Item, Member, Modifier, TypeDecl};
+use newbf_parser::names::{Build, Names, set_build, set_names};
 use newbf_parser::parse_file;
 use newbf_sema::SourceFile;
 
@@ -334,6 +336,16 @@ fn child(path: &Path, skip: usize) {
     of.resize(paths.len() + own.len(), last);
     of.push(0);
     newbf_sema::set_projects(&of.iter().enumerate().map(|(i, p)| (FileId(i as u32), *p)).collect::<Vec<_>>(), &needs);
+    // N49: and with the names of its project in a build of tests, as upstream
+    // runs the suite (the shim has those of the build).
+    let build = Build { config: "Test".into(), ..Build::default() };
+    set_build(build);
+    let mut known: HashMap<PathBuf, Names> = HashMap::new();
+    if let Ok(Some(w)) = newbf_sema::Workspace::of(&project) {
+        known.extend(w.files.iter().zip(&w.of).filter_map(|(f, p)| Some((f.canonicalize().ok()?, w.names.get(*p as usize)?.clone()))));
+    }
+    let named = |(i, p): (usize, &PathBuf)| Some((FileId(i as u32), known.get(&p.canonicalize().ok()?)?.clone()));
+    set_names(None, paths.iter().chain(&own).enumerate().filter_map(named));
     let own_at = paths.len()..paths.len() + tested;
     paths.extend(own);
     let mut texts: Vec<(String, String)> = Vec::new();

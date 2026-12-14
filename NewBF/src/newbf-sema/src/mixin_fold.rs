@@ -268,6 +268,8 @@ fn mixin_call(e: &Expr, src: &str) -> Option<(bool, String)> {
         }
         _ => return None,
     };
+    // (N49: what `#if` leaves out of it here; on one line nothing could.)
+    let text = crate::live_text(&text, e.span().file).ok()?;
     let (_, diags) = newbf_parser::parse_file(&format!("class __M {{ static void F() {{ {text}\n }} }}"), FileId(0));
     if !diags.is_empty() {
         return None;

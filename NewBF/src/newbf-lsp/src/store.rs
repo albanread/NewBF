@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime};
 
+use newbf_lexer::FileId;
+use newbf_parser::names::{self, Names};
 use newbf_sema::Workspace;
 use newbf_sema::ask::{At, Program, Reading, Text, corlib};
 
@@ -76,6 +78,8 @@ pub struct Snap {
     pub files: Vec<Rc<File>>,
     of: Vec<u16>,
     needs: Vec<Vec<u16>>,
+    /// What `#if` knows in each project's files.
+    names: Vec<Names>,
     reading: OnceCell<Reading>,
 }
 
@@ -99,7 +103,7 @@ impl Snap {
         let mut files = self.files.clone();
         let lines = Lines::of(&text.src);
         files[i] = Rc::new(File { text, lines, deep: None });
-        Snap { files, of: self.of.clone(), needs: self.needs.clone(), reading: OnceCell::new() }
+        Snap { files, of: self.of.clone(), needs: self.needs.clone(), names: self.names.clone(), reading: OnceCell::new() }
     }
 
     /// The own file of a place.
@@ -112,7 +116,8 @@ impl Snap {
         let files = self.files.iter().map(|f| vec![Json::from(f.text.name.as_str()), f.text.src.as_str().into()].into()).collect::<Vec<Json>>();
         let of = self.of.iter().map(|p| usize::from(*p).into()).collect::<Vec<Json>>();
         let needs = self.needs.iter().map(|n| n.iter().map(|p| usize::from(*p).into()).collect::<Vec<Json>>().into()).collect::<Vec<Json>>();
-        map([("files", files.into()), ("of", of.into()), ("needs", needs.into())])
+        let names = self.names.iter().map(|n| n.iter().map(Json::from).collect::<Vec<Json>>().into()).collect::<Vec<Json>>();
+        map([("files", files.into()), ("of", of.into()), ("needs", needs.into()), ("names", names.into())])
     }
 }
 
@@ -120,6 +125,7 @@ struct Prog {
     names: Vec<String>,
     of: Vec<u16>,
     needs: Vec<Vec<u16>>,
+    defined: Vec<Names>,
     /// Why not all of it is there, and the file that says so.
     fault: Option<(PathBuf, String)>,
     /// When the disc was looked at.
@@ -141,7 +147,8 @@ enum Was {
 pub struct Store {
     /// By the names of the files.
     pub docs: HashMap<String, Doc>,
-    files: HashMap<String, (Was, Rc<File>)>,
+    /// N49: each as `#if` left it with those names.
+    files: HashMap<String, (Was, Names, Rc<File>)>,
     programs: HashMap<Key, Prog>,
     keys: HashMap<String, (Key, Instant)>,
     /// A folder, and how the editor calls it where that is another name.
@@ -271,7 +278,7 @@ impl Store {
         if self.programs.get(key).is_some_and(|p| p.looked.is_some_and(|t| t.elapsed() < STALE)) {
             return;
         }
-        let mut now = Prog { names: Vec::new(), of: Vec::new(), needs: vec![Vec::new(), Vec::new()], fault: None, looked: Some(Instant::now()), snap: None };
+        let mut now = Prog { names: Vec::new(), of: Vec::new(), needs: vec![Vec::new(), Vec::new()], defined: Vec::new(), fault: None, looked: Some(Instant::now()), snap: None };
         match key {
             Key::Alone(n) => {
                 now.names.push(n.clone());
@@ -284,6 +291,7 @@ impl Store {
                         now.names = w.files.iter().map(name).collect();
                         now.of = w.of;
                         now.needs = w.needs;
+                        now.defined = w.names;
                     }
                     Ok(None) => {}
                     Err(why) => {
@@ -313,12 +321,15 @@ impl Store {
         // (Those on the disc are read again only if they are others now.)
         for n in &now.names {
             if !self.docs.contains_key(n)
-                && let Some((was, _)) = self.files.get(n)
+                && let Some((was, ..)) = self.files.get(n)
                 && *was != on_disc(n)
             {
                 self.files.remove(n);
             }
         }
+        // (Where nobody says what a project's are.)
+        let usual = Names::of_build(&names::build());
+        now.defined.resize(now.needs.len().max(now.defined.len()), usual);
         if let Some(old) = self.programs.remove(key) {
             now.snap = old.snap;
         }
@@ -328,18 +339,20 @@ impl Store {
     /// The program as it is now.
     pub fn snap(&mut self, key: &Key) -> Rc<Snap> {
         self.look(key);
-        let names = self.programs.get(key).map_or(Vec::new(), |p| p.names.clone());
-        let files: Vec<Rc<File>> = names.iter().map(|n| self.file(n)).collect();
+        let names: Vec<(String, Names)> =
+            self.programs.get(key).map_or(Vec::new(), |p| p.names.iter().zip(&p.of).map(|(n, of)| (n.clone(), p.defined[usize::from(*of)].clone())).collect());
+        let files: Vec<Rc<File>> = names.into_iter().map(|(n, defined)| self.file(&n, defined)).collect();
         let Some(p) = self.programs.get_mut(key) else { unreachable!("it was looked at") };
         if let Some(s) = &p.snap
             && s.files.len() == files.len()
             && s.files.iter().zip(&files).all(|(a, b)| Rc::ptr_eq(a, b))
             && s.of == p.of
             && s.needs == p.needs
+            && s.names == p.defined
         {
             return s.clone();
         }
-        let snap = Rc::new(Snap { files, of: p.of.clone(), needs: p.needs.clone(), reading: OnceCell::new() });
+        let snap = Rc::new(Snap { files, of: p.of.clone(), needs: p.needs.clone(), names: p.defined.clone(), reading: OnceCell::new() });
         p.snap = Some(snap.clone());
         snap
     }
@@ -363,9 +376,15 @@ impl Store {
         self.programs.remove(key);
     }
 
-    fn file(&mut self, name: &str) -> Rc<File> {
+    fn file(&mut self, name: &str, defined: Names) -> Rc<File> {
         let doc = self.docs.get(name);
-        if let Some((was, f)) = self.files.get(name) {
+        // (It may be read again, by its number, for what is asked of it.)
+        if let Some((.., f)) = self.files.get(name) {
+            names::set_names_of(f.text.unit.span.file, defined.clone());
+        }
+        if let Some((was, had, f)) = self.files.get(name)
+            && *had == defined
+        {
             let same = match (doc, was) {
                 (Some(d), Was::Doc(t)) => d.turn == *t,
                 (None, Was::Disc(..)) => true,
@@ -381,7 +400,7 @@ impl Store {
         };
         // (A number of its own for each file, below those of the corlib.)
         let id = match self.files.get(name) {
-            Some((_, f)) => f.text.unit.span.file.0,
+            Some((.., f)) => f.text.unit.span.file.0,
             None => {
                 if self.ids >= 8999 {
                     self.files.clear();
@@ -392,8 +411,9 @@ impl Store {
                 self.ids
             }
         };
+        names::set_names_of(FileId(id), defined.clone());
         let f = Rc::new(File::read(name, src, id));
-        self.files.insert(name.to_string(), (was, f.clone()));
+        self.files.insert(name.to_string(), (was, defined, f.clone()));
         f
     }
 }

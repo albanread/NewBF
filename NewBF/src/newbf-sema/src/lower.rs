@@ -14,6 +14,7 @@
 //! propagation in lieu of a full type checker. Reference for the eventual
 //! full lowering: `E:\beef\IDEHelper\Compiler\BfIRCodeGen.cpp`.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use crate::fxmap::{HashMap, HashSet};
 
@@ -13301,12 +13302,22 @@ pub fn lower_program(files: &[SourceFile<'_>], _program: &Program) -> Module {
     OBJECT_TEXTS.with(|c| c.borrow_mut().clear());
     LOWER_DIAGS.with(|d| d.borrow_mut().clear());
     UNKNOWN.with(|u| u.borrow_mut().clear());
+    // N49: what `#if` leaves out is gone before anything is read again: no
+    // pass below, and no thread, has to know a name. (Each byte is where it was.)
+    let read = files;
+    let live: Vec<newbf_parser::Live<'_>> = files.iter().map(|f| newbf_parser::live(f.src, f.file)).collect();
+    let files: Vec<SourceFile<'_>> = files.iter().zip(&live).map(|(f, l)| SourceFile { file: f.file, src: &l.text, unit: f.unit, name: f.name }).collect();
     // N42: the libraries it names (not where it brings its own).
     let wanted = newbf_corlib::LIBRARIES.iter().filter(|(ns, ..)| {
         files.iter().any(|f| f.src.contains(&format!("using {ns};"))) && !files.iter().any(|f| f.src.contains(&format!("namespace {ns}")))
     });
-    let units: Vec<(&str, &str, CompUnit)> =
-        wanted.map(|(_, name, src)| (*name, *src, parse_file(src, FileId(9_000)).0)).collect();
+    let units: Vec<(&str, Cow<'_, str>, CompUnit)> = wanted
+        .map(|(_, name, src)| {
+            let src = newbf_parser::live(src, FileId(9_000)).text;
+            let unit = parse_file(&src, FileId(9_000)).0;
+            (*name, src, unit)
+        })
+        .collect();
     let all: Vec<SourceFile<'_>> = files
         .iter()
         .map(|f| SourceFile { file: f.file, src: f.src, unit: f.unit, name: f.name })
@@ -13317,7 +13328,16 @@ pub fn lower_program(files: &[SourceFile<'_>], _program: &Program) -> Module {
     // and lowered once with the user program (STDLIB.md). The prelude units are
     // owned here for the duration of lowering.
     let t_lp = std::time::Instant::now();
-    let prelude = newbf_corlib::prelude();
+    let shown: Vec<(&str, Cow<'_, str>)> = newbf_corlib::prelude()
+        .iter()
+        .enumerate()
+        .map(|(i, (name, src))| {
+            let file = FileId(PRELUDE_FILE_BASE + i as u32);
+            (*name, if src.contains('#') && src.contains("#if") { newbf_parser::live(src, file).text } else { Cow::Borrowed(*src) })
+        })
+        .collect();
+    let prelude: Vec<(&str, &str)> = shown.iter().map(|(name, src)| (*name, &**src)).collect();
+    let prelude = &prelude[..];
     // N35: a file few programs need is left empty for the others.
     // N38: a word on a line of comment does not count.
     let comment = |src: &str, at: usize| {
@@ -13388,6 +13408,13 @@ pub fn lower_program(files: &[SourceFile<'_>], _program: &Program) -> Module {
     // N39: what upstream refuses, said in the program's own words.
     let t_ck = std::time::Instant::now();
     let (mut refused, edits, endless) = crate::check::check(prelude, &prelude_units, files);
+    for (f, l) in read.iter().zip(&live) {
+        for w in &l.warnings {
+            let text = format!("{}:{}: warning: {}", f.name, line_at(f.src, w.span.lo), w.message);
+            crate::places::note(&text, crate::places::near(f.src, w.span.lo));
+            crate::check::warn(text);
+        }
+    }
     if endless {
         // (N43: what has no end is not begun.)
         let mut m = Module::new("program");
@@ -23531,8 +23558,9 @@ impl<'a> Lowerer<'a> {
                 let id = Expr::Ident(a.span());
                 picked.push(id.clone());
                 // Wrapped so the rewritten call does not see a `..` again.
-                let hi = a.span().hi;
-                new_args.push(Expr::Paren { span: Span { file: a.span().file, lo: hi, hi }, inner: Box::new(id) });
+                // (At its start: what the check wrote before it holds for it.)
+                let lo = a.span().lo;
+                new_args.push(Expr::Paren { span: Span { file: a.span().file, lo, hi: lo }, inner: Box::new(id) });
             }
             let call = Expr::Call { span: *span, callee: callee.clone(), args: new_args };
             self.expr_discarded(&call, src);
@@ -39591,6 +39619,10 @@ fn cascade_arg(a: &Expr, src: &str) -> bool {
         && var_decl_before(*n, src)
     {
         b = b[..b.len() - 3].trim_end();
+    }
+    // (N49: `/*@F:String|*/`: which `F` is meant, as the check wrote it here.)
+    if let Some(i) = b.strip_suffix("*/").and_then(|b| b.rfind("/*@")) {
+        b = b[..i].trim_end();
     }
     b.ends_with("..") && !b.ends_with("...") && {
         let rest = b[..b.len() - 2].trim_end();
