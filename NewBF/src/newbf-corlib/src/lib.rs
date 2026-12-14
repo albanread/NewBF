@@ -145,6 +145,7 @@ pub fn prelude() -> &'static [(&'static str, &'static str)] {
         ("ConsoleColor.bf", include_str!("../bf/ConsoleColor.bf")),
         ("ParseAs.bf", include_str!("../bf/ParseAs.bf")),
         ("ICollection.bf", include_str!("../bf/ICollection.bf")),
+        ("CharText.bf", include_str!("../bf/CharText.bf")),
         ("Version.bf", include_str!("../bf/Version.bf")),
         ("BitConverter.bf", include_str!("../bf/BitConverter.bf")),
         ("ArrayMore.bf", include_str!("../bf/ArrayMore.bf")),
@@ -165,7 +166,7 @@ pub fn left_out_unless(file: &str) -> Option<&'static [&'static str]> {
         "RefCounted.bf" => &["RefCounted"],
         "ScopeCStr.bf" => &["ToScopeCStr"],
         "FormatObjects.bf" => &["params"],
-        "FormatMore.bf" => &[],
+        "FormatMore.bf" | "CharText.bf" => &[],
         "FormatOwn.bf" => &["IFormattable", ":Q}", "DateTime"],
         "Random.bf" => &["Random", "gRand"],
         "Diagnostics.bf" => &["Debug", "Stopwatch", ".Elapsed.", ".Elapsed)", ".Elapsed;", ".Elapsed,", ".Elapsed ", ".Elapsed}"],
@@ -236,6 +237,11 @@ pub fn left_out_unless(file: &str) -> Option<&'static [&'static str]> {
         ],
         _ => return None,
     })
+}
+
+/// N43: whether a program has a character of more than one byte (CharText.bf).
+pub fn has_wide_char(src: &str) -> bool {
+    ["char32", "char16", "'\\u"].iter().any(|w| src.contains(w)) || src.as_bytes().windows(2).any(|w| w[0] == b'\'' && w[1] >= 0x80)
 }
 
 /// N43: whether a program has a format that FormatMore.bf is for: in a hole,

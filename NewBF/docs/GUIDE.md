@@ -750,6 +750,13 @@ and `a ?? new .(3)` take the type of the other side (`joined_types.bf`).
   `view.Area(.(3, 4))`; and a property the interface gives a body to, read of a
   `T : ISized`. `scope Outer.Pod<int>()`, a generic type inside another type,
   is made and read.
+- **A dot before a name** (`n43_dots.bf`): `.Big` and `.Round(2)`, a static
+  property and method of the type wanted, work for an enum too; `case A(int a),
+  B, C(int c);` declares three cases; `if (Pair() case (1, let z))` gives `z` its
+  own type (it was read as a pointer).
+- **Characters** (`n43_wide_chars.bf`): `'é'` is a `char16` and `'😀'` a
+  `char32`, as there, and print as themselves (they printed as numbers);
+  `StartsWith`, `EndsWith`, `Insert` and the padding of a `String` take them.
 - **In the library** (`n43_library.bf`): `Version`, `BitConverter`,
   `String.Escape`/`Unescape`, `HashSet.RemoveWhere`, `TryAdd`, `GetAndRemove`,
   `Queue.Front`/`Back`, `Dictionary.TryGetRef`, and all of `NumberStyles`.

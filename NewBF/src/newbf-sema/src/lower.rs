@@ -1740,7 +1740,7 @@ fn infer_arg_ty(
             Some(if txt.ends_with('f') || txt.ends_with('F') { IrType::F32 } else { IrType::F64 })
         }
         Expr::Bool(_) => Some(IrType::Bool),
-        Expr::Char(s) => Some(char_literal_ty(decode_char_literal(s.text(src)))),
+        Expr::Char(s) => Some(char_literal_ty(s.text(src), decode_char_literal(s.text(src)))),
         // N25: a string literal is a `String` (`Test("s", 1)` infers T).
         Expr::Str(_) => t.ty_of("String"),
         Expr::Ident(s) => lookup(s.text(src)),
@@ -12423,6 +12423,7 @@ pub fn lower_program(files: &[SourceFile<'_>], _program: &Program) -> Module {
         .map(|(i, ns)| {
             let left_out = match ns.0 {
                 "FormatMore.bf" => !files.iter().any(|f| newbf_corlib::has_rare_format(f.src)),
+                "CharText.bf" => !files.iter().any(|f| newbf_corlib::has_wide_char(f.src)),
                 file => newbf_corlib::left_out_unless(file).is_some_and(|ws| !ws.iter().any(names)),
             };
             let mut unit = parse_file(if left_out { "" } else { ns.1 }, FileId(10_000u32 + i as u32)).0;
@@ -22204,7 +22205,13 @@ impl<'a> Lowerer<'a> {
             {
                 let text = src.get(e.span().lo as usize..e.span().hi as usize).unwrap_or("");
                 let text: String = crate::check::without_notes(text).chars().take(60).collect();
-                let msg = format!("cannot resolve `{}`: NewBF found no member, method or value for it", text.trim());
+                let msg = match text.trim() {
+                    // (`.Of(2).Twice()`)
+                    t if t.strip_prefix('.').is_some_and(|r| r.starts_with(char::is_alphabetic)) => {
+                        format!("nothing here says of what type `{t}` is: write the type before the dot")
+                    }
+                    t => format!("cannot resolve `{t}`: NewBF found no member, method or value for it"),
+                };
                 self.diag_at(e.span(), src, &msg);
             }
             return r;
@@ -23176,7 +23183,7 @@ impl<'a> Lowerer<'a> {
             // N35: the smallest character type that holds it, as upstream.
             Expr::Char(s) => {
                 let c = decode_char_literal(s.text(src));
-                let ty = char_literal_ty(c);
+                let ty = char_literal_ty(s.text(src), c);
                 (Value::int(c, ty), ty)
             }
             Expr::Null(_) => (Value::Const(Const::Null), IrType::Ptr),
@@ -28764,7 +28771,12 @@ impl<'a> Lowerer<'a> {
             let fv = self.fb.load(fa, fty);
             match e {
                 Expr::CondDecl { ty: Some(t), name, .. } => {
-                    let bt = lower_value_ty(t, src, self.structs, self.env);
+                    // (`let z` is whatever the part is.)
+                    let bt = match t {
+                        AstType::Var(_) => fty,
+                        t if matches!(t.span().text(src).trim(), "let" | "var") => fty,
+                        t => lower_value_ty(t, src, self.structs, self.env),
+                    };
                     let v = self.coerce(fv, fty, bt);
                     let local = self.fb.alloca(bt);
                     self.fb.store(local.clone(), v);
@@ -37246,9 +37258,17 @@ fn hole_format<'a>(e: &Expr, src: &'a str) -> Option<(i64, &'a str)> {
 
 /// Decode a char-literal token (`'A'`, `'\n'`, `'\''`, …) to its code value.
 /// Common C escapes; otherwise the first character's scalar value.
-/// The type of a character literal of code `c`.
-fn char_literal_ty(c: i128) -> IrType {
-    IrType::Int { bits: if c > 0xffff { 32 } else if c > 0xff { 16 } else { 8 }, signed: false }
+/// Whether the character `c` is written as a `char16` (upstream's line is at
+/// 0x8000; half of a pair is one too).
+pub(crate) fn is_char16(c: i128) -> bool {
+    c < 0x8000 || (0xd800..0xe000).contains(&c)
+}
+
+/// The type of the character literal `raw`, of code `c`.
+fn char_literal_ty(raw: &str, c: i128) -> IrType {
+    // (N43: `'é'` is a `char16`, as upstream; one byte of it was no text.)
+    let byte = c < 0x80 || raw.starts_with("'\\x");
+    IrType::Int { bits: if byte { 8 } else if is_char16(c) { 16 } else { 32 }, signed: false }
 }
 
 pub(crate) fn decode_char_literal(raw: &str) -> i128 {

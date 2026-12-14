@@ -307,6 +307,7 @@ class String {
 	public void Append(StringView s, int offset, int length) { this.Append(s.Substring(offset, length)); }
 	public void Append(char8* p, int length) { this.Append(StringView(p, length)); }
 	public void Append(char8 c, int count) { for (int i = 0; i < count; i++) { this.Append(c); } }
+	public void Append(char32 c, int count) { for (int i = 0; i < count; i++) { this.Append(c); } }
 	public void Remove(int start, int length) {
 		Runtime.Assert(start >= 0 && length >= 0 && start + length <= this.mLength, "String.Remove: the range is not in the text");
 		if (this.mCapacity == 0) { this.Grow(); }

@@ -370,6 +370,12 @@ impl<'a, 'x> Checker<'a, 'x> {
     fn edit(&mut self, at: u32, text: String) {
         if self.quiet == 0 {
             let (file, order) = (self.place.file - self.first, self.edits.len() as i64);
+            // (The type of one `.Of(1)`, asked for by two that know it.)
+            if text.starts_with(char::is_alphabetic)
+                && self.edits.iter().rev().take(32).any(|e| e.at == at && e.file == file && e.over == 0 && e.text == text)
+            {
+                return;
+            }
             self.edits.push(super::Edit { file, at, order, over: 0, text });
         }
     }
@@ -547,7 +553,9 @@ impl<'a, 'x> Checker<'a, 'x> {
         }
         let erased = loses(self, t);
         let known = match e {
-            Expr::Cast { .. } | Expr::Char(_) | Expr::Named { .. } => true,
+            // (`'é'` is a number to lowering, and prints as one.)
+            Expr::Char(s) => matches!(t, Ty::Prim(Prim::C8)) || !self.text(*s).starts_with('\''),
+            Expr::Cast { .. } | Expr::Named { .. } => true,
             Expr::Ident(s) => {
                 self.find_local(self.text(*s)).is_some_and(|l| l.declared && (l.kind == LocalKind::Param || !matches!(t, Ty::Param(_))))
             }
@@ -1657,6 +1665,11 @@ impl<'a, 'x> Checker<'a, 'x> {
                     Expr::DotIdent { name, .. } | Expr::Member { name, .. } | Expr::Ident(name) => self.text(*name),
                     _ => "",
                 };
+                if matches!(name, "let" | "var") {
+                    let parts: Vec<String> = args.iter().map(|a| format!("{name} {}", self.text(a.span()).trim())).collect();
+                    self.refuse(callee.span(), format!("in a pattern each part has its own `{name}`: write `({})`", parts.join(", ")));
+                    return;
+                }
                 let payload = self.payload(on, name);
                 if let Some(p) = &payload
                     && args.len() != p.len()
@@ -2216,7 +2229,7 @@ impl<'a, 'x> Checker<'a, 'x> {
                 }
                 let p = if n < 0x80 {
                     Prim::C8
-                } else if n < 0x1_0000 {
+                } else if crate::lower::is_char16(n) {
                     Prim::C16
                 } else {
                     Prim::C32
@@ -2225,8 +2238,9 @@ impl<'a, 'x> Checker<'a, 'x> {
                     && (p == Prim::C32 && n >= 0x8000 || *to == Prim::C8 && n >= 0x80)
                 {
                     self.refuse(*s, format!("the character {} does not fit in `{}`", self.text(*s), to.name()));
+                    return Val::unknown();
                 }
-                Val { constant: true, ..Val::of(if n < 0x80 { Ty::Prim(p) } else { Ty::Unknown }) }
+                Val { constant: true, ..Val::of(Ty::Prim(p)) }
             }
             Expr::Str(s) => {
                 self.escapes(*s);
@@ -4411,6 +4425,11 @@ impl<'a, 'x> Checker<'a, 'x> {
                 self.accessible(&m, name, want);
                 if let Some(of) = self.apart_in(&m) {
                     self.edit(name.lo - 1, of.trim_end_matches('.').into());
+                } else if self.ix.decls[*id].is(TypeKind::Enum)
+                    && let Some(of) = self.written(want)
+                {
+                    // (`.Big` of an enum is a case to lowering.)
+                    self.edit(name.lo - 1, of);
                 }
                 Val::of(self.member_ty(&m))
             }
@@ -5261,6 +5280,13 @@ impl<'a, 'x> Checker<'a, 'x> {
                 let t = match t {
                     Ty::Prim(p) => {
                         known = false;
+                        // (`c.ToString(s)`, which lowering has as a number.)
+                        if matches!(p, Prim::C16 | Prim::C32)
+                            && !through_type
+                            && !matches!(&**base, Expr::Ident(s) if self.find_local(self.text(*s)).is_some_and(|l| l.declared))
+                        {
+                            self.wrap(base.span(), format!("(({})(", p.name()), "))");
+                        }
                         self.ix.corlib_ty(p.struct_name())
                     }
                     t => t,
@@ -5494,12 +5520,10 @@ impl<'a, 'x> Checker<'a, 'x> {
                 {
                     self.no_dot(*name, id, &want);
                 }
-                // N43: `Set s = .Of(1, 2)` of a generic method, or one the
-                // checks know: called by the type's name.
+                // N43: `Set s = .Of(1, 2)`: called by the type's name.
                 let m = self.ix.methods(&want, n);
                 if !m.is_empty()
                     && m.iter().all(|m| has(modifiers(m.m), Modifier::Static))
-                    && (m.iter().any(|m| matches!(m.m, Member::Method { generic_params, .. } if !generic_params.is_empty())))
                     && let Some(t) = self.written(&want)
                 {
                     self.edit(name.lo - 1, t);
@@ -5567,7 +5591,7 @@ impl<'a, 'x> Checker<'a, 'x> {
         }
         known &= !self.ix.ext_methods.contains(n) && !cands.is_empty();
         // (What these print of an object or an enum, the compiler adds.)
-        if matches!(n, "Write" | "WriteLine" | "Append") && cands.iter().all(|c| !self.ix.files[c.mem.part.file].user) {
+        if (matches!(n, "Write" | "WriteLine") || n == "Append" && args.len() < 2) && cands.iter().all(|c| !self.ix.files[c.mem.part.file].user) {
             known = false;
         }
         let friend = self.is_friend(name) as u32;

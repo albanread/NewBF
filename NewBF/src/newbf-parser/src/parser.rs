@@ -116,6 +116,8 @@ struct Parser<'a> {
     after_is: bool,
     /// N12: a trailing `mut` was seen after the last method's signature.
     saw_trailing_mut: Option<Span>,
+    /// Inside the list of one `case A, B(int b);`.
+    in_cases: bool,
 }
 
 /// Snapshot of parser state used by speculative parses.
@@ -163,6 +165,7 @@ impl<'a> Parser<'a> {
             in_field_init: false,
             after_is: false,
             saw_trailing_mut: None,
+            in_cases: false,
             trivia,
         }
     }
@@ -4235,6 +4238,11 @@ impl<'a> Parser<'a> {
             return self.enum_case(lo, attributes);
         }
 
+        let in_cases = std::mem::take(&mut self.in_cases);
+        if in_cases && kind == TypeKind::Enum && self.at(TokenKind::Ident) && self.nth_kind(1) == TokenKind::LParen {
+            return self.enum_case(lo, attributes);
+        }
+
         // C-style enum value: `Name [= value],` / `Name [= value];`
         // (no `case` keyword — common in real-world Beef enums).
         if kind == TypeKind::Enum && self.at(TokenKind::Ident) {
@@ -4249,7 +4257,9 @@ impl<'a> Parser<'a> {
                 } else {
                     None
                 };
-                let _ = self.eat(TokenKind::Comma) || self.eat(TokenKind::Semicolon);
+                let comma = self.eat(TokenKind::Comma);
+                self.in_cases = in_cases && comma;
+                let _ = comma || self.eat(TokenKind::Semicolon);
                 return Member::EnumCase {
                     span: self.finish(lo),
                     attributes,
@@ -4807,7 +4817,9 @@ impl<'a> Parser<'a> {
     }
 
     fn enum_case(&mut self, lo: u32, attributes: Vec<Attribute>) -> Member {
-        self.bump(); // case
+        if self.at_kw(Keyword::Case) {
+            self.bump();
+        }
         let name = if self.at(TokenKind::Ident) {
             self.bump().span
         } else {
@@ -4825,7 +4837,9 @@ impl<'a> Parser<'a> {
             None
         };
         // Beef enum cases are terminated by `,`, `;`, or just the next `case`.
-        let _ = self.eat(TokenKind::Comma) || self.eat(TokenKind::Semicolon);
+        // (N43: `case A(int a), B(int b);`: after a `,` a name is a case.)
+        self.in_cases = self.eat(TokenKind::Comma);
+        let _ = self.in_cases || self.eat(TokenKind::Semicolon);
         Member::EnumCase {
             span: self.finish(lo),
             attributes,
@@ -5190,6 +5204,7 @@ impl<'a> Parser<'a> {
             in_field_init: false,
             after_is: false,
             saw_trailing_mut: None,
+            in_cases: false,
             trivia: Vec::new(),
         };
         let e = sub.expr();
