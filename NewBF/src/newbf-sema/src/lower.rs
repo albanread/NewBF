@@ -3261,9 +3261,11 @@ fn warn_moved_fields(params: &[newbf_parser::Param], at: Span, src: &str, file: 
             && std::iter::successors(Some(id), |c| t.bases[c.0 as usize]).any(|c| moves_fields(t, c))
         {
             let (line, name) = (line_of(src, at), newbf_ir::user_name(&t.defs[id.0 as usize].name).into_owned());
-            crate::check::warn(format!(
+            let text = format!(
                 "{file}:{line}: warning: the fields of `{name}` do not lie in the order they are declared in, as C's would: write `[CRepr]` before `struct {name}`"
-            ));
+            );
+            crate::places::note(&text, crate::places::near(src, at.lo));
+            crate::check::warn(text);
         }
     }
 }
@@ -13407,7 +13409,7 @@ pub fn lower_program(files: &[SourceFile<'_>], _program: &Program) -> Module {
                 // Our own fault; but not to be passed over.
                 let line = src[..(d.span.lo as usize).min(src.len())].matches('\n').count() as u32 + 1;
                 let message = format!("NewBF wrote out what it had worked out here, and cannot read it: {}", d.message);
-                refused.push(crate::check::Refusal { file: f.name.to_string(), line, message, unsure: false, after: Vec::new() });
+                refused.push(crate::check::Refusal { file: f.name.to_string(), line, message, unsure: false, after: Vec::new(), near: crate::places::near(&src, d.span.lo) });
                 return None;
             }
             Some((src, unit))
@@ -14576,19 +14578,27 @@ fn tell_program(all: &[SourceFile], m: &mut Module) {
         if let Some((file, lo, by)) = told
             && let Some(p) = span_place(all, file, lo)
         {
-            m.diagnostics[k] = format!("{p}: error: {what}, which the corlib's `{}` needs ({place}) (in `{by}`)", shown_func(func));
+            let msg = format!("{p}: error: {what}, which the corlib's `{}` needs ({place}) (in `{by}`)", shown_func(func));
+            note_place(all, &msg, file, lo);
+            m.diagnostics[k] = msg;
         }
     }
 }
 
+fn file_at<'a, 'b>(all: &'a [SourceFile<'b>], file: u32) -> Option<&'a SourceFile<'b>> {
+    all.iter().enumerate().find(|(i, sf)| sf.file.0 == file || file == GENERATOR_FILE_BASE + *i as u32).map(|f| f.1)
+}
+
 fn span_place(all: &[SourceFile], file: u32, lo: u32) -> Option<String> {
-    all.iter()
-        .enumerate()
-        .find(|(i, sf)| sf.file.0 == file || file == GENERATOR_FILE_BASE + *i as u32)
-        .map(|(_, sf)| {
-            let line = line_at(sf.src, lo);
-            format!("{}:{line}", if sf.name.is_empty() { "<input>" } else { sf.name })
-        })
+    file_at(all, file).map(|sf| {
+        let line = line_at(sf.src, lo);
+        format!("{}:{line}", if sf.name.is_empty() { "<input>" } else { sf.name })
+    })
+}
+
+/// N47: for the column of `msg` (`places.rs`).
+fn note_place(all: &[SourceFile], msg: &str, file: u32, lo: u32) {
+    crate::places::note(msg, file_at(all, file).and_then(|f| crate::places::near(f.src, lo)));
 }
 
 /// N41: see [`Module::comptime_calls`].
@@ -14623,11 +14633,13 @@ fn place_diags(all: &[SourceFile], diags: &mut [String]) {
         let Some(rest) = d.strip_prefix(DIAG_AT) else { continue };
         let mut parts = rest.splitn(3, DIAG_AT);
         let (Some(at), Some(file), Some(msg)) = (parts.next(), parts.next(), parts.next()) else { continue };
-        let place = at
-            .split_once(':')
-            .and_then(|(f, lo)| span_place(all, f.parse().ok()?, lo.parse().ok()?))
-            .unwrap_or_else(|| file.to_string());
-        *d = format!("{place}{msg}");
+        let at = at.split_once(':').and_then(|(f, lo)| Some((f.parse().ok()?, lo.parse().ok()?)));
+        let place = at.and_then(|(f, lo)| span_place(all, f, lo)).unwrap_or_else(|| file.to_string());
+        let text = format!("{place}{msg}");
+        if let Some((f, lo)) = at {
+            note_place(all, &text, f, lo);
+        }
+        *d = text;
     }
 }
 
@@ -14695,6 +14707,7 @@ fn lint_undefs(all: &[SourceFile], m: &mut Module) {
                 && let Some(at) = at_of(k.at)
             {
                 let msg = format!("{at}: error: {} (in `{}`)", k.msg, f.name);
+                note_place(all, &msg, k.at.file.0, k.at.lo);
                 note_lines(all, &msg, u.span.or(first_span));
                 if seen.insert(msg.clone()) {
                     m.diagnostics.push(msg);
@@ -14707,6 +14720,9 @@ fn lint_undefs(all: &[SourceFile], m: &mut Module) {
             let text = u.span.or(first_span).and_then(|s| Some(shown_text(all.iter().find(|f| f.file == s.file)?.src, s)));
             let text = text.filter(|t| !t.is_empty()).map_or(String::new(), |t| format!(" in `{t}`"));
             let msg = format!("{at}: error: NewBF cannot tell what a value{text} is (in `{}`)", u.func);
+            if let Some(s) = u.span.or(first_span) {
+                note_place(all, &msg, s.file.0, s.lo);
+            }
             note_lines(all, &msg, u.span.or(first_span));
             if seen.insert(msg.clone()) {
                 m.diagnostics.push(msg);
@@ -16372,7 +16388,7 @@ pub(crate) fn line_of(src: &str, span: Span) -> u32 {
 
 /// What tells, in a line a source pass wrote, the line of the program's that
 /// the text after it was: `/*@line 12*/`.
-const LINE_MARK: &str = "/*@line ";
+pub(crate) const LINE_MARK: &str = "/*@line ";
 
 /// The line the byte `lo` of `src` is on (0: it is past the end).
 pub(crate) fn line_at(src: &str, lo: u32) -> usize {
@@ -18540,7 +18556,9 @@ impl<'a> Lowerer<'a> {
         let msg = if file.is_empty() {
             format!("{DIAG_AT}{}:{}{DIAG_AT}:{line}{DIAG_AT}: error: {msg} (in `{}`)", s.file.0, s.lo, self.fb.name())
         } else {
-            format!("{file}:{line}: error: {msg} (in `{}`)", self.fb.name())
+            let msg = format!("{file}:{line}: error: {msg} (in `{}`)", self.fb.name());
+            crate::places::note(&msg, crate::places::near(src, s.lo));
+            msg
         };
         LOWER_DIAGS.with(|d| d.borrow_mut().push(msg));
     }
@@ -39559,6 +39577,10 @@ fn cascade_arg(a: &Expr, src: &str) -> bool {
     // N30: `.. scope .()` / `.. new T()` are `..` arguments; other prefixes
     // (`ref`, `out`) are not.
     if matches!(a, Expr::Prefix { kw, .. } if !matches!(kw, PrefixKw::New | PrefixKw::Scope)) {
+        return false;
+    }
+    // (N47: `M(..` and nothing after it yet.)
+    if a.span().is_empty() {
         return false;
     }
     let lo = a.span().lo as usize;

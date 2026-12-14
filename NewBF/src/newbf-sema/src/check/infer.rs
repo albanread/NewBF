@@ -783,7 +783,7 @@ impl<'a, 'x> Checker<'a, 'x> {
         let line = crate::lower::line_of(self.src, at);
         if self.seen.insert((self.place.file, line, message.clone())) {
             let file = self.ix.files[self.place.file].name.to_string();
-            self.out.push(Refusal { file, line, message, unsure, after: Vec::new() });
+            self.out.push(Refusal { file, line, message, unsure, after: Vec::new(), near: crate::places::near(self.src, at.lo) });
             self.fault = Some(self.out.len() - 1);
         }
     }
@@ -1186,7 +1186,9 @@ impl<'a, 'x> Checker<'a, 'x> {
         }
         let f = &self.ix.files[self.place.file];
         let at = Span::new(newbf_lexer::FileId(0), at, at);
-        self.warnings.push(format!("{}:{}: warning: {message}", f.name, crate::lower::line_of(f.src, at)));
+        let text = format!("{}:{}: warning: {message}", f.name, crate::lower::line_of(f.src, at));
+        crate::places::note(&text, crate::places::near(f.src, at.lo));
+        self.warnings.push(text);
     }
 
     pub fn bind(&mut self, name: &'a str, val: Val, kind: LocalKind) {
@@ -1882,7 +1884,7 @@ impl<'a, 'x> Checker<'a, 'x> {
                 }
             }
         }
-        let rest = &self.src[name.lo as usize..end as usize];
+        let rest = self.src.get(name.lo as usize..end as usize).unwrap_or("");
         let mut depth = 0;
         let Some(len) = rest.find(|c: char| {
             depth += i32::from(c == '(') - i32::from(c == ')');
@@ -2304,7 +2306,7 @@ impl<'a, 'x> Checker<'a, 'x> {
         let words = |t: &str, w: &str| t.split(|c: char| !c.is_alphanumeric() && c != '_').any(|x| x == w);
         let gives = before.ends_with("=>") || before.ends_with("return");
         let ok = words(&said, "ref")
-            || gives && (self.method.nested || self.of.is_none_or(|m| has(modifiers(m), Modifier::Ref) || words(&self.src[m.span().lo as usize..e.span().lo as usize], "ref")));
+            || gives && (self.method.nested || self.of.is_none_or(|m| has(modifiers(m), Modifier::Ref) || words(self.src.get(m.span().lo as usize..e.span().lo as usize).unwrap_or(""), "ref")));
         if !ok {
             let t = self.ix.show(to);
             self.refuse(*span, format!("a `ref` is wanted only where the variable or the parameter is a `ref {t}` too: leave `ref` out here"));
@@ -4537,7 +4539,7 @@ impl<'a, 'x> Checker<'a, 'x> {
         let v = self.expr(made, want);
         self.lambda(&[], body, &Ty::Fn { dlg: true, ret: Rc::new(Ty::Void), params: Rc::new([]), outs: super::ty::Outs::default() });
         let word = if matches!(kw, PrefixKw::New) { "new" } else { "scope" };
-        let head = &self.src[made.span().lo as usize..operand.span().lo as usize];
+        let head = self.src.get(made.span().lo as usize..operand.span().lo as usize).unwrap_or("");
         let cap = head.find('[').map_or("", |i| head[i..].trim_end());
         // (The mark: it has captures to free even where it has none.)
         let lo = made.span().lo;
@@ -8393,7 +8395,7 @@ impl<'a, 'x> Checker<'a, 'x> {
         for a in args {
             let Expr::Named { name, value, .. } = a else { continue };
             // (`v: => M`: up to the colon.)
-            let rest = &self.src[name.hi as usize..value.span().lo as usize];
+            let rest = self.src.get(name.hi as usize..value.span().lo as usize).unwrap_or("");
             let Some(colon) = rest.find(':') else { continue };
             self.put(Span { hi: name.hi + colon as u32 + 1, ..*name }, String::new());
             // (After what is written before the argument.)
@@ -9980,7 +9982,7 @@ impl<'a, 'x> Checker<'a, 'x> {
             && matches!(**callee, Expr::This(_))
         {
             self.put(at(close + 1, c.span().hi as usize), String::new());
-            self.edit(b.span().lo + 1, format!(" __init{};", &src[callee.span().hi as usize..c.span().hi as usize]));
+            self.edit(b.span().lo + 1, format!(" __init{};", src.get(callee.span().hi as usize..c.span().hi as usize).unwrap_or("()")));
         }
         let names = params.iter().filter_map(|p| {
             let n = self.text(p.name?);

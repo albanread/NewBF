@@ -31,6 +31,8 @@ impl Lexer<'_> {
         while self.pos < self.b.len() {
             let start = self.pos;
             let kind = self.next_kind();
+            // (N47: `\\` as the last of the text escapes nothing.)
+            self.pos = self.pos.min(self.b.len());
             debug_assert!(self.pos > start, "lexer failed to advance");
             // N28: `@@y` names the `y` that a `@y` declaration shadows. NewBF
             // keeps a `@y` local under the name `@y`, so the shadowed one is

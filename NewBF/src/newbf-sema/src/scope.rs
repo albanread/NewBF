@@ -399,7 +399,7 @@ pub(crate) fn build<'a>(files: impl Iterator<Item = (&'a [Item], &'a str)> + Clo
     // which is also its symbol prefix.
     let mut tops_reg: HashMap<String, String> = HashMap::default();
     for (full, info) in s.types.iter_mut() {
-        let path = if info.ns.is_empty() { full.as_str() } else { &full[info.ns.len() + 1..] };
+        let path = if info.ns.is_empty() { full.as_str() } else { full.get(info.ns.len() + 1..).unwrap_or("") };
         if !path.contains('.') {
             if s.clash.contains(&info.reg) && !primaries.contains(full.as_str()) {
                 info.reg = full.clone();
@@ -408,7 +408,7 @@ pub(crate) fn build<'a>(files: impl Iterator<Item = (&'a [Item], &'a str)> + Clo
         }
     }
     for (full, info) in s.types.iter_mut() {
-        let path = if info.ns.is_empty() { full.as_str() } else { &full[info.ns.len() + 1..] };
+        let path = if info.ns.is_empty() { full.as_str() } else { full.get(info.ns.len() + 1..).unwrap_or("") };
         if let Some((top, rest)) = path.split_once('.')
             && s.clash.contains(&info.reg)
         {

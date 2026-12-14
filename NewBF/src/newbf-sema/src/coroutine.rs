@@ -363,7 +363,7 @@ impl<'a> Synth<'a> {
                 cursor = b;
             }
         }
-        out.push_str(&self.src[cursor..hi]);
+        out.push_str(self.src.get(cursor..hi).unwrap_or(""));
         out
     }
 

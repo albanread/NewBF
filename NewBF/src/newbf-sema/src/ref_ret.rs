@@ -152,11 +152,15 @@ fn places(td: &TypeDecl, src: &str, all: (&HashSet<&str>, &HashSet<&str>), done:
         let mut copy = String::new();
         let mut at = body.lo as usize;
         for (lo, hi, text) in edits {
+            // (N47: one within another, of a half-written body.)
+            if lo < at {
+                continue;
+            }
             copy.push_str(&src[at..lo]);
             copy.push_str(&text);
             at = hi;
         }
-        copy.push_str(&src[at..body.hi as usize]);
+        copy.push_str(src.get(at..body.hi as usize).unwrap_or(""));
         let params: Vec<&str> = params.iter().map(|p| p.span.text(src)).collect();
         let mutates = has(Modifier::Mut);
         let hi = span.hi as usize;
