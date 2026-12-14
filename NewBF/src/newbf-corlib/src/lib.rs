@@ -29,6 +29,7 @@ pub fn prelude() -> &'static [(&'static str, &'static str)] {
         // N27: System.Interop's C type aliases (c_int, c_long, …).
         ("Interop.bf", include_str!("../bf/Interop.bf")),
         ("Format.bf", include_str!("../bf/Format.bf")),
+        ("FormatMore.bf", include_str!("../bf/FormatMore.bf")),
         ("FormatObjects.bf", include_str!("../bf/FormatObjects.bf")),
         // N41: IFormattable.
         ("FormatOwn.bf", include_str!("../bf/FormatOwn.bf")),
@@ -156,12 +157,15 @@ pub fn left_out_unless(file: &str) -> Option<&'static [&'static str]> {
         "RefCounted.bf" => &["RefCounted"],
         "ScopeCStr.bf" => &["ToScopeCStr"],
         "FormatObjects.bf" => &["params"],
+        "FormatMore.bf" => &[],
         "FormatOwn.bf" => &["IFormattable", ":Q}", "DateTime"],
         "Random.bf" => &["Random", "gRand"],
         "Diagnostics.bf" => &["Debug", "Stopwatch", ".Elapsed.", ".Elapsed)", ".Elapsed;", ".Elapsed,", ".Elapsed ", ".Elapsed}"],
         "Threading.bf" => &["Thread", "Monitor", "WaitEvent"],
         "Interlocked.bf" => &["Interlocked", "Volatile"],
-        "IO.bf" => &["File", "Directory", "Stream", "Path", "Environment", "Encoding"],
+        "IO.bf" => &[
+            "File", "Directory", "Stream", "Path", "Environment", "Encoding", "WriteAllLines", "HasExtension", "IsDirectorySeparatorChar",
+        ],
         "FileMore.bf" => &[
             "File.ReadAll(", "File.WriteAll(", "WriteAllLines", "File.Move", "File.Copy", "Directory.Move", "StreamReader", "GetRelativePath",
             "GetTempFileName", "HasExtension", "IsDirectorySeparatorChar",
@@ -184,7 +188,10 @@ pub fn left_out_unless(file: &str) -> Option<&'static [&'static str]> {
         "ComptimeInfo.bf" => &["GetField", "GetMethod", "ComptimeFieldInfo", "ComptimeMethodInfo", "MethodError"],
         "Array.bf" => &["Array."],
         // (IO.bf and EnumNames.bf use it.)
-        "Split.bf" => &["Split", "Enum.Parse", "File", "Directory", "Stream", "Path", "Environment", "Encoding"],
+        "Split.bf" => &[
+            "Split", "Enum.Parse", "File", "Directory", "Stream", "Path", "Environment", "Encoding", "WriteAllLines", "HasExtension",
+            "IsDirectorySeparatorChar",
+        ],
         "ArrayMore.bf" => &[".CopyTo(", ".IndexOf", ".Contains", ".SetAll(", ".CArray("],
         "Pool.bf" | "Handle.bf" => &["Pool", "Handle"],
         "HashSet.bf" => &["HashSet"],
@@ -213,6 +220,34 @@ pub fn left_out_unless(file: &str) -> Option<&'static [&'static str]> {
         ],
         _ => return None,
     })
+}
+
+/// N43: whether a program has a format that FormatMore.bf is for: in a hole,
+/// `{x:+0;-0}`, or as a text of its own, `n.ToString(s, "0.0%", null)`.
+pub fn has_rare_format(src: &str) -> bool {
+    let rare = |spec: &str| {
+        let mut c = spec.chars();
+        let first = c.next().unwrap_or('0');
+        let rest = c.as_str();
+        match first.is_ascii_alphabetic() && rest.chars().all(|c| c.is_ascii_digit()) {
+            true => matches!(first, 'C' | 'c') || matches!(first, 'G' | 'g') && !rest.is_empty(),
+            false => spec.contains(['0', '#']) && !spec.chars().all(|c| matches!(c, '0' | '#' | '.' | ','))
+                || spec.contains([',']) && spec.trim_end_matches(',').ends_with(['0', '#']) && spec.ends_with(','),
+        }
+    };
+    let hole = |at: usize| {
+        let rest = &src[at + 1..];
+        let end = rest.find(['}', '\n']).unwrap_or(0);
+        rare(&rest[..end]) && {
+            let line = &src[src[..at].rfind('\n').map_or(0, |n| n + 1)..at];
+            line.rfind('{').is_some_and(|o| !line[o..].contains('}')) && line.contains('"')
+        }
+    };
+    src.match_indices(':').any(|(at, _)| hole(at))
+        || src.split('"').skip(1).any(|t| {
+            t.contains(['0', '#']) && t.len() < 40 && t.chars().all(|c| matches!(c, '0' | '#' | '.' | ',' | ';' | '%' | '+' | '-' | '(' | ')' | 'E' | 'e' | ' ')) && rare(t)
+                || matches!(t.as_bytes(), [b'G' | b'g', b'0'..=b'9', ..] if rare(t)) && t.len() < 4
+        })
 }
 
 /// N42: libraries that a program names by their namespace; they are compiled

@@ -17,6 +17,7 @@ const STATIC: i128 = 3;
 const CALLABLE: i128 = 4;
 const CREATE: i128 = 5;
 const NAME: i128 = 6;
+const PUBLIC: i128 = 7;
 const PARAM: i128 = 16;
 const INTERFACE: i128 = 4096;
 /// An answer that begins with it is a text, and no global's name.
@@ -125,13 +126,35 @@ fn fields_of(structs: &StructTable, m: &mut Module, id: StructId, owner: &str) -
         fields.extend(own);
         of = structs.bases[at.0 as usize];
     }
-    for f in &mut fields {
-        let mut answers = vec![(OWNER, owner.to_string())];
+    // N43: those of each class as they are written, the static ones among them.
+    let chain: Vec<StructId> = std::iter::successors(Some(id), |c| structs.bases[c.0 as usize]).collect();
+    let mut seen: Vec<HashSet<String>> = vec![HashSet::default(); chain.len()];
+    let mut placed: Vec<(usize, usize, bool, FieldMeta)> = Vec::with_capacity(fields.len());
+    for f in fields {
+        let of = match f.field_index {
+            u32::MAX => chain.iter().position(|c| places[&f.name].strip_prefix(structs.prefixes[c.0 as usize].as_str()) == Some(f.name.as_str())),
+            i => chain.iter().position(|c| own_fields_from(structs, *c) <= i as usize),
+        }
+        .unwrap_or(0);
+        seen[of].insert(f.name.clone());
+        let at = structs.written.get(&chain[of]).and_then(|w| w.iter().position(|w| w.0 == f.name).map(|i| (i, w[i].1 && !f.name.starts_with("prop__"))));
+        let (at, public) = at.unwrap_or((usize::MAX, false));
+        placed.push((of, at, public, f));
+    }
+    placed.sort_by_key(|p| (p.0, p.1));
+    let of: Vec<(usize, bool)> = placed.iter().map(|p| (p.0, p.2)).collect();
+    let mut fields: Vec<FieldMeta> = placed.into_iter().map(|p| p.3).collect();
+    for (f, (of, public)) in fields.iter_mut().zip(of) {
+        let owner = if of == 0 { owner.to_string() } else { type_global_name(&structs.prefixes[chain[of].0 as usize]) };
+        let mut answers = vec![(OWNER, owner.clone())];
+        if public {
+            answers.push((PUBLIC, owner));
+        }
         if f.field_index == u32::MAX {
             answers.push((STATIC, places[&f.name].clone()));
         }
         answers.extend(type_global(structs, f.ty, names::member_enum(structs, id, &f.name)).map(|g| (TYPE, g)));
-        let name = format!("{}$field.{}", structs.prefixes[id.0 as usize], f.name);
+        let name = format!("{}$field.{of}.{}", structs.prefixes[id.0 as usize], f.name);
         m.add_function(query_fn(&name, &answers, None));
         f.query = Some(name);
     }
@@ -140,16 +163,25 @@ fn fields_of(structs: &StructTable, m: &mut Module, id: StructId, owner: &str) -
 
 fn methods_of(structs: &StructTable, m: &mut Module, id: StructId, owner: &str) -> Vec<MethodMeta> {
     let emitted: HashSet<String> = m.funcs.iter().map(|f| f.name.clone()).collect();
-    let mut methods = reflected_methods(structs, id);
-    methods.retain(|mm| !mm.name.contains('$'));
-    for mm in &mut methods {
-        let Some(sig) = structs.methods[id.0 as usize].get(&mm.name).and_then(|v| v.iter().find(|s| s.full_name == mm.symbol))
-        else {
-            continue;
-        };
-        let mut answers = vec![(OWNER, owner.to_string())];
+    // N43: the type's own first, then its base's, those that it overrides too.
+    let chain: Vec<StructId> = std::iter::successors(Some(id), |c| structs.bases[c.0 as usize]).collect();
+    let mut methods: Vec<(usize, MethodMeta)> = Vec::new();
+    for (d, c) in chain.iter().enumerate() {
+        let above: HashSet<&str> = chain[d + 1..].iter().flat_map(|c| structs.methods[c.0 as usize].values().flatten()).map(|s| s.full_name.as_str()).collect();
+        let own = reflected_methods(structs, *c).into_iter().filter(|mm| !mm.name.contains('$') && !mm.name.starts_with("__newbf") && !above.contains(mm.symbol.as_str()));
+        methods.extend(own.map(|mm| (d, mm)));
+    }
+    for (of, mm) in &mut methods {
+        let of = *of;
+        let Some(sig) = structs.methods[chain[of].0 as usize].values().flatten().find(|s| s.full_name == mm.symbol) else { continue };
+        let owner = if of == 0 { owner.to_string() } else { type_global_name(&structs.prefixes[chain[of].0 as usize]) };
+        let mut answers = vec![(OWNER, owner.clone())];
         if !sig.is_instance {
-            answers.push((STATIC, owner.to_string()));
+            answers.push((STATIC, owner.clone()));
+        }
+        let called = mm.name.strip_prefix("get_").or(mm.name.strip_prefix("set_"));
+        if structs.written.get(&chain[of]).is_some_and(|w| w.iter().any(|w| w.1 && (w.0 == mm.name || w.0.strip_prefix("prop__").is_some_and(|p| Some(p) == called)))) {
+            answers.push((PUBLIC, owner.clone()));
         }
         answers.extend(type_global(structs, sig.ret, names::member_enum(structs, id, &mm.name)).map(|g| (TYPE, g)));
         let mut known = sig.ret == IrType::Void || answers.last().is_some_and(|a| a.0 == TYPE);
@@ -164,8 +196,12 @@ fn methods_of(structs: &StructTable, m: &mut Module, id: StructId, owner: &str) 
             }
         }
         let name = format!("{}$method", sig.full_name);
-        let call = |fb: &mut FunctionBuilder| call_method(fb, structs, id, &mm.name, sig);
+        let call = |fb: &mut FunctionBuilder| call_method(fb, structs, chain[of], &mm.name, sig);
         let callable = known && emitted.contains(&sig.full_name);
+        if of > 0 && m.funcs.iter().any(|f| f.name == name) {
+            mm.query = Some(name);
+            continue;
+        }
         if callable {
             answers.push((CALLABLE, owner.to_string()));
         }
@@ -176,7 +212,7 @@ fn methods_of(structs: &StructTable, m: &mut Module, id: StructId, owner: &str) 
         m.add_function(f);
         mm.query = Some(name);
     }
-    methods
+    methods.into_iter().map(|m| m.1).collect()
 }
 
 /// N43: the function that makes an object of the class `id` with its
@@ -268,7 +304,7 @@ fn calls(structs: &StructTable, m: &Module, names: &[&str]) -> bool {
         .filter(|s| s.params.get(1) != Some(&IrType::I32))
         .map(|s| s.full_name.as_str())
         .collect();
-    let own = |f: &str| ["Type.", "FieldInfo.", "MethodInfo.", "ReflectCalls."].iter().any(|p| f.starts_with(p));
+    let own = |f: &str| ["Type.", "FieldInfo.", "MethodInfo.", "ReflectCalls.", "FieldsWanted.", "MethodsWanted."].iter().any(|p| f.starts_with(p));
     m.funcs.iter().filter(|f| !own(&f.name)).any(|f| {
         f.insts.iter().any(|i| matches!(&i.kind, newbf_ir::InstKind::Call { callee, .. } if asked.contains(callee.name.as_str())))
     })

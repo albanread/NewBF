@@ -39,7 +39,7 @@ fn fold(op: BinOp, a: i128, b: i128) -> Option<i128> {
 }
 
 /// What an operator can do with a type that has none of its own.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 enum Kind {
     Object,
     Struct,
@@ -190,6 +190,14 @@ impl<'a> Index<'a> {
                 return true;
             }
         }
+        // N43: `n + "a"` of an `int? n` took the text's address.
+        if let (Ty::Nullable(x), y) | (y, Ty::Nullable(x)) = (l, r)
+            && matches!(**x, Ty::Prim(_))
+            && matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod)
+            && self.kind(y) == Some(Kind::Object)
+        {
+            return true;
+        }
         let (Some(a), Some(b)) = (self.kind(l), self.kind(r)) else { return false };
         // (Our `StringView` is a `String` where one is wanted, and so is no
         // place to look for an operator; nor is `String` beside a number.)
@@ -202,6 +210,15 @@ impl<'a> Index<'a> {
             t => matches!(t, Ty::Array(..)),
         };
         if sum && (view(l) && view(r) || string(l) && odd(r) || odd(l) && string(r)) {
+            return true;
+        }
+        // N43: `'a' + "b"` went on from the text's address.
+        if sum && matches!(l, Ty::Prim(_)) && (string(r) || view(r)) {
+            return true;
+        }
+        // (A character is moved by a number, and takes part in nothing else.)
+        let chr = |t: &Ty| matches!(t, Ty::Prim(p) if p.is_char());
+        if matches!(op, BinOp::Mul | BinOp::Div | BinOp::Mod) && chr(l) != chr(r) && number(l) && number(r) {
             return true;
         }
         // (What a type of the program declares takes what it says it takes.)
@@ -240,6 +257,7 @@ impl<'a> Index<'a> {
                     (Pointer, Whole) => !sums,
                     (Whole, Pointer) => op != BinOp::Add,
                     (Pointer, _) | (_, Pointer) => true,
+                    (Real, _) | (_, Real) => !matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod),
                     _ => false,
                 }
             }

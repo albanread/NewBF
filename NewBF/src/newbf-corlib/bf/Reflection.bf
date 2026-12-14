@@ -13,18 +13,20 @@
 //     (the metatype is the facade), rather than declaring a second one here.
 //
 //   * `BindingFlags` — the member-binding filter stub. A flag enum (the
-//     standard Beef surface), reserved for a future `Type.GetMethod(name,
-//     BindingFlags)` overload. v1 records the flags only; no member-filtering
-//     query consumes them yet. A distinct name (no metatype collision), so it
+//     standard Beef surface), which `GetFields` and `GetMethods` of
+//     Reflect.bf take (N43), with upstream's numbers. A distinct name (no metatype collision), so it
 //     parses, verifies, and rides the prelude with the rest of corlib.
 namespace System.Reflection
 {
 	enum BindingFlags
 	{
-		Default  = 0,
-		Instance = 1,
-		Static   = 2,
-		Public   = 4,
-		NonPublic = 8,
+		Default = 0,
+		IgnoreCase = 1,
+		DeclaredOnly = 2,
+		Instance = 4,
+		Static = 8,
+		Public = 16,
+		NonPublic = 32,
+		FlattenHierarchy = 64,
 	}
 }

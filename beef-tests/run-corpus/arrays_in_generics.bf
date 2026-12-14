@@ -70,7 +70,7 @@ namespace P13
 
 namespace P14
 {
-	class Program { public static int RunAll() { Dictionary<int, int[]> d = new .(); d[1] = new int[2]; for (let kv in d) delete kv.value; delete d; d = new .(); d[1] = new int[4]; DeleteDictionaryAndValues!(d); d = new .(); d[1] = new int[3]; for (let (k, v) in d) delete v; for (let v in d.Values) v.Count; delete d; return 0; } }
+	class Program { public static int RunAll() { Dictionary<int, int[]> d = new .(); d[1] = new int[2]; for (let kv in d) delete kv.value; delete d; d = new .(); d[1] = new int[4]; DeleteDictionaryAndValues!(d); d = new .(); d[1] = new int[3]; for (let (k, v) in d) delete v; for (let v in d.Values) if (v == null) Console.Write("no"); delete d; return 0; } }
 }
 
 namespace P15

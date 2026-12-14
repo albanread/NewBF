@@ -18,8 +18,18 @@ namespace System
 		public const int32 cCallable = 4;
 		public const int32 cCreate = 5;
 		public const int32 cName = 6;
+		public const int32 cPublic = 7;
 		public const int32 cParam = 16;
 		public const int32 cInterface = 4096;
+
+		// Whether a member of `type` is one that `flags` asks for (N43).
+		public static bool Wanted(void* query, Type type, System.Reflection.BindingFlags flags)
+		{
+			int32 f = (int32)flags;
+			if ((f & 2) != 0 && AskType(query, cOwner) != type) return false;
+			if ((f & 12) != 0 && (f & (Ask(query, cStatic) != null ? 8 : 4)) == 0) return false;
+			return (f & 48) == 0 || (f & (Ask(query, cPublic) != null ? 16 : 32)) != 0;
+		}
 
 		public static void* Ask(void* query, int32 what)
 		{
@@ -143,6 +153,22 @@ namespace System
 		public Type BaseType { get { return ReflectCalls.AskType(mQuery, ReflectCalls.cOwner); } }
 		public Span<FieldInfo> GetFields() { return Span<FieldInfo>(mFields, mFieldCount); }
 		public Span<MethodInfo> GetMethods() { return Span<MethodInfo>(mMethods, mMethodCount); }
+		// Those of them that the flags ask for, with those of its base classes
+		// unless `.DeclaredOnly` is among the flags.
+		public FieldsWanted GetFields(System.Reflection.BindingFlags bindingFlags)
+		{
+			FieldsWanted e = .();
+			e.mType = this;
+			e.mFlags = bindingFlags;
+			return e;
+		}
+		public MethodsWanted GetMethods(System.Reflection.BindingFlags bindingFlags)
+		{
+			MethodsWanted e = .();
+			e.mType = this;
+			e.mFlags = bindingFlags;
+			return e;
+		}
 
 		public Result<FieldInfo> GetField(StringView name)
 		{
@@ -212,8 +238,47 @@ namespace System
 		}
 	}
 
+	struct FieldsWanted : IEnumerator<FieldInfo>
+	{
+		public Type mType;
+		public System.Reflection.BindingFlags mFlags;
+		int32 mIndex = -1;
+		public this() { mType = null; mFlags = .Default; }
+		public int32 Index { get { return mIndex; } }
+		public Result<FieldInfo> GetNext() mut
+		{
+			Span<FieldInfo> all = mType.GetFields();
+			while (++mIndex < all.Length)
+			{
+				FieldInfo f = all[mIndex];
+				if (ReflectCalls.Wanted(f.mQuery, mType, mFlags)) return .Ok(f);
+			}
+			return .Err;
+		}
+	}
+
+	struct MethodsWanted : IEnumerator<MethodInfo>
+	{
+		public Type mType;
+		public System.Reflection.BindingFlags mFlags;
+		int32 mIndex = -1;
+		public this() { mType = null; mFlags = .Default; }
+		public int32 Index { get { return mIndex; } }
+		public Result<MethodInfo> GetNext() mut
+		{
+			Span<MethodInfo> all = mType.GetMethods();
+			while (++mIndex < all.Length)
+			{
+				MethodInfo m = all[mIndex];
+				if (ReflectCalls.Wanted(m.mQuery, mType, mFlags)) return .Ok(m);
+			}
+			return .Err;
+		}
+	}
+
 	extension FieldInfo
 	{
+		public bool IsPublic { get { return ReflectCalls.Ask(mQuery, ReflectCalls.cPublic) != null; } }
 		public StringView Name { get { return StringView(mName); } }
 		public Type FieldType { get { return ReflectCalls.AskType(mQuery, ReflectCalls.cType); } }
 		public Type DeclaringType { get { return ReflectCalls.AskType(mQuery, ReflectCalls.cOwner); } }
@@ -275,6 +340,7 @@ namespace System
 
 	extension MethodInfo
 	{
+		public bool IsPublic { get { return ReflectCalls.Ask(mQuery, ReflectCalls.cPublic) != null; } }
 		public StringView Name { get { return StringView(mName); } }
 		public int ParamCount { get { return mParamCount; } }
 		public Type ReturnType { get { return ReflectCalls.AskType(mQuery, ReflectCalls.cType); } }

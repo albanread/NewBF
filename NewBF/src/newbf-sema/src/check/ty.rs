@@ -767,6 +767,20 @@ impl<'a> Index<'a> {
         self.by_name.get(name)?.iter().copied().find(|&i| !self.files[self.decls[i].file].user && self.decls[i].outer.is_none())
     }
 
+    /// The type whose name is `n` but for capital letters.
+    pub fn like_type(&self, n: &str) -> Option<&str> {
+        self.decls.iter().map(|d| d.name).find(|d| d.eq_ignore_ascii_case(n) && *d != n)
+    }
+
+    /// The member of `t` whose name is `n` but for capital letters.
+    pub fn like_member(&self, t: &Ty, n: &str) -> Option<&'a str> {
+        let Ty::Named(id, _) = t else { return None };
+        self.bases_deep(*id).into_iter().chain([*id]).flat_map(|i| &self.decls[i].parts).find_map(|p| {
+            let src = self.src(p.file);
+            p.td.members.iter().filter_map(|m| member_name(m, src)).find(|m| m.eq_ignore_ascii_case(n) && *m != n)
+        })
+    }
+
     /// Whether anything, a type parameter or a primitive type is called `n`.
     pub fn is_named(&self, n: &str) -> bool {
         self.by_name.contains_key(n) || Prim::of(n).is_some() || self.decls.iter().any(|d| d.gps.contains(&n))
@@ -832,6 +846,15 @@ impl<'a> Index<'a> {
         loop {
             let here: Vec<usize> = tops.iter().copied().filter(|&i| *self.decls[i].ns == *ns).collect();
             match here[..] {
+                // N43: (`using Shop;` has a `List` before the corlib's.)
+                [i] if !self.files[self.decls[i].file].user => {
+                    let mut own = tops.iter().copied().filter(|&o| self.files[self.decls[o].file].user && self.uses(at.file, &at.ns, &self.decls[o].ns));
+                    return match (own.next(), own.next()) {
+                        (None, _) => Ok(i),
+                        (Some(o), None) => Ok(o),
+                        _ => Err(Found::Maybe),
+                    };
+                }
                 [i] => return Ok(i),
                 [] => {}
                 _ => return Err(Found::Maybe),
@@ -873,6 +896,34 @@ impl<'a> Index<'a> {
             here && (**u == *ns || ns.strip_suffix(&**u).is_some_and(|r| r.ends_with('.')))
         });
         (!around && !used).then_some(ns)
+    }
+
+    /// N43: two namespaces of the program that have a type `name`, where `at`
+    /// is in neither, and whether `using` names both.
+    pub fn one_of_two(&self, name: &str, n: usize, at: &Place<'a>) -> Option<(&str, &str, bool)> {
+        if at.gps.contains(&name) || !matches!(self.lookup(name, n, at), Err(Found::Maybe)) {
+            return None;
+        }
+        // (A namespace of that name may be what is meant.)
+        if self.decls.iter().any(|d| d.ns.split('.').any(|s| s == name)) {
+            return None;
+        }
+        let all: Vec<usize> = self.by_name.get(name)?.iter().copied().filter(|&i| self.decls[i].gps.len() == n).collect();
+        let own = |&i: &usize| {
+            let d = &self.decls[i];
+            self.files[d.file].user && d.outer.is_none() && !d.ns.is_empty()
+        };
+        if all.len() < 2 || !all.iter().all(own) || self.chain(at.decl).any(|i| self.decls[i].gps.contains(&name)) {
+            return None;
+        }
+        let used: Vec<usize> = all.iter().copied().filter(|&i| self.uses(at.file, &at.ns, &self.decls[i].ns)).collect();
+        let pick = match used.len() {
+            0 => &all,
+            1 => return None,
+            _ => &used,
+        };
+        let (a, b) = (&*self.decls[pick[0]].ns, &*self.decls[pick[1]].ns);
+        (a != b).then_some((a, b, !used.is_empty()))
     }
 
     /// Whether `using ns;` stands where `at`, a namespace of `file`, sees it.

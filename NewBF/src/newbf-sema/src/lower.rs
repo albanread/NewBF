@@ -263,6 +263,9 @@ struct StructTable {
     /// the order that leaves the least room between them: those that say
     /// neither `[Ordered]` nor `[CRepr]` nor `[Packed]`.
     own_order: HashSet<StructId>,
+    /// N43: the members of each type as they are written, and which of them
+    /// are public, where the program asks for them at run time.
+    written: HashMap<StructId, Vec<(String, bool)>>,
     /// N43: the program's own, with those that say it. A field in one of them
     /// may lie in the room at the end of the struct before it.
     own_types: HashSet<StructId>,
@@ -4301,6 +4304,80 @@ fn emit_object_dispatch(structs: &StructTable, m: &mut Module) {
     }
 }
 
+thread_local! {
+    /// N43: the classes and interfaces whose `$text` is called.
+    static OBJECT_TEXTS: std::cell::RefCell<std::collections::BTreeSet<(u32, bool)>> = const { std::cell::RefCell::new(std::collections::BTreeSet::new()) };
+}
+
+/// N43: `X$text(x, s)` of a class or interface `X` that has no `ToString`: what
+/// the object's own class has, or that class's name. (`No n = new Nu();` was
+/// shown as a `No`, whatever `Nu` said.)
+fn emit_object_texts(structs: &StructTable, m: &mut Module) {
+    let asked = OBJECT_TEXTS.with(|c| std::mem::take(&mut *c.borrow_mut()));
+    let Some(&string) = structs.by_name.raw("String").filter(|_| !asked.is_empty()) else { return };
+    let append = structs.methods[string.0 as usize].get("Append").and_then(|c| pick_overload(c, &[IrType::Ptr], true)).map(|s| s.full_name.clone());
+    let Some(append) = append else { return };
+    let have: HashSet<String> = m.funcs.iter().map(|f| f.name.clone()).collect();
+    let up = |id: StructId| std::iter::successors(Some(id), |i| structs.bases[i.0 as usize]);
+    let boxed: HashMap<StructId, StructId> = structs.boxes.iter().map(|(s, b)| (*b, *s)).collect();
+    for (of, name_only) in asked {
+        let of = StructId(of);
+        let ps = vec![IrParam { name: None, ty: IrType::Ptr }, IrParam { name: None, ty: IrType::Ref(string) }];
+        let mut fb = FunctionBuilder::new(object_text_name(structs, of, name_only), ps, IrType::Void);
+        let is_null = fb.cmp(CmpPred::Eq, Value::Param(0), Value::Const(Const::Null));
+        let (null, some) = (fb.create_block("null"), fb.create_block("some"));
+        fb.cond_br(is_null, null, some);
+        fb.switch_to(null);
+        fb.call(append.clone(), vec![Value::Param(1), Value::str("null".to_string())], IrType::Void);
+        fb.ret(None);
+        fb.switch_to(some);
+        let hdr = fb.load(Value::Param(0), IrType::Ptr);
+        let iface = matches!(structs.kinds[of.0 as usize], StructKind::Interface);
+        for i in 0..structs.defs.len() {
+            let id = StructId(i as u32);
+            if !matches!(structs.kinds[i], StructKind::Ref) || !(iface && up(id).any(|c| structs.iface_bases[c.0 as usize].contains(&of)) || up(id).any(|c| c == of)) {
+                continue;
+            }
+            let value = boxed.get(&id).copied();
+            let target = up(value.unwrap_or(id)).find_map(|c| {
+                structs.methods[c.0 as usize].get("ToString")?.iter().find(|s| {
+                    s.is_instance && s.ret == IrType::Void && s.params.len() == 2 && s.params[1] == IrType::Ref(string) && have.contains(&s.full_name)
+                })
+            });
+            let target = target.filter(|_| !name_only);
+            let (hit, next) = (fb.create_block("hit"), fb.create_block("next"));
+            let cv = fb.global_addr(classvdata_name(&structs.prefixes[i]));
+            let eq = fb.cmp(CmpPred::Eq, hdr.clone(), cv);
+            fb.cond_br(eq, hit, next);
+            fb.switch_to(hit);
+            match target {
+                Some(s) => {
+                    let at = if value.is_some() { fb.field_addr(Value::Param(0), id, 1) } else { Value::Param(0) };
+                    fb.call(s.full_name.clone(), vec![at, Value::Param(1)], IrType::Void);
+                }
+                None => {
+                    let name = shown_name(structs, value.map_or(i, |v| v.0 as usize));
+                    fb.call(append.clone(), vec![Value::Param(1), Value::str(name)], IrType::Void);
+                }
+            }
+            fb.ret(None);
+            fb.switch_to(next);
+        }
+        fb.call(append.clone(), vec![Value::Param(1), Value::str(shown_name(structs, of.0 as usize))], IrType::Void);
+        fb.ret(None);
+        m.add_function(fb.finish());
+    }
+}
+
+fn object_text_symbol(structs: &StructTable, of: StructId, name_only: bool) -> String {
+    OBJECT_TEXTS.with(|c| c.borrow_mut().insert((of.0, name_only)));
+    object_text_name(structs, of, name_only)
+}
+
+fn object_text_name(structs: &StructTable, of: StructId, name_only: bool) -> String {
+    format!("{}$object_{}", structs.prefixes[of.0 as usize], if name_only { "name" } else { "text" })
+}
+
 /// N37: the same of a character type, by its name.
 fn char_struct_of(name: &str) -> Option<&'static str> {
     Some(match name {
@@ -5646,7 +5723,8 @@ fn collect_insts_gen_call<'a>(
         let owner = if let Some(id) = qualified_gen_owner(mbase, src, env, t) {
             Some(id)
         } else {
-            let lookup = |n: &str| locals.iter().find(|(ln, _)| ln == n).map(|(_, ty)| *ty);
+            // (N43: statics and what a base class has too.)
+            let lookup = |n: &str| locals.iter().rev().find(|(ln, _)| ln == n).map(|(_, ty)| *ty).or_else(|| member_ty_of(t, cur_owner?, n, true));
             instance_recv_owner(mbase, src, &lookup, cur_owner, env, t)
         };
         // A `Member`-base call is *qualified-static* or *instance* — it is
@@ -7499,6 +7577,23 @@ fn fill_fields_at(
     t.field_elems[id.0 as usize] = elems;
 }
 
+/// N43: the names of the members of `td` that can be asked for at run time, in
+/// their order, and whether they are public.
+fn written_members(td: &TypeDecl, src: &str) -> Vec<(String, bool)> {
+    let all = matches!(td.kind, TypeKind::Interface);
+    td.members
+        .iter()
+        .filter_map(|m| {
+            let (name, modifiers) = match m {
+                Member::Field { name, modifiers, .. } | Member::Method { name, modifiers, .. } => (name.text(src).to_string(), modifiers),
+                Member::Property { name, modifiers, .. } => (format!("prop__{}", name.text(src)), modifiers),
+                _ => return None,
+            };
+            Some((name, all || modifiers.iter().any(|m| m.0 == Modifier::Public)))
+        })
+        .collect()
+}
+
 /// Register `id`'s layout, constructors, destructor, and method table from
 /// `td`'s members, resolving generic type-parameters through `env`. Shared by
 /// ordinary types (`env = &[]`, `id` from the name table) and monomorphized
@@ -7556,6 +7651,9 @@ fn fill_members_at(
         }
         if td.modifiers.iter().any(|m| m.0 == Modifier::Abstract) {
             t.abstracts.insert(id);
+        }
+        if t.reflects() && crate::projects::project_of(td.name.file) != 0 {
+            t.written.insert(id, written_members(td, src));
         }
         let ordered = td.attributes.iter().any(|a| {
             let n = a.name.span().text(src);
@@ -12256,6 +12354,7 @@ fn drop_members(members: &mut Vec<Member>, src: &str, names: &HashSet<&str>) {
 }
 
 pub fn lower_program(files: &[SourceFile<'_>], _program: &Program) -> Module {
+    OBJECT_TEXTS.with(|c| c.borrow_mut().clear());
     LOWER_DIAGS.with(|d| d.borrow_mut().clear());
     UNKNOWN.with(|u| u.borrow_mut().clear());
     // N42: the libraries it names (not where it brings its own).
@@ -12302,7 +12401,10 @@ pub fn lower_program(files: &[SourceFile<'_>], _program: &Program) -> Module {
         .iter()
         .enumerate()
         .map(|(i, ns)| {
-            let left_out = newbf_corlib::left_out_unless(ns.0).is_some_and(|ws| !ws.iter().any(names));
+            let left_out = match ns.0 {
+                "FormatMore.bf" => !files.iter().any(|f| newbf_corlib::has_rare_format(f.src)),
+                file => newbf_corlib::left_out_unless(file).is_some_and(|ws| !ws.iter().any(names)),
+            };
             let mut unit = parse_file(if left_out { "" } else { ns.1 }, FileId(10_000u32 + i as u32)).0;
             drop_methods(&mut unit.items, ns.1, &unused);
             unit
@@ -12501,6 +12603,7 @@ pub fn lower_program(files: &[SourceFile<'_>], _program: &Program) -> Module {
         EXTRA_BOXES.with(|e| *e.borrow_mut() = extra_b.clone());
         EXTRA_LOCALS.with(|e| *e.borrow_mut() = extra_l.clone());
         MISSING_LOCALS.with(|e| e.borrow_mut().clear());
+        OBJECT_TEXTS.with(|c| c.borrow_mut().clear());
         MISSING_BOXES.with(|e| e.borrow_mut().clear());
         EXTRA_TUPLES.with(|e| *e.borrow_mut() = extra.clone());
         EXTRA_NULLABLES.with(|e| *e.borrow_mut() = extra_n.clone());
@@ -13347,6 +13450,7 @@ fn lower_all(all: &[SourceFile<'_>]) -> Module {
     // N23: the struct boxes' interface thunks.
     emit_box_thunks(&structs, &mut m);
     emit_object_dispatch(&structs, &mut m);
+    emit_object_texts(&structs, &mut m);
     note_box_types(&structs, &mut m);
     if structs.reflects() {
         reflect::emit(&structs, &mut m);
@@ -14090,6 +14194,8 @@ thread_local! {
 thread_local! {
     /// N12: the next `lower_method` lowers a `mut` enum method.
     static MUT_THIS: std::cell::Cell<Option<IrType>> = const { std::cell::Cell::new(None) };
+    /// N43: the next `lower_method` is a struct's that may not change it.
+    static LET_THIS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 thread_local! {
@@ -15903,6 +16009,7 @@ fn lower_type_at(
                     m.add_function(fb.finish());
                     continue;
                 }
+                LET_THIS.with(|c| c.set(td.kind == TypeKind::Struct && !modifiers.iter().any(|(m, _)| matches!(m, Modifier::Mut))));
                 if let Some(func) = lower_method(
                     full_name,
                     ret,
@@ -16090,6 +16197,9 @@ fn lower_type_at(
                         && !matches!(acc.body, MethodBody::None)
                     {
                         let full_name = format!("{new_prefix}get_{nm}{}{mt}", indexer_suffix(index_params, src));
+                        LET_THIS.with(|c| {
+                            c.set(td.kind == TypeKind::Struct && ![modifiers, &acc.modifiers].iter().any(|l| l.iter().any(|(m, _)| matches!(m, Modifier::Mut))))
+                        });
                         if let Some(func) = lower_method(
                             full_name,
                             ret,
@@ -16340,6 +16450,9 @@ fn lower_method(
         lw.fb.store(self_slot.clone(), envp);
         lw.local_fns.insert(lname, (lsym, lret, lptys, self_slot));
     }
+    if LET_THIS.with(|c| c.replace(false)) && this_ty.is_some() {
+        lw.let_locals.insert("this".to_string());
+    }
     if let Some(et) = MUT_THIS.with(|c| c.replace(None)) {
         // N12: a `mut` enum method's `this` is the caller's value in place.
         lw.this_slot = Some((Value::Param(0), et));
@@ -16416,6 +16529,7 @@ fn lower_method(
                 slot
             };
             lw.bind(nm.text(src), slot, ty, elem);
+            lw.let_locals.insert(nm.text(src).to_string());
             lw.note_enum_local(nm.text(src), &p.ty, src);
             // A `T[]` parameter is an array: mark it so `a.Count`/`foreach`/`delete`
             // work on it just like an array local (the value is the elements
@@ -16652,8 +16766,10 @@ fn emit_closure(
         }
         if ins.contains(&i) || matches!(t, IrType::Struct(id) if !structs.is_func(*id) && large_struct(structs, *id, &mut 0)) {
             lw.bind(n, Value::Param((i + 1) as u32), *t, None);
+            lw.let_locals.insert(n.clone());
             continue;
         }
+        lw.let_locals.insert(n.clone());
         let slot = lw.fb.alloca(*t);
         lw.fb.store(slot.clone(), Value::Param((i + 1) as u32));
         lw.bind(n, slot, *t, None);
@@ -16786,6 +16902,8 @@ struct Lowerer<'a> {
     /// Bases held for the rest of an assignment (`f().P = g()` looks for a
     /// field first, then runs `g`, then the setter).
     held_bases: Vec<(Span, (Value, StructId))>,
+    /// N43: the indices of `a[i] = v`, which come before `v`.
+    held_args: Option<(Span, Vec<(Value, IrType)>)>,
     /// N35: a written cast is being converted ([`Self::coerce_cast`]).
     explicit_conv: bool,
     /// N35: the texts of the `const String` locals, by name with their slot.
@@ -17032,6 +17150,7 @@ impl<'a> Lowerer<'a> {
             mixin_place: None,
             mixin_keys: Vec::new(),
             held_bases: Vec::new(),
+            held_args: None,
             explicit_conv: false,
             const_texts: HashMap::default(),
             strict_eq: false,
@@ -18029,12 +18148,17 @@ impl<'a> Lowerer<'a> {
         }
         // N23: `e.Add(f)` / `e.Remove(f)` are `e += f` / `e -= f`.
         if let Expr::Member { base, name, .. } = callee
-            && matches!(name.text(src), "Add" | "Remove")
-            && args.len() == 1
+            && matches!((name.text(src), args), ("Add", [_]) | ("Remove", [_] | [_, _]))
             && let Some(sig) = self.event_sig(base, src)
         {
             let op = if name.text(src) == "Add" { AssignOp::Add } else { AssignOp::Sub };
             self.lower_event_subscribe(op, base, &args[0], sig, src);
+            // N43: `e.Remove(f, true)` deletes it too.
+            if let [f, also] = args {
+                let del = Expr::Prefix { span: f.span(), kw: PrefixKw::Delete, qualifier: None, operand: Box::new(f.clone()) };
+                let then = Box::new(Stmt::Expr { span: f.span(), expr: del });
+                self.stmt(&Stmt::If { span: f.span(), cond: also.clone(), then, els: None }, src);
+            }
             return Some((Value::Const(Const::Undef(IrType::Void)), IrType::Void));
         }
         let (place, (ret, ptys)) = match callee {
@@ -21957,7 +22081,14 @@ impl<'a> Lowerer<'a> {
     fn no_name(&self, n: &str) -> String {
         match self.cur_type.filter(|_| self.this_slot.is_none()).and_then(|id| self.other_member(id, n)) {
             Some(kind) => format!("the {kind} `{n}` is not `static`, and there is no `this` here: it needs an object before it"),
-            None => format!("the name `{n}` does not exist in the current context"),
+            None => {
+                let like = |h: &&str| h.eq_ignore_ascii_case(n) && *h != n;
+                let locals = self.scopes.iter().flat_map(|s| s.keys()).map(String::as_str).filter(like).min();
+                let hint = locals
+                    .or_else(|| self.structs.by_name.keys().map(|k| k.rsplit('.').next().unwrap_or(k)).filter(like).min())
+                    .map_or(String::new(), |h| format!(": is it `{h}`?"));
+                format!("the name `{n}` does not exist in the current context{hint}")
+            }
         }
     }
 
@@ -22604,6 +22735,14 @@ impl<'a> Lowerer<'a> {
                 self.note_arg_targs(&v, t, base, src);
                 self.append_value_text(v, t, None, &o, IrType::Struct(fa));
                 return (Value::Const(Const::Undef(IrType::Void)), IrType::Void);
+            }
+            // N43: and of an object whose class, as it is known here, has none.
+            if let Expr::Member { base, name, conditional: false, .. } = &**callee
+                && name.text(src) == "ToString"
+                && let [out] = args.as_slice()
+                && let Some(r) = self.object_text(base, out, src)
+            {
+                return r;
             }
             // N24: `mAct(args)` / `obj.mAct(args)` of a delegate-typed field.
             if let Some(r) = self.try_delegate_field_call(callee, args, src) {
@@ -23935,7 +24074,13 @@ impl<'a> Lowerer<'a> {
         let lhs_b = self.fb.create_block("nc.lhs");
         let rhs_b = self.fb.create_block("nc.rhs");
         let join_b = self.fb.create_block("nc.join");
-        let is_null = self.fb.cmp(CmpPred::Eq, lv.clone(), zero_of(lt));
+        let func = matches!(lt, IrType::Struct(id) if self.structs.is_func(id));
+        let is_null = if func {
+            let code = self.func_code_field(lv.clone());
+            self.fb.cmp(CmpPred::Eq, code, Value::Const(Const::Null))
+        } else {
+            self.fb.cmp(CmpPred::Eq, lv.clone(), zero_of(lt))
+        };
         self.fb.cond_br(is_null, rhs_b, lhs_b);
 
         // The fallback arm runs only when `a` was null. (N41: `a ?? new .(3)`
@@ -26428,7 +26573,9 @@ impl<'a> Lowerer<'a> {
         // N40: the arguments, each with the text it is of: those the call
         // leaves out are the mixin's own.
         let structs: &'a StructTable = self.structs;
-        let args: Vec<(&Expr, &str)> = (args.iter().map(|a| (a, src)))
+        // (N43: `M!((/*:String[]*/list[0]))` is told what the place holds.)
+        let told_args: Vec<Option<AstType>> = args.iter().map(|a| if matches!(a, Expr::Paren { .. }) { noted_ty(a, src) } else { None }).collect();
+        let args: Vec<(&Expr, &str)> = (args.iter().zip(&told_args).map(|(a, t)| (if t.is_some() { strip_parens(a) } else { a }, src)))
             .chain(def.params[args.len()..].iter().filter_map(|p| Some((p.default.as_ref()?, structs.srcs[def.src_file].as_ref()))))
             .collect();
         // N40: a mixin of another type (`Help.Inc!(n)`, `node.Link!(m)`, one
@@ -26866,6 +27013,17 @@ impl<'a> Lowerer<'a> {
                 _ => self.ptr_elem_of(a, src),
             };
             self.bind(&own_name, slot, slot_ty, elem);
+        }
+        for (p, t) in def.params.iter().zip(&told_args) {
+            let Some(t @ AstType::Array { .. }) = t else { continue };
+            let own_name = format!("\0{}", p.name);
+            let elem = pointer_elem_env(t, src, self.structs, caller_env);
+            if let Some(b) = self.scopes.last_mut().and_then(|s| s.get_mut(&own_name))
+                && b.1 == IrType::Ptr
+            {
+                b.2 = b.2.or(elem);
+                self.array_locals.insert(own_name);
+            }
         }
 
         let told = self.locals_told();
@@ -29371,20 +29529,29 @@ impl<'a> Lowerer<'a> {
     /// applies? A local not bound by `let`, `this`, a bare field, a field of
     /// a mutable place or of an object, an element. Not an rvalue.
     fn mut_receiver(&self, base: &Expr, src: &str) -> bool {
-        match strip_parens(base) {
+        let base = strip_parens(base);
+        // (What a pointer or an object leads to is no part of the name.)
+        let leads = |s: &Self, e: &Expr| {
+            s.ptr_elem_of(e, src).is_some() || s.expr_struct_id(e, src).is_some_and(|id| !matches!(s.structs.kinds[id.0 as usize], StructKind::Value))
+        };
+        let of_this = || !self.let_locals.contains("this") || !matches!(self.this_slot, Some((_, IrType::Ref(id))) if matches!(self.structs.kinds[id.0 as usize], StructKind::Value));
+        match base {
+            _ if leads(self, base) => true,
             Expr::Ident(n) => {
                 let t = n.text(src);
                 if self.lookup(t).is_some() {
                     !self.let_locals.contains(t)
                 } else {
-                    matches!(self.bare_member(t), Some(BareName::Field))
+                    match self.bare_member(t) {
+                        Some(BareName::Field) => of_this(),
+                        Some(BareName::Static(..)) => true,
+                        _ => false,
+                    }
                 }
             }
-            Expr::This(_) => true,
-            Expr::Member { base: b, conditional: false, .. } => {
-                self.mut_receiver(b, src)
-            }
-            Expr::Index { .. } => true,
+            Expr::This(_) => of_this(),
+            Expr::Unary { op: UnOp::Deref, .. } | Expr::Index { .. } => true,
+            Expr::Member { base: b, conditional: false, .. } => self.names_type_path(b, src) || self.mut_receiver(b, src),
             _ => false,
         }
     }
@@ -29594,6 +29761,16 @@ impl<'a> Lowerer<'a> {
 
     /// `obj[i] = v` for a user type with an indexer → call `set_this(this, idx…,
     /// value)`. `None` if there's no matching indexer setter.
+    /// The indices of `base[args]`, evaluated once.
+    fn index_args(&mut self, base: &Expr, args: &[Expr], src: &str) -> Vec<(Value, IrType)> {
+        if let Some((at, held)) = &self.held_args
+            && *at == base.span()
+        {
+            return held.clone();
+        }
+        args.iter().map(|a| self.this_struct(a).unwrap_or_else(|| self.expr(a, src))).collect()
+    }
+
     fn try_indexer_set(
         &mut self,
         base: &Expr,
@@ -29603,7 +29780,7 @@ impl<'a> Lowerer<'a> {
         src: &str,
     ) -> Option<(Value, IrType)> {
         let (body_ptr, owner) = self.struct_base(base, src)?;
-        let arg_vals: Vec<(Value, IrType)> = args.iter().map(|a| self.this_struct(a).unwrap_or_else(|| self.expr(a, src))).collect();
+        let arg_vals = self.index_args(base, args, src);
         if let [arg] = arg_vals.as_slice() {
             self.check_seq(owner, &body_ptr, arg, base.span(), src);
         }
@@ -29661,7 +29838,7 @@ impl<'a> Lowerer<'a> {
         src: &str,
     ) -> Option<(Value, IrType)> {
         let (body_ptr, owner) = self.struct_base(base, src)?;
-        let arg_vals: Vec<(Value, IrType)> = args.iter().map(|a| self.this_struct(a).unwrap_or_else(|| self.expr(a, src))).collect();
+        let arg_vals = self.index_args(base, args, src);
         if let [arg] = arg_vals.as_slice() {
             self.check_seq(owner, &body_ptr, arg, base.span(), src);
         }
@@ -30338,6 +30515,36 @@ impl<'a> Lowerer<'a> {
     ///   when `None` (a synthesized allocation with no user source location) the
     ///   placeholder `site_id = 0` is passed and no site is recorded.
     /// N22: the instance method `name` of class `cid` or of one of its bases.
+    #[inline(never)]
+    fn object_text(&mut self, base: &Expr, out: &Expr, src: &str) -> Option<(Value, IrType)> {
+        let own = matches!(base, Expr::Base(_));
+        let id = match own {
+            true => match self.structs.bases[self.cur_type?.0 as usize] {
+                Some(b) if self.method_in_chain(b, "ToString").is_some() => return None,
+                _ => self.cur_type?,
+            },
+            false => self.expr_struct_id(base, src)?,
+        };
+        if matches!(self.structs.kinds[id.0 as usize], StructKind::Value) || !own && self.method_in_chain(id, "ToString").is_some() {
+            return None;
+        }
+        let sid = self.structs.by_name.get("String").copied()?;
+        let of = if own { None } else { Some(self.expr(base, src).0) };
+        let (o, ot) = self.expr(out, src);
+        let o = self.coerce(o, ot, IrType::Ref(sid));
+        match of {
+            Some(v) => {
+                self.fb.call(object_text_symbol(self.structs, id, false), vec![v, o], IrType::Void);
+            }
+            // (`base.ToString(s)`: the class's name.)
+            None => {
+                let me = self.expr(&Expr::This(base.span()), src).0;
+                self.fb.call(object_text_symbol(self.structs, self.cur_type?, true), vec![me, o], IrType::Void);
+            }
+        }
+        Some((Value::Const(Const::Undef(IrType::Void)), IrType::Void))
+    }
+
     fn method_in_chain(&self, cid: StructId, name: &str) -> Option<MethodSig> {
         let mut cur = Some(cid);
         while let Some(id) = cur {
@@ -30922,6 +31129,9 @@ impl<'a> Lowerer<'a> {
                     }
                     None if matches!(t, IrType::Struct(_)) && self.has_value_text(id) => {
                         self.append_value_text(v, t, None, &out, elem);
+                    }
+                    None if matches!(t, IrType::Ref(_)) => {
+                        self.fb.call(object_text_symbol(self.structs, id, false), vec![v, out.clone()], IrType::Void);
                     }
                     None => {
                         let name = shown_name(self.structs, id.0 as usize);
@@ -35421,6 +35631,7 @@ impl<'a> Lowerer<'a> {
         }
         let r = self.assign_new(op, target, value, src);
         self.held_bases.truncate(held);
+        self.held_args = None;
         r
     }
 
@@ -35578,10 +35789,13 @@ impl<'a> Lowerer<'a> {
         // N37: `a ??= b` evaluates `b` only when `a` is null.
         if matches!(op, AssignOp::NullCoalesce)
             && let Some((slot, ty)) = self.lvalue(target, src)
-            && (nullable_inner(self.structs, ty).is_some() || matches!(ty, IrType::Ref(_) | IrType::Ptr))
+            && (nullable_inner(self.structs, ty).is_some() || matches!(ty, IrType::Ref(_) | IrType::Ptr) || matches!(ty, IrType::Struct(id) if self.structs.is_func(id)))
         {
             let cur = self.fb.load(slot.clone(), ty);
-            let is_null = if nullable_inner(self.structs, ty).is_some() {
+            let is_null = if matches!(ty, IrType::Struct(id) if self.structs.is_func(id)) {
+                let code = self.func_code_field(cur);
+                self.fb.cmp(CmpPred::Eq, code, Value::Const(Const::Null))
+            } else if nullable_inner(self.structs, ty).is_some() {
                 let (has, _) = self.nullable_parts(cur, ty);
                 self.fb.cmp(CmpPred::Eq, has, Value::bool(false))
             } else {
@@ -35608,6 +35822,20 @@ impl<'a> Lowerer<'a> {
                 return self.assign_place(op, slot, ty, target, rhs, rhs_ty, src);
             }
         }
+        // N43: the place comes before the operand: `a[i] += i++`.
+        if compound_op(op).is_some()
+            && let Some((slot, ty)) = self.lvalue(target, src)
+        {
+            let (rhs, rhs_ty) = self.expr(value, src);
+            return self.assign_place(op, slot, ty, target, rhs, rhs_ty, src);
+        }
+        if compound_op(op).is_some()
+            && let Expr::Member { base, .. } = target
+            && let Some((sp, b, n, r)) = &self.last_base
+            && (*sp, *b, *n) == (base.span(), self.fb.current_block(), self.fb.inst_count())
+        {
+            self.held_bases.push((*sp, r.clone()));
+        }
         // N19: `obj.P = .(…)` on a property: target-type the value by the
         // setter's parameter (the owner resolved without emitting code).
         let set_ty = match target {
@@ -35628,10 +35856,21 @@ impl<'a> Lowerer<'a> {
             }
             _ => None,
         };
+        // N43: what is left of the `=` comes first: `a[F()] = G()`.
+        let mut args_held = None;
+        if let Expr::Index { base, args, .. } = target
+            && !matches!(strip_parens(value), Expr::Int(_) | Expr::Str(_) | Expr::Char(_) | Expr::Bool(_) | Expr::Null(_))
+            && let Some(b) = self.struct_base(base, src)
+            && ["get_this", "set_this"].iter().any(|n| self.structs.methods[b.1.0 as usize].contains_key(*n))
+        {
+            self.held_bases.push((base.span(), b));
+            args_held = Some((base.span(), self.index_args(base, args, src)));
+        }
         let (rhs, rhs_ty) = match set_ty.and_then(|t| self.lower_arg_targeted(t, value, src)) {
             Some(r) => r,
             None => self.expr(value, src),
         };
+        self.held_args = args_held;
         self.assign_value(op, target, rhs, rhs_ty, src)
     }
 

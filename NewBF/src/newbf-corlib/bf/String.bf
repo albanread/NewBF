@@ -361,8 +361,10 @@ class String {
 
 	public void Append(int n) {
 		if (n < 0) {
+			// (N43: `-int64.MinValue` is itself.)
 			this.Append('-');
-			this.AppendDigits(-n);
+			if (n <= -10) { this.AppendDigits(-(n / 10)); }
+			this.Append('0' + -(n % 10));
 		} else {
 			this.AppendDigits(n);
 		}

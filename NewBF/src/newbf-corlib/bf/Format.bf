@@ -181,7 +181,7 @@ class NumberFormat {
 	}
 
 	// The digit count after a format letter (`X8` → 8), or `dflt`.
-	static int SpecDigits(String spec, int dflt) {
+	public static int SpecDigits(String spec, int dflt) {
 		if (spec.Length() < 2) { return dflt; }
 		int n = 0;
 		for (int i = 1; i < spec.Length(); i++) {
@@ -198,14 +198,14 @@ class NumberFormat {
 	// and `,` (`0.00`, `#,##0.##`). What is none of them stops the program
 	// with its text, as upstream's "The specified format is invalid"; it was
 	// ignored.
-	static void BadFormat(String spec) {
+	public static void BadFormat(String spec) {
 		String msg = scope String("The specified format is invalid: ");
 		msg.Append(spec);
 		Runtime.FatalError(msg);
 	}
 
 	// `-12.50`: an integer (`bits` 0 or 1 for an unsigned one) or a float.
-	static void AppendFixed(String outStr, int64 i, double v, int32 bits, int32 prec) {
+	public static void AppendFixed(String outStr, int64 i, double v, int32 bits, int32 prec) {
 		if (bits > 1) {
 			// The runtime's: +10000 a float32, which has 7 digits, not 15.
 			int32 how = prec;
@@ -221,7 +221,7 @@ class NumberFormat {
 	// `text` (as AppendFixed gives it) with a `,` between groups of three
 	// digits, at least `minInt` digits before the point (0: no lone `0`) and
 	// no zeros at the end beyond `minDec` decimals.
-	static void AppendGrouped(String outStr, String text, bool group, int minInt, int minDec) {
+	public static void AppendGrouped(String outStr, String text, bool group, int minInt, int minDec) {
 		int at = 0;
 		int n = text.Length();
 		if (n > 0 && text[0] == '-') { outStr.Append('-'); at = 1; }
@@ -276,7 +276,7 @@ class NumberFormat {
 		char8 c = spec[0];
 		if (c >= 'a' && c <= 'z') { c = (char8)((int)c - 32); }
 		int prec = NumberFormat.SpecDigits(spec, -1);
-		if (c >= 'A' && c <= 'Z' && prec < 0 && spec.Length() > 1) { NumberFormat.BadFormat(spec); }
+		if (c >= 'A' && c <= 'Z' && prec < 0 && spec.Length() > 1) { c = '0'; }
 		if (c == 'F') {
 			if (prec < 0) { prec = 2; }
 			NumberFormat.AppendFixed(outStr, i, v, bits, (int32)prec);
@@ -306,10 +306,16 @@ class NumberFormat {
 			NumberFormat.AppendFloat(text, d, how);
 			if (spec[0] == 'e') { text.Replace("E", "e"); }
 			outStr.Append(text);
-		} else if (!NumberFormat.FormatPattern(outStr, i, v, bits, spec)) {
+		} else if ((c < 'A' || c > 'Z') && NumberFormat.FormatPattern(outStr, i, v, bits, spec)) {
+		} else if (sMore != null) {
+			sMore(outStr, i, v, bits, spec);
+		} else {
 			NumberFormat.BadFormat(spec);
 		}
 	}
+
+	// N43: the other formats, where FormatMore.bf is read.
+	public static function void(String, int64, double, int32, String) sMore;
 
 	public static void FormatInt(String outStr, int64 v, bool unsigned, int32 bits, String spec) {
 		char8 c = 'D';
@@ -318,7 +324,7 @@ class NumberFormat {
 			uint64 u = (uint64)v;
 			if (bits < 64) { u = u & (((uint64)1 << (uint64)bits) - 1); }
 			NumberFormat.AppendHex(outStr, u, NumberFormat.SpecDigits(spec, 0), c == 'X');
-		} else if (c != 'D' && c != 'd' && !(c == 'G' && spec.Length() == 1)) {
+		} else if ((c != 'D' && c != 'd' || spec.Length() > 1 && NumberFormat.SpecDigits(spec, -1) < 0) && !((c == 'G' || c == 'g') && spec.Length() == 1)) {
 			NumberFormat.FormatOther(outStr, v, 0, unsigned ? 1 : 0, spec);
 		} else if (unsigned) {
 			NumberFormat.AppendUInt(outStr, (uint64)v, NumberFormat.SpecDigits(spec, 0));

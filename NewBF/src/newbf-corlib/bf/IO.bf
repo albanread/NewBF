@@ -549,9 +549,16 @@ class StreamWriter {
 	int64 mHandle;
 	Stream mStream;
 
+	public bool AutoFlush;
+	public bool mOwnsStream;
+	public Stream BaseStream { get { return this.mStream; } }
+
 	public this() { this.mHandle = 0; }
-	public this(Stream stream, Encoding encoding, int bufferSize) { this.mStream = stream; }
-	public ~this() { this.Close(); }
+	public this(Stream stream, Encoding encoding, int bufferSize, bool ownsStream = false) { this.mStream = stream; this.mOwnsStream = ownsStream; }
+	public ~this() { this.Close(); if (this.mOwnsStream) { delete this.mStream; } }
+
+	// (A file is written at once; a stream may keep some.)
+	public void Flush() { if (this.mStream != null) { this.mStream.Flush(); } }
 
 	// Create (or truncate) `path` for writing.
 	public Result<void, FileOpenError> Create(StringView path) {
@@ -656,7 +663,8 @@ class Path {
 	public static bool IsPathRooted(StringView path) {
 		return path.Length >= 1 && IsSep(path[0]) || path.Length >= 2 && path[1] == ':';
 	}
-	public static void Combine(String target, params StringView[] components) {
+	public static void Combine(String target, params StringView[] components) { InternalCombine(target, params components); }
+	public static void InternalCombine(String target, params StringView[] components) {
 		for (let a in components) {
 			if (target.Length > 0 && !IsSep(target[target.Length - 1])) { target.Append('/'); }
 			target.Append(a);

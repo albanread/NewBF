@@ -80,7 +80,23 @@ impl<'a> Checker<'a, '_> {
             return;
         }
         match UPSTREAM.lines().find(|l| l.strip_prefix('-').unwrap_or(l) == n) {
-            None => self.refuse(at, format!("the type `{n}` does not exist")),
+            None => {
+                let hint = match n {
+                    "string" => Some("String"),
+                    "object" => Some("Object"),
+                    "char" => Some("char8"),
+                    "byte" => Some("uint8"),
+                    "sbyte" => Some("int8"),
+                    "short" => Some("int16"),
+                    "ushort" => Some("uint16"),
+                    "long" => Some("int64"),
+                    "ulong" => Some("uint64"),
+                    "boolean" => Some("bool"),
+                    _ => self.ix.like_type(n),
+                };
+                let hint = hint.map_or(String::new(), |h| format!(": is it `{h}`?"));
+                self.refuse(at, format!("the type `{n}` does not exist{hint}"));
+            }
             Some(l) if l.starts_with('-') => self.refuse(at, format!("NewBF's corlib has no `{n}` yet")),
             Some(_) => {}
         }
@@ -119,6 +135,13 @@ impl<'a> Checker<'a, '_> {
         let n = self.text(name);
         if let Some(ns) = self.ix.out_of_sight(n, arity, &self.place) {
             let m = format!("the type `{n}` is in the namespace `{ns}`: write `{ns}.{n}`, or `using {ns};`");
+            self.refuse(name, m);
+        } else if let Some((one, two, used)) = self.ix.one_of_two(n, arity, &self.place) {
+            let m = if used {
+                format!("`{n}` is `{one}.{n}` or `{two}.{n}`, as `using` names both namespaces: write which")
+            } else {
+                format!("the type `{n}` is in the namespace `{one}`, and another in `{two}`: write `{one}.{n}` or `{two}.{n}`")
+            };
             self.refuse(name, m);
         }
     }
