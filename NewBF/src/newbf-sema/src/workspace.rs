@@ -23,10 +23,10 @@ impl Workspace {
     /// The program of the project in `dir`, or of the one that a workspace
     /// there starts; `None` where there is neither.
     pub fn of(dir: &Path) -> Result<Option<Workspace>, String> {
-        let dir = match dir.join("BeefProj.toml").is_file() {
-            true => dir.to_path_buf(),
-            false => {
-                let Ok(space) = std::fs::read_to_string(dir.join("BeefSpace.toml")) else { return Ok(None) };
+        let dir = match named(dir, "BeefProj.toml") {
+            Some(_) => dir.to_path_buf(),
+            None => {
+                let Some(space) = named(dir, "BeefSpace.toml").and_then(|p| std::fs::read_to_string(p).ok()) else { return Ok(None) };
                 let Some(start) = value(&space, "StartupProject") else {
                     return Err(format!("{}: no StartupProject", dir.join("BeefSpace.toml").display()));
                 };
@@ -73,13 +73,13 @@ impl Found {
             return Err(format!("{} and {} need each other", dir.display(), by.unwrap_or(&dir).display()));
         }
         self.open.push(dir.clone());
-        let text = std::fs::read_to_string(dir.join("BeefProj.toml")).map_err(|e| format!("{}: {e}", dir.join("BeefProj.toml").display()))?;
+        let text = std::fs::read_to_string(named(&dir, "BeefProj.toml").unwrap_or_else(|| dir.join("BeefProj.toml"))).map_err(|e| format!("{}: {e}", dir.join("BeefProj.toml").display()))?;
         let mut needs = Vec::new();
         for (name, at) in table(&text, "Dependencies") {
             if matches!(name.as_str(), "corlib" | "minlib") {
                 continue;
             }
-            let there = path_of(&at).map(|p| dir.join(p)).filter(|d| d.join("BeefProj.toml").is_file());
+            let there = path_of(&at).map(|p| dir.join(p)).filter(|d| named(d, "BeefProj.toml").is_some());
             let dep = there
                 .or_else(|| find(&dir, &name))
                 .or_else(|| dir.parent().and_then(|up| find(up, &name)))
@@ -93,9 +93,14 @@ impl Found {
 
 /// The project `name` of the workspace in `dir`.
 fn find(dir: &Path, name: &str) -> Option<PathBuf> {
-    let space = std::fs::read_to_string(dir.join("BeefSpace.toml")).unwrap_or_default();
+    let space = named(dir, "BeefSpace.toml").and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
     let said = table(&space, "Projects").into_iter().find(|(n, _)| n == name).and_then(|(_, at)| path_of(&at)).map(|p| dir.join(p));
-    said.into_iter().chain([dir.join(name)]).find(|d| d.join("BeefProj.toml").is_file())
+    said.into_iter().chain([dir.join(name)]).find(|d| named(d, "BeefProj.toml").is_some())
+}
+
+/// The file `name` in `dir`, or the same with RISC OS's type of a text after it.
+fn named(dir: &Path, name: &str) -> Option<PathBuf> {
+    [dir.join(name), dir.join(format!("{name},fff"))].into_iter().find(|p| p.is_file())
 }
 
 fn path_of(at: &str) -> Option<String> {
@@ -141,14 +146,15 @@ fn pairs(text: &str) -> Vec<(String, String)> {
     parts.iter().filter_map(|p| p.split_once('=')).map(|(k, v)| (k.trim().trim_matches('"').to_string(), v.trim().to_string())).collect()
 }
 
-/// The `.bf` files under `dir`, in the order of their names.
+/// The `.bf` files under `dir`, in the order of their names; those too that
+/// RISC OS's type of a Beef file is written after (`Name,a8d`, `Name.bf,a8d`).
 pub fn bf_files(dir: &Path, out: &mut Vec<PathBuf>) {
     let mut all: Vec<PathBuf> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).collect();
     all.sort();
     for p in all {
         if p.is_dir() {
             bf_files(&p, out);
-        } else if p.extension().is_some_and(|x| x == "bf") {
+        } else if p.to_str().is_some_and(|n| n.ends_with(".bf") || n.ends_with(",a8d")) {
             out.push(p);
         }
     }
@@ -157,6 +163,20 @@ pub fn bf_files(dir: &Path, out: &mut Vec<PathBuf>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_with_a_type_after_them() {
+        let dir = std::env::temp_dir().join(format!("newbf-typed-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("BeefProj.toml,fff"), "FileVersion = 1\n").unwrap();
+        for name in ["Main.bf,a8d", "Other,a8d", "Plain.bf", "Notes,fff"] {
+            std::fs::write(dir.join("src").join(name), "").unwrap();
+        }
+        let found = Workspace::of(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+        let names: Vec<_> = found.unwrap().unwrap().files.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        assert_eq!(names, ["Main.bf,a8d", "Other,a8d", "Plain.bf"]);
+    }
 
     #[test]
     fn the_tables_of_a_project_file() {

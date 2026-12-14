@@ -391,6 +391,7 @@ name = "newbf-tests"
 version = "0.0.1"
 dependencies = [
  "newbf-comptime",
+ "newbf-corlib",
  "newbf-ir",
  "newbf-lexer",
  "newbf-llvm",

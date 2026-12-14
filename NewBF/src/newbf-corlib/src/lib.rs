@@ -178,6 +178,8 @@ pub fn prelude() -> &'static [(&'static str, &'static str)] {
     ]
 }
 
+/// (A file that another one of these uses must have that one's words too: the
+/// test `library_words.rs` compiles a program for each word by itself.)
 /// N38: the prelude files that no other one needs, with the words one of
 /// which a program that uses them must contain. A program without any is
 /// compiled without the file.
@@ -199,7 +201,8 @@ pub fn left_out_unless(file: &str) -> Option<&'static [&'static str]> {
         "Threading.bf" => &["Thread", "Monitor", "WaitEvent", "Lazy", "Task", "CancellationToken", "Process"],
         "Interlocked.bf" => &["Interlocked", "Volatile"],
         "IO.bf" => &[
-            "Console.In", "File", "Directory", "Stream", "Path", "Environment", "Encoding", "WriteAllLines", "HasExtension", "IsDirectorySeparatorChar", "MD5", "SHA256", "Process",
+            "Console.In", "File", "Directory", "Stream", "Path", "Environment", "Encoding", "WriteAllLines", "HasExtension", "IsDirectorySeparatorChar", "MD5", "SHA256", "HashEncode",
+            "Process", "Substream", "GetLastWriteTime", "OSVersion", "OperatingSystem", "PlatformID",
         ],
         "FileMore.bf" => &[
             "File.ReadAll(", "File.WriteAll(", "WriteAllLines", "File.Move", "File.Copy", "Directory.Move", "StreamReader", "GetRelativePath",
@@ -208,7 +211,7 @@ pub fn left_out_unless(file: &str) -> Option<&'static [&'static str]> {
         "FileTime.bf" => &["GetLastWriteTime"],
         "Tasks.bf" => &["ThreadPool", "Task", "CancellationToken"],
         "StreamMore.bf" => &["NullStream", "Substream", "DynMemStream", "BufferedStream"],
-        "LittleEndian.bf" => &["LittleEndian", "MD5"],
+        "LittleEndian.bf" => &["LittleEndian", "MD5", "SHA256", "HashEncode"],
         "Cryptography.bf" => &["MD5", "SHA256", "HashEncode"],
         "Comparison.bf" => &["Comparison", "BinaryHeap"],
         "LinkedList.bf" => &["LinkedList"],
@@ -242,7 +245,7 @@ pub fn left_out_unless(file: &str) -> Option<&'static [&'static str]> {
         // (IO.bf and EnumNames.bf use it.)
         "Split.bf" => &[
             "Split", "Enum.Parse", "Guid", "Console.In", "File", "Directory", "Stream", "Path", "Environment", "Encoding", "WriteAllLines", "HasExtension",
-            "IsDirectorySeparatorChar", "MD5", "SHA256", "Process",
+            "IsDirectorySeparatorChar", "MD5", "SHA256", "HashEncode", "Process", "Substream", "GetLastWriteTime", "OSVersion", "OperatingSystem", "PlatformID",
         ],
         "ArrayMore.bf" => &[".CopyTo(", ".IndexOf", ".Contains", ".SetAll(", ".CArray("],
         "Pool.bf" | "Handle.bf" => &["Pool", "Handle"],
@@ -250,7 +253,7 @@ pub fn left_out_unless(file: &str) -> Option<&'static [&'static str]> {
         "IDisposable.bf" => &["IDisposable", "Monitor", "Thread", "WaitEvent", "Lazy", "Task", "CancellationToken", "Process"],
         "Queue.bf" => &["Queue"],
         "TextEscape.bf" => &["Escape(", "Unescape("],
-        "Version.bf" => &["Version", "OperatingSystem"],
+        "Version.bf" => &["Version", "OperatingSystem", "PlatformID"],
         "ICollection.bf" => &["ICollection"],
         "ParseAs.bf" => &["IParseable", "Guid"],
         "HashCode.bf" => &["HashCode."],
@@ -267,7 +270,7 @@ pub fn left_out_unless(file: &str) -> Option<&'static [&'static str]> {
         "StringBytes.bf" => &["Span", "uint8", "ToRawData"],
         "TrimChar.bf" => &["Trim(", "TrimStart(", "TrimEnd("],
         "ListMore.bf" => &[
-            "DynMemStream", "Capacity", "AddFront", "Reversed", "FindIndex", "LastIndexOf", "RemoveAll", "GetAndRemove", "GetRange", "Resize", "CopyTo",
+            "DynMemStream", "NullStream", "Substream", "BufferedStream", "Capacity", "AddFront", "Reversed", "FindIndex", "LastIndexOf", "RemoveAll", "GetAndRemove", "GetRange", "Resize", "CopyTo",
             "SetAll", "BinarySearch", "ClearAndDeleteItems", "GrowUnin", "GrowUnit", ".Insert(", "RemoveRangeFast", ".Set(",
         ],
         "ListFrom.bf" => &[".Split(", ".Keys", ".Values", "Enumerator"],
