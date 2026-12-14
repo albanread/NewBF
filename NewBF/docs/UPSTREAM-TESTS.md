@@ -78,6 +78,6 @@
 | Unions.bf | yes | 1 / 1 |  |
 | UsingField.bf | yes | 2 / 2 |  |
 | UsingStatic.bf | yes | 0 / 0 |  |
-| VarArgs.bf | no | 0 / 0 | VarArgs.bf:76: error: 'sprintf' takes '...', which NewBF cannot call yet (with fixed parameters instead, an Arm Mac's C would look for them elsewhere) |
+| VarArgs.bf | no | 0 / 0 | VarArgs.bf:80: error: 'SPrintF' takes '...', which NewBF can call only where it is a C function ('VarArgs' is not here yet; 'params' takes any number) |
 | Virtuals.bf | yes | 2 / 2 |  |
 | TestsB | yes | 0 / 1 |  |

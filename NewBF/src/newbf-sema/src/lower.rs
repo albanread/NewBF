@@ -1227,7 +1227,8 @@ impl StructTable {
         mint_struct_boxes(&mut t);
         mint_enum_boxes(&mut t);
         t.lambda_ends = files.iter().any(|f| f.src.contains("__NewBFLambdaEnd.Of<"));
-        t.asks_caller = files.iter().any(|f| f.src.contains("Compiler.Caller"));
+        // (Nothing is in the unit of a corlib file that this program leaves out.)
+        t.asks_caller = files.iter().any(|f| !f.unit.items.is_empty() && f.src.contains("Compiler.Caller"));
         t.names_object = files.iter().any(|f| {
             // (N40: the corlib's that take one.)
             ["Object", ".Invoke(", ".SetValue("].iter().any(|w| f.src.contains(w)) && !newbf_corlib::prelude().iter().any(|p| p.1 == f.src)
@@ -22550,12 +22551,14 @@ impl<'a> Lowerer<'a> {
     }
 
     fn expr(&mut self, e: &Expr, src: &str) -> (Value, IrType) {
-        if let Some((_, r)) = self.given_bases.iter().rev().find(|(sp, _)| *sp == e.span()) {
-            return r.clone();
-        }
         let given = self.given_bases.len();
+        if given > 0 && let Some(r) = self.given(e) {
+            return r;
+        }
         let r = self.expr_of(e, src);
-        self.given_bases.truncate(given);
+        if self.given_bases.len() > given {
+            self.given_bases.truncate(given);
+        }
         self.last_at = self.default_at.or(Some(e.span()));
         if let Value::Const(Const::Undef(t)) = &r.0
             && *t != IrType::Void
@@ -22563,6 +22566,13 @@ impl<'a> Lowerer<'a> {
             self.note_unknown(e, src);
         }
         r
+    }
+
+    /// N44: what `e` gave already.
+    #[cold]
+    #[inline(never)]
+    fn given(&self, e: &Expr) -> Option<(Value, IrType)> {
+        self.given_bases.iter().rev().find(|(sp, _)| *sp == e.span()).map(|(_, r)| r.clone())
     }
 
     /// N43: `e` has no value that this found. Some callers try it again with the
@@ -37609,6 +37619,26 @@ impl<'a> Lowerer<'a> {
                 self.diag_here("NewBF cannot box a pointer or an array into an `Object`");
             }
             return v;
+        }
+        // N44: `(int?)o`: null, or the value in the box.
+        if self.explicit_conv
+            && self.may_hold_box(from)
+            && let Some(inner) = nullable_inner(self.structs, to)
+            && let Some(key) = self.box_key(inner, nullable_named(self.structs, to).and_then(names::name_of_targ).as_deref())
+        {
+            let named = self.unbox_key.take().is_some();
+            let some_b = self.fb.create_block("unboxn.some");
+            let join_b = self.fb.create_block("unboxn.join");
+            let has = self.fb.cmp(CmpPred::Ne, v.clone(), Value::Const(Const::Null));
+            let from_b = self.fb.current_block();
+            self.fb.cond_br(has.clone(), some_b, join_b);
+            self.fb.switch_to(some_b);
+            let w = self.unbox_value(v, &key, inner, named);
+            let some_e = self.fb.current_block();
+            self.fb.br(join_b);
+            self.fb.switch_to(join_b);
+            let val = self.fb.phi(vec![(from_b, zero_of(inner)), (some_e, w)], inner);
+            return self.nullable_make(to, val, has);
         }
         // And out of one, in a cast.
         if self.explicit_conv

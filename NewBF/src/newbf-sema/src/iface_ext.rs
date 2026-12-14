@@ -123,7 +123,9 @@ pub(crate) fn static_default_edits(inputs: &[(&str, &CompUnit)]) -> Vec<Edits> {
     let statics: std::collections::HashSet<&str> = (ifaces.iter())
         .flat_map(|(fi, td)| td.members.iter().map(move |m| (*fi, m)))
         .filter_map(|(fi, m)| match m {
-            Member::Method { modifiers, name, .. } if has(modifiers, Modifier::Static) => Some(name.text(inputs[fi].0)),
+            Member::Method { modifiers, name, .. } | Member::Property { modifiers, name, .. } if has(modifiers, Modifier::Static) => {
+                Some(name.text(inputs[fi].0))
+            }
             _ => None,
         })
         .collect();

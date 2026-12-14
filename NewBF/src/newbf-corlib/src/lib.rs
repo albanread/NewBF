@@ -105,6 +105,7 @@ pub fn prelude() -> &'static [(&'static str, &'static str)] {
         ("OperatingSystem.bf", include_str!("../bf/OperatingSystem.bf")),
         ("Guid.bf", include_str!("../bf/Guid.bf")),
         ("Lazy.bf", include_str!("../bf/Lazy.bf")),
+        ("RuntimeMore.bf", include_str!("../bf/RuntimeMore.bf")),
         ("TimeSpan.bf", include_str!("../bf/TimeSpan.bf")),
         // N42: the time of day; the environment's variables.
         ("DateTime.bf", include_str!("../bf/DateTime.bf")),
@@ -194,6 +195,7 @@ pub fn left_out_unless(file: &str) -> Option<&'static [&'static str]> {
         "OperatingSystem.bf" => &["OSVersion", "OperatingSystem", "PlatformID"],
         "Guid.bf" => &["Guid"],
         "Lazy.bf" => &["Lazy"],
+        "RuntimeMore.bf" => &["NotImplemented"],
         "TimeSpan.bf" => &[
             "TimeSpan", "DateTime", "DayOfWeek", "GetLastWriteTime", ".Elapsed.", ".Elapsed)", ".Elapsed;", ".Elapsed,", ".Elapsed ", ".Elapsed}",
         ],

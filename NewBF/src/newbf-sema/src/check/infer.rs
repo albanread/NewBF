@@ -64,6 +64,8 @@ pub(super) struct Method {
     pub ret: Option<Ty>,
     /// In a lambda or a local function.
     pub nested: bool,
+    /// N44: copied from an interface, whose `I.F` are meant there.
+    copied: bool,
     /// Where its own locals begin: a lambda may name its parameters as it
     /// likes.
     base: usize,
@@ -827,7 +829,10 @@ impl<'a, 'x> Checker<'a, 'x> {
         let is_static = has(mods, Modifier::Static);
         let is_mut = has(mods, Modifier::Mut);
         let gps = self.place.gps.len();
-        self.method = Method { is_static, is_mut, ..Method::default() };
+        let copied = matches!(m, Member::Method { span, .. } if self.src[..span.lo as usize].trim_end().strip_suffix("*/")
+            .and_then(|b| b.rsplit_once(crate::iface_ext::COPIED))
+            .is_some_and(|(_, f)| !f.contains("*/")));
+        self.method = Method { is_static, is_mut, copied, ..Method::default() };
         if let Member::Field { span, .. } | Member::Constructor { span, .. } = m
             && self.apart(m, id)
         {
@@ -5537,7 +5542,7 @@ impl<'a, 'x> Checker<'a, 'x> {
     fn face_only(&mut self, name: Span, base: &Expr, t: &Ty) -> bool {
         let n = self.text(name);
         let Ty::Named(i, _) = t else { return false };
-        if self.quiet > 0 || self.ix.decls[*i].is(TypeKind::Interface) || !self.known_bases(t) {
+        if self.quiet > 0 || self.method.copied || self.ix.decls[*i].is(TypeKind::Interface) || !self.known_bases(t) {
             return false;
         }
         let face = match self.ix.own_of_face(t, n) {
@@ -5675,7 +5680,7 @@ impl<'a, 'x> Checker<'a, 'x> {
                         }
                         // (A base that is not known may have others.)
                         known &= self.known_bases(&on);
-                        if known && self.quiet == 0 && let Some((face, None)) = self.ix.own_of_face(&on, n) {
+                        if known && self.quiet == 0 && !self.method.copied && let Some((face, None)) = self.ix.own_of_face(&on, n) {
                             self.refuse(*s, format!("`{}` has no `{n}` of its own: it is `{face}`'s, so it is asked of a `{face}`", self.ix.show(&on)));
                             self.args(args);
                             return Val::unknown();
