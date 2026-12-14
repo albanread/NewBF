@@ -244,7 +244,11 @@ namespace System.Threading.Tasks
 			mToken = cancellationToken;
 		}
 
-		public ~this()
+		public ~this() { Leave(); }
+
+		/// Waits for the thread that is at it. A derived class does this first
+		/// of all: its own fields go before the destructor above runs.
+		protected void Leave()
 		{
 			if (Phase != 0 && mRunner != Thread.CurrentThreadId)
 				WaitDone(-1);
@@ -395,6 +399,8 @@ namespace System.Threading.Tasks
 			mStateObject = state;
 			mToken = cancellationToken;
 		}
+
+		public ~this() { Leave(); }
 
 		/// Waits for it.
 		public TResult Result

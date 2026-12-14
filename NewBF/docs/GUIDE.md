@@ -1192,8 +1192,8 @@ calls through a vtable, an interface, a `function` and a delegate (N38,
 `by_addr_indirect.bf`).
 
 **Events** (N23, N46; `event_add_invoker.bf`, `n46_events.bf`). A handler may add
-and remove handlers, itself too, while the event is called: those added wait for
-the next call, and those removed are not called any more. `e.Add(f)` and `e.Remove(f)` are
+and remove handlers, itself too, while the event is called: those added are
+called in the same round, as upstream, and those removed are not called any more. `e.Add(f)` and `e.Remove(f)` are
 `e += f` and `e -= f`. `=> obj`, with `obj` an object whose class has an
 `Invoke()` method, binds a delegate to `obj.Invoke`, and an event is passed as a delegate the same
 way (`DoIt(=> sEvt)` or `=> sEvt.Invoke`).
