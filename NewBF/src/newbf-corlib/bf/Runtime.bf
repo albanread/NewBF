@@ -19,6 +19,12 @@ static class Runtime
 		FatalError("Fatal error");
 	}
 
+	// N44.
+	public static void NotImplemented(String filePath = Compiler.CallerFilePath, int line = Compiler.CallerLineNum)
+	{
+		FatalError(scope $"Not implemented at line {line} in {filePath}");
+	}
+
 	public static void Assert(bool cond)
 	{
 		if (!cond)

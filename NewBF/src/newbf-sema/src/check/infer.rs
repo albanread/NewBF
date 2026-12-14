@@ -42,6 +42,8 @@ pub(super) struct Local<'a> {
     fault: Option<usize>,
     /// N42: where an argument (`let x`) declares it.
     at: u32,
+    /// N44: the how many-th local it is.
+    nth: usize,
 }
 
 struct Generic<'a> {
@@ -136,6 +138,11 @@ pub(super) struct Checker<'a, 'x> {
     /// The tuple read next is a variable's whole value: its constants have the
     /// types they have alone.
     plain_tuple: bool,
+    /// N44: what the calls and sums in this statement gave when they were asked quietly:
+    /// each link of `a.B().C().D()` asks for those before it more than once.
+    asked: crate::fxmap::HashMap<(usize, [usize; 5]), Vec<(Ty, Val)>>,
+    /// How many locals were bound.
+    binds: usize,
     /// N43: the `a - b` read next is a variable's whole value, and nothing
     /// says of what type that is.
     alone: bool,
@@ -304,6 +311,8 @@ impl<'a, 'x> Checker<'a, 'x> {
             note_all: false,
             rounds: 0,
             plain_tuple: false,
+            asked: Default::default(),
+            binds: 0,
             alone: false,
             any_values: false,
             untyped: None,
@@ -486,7 +495,7 @@ impl<'a, 'x> Checker<'a, 'x> {
         let alone = match root {
             Expr::This(_) | Expr::Base(_) | Expr::Cast { .. } | Expr::Str(_) | Expr::DotIdent { .. } => true,
             // (A struct's address, or a member of what is made, is told.)
-            Expr::Prefix { kw: PrefixKw::New | PrefixKw::Scope, .. } => !through && !matches!(t, Ty::Ptr(_)),
+            Expr::Prefix { kw: PrefixKw::New | PrefixKw::Scope, .. } => !through && !matches!(t, Ty::Ptr(_) | Ty::Array(..)),
             Expr::Prefix { .. } => true,
             Expr::Ident(s) => {
                 // (The type of a `var x = new T()` is found there.)
@@ -504,6 +513,16 @@ impl<'a, 'x> Checker<'a, 'x> {
         if !alone && let Some(w) = self.written(t) {
             // (An enum is a number in lowering, which a cast names again.)
             if matches!((e, t), (Expr::Call { .. }, Ty::Named(i, _)) if self.ix.decls[*i].is(TypeKind::Enum) && !self.ix.has_payload(*i)) {
+                self.wrap(e.span(), format!("(({w})("), "))");
+                return;
+            }
+            // (N44: `(b ? "x" : "y").Length`, `("a" + "b").Length`: texts to
+            // lowering, until a cast says that they are objects.)
+            let mut core = e;
+            while let Expr::Paren { inner, .. } = core {
+                core = inner;
+            }
+            if matches!(core, Expr::Ternary { .. } | Expr::Binary { .. }) && matches!(t, Ty::Named(i, _) if self.ix.decls[*i].name == "String") {
                 self.wrap(e.span(), format!("(({w})("), "))");
                 return;
             }
@@ -612,7 +631,7 @@ impl<'a, 'x> Checker<'a, 'x> {
         let list = |a: &[Ty]| a.iter().map(|t| self.written(t)).collect::<Option<Vec<_>>>().map(|v| v.join(", "));
         Some(match t {
             Ty::Prim(p) => p.name().into(),
-            Ty::Const(n) => n.to_string(),
+            Ty::Const(n) => format!("const {n}"),
             Ty::Param(n) if self.place.gps.iter().any(|g| **g == **n) => n.to_string(),
             Ty::Param(n) if self.ix.chain(self.place.decl).any(|i| self.ix.decls[i].gps.iter().any(|g| **g == **n)) => n.to_string(),
             Ty::Named(id, args) => {
@@ -798,6 +817,7 @@ impl<'a, 'x> Checker<'a, 'x> {
 
     fn member(&mut self, m: &'a Member, id: usize) {
         self.locals.clear();
+        self.asked.clear();
         self.outs.clear();
         self.fault = None;
         self.of = Some(m);
@@ -1087,7 +1107,8 @@ impl<'a, 'x> Checker<'a, 'x> {
         if self.locals.iter().any(|l| l.name == name) {
             self.hidden.insert(name);
         }
-        self.locals.push(Local { name, val, kind, declared: false, made: false, lambda: false, counts: (0, usize::MAX), func: None, generic: None, fault: self.fault, at: 0 });
+        self.binds += 1;
+        self.locals.push(Local { nth: self.binds, name, val, kind, declared: false, made: false, lambda: false, counts: (0, usize::MAX), func: None, generic: None, fault: self.fault, at: 0 });
     }
 
     /// N43: `T mF ~ delete _;`, where `_` is the field.
@@ -1118,6 +1139,9 @@ impl<'a, 'x> Checker<'a, 'x> {
 
     pub fn stmt(&mut self, s: &'a Stmt) {
         self.fault = None;
+        if self.quiet == 0 {
+            self.asked.clear();
+        }
         match s {
             Stmt::Block { span, stmts } => {
                 let n = self.locals.len();
@@ -1561,8 +1585,8 @@ impl<'a, 'x> Checker<'a, 'x> {
                 .locals
                 .iter()
                 .rev()
-                .find(|l| l.name == text && l.kind == LocalKind::Param)
-                .map_or(Val::unknown(), |l| l.val.clone()),
+                .find(|l| l.name == text)
+                .map_or(Val::unknown(), |l| if l.kind == LocalKind::Param { l.val.clone() } else { Val::of(l.val.ty.clone()) }),
         };
         if let (true, Some(e)) = (stmt.starts_with("const"), init) {
             self.only_constant(e, &format!("`const {text}`"));
@@ -1964,7 +1988,7 @@ impl<'a, 'x> Checker<'a, 'x> {
             }
         }
         let before = self.untyped.as_ref().map_or(0, Vec::len);
-        let v = self.typed(e, want);
+        let v = if self.quiet > 0 && matches!(e, Expr::Call { .. } | Expr::Binary { .. } | Expr::Ternary { .. } | Expr::Paren { .. }) { self.call_once(e, want) } else { self.typed(e, want) };
         if v.ty.is_unknown() && self.quiet == 0 && !matches!(want, Ty::Fn { .. }) {
             self.not_called(e);
         }
@@ -1984,6 +2008,23 @@ impl<'a, 'x> Checker<'a, 'x> {
         }
         if self.quiet == 0 {
             self.read += 1;
+        }
+        v
+    }
+
+    fn call_once(&mut self, e: &'a Expr, want: &Ty) -> Val {
+        let state = |c: &Self| {
+            let last = c.locals.last().map_or(0, |l| l.nth);
+            [c.locals.len(), last, c.place.decl.map_or(0, |d| d + 1), c.place.gps.len(), c.friend as usize]
+        };
+        let key = (std::ptr::from_ref(e) as usize, state(self));
+        if let Some((_, v)) = self.asked.get(&key).and_then(|all| all.iter().find(|(w, _)| w == want)) {
+            return v.clone();
+        }
+        let v = self.typed(e, want);
+        // (Not where it declares something: `F(let x)`.)
+        if state(self) == key.1 {
+            self.asked.entry(key).or_default().push((want.clone(), v.clone()));
         }
         v
     }
@@ -3596,11 +3637,16 @@ impl<'a, 'x> Checker<'a, 'x> {
             };
             // (And `d[.() { mX = 3 }]`.)
             let made = if let Expr::Initializer { base, .. } = a { &**base } else { a };
+            // (N44: and `d[new .(text)]`.)
+            let (made, object) = match made {
+                Expr::Prefix { kw: PrefixKw::New | PrefixKw::Scope, operand, .. } => (&**operand, true),
+                e => (e, false),
+            };
             if let Expr::Call { callee, .. } = made
                 && let Expr::DotIdent { name, span } = &**callee
                 && self.text(*name) == "."
                 && let Ty::Named(id, _) = &want
-                && self.ix.decls[*id].is_value()
+                && self.ix.decls[*id].is_value() != object
                 && let Some(t) = self.written(&want)
             {
                 self.put(*span, t);
@@ -5678,6 +5724,10 @@ impl<'a, 'x> Checker<'a, 'x> {
                 };
                 // `act.Invoke(1)`, `act?.Invoke(1)`
                 if matches!(t, Ty::Fn { .. }) && n == "Invoke" {
+                    // (N44: `Make().Invoke(1)` is `Make()(1)`.)
+                    if !*conditional && matches!(&**base, Expr::Call { .. }) {
+                        self.put(Span { lo: base.span().hi, ..*name }, String::new());
+                    }
                     let v = self.call_value(base, &t, args);
                     return if *conditional { Val::unknown() } else { v };
                 }
@@ -6296,6 +6346,9 @@ impl<'a, 'x> Checker<'a, 'x> {
             self.edit(s.lo, format!("/*:{w}*/"));
         }
         let Some(l) = self.locals.iter_mut().rev().find(|l| l.name == name) else { return };
+        if l.val.ty != t {
+            self.asked.clear();
+        }
         l.val = Val::of(t);
     }
 

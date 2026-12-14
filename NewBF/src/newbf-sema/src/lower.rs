@@ -2701,8 +2701,50 @@ fn register_literal_tuples(e: &Expr, src: &str, t: &mut StructTable) {
             register_literal_tuples(target, src, t);
             register_literal_tuples(value, src, t);
         }
+        // N44: the same in a hole of `$"{…}"`, a lambda, a mixin's argument.
+        Expr::MixinCall { args, .. } => args.iter().for_each(|a| register_literal_tuples(a, src, t)),
+        Expr::Initializer { base, entries, .. } => {
+            register_literal_tuples(base, src, t);
+            entries.iter().for_each(|a| register_literal_tuples(a, src, t));
+        }
+        Expr::PostInc { operand: x, .. } | Expr::PostDec { operand: x, .. } | Expr::CondDecl { init: x, .. } => register_literal_tuples(x, src, t),
+        Expr::Interp { parts, .. } => {
+            for p in parts {
+                if let InterpPart::Hole(x) = p {
+                    register_literal_tuples(x, src, t);
+                }
+            }
+        }
+        Expr::Lambda { body, .. } => {
+            register_tuples_in_stmt(body, src, t);
+            for_each_stmt_expr(body, &mut |x| register_literal_tuples(x, src, t));
+        }
+        Expr::Block { stmts, value, .. } => {
+            for s in stmts {
+                register_tuples_in_stmt(s, src, t);
+                for_each_stmt_expr(s, &mut |x| register_literal_tuples(x, src, t));
+            }
+            if let Some(v) = value {
+                register_literal_tuples(v, src, t);
+            }
+        }
         _ => {}
     }
+}
+
+/// N44: whether evaluating `e` twice is not evaluating it once.
+fn acts(e: &Expr) -> bool {
+    let mut found = false;
+    walk_exprs(e, &mut |x| {
+        found |= match x {
+            Expr::Call { .. } | Expr::MixinCall { .. } | Expr::PostInc { .. } | Expr::PostDec { .. } | Expr::Assign { .. } | Expr::Block { .. } => true,
+            Expr::Unary { op, .. } => matches!(op, UnOp::PreInc | UnOp::PreDec),
+            Expr::Prefix { kw, .. } => matches!(kw, PrefixKw::New | PrefixKw::Scope),
+            _ => false,
+        };
+        !found
+    });
+    found
 }
 
 /// N27: the callee of a fixed-size array construction `T[N](a, b, …)`
@@ -17303,6 +17345,10 @@ struct Lowerer<'a> {
     /// Bases held for the rest of an assignment (`f().P = g()` looks for a
     /// field first, then runs `g`, then the setter).
     held_bases: Vec<(Span, (Value, StructId))>,
+    /// N44: what a receiver that does something (`Next().ToString(s)`) gave,
+    /// where that has no members of its own: it is asked for more than once
+    /// before the method of a number is found.
+    given_bases: Vec<(Span, (Value, IrType))>,
     /// N43: the indices of `a[i] = v`, which come before `v`.
     held_args: Option<(Span, Vec<(Value, IrType)>)>,
     /// N35: a written cast is being converted ([`Self::coerce_cast`]).
@@ -17551,6 +17597,7 @@ impl<'a> Lowerer<'a> {
             mixin_place: None,
             mixin_keys: Vec::new(),
             held_bases: Vec::new(),
+            given_bases: Vec::new(),
             held_args: None,
             explicit_conv: false,
             const_texts: HashMap::default(),
@@ -18029,6 +18076,12 @@ impl<'a> Lowerer<'a> {
     /// can't tell.) `None` when unknown — the caller then falls back to the
     /// unique-case-name search.
     fn enum_of_expr(&self, e: &Expr, src: &str) -> Option<String> {
+        // N44: what the check wrote there (`for (let k in E[2](.A, .B)) k.F()`).
+        if let Expr::Paren { .. } = e
+            && let Some(en) = noted_ty(e, src).and_then(|t| self.enum_name_of_ty(&t, src))
+        {
+            return Some(en);
+        }
         match strip_parens(e) {
             Expr::Cast { ty, .. } => self.enum_name_of_ty(ty, src),
             // N40: in a method of the enum.
@@ -22353,7 +22406,12 @@ impl<'a> Lowerer<'a> {
     }
 
     fn expr(&mut self, e: &Expr, src: &str) -> (Value, IrType) {
+        if let Some((_, r)) = self.given_bases.iter().rev().find(|(sp, _)| *sp == e.span()) {
+            return r.clone();
+        }
+        let given = self.given_bases.len();
         let r = self.expr_of(e, src);
+        self.given_bases.truncate(given);
         self.last_at = self.default_at.or(Some(e.span()));
         if let Value::Const(Const::Undef(t)) = &r.0
             && *t != IrType::Void
@@ -29996,6 +30054,28 @@ impl<'a> Lowerer<'a> {
             );
             return;
         };
+        // N44: `: base(name, .(0, 0))`.
+        if args.iter().any(|a| arg_is_pending(a, src)) {
+            let (partial, shapes) = self.lower_args_phase1(args, src);
+            let this = self.fb.load(this_slot, this_ty);
+            let Some(ctor) = self.structs.ctor_for_partial(target, &shapes) else {
+                self.diag_at(chain.span(), src, "no constructor matches this constructor chain");
+                return;
+            };
+            if !self.structs.ctor_chained.contains(&ctor.full_name)
+                && !matches!(self.structs.kinds[target.0 as usize], StructKind::Value)
+            {
+                self.default_base_chain(this.clone(), target);
+            }
+            let formal: Vec<IrType> = ctor.params[1..].iter().copied().take(args.len()).collect();
+            let mut call_args = vec![this];
+            self.arg_enum_hints = self.enum_hints_of(&ctor.full_name);
+            self.record_inline_lambda_sigs(&ctor.full_name, &ctor.param_fn_sigs, args);
+            call_args.extend(self.finish_args(&formal, None, partial, args, src, &ctor.defaults.clone()));
+            self.append_defaults(&ctor, args.len(), &mut call_args);
+            self.fb.call(ctor.full_name, call_args, IrType::Void);
+            return;
+        }
         self.prime_ctor_lambdas(target, args, src);
         let arg_vals: Vec<(Value, IrType)> = args.iter().map(|a| self.this_struct(a).unwrap_or_else(|| self.expr(a, src))).collect();
         let arg_tys: Vec<IrType> = arg_vals.iter().map(|(_, t)| *t).collect();
@@ -30701,6 +30781,9 @@ impl<'a> Lowerer<'a> {
     /// A value struct's place *is* its body; a class reference's place holds a
     /// pointer, so load it to reach the heap body.
     fn struct_base(&mut self, base: &Expr, src: &str) -> Option<(Value, StructId)> {
+        if self.given_bases.iter().any(|(sp, _)| *sp == base.span()) {
+            return None;
+        }
         // N36: evaluated a moment ago, and nothing since.
         let here = |s: &Self| (base.span(), s.fb.current_block(), s.fb.inst_count());
         if let Some((sp, b, n, r)) = &self.last_base
@@ -30715,6 +30798,16 @@ impl<'a> Lowerer<'a> {
         let (sp, b, n) = here(self);
         self.last_base = Some((sp, b, n, r.clone()));
         Some(r)
+    }
+
+    /// `base`, with or without its parentheses, is `v` until the expression
+    /// around it is done.
+    fn give(&mut self, base: &Expr, v: Value, t: IrType) {
+        self.given_bases.push((base.span(), (v.clone(), t)));
+        let core = strip_parens(base).span();
+        if core != base.span() {
+            self.given_bases.push((core, (v, t)));
+        }
     }
 
     fn struct_base_new(&mut self, base: &Expr, src: &str) -> Option<(Value, StructId)> {
@@ -30748,7 +30841,13 @@ impl<'a> Lowerer<'a> {
             }
             // A non-pointer lvalue (a scalar); an interface lvalue is `Ref`, so
             // it never lands here.
-            Some(_) => None,
+            Some((place, t)) => {
+                if acts(base) {
+                    let v = self.fb.load(place, t);
+                    self.give(base, v, t);
+                }
+                None
+            }
             None => {
                 // N19: a type name (`Program.Twice`) or a `ref x` (`(ref v).M`)
                 // is not a value; the caller resolves it another way.
@@ -30774,7 +30873,12 @@ impl<'a> Lowerer<'a> {
                         let id = *self.structs.by_name.get("String")?;
                         Some((self.coerce(v, t, IrType::Ref(id)), id))
                     }
-                    _ => None,
+                    _ => {
+                        if acts(base) && t != IrType::Void {
+                            self.give(base, v, t);
+                        }
+                        None
+                    }
                 }
             }
         }
@@ -32254,6 +32358,9 @@ impl<'a> Lowerer<'a> {
         if let Some(id) = self.expr_struct_id(base, src)
             && let Some(&(_, n)) = self.structs.sized_info.get(&id)
         {
+            if acts(base) {
+                self.expr(base, src);
+            }
             return Some((Value::int(n as i128, IrType::I64), IrType::I64));
         }
         if !self.is_array_expr(base, src) {
@@ -34454,6 +34561,21 @@ impl<'a> Lowerer<'a> {
         if let Some(r) = self.on_nullable(base, &bv, bt, &mut |lw| lw.expr(&member(), src)) {
             return r;
         }
+        // N44: `a?.Count` of an array, which is read once.
+        if bt == IrType::Ptr && self.is_array_expr(base, src) {
+            let none = self.fb.cmp(CmpPred::Eq, bv.clone(), Value::Const(Const::Null));
+            let given = self.given_bases.len();
+            self.give(base, bv, bt);
+            let whole = Expr::Member {
+                span: Span { hi: base.span().hi + 1, ..base.span() },
+                base: Box::new(base.clone()),
+                name: field_name_span(base, name, src),
+                conditional: false,
+            };
+            let r = self.on_some(base, none, None, &mut |lw| lw.expr(&whole, src));
+            self.given_bases.truncate(given);
+            return r;
+        }
         let IrType::Ref(id) = bt else {
             // Non-reference base can't be null here — read the member plainly.
             return self.member_field_on(bv, bt, name);
@@ -34491,7 +34613,8 @@ impl<'a> Lowerer<'a> {
     /// `ty` is a value type (recorded for the next lowering round when that
     /// monomorph does not exist yet), else `ty`.
     fn qdot_result_ty(&self, ty: IrType) -> IrType {
-        if !nullable_wraps(ty) || nullable_inner(self.structs, ty).is_some() {
+        // (N44: a delegate is null by itself.)
+        if !nullable_wraps(ty) || nullable_inner(self.structs, ty).is_some() || matches!(ty, IrType::Struct(id) if self.structs.is_func(id)) {
             return ty;
         }
         if let Some(id) = nullable_struct(self.structs, ty) {
@@ -34526,14 +34649,33 @@ impl<'a> Lowerer<'a> {
         if mname == "Invoke" && self.expr_struct_id(base, src).is_none_or(|id| self.method_in_chain(id, "Invoke").is_none()) {
             let span = base.span();
             let null = Expr::Binary {
-                span,
+                span: Span { hi: span.hi + 1, ..span },
                 op: AstBin::Eq,
                 lhs: Box::new(base.clone()),
                 rhs: Box::new(Expr::Null(span)),
             };
-            let (none, _) = self.expr(&null, src);
-            let call = Expr::Call { span, callee: Box::new(base.clone()), args: args.to_vec() };
-            return self.on_some(base, none, None, &mut |lw| lw.expr(&call, src));
+            // (N44: what gives the delegate runs once.)
+            let given = self.given_bases.len();
+            if acts(base) || matches!(base, Expr::Member { conditional: true, .. }) {
+                let (v, t) = self.expr(base, src);
+                self.give(base, v, t);
+            }
+            let none = match self.given_bases[given..].first().cloned() {
+                Some((_, (v, IrType::Struct(id)))) if self.structs.is_func(id) => {
+                    let code = self.func_code_field(v);
+                    self.fb.cmp(CmpPred::Eq, code, Value::Const(Const::Null))
+                }
+                Some((_, (v, IrType::Ptr))) => self.fb.cmp(CmpPred::Eq, v, Value::Const(Const::Null)),
+                _ => self.expr(&null, src).0,
+            };
+            let callee = match base {
+                Expr::Member { conditional: true, .. } => Expr::Paren { span: Span { hi: span.hi + 1, ..span }, inner: Box::new(base.clone()) },
+                _ => base.clone(),
+            };
+            let call = Expr::Call { span: Span { hi: span.hi + 1, ..span }, callee: Box::new(callee), args: args.to_vec() };
+            let r = self.on_some(base, none, None, &mut |lw| lw.expr(&call, src));
+            self.given_bases.truncate(given);
+            return r;
         }
         let (bv, bt) = self.expr(base, src);
         let call = &mut |lw: &mut Self| lw.lower_method_call(base, mname, args, src);
@@ -36220,6 +36362,15 @@ impl<'a> Lowerer<'a> {
             Expr::Paren { .. } => local_fn_sig_ty(&noted_ty(callee, src)?, src, self.structs, self.env),
             _ => None,
         });
+        // N44: `a?.mAct?.Invoke(1)`.
+        let known = known.or_else(|| match core {
+            Expr::Member { span, base, name, conditional: true } => {
+                let plain = Expr::Member { span: *span, base: base.clone(), name: *name, conditional: false };
+                let sig = self.delegate_field_of(&plain, src).map(|(_, sig)| sig);
+                sig.or_else(|| self.field_fn_sig(self.expr_struct_id(base, src), name.text(src)))
+            }
+            _ => None,
+        });
         let elem = match core {
             Expr::Index { base, .. } => {
                 self.ptr_elem_of(base, src).is_some_and(|t| self.structs.dlg_sig(t).is_some())
@@ -37081,6 +37232,16 @@ impl<'a> Lowerer<'a> {
     fn coerce(&mut self, v: Value, from: IrType, to: IrType) -> Value {
         if from == to {
             return v;
+        }
+        // N44: `(int32)this` of a struct, whose `this` is its address.
+        if let IrType::Ref(id) = from
+            && !matches!(to, IrType::Ptr)
+            && !matches!(to, IrType::Struct(t) | IrType::Ref(t) if t == id)
+            && matches!(self.structs.kinds[id.0 as usize], StructKind::Value)
+            && self.user_conversion(IrType::Struct(id), to, self.explicit_conv).is_some()
+        {
+            let whole = self.fb.load(v, IrType::Struct(id));
+            return self.coerce(whole, IrType::Struct(id), to);
         }
         // N42: a text for a `Span<char8>`.
         if let (Value::Const(Const::Str(text)), IrType::Struct(sid)) = (&v, to)
