@@ -13308,20 +13308,24 @@ pub fn lower_program(files: &[SourceFile<'_>], _program: &Program) -> Module {
     let live: Vec<newbf_parser::Live<'_>> = files.iter().map(|f| newbf_parser::live(f.src, f.file)).collect();
     let files: Vec<SourceFile<'_>> = files.iter().zip(&live).map(|(f, l)| SourceFile { file: f.file, src: &l.text, unit: f.unit, name: f.name }).collect();
     // N42: the libraries it names (not where it brings its own).
-    let wanted = newbf_corlib::LIBRARIES.iter().filter(|(ns, ..)| {
+    // (And a driver's own: newbf_corlib::add_library. Each its own file.)
+    let libraries = newbf_corlib::libraries();
+    let wanted = libraries.iter().filter(|(ns, ..)| {
         files.iter().any(|f| f.src.contains(&format!("using {ns};"))) && !files.iter().any(|f| f.src.contains(&format!("namespace {ns}")))
     });
-    let units: Vec<(&str, Cow<'_, str>, CompUnit)> = wanted
-        .map(|(_, name, src)| {
-            let src = newbf_parser::live(src, FileId(9_000)).text;
-            let unit = parse_file(&src, FileId(9_000)).0;
-            (*name, src, unit)
+    let units: Vec<(&str, FileId, Cow<'_, str>, CompUnit)> = wanted
+        .enumerate()
+        .map(|(i, (_, name, src))| {
+            let file = FileId(9_000 + i as u32);
+            let src = newbf_parser::live(src, file).text;
+            let unit = parse_file(&src, file).0;
+            (*name, file, src, unit)
         })
         .collect();
     let all: Vec<SourceFile<'_>> = files
         .iter()
         .map(|f| SourceFile { file: f.file, src: f.src, unit: f.unit, name: f.name })
-        .chain(units.iter().map(|(name, src, unit)| SourceFile { file: FileId(9_000), src, unit, name }))
+        .chain(units.iter().map(|(name, file, src, unit)| SourceFile { file: *file, src, unit, name }))
         .collect();
     let files = &all[..];
     // Prepend the corlib prelude as source — parsed, then composed at the AST

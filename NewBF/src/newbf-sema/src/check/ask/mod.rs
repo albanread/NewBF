@@ -72,7 +72,7 @@ pub fn corlib() -> &'static [Text] {
     static ALL: OnceLock<Vec<Text>> = OnceLock::new();
     ALL.get_or_init(|| {
         let own = newbf_corlib::prelude().iter().map(|(name, src)| (*name, *src, ""));
-        let more = newbf_corlib::LIBRARIES.iter().map(|(ns, name, src)| (*name, *src, *ns));
+        let more = newbf_corlib::libraries().into_iter().map(|(ns, name, src)| (name, src, ns));
         let read = |(i, (name, src, wanted)): (usize, (&str, &str, &'static str))| Text {
             wanted,
             ..Text::read(name.to_string(), src.to_string(), 10_000 + i as u32)

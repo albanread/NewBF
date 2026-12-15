@@ -349,6 +349,25 @@ pub fn has_rare_format(src: &str) -> bool {
 /// as files of the program.
 pub const LIBRARIES: &[(&str, &str, &str)] = &[("System.Linq", "Linq.bf", include_str!("../bf/Linq.bf"))];
 
+static ADDED: std::sync::Mutex<Vec<(&str, &str, &str)>> = std::sync::Mutex::new(Vec::new());
+
+/// A library of a driver's own, as [`LIBRARIES`]: a program that says `using
+/// namespace;` has the file `name` with the text `src` among its own. A driver
+/// adds it before anything is compiled: a language server reads the libraries
+/// once. One whose namespace is there already is not added again.
+pub fn add_library(namespace: &'static str, name: &'static str, src: &'static str) {
+    let mut added = ADDED.lock().unwrap_or_else(|e| e.into_inner());
+    if !LIBRARIES.iter().chain(added.iter()).any(|(ns, ..)| *ns == namespace) {
+        added.push((namespace, name, src));
+    }
+}
+
+/// [`LIBRARIES`], and those that a driver added: (namespace, file, text).
+pub fn libraries() -> Vec<(&'static str, &'static str, &'static str)> {
+    let added = ADDED.lock().unwrap_or_else(|e| e.into_inner());
+    LIBRARIES.iter().chain(added.iter()).copied().collect()
+}
+
 /// Methods of our `List` that upstream's has not.
 pub const LIST_OWN: &[&str] = &["First", "Last", "Reverse", "Map", "Filter", "Fold"];
 
