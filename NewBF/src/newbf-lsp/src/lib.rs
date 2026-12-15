@@ -343,6 +343,9 @@ impl Server {
         let folders: Vec<&str> = folders.chain(params.at("rootUri").str()).collect();
         self.folders = folders.into_iter().filter_map(store::path_of).collect();
         self.folders.extend(params.at("rootPath").str().map(Into::into));
+        // Folders that are a program each, as `newbf run FOLDER` has them.
+        let programs = params.at("initializationOptions").at("programs").list().iter().filter_map(|p| p.str().map(|s| store::real(std::path::Path::new(s)))).collect();
+        self.store.programs_in = programs;
         self.ready = true;
         let yes = || Json::Bool(true);
         let list = |l: &[&str]| l.iter().map(|s| Json::from(*s)).collect::<Vec<_>>().into();

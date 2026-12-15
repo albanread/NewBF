@@ -371,6 +371,25 @@ fn the_editors_text_is_before_the_discs() {
 }
 
 #[test]
+fn a_folder_the_editor_names_is_one_program() {
+    // As `newbf run FOLDER` takes it: every Beef file under it, with no BeefProj.toml.
+    let mut c = Client::raw();
+    let dir = std::fs::canonicalize(&c.dir).unwrap().join("!App");
+    let opts = map([("programs", vec![Json::from(dir.display().to_string().as_str())].into())]);
+    c.ask("initialize", map([("capabilities", map([])), ("initializationOptions", opts)])).unwrap();
+    c.tell("initialized", map([]));
+    c.file("!App/MainLayout,a8d", "class MainLayout { public virtual void Greet() {} }");
+    let main = c.file("!App/Main,a8d", "class MainWindow : MainLayout { public override void Greet() {} }");
+    c.open(&main, "class MainWindow : MainLayout { public override void Greet() {} }");
+    c.faults(&main, |f, _| f.is_empty());
+    // A folder not named: each file is a program of its own, as before.
+    c.file("Other/MainLayout.bf", "class MainLayout { public virtual void Greet() {} }");
+    let other = c.file("Other/Main.bf", "class MainWindow : MainLayout { public override void Greet() {} }");
+    c.open(&other, "class MainWindow : MainLayout { public override void Greet() {} }");
+    assert!(c.faults(&other, |f, _| !f.is_empty())[0].contains("MainLayout"));
+}
+
+#[test]
 fn the_project_is_the_nearest_folder_above() {
     let mut c = Client::new();
     c.file("W/BeefSpace.toml", "Projects = {App = {Path = \"App\"}, Lib = {Path = \"Lib\"}}\n[Workspace]\nStartupProject = \"App\"\n");

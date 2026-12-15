@@ -153,6 +153,10 @@ pub struct Store {
     keys: HashMap<String, (Key, Instant)>,
     /// A folder, and how the editor calls it where that is another name.
     links: Vec<(PathBuf, PathBuf)>,
+    /// Folders the editor says are a program each, every Beef file under it, as
+    /// `newbf run FOLDER` takes one (its `initializationOptions.programs`).
+    /// A project's BeefProj.toml says more, and is taken first.
+    pub programs_in: Vec<PathBuf>,
     turns: u64,
     ids: u32,
 }
@@ -256,7 +260,13 @@ impl Store {
     fn find_key(&mut self, name: &str) -> Key {
         let path = Path::new(name);
         let alone = Key::Alone(name.to_string());
-        let Some(project) = Workspace::around(path) else { return alone };
+        let Some(project) = Workspace::around(path) else {
+            // In a folder that the editor said is a program, that program.
+            let Some(folder) = self.programs_in.iter().filter(|f| path.starts_with(f)).max_by_key(|f| f.as_os_str().len()).cloned() else { return alone };
+            let key = Key::In(folder);
+            self.look(&key);
+            return if self.programs.get(&key).is_some_and(|p| p.names.iter().any(|n| n == name)) { key } else { alone };
+        };
         // What starts in the workspace, if the file is a part of that.
         if let Some(space) = Workspace::space_above(path) {
             let key = Key::In(space);
@@ -292,6 +302,12 @@ impl Store {
                         now.of = w.of;
                         now.needs = w.needs;
                         now.defined = w.names;
+                    }
+                    Ok(None) if self.programs_in.contains(dir) => {
+                        let mut files = Vec::new();
+                        newbf_sema::bf_files(dir, &mut files);
+                        now.names = files.iter().map(name).collect();
+                        now.of = vec![1; now.names.len()];
                     }
                     Ok(None) => {}
                     Err(why) => {
