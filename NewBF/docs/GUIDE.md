@@ -236,6 +236,11 @@ of it, not what the disc has.
   renamed, and nothing in it is a mistake (N49). Each file has the names of its
   project, and what `lsp` got with `-D` and `--config`; a change of a
   `BeefProj.toml` or a `BeefSpace.toml` holds when it is saved.
+- **Which files are one program**: those of the project whose `BeefProj.toml` is
+  nearest above the file (and its workspace's). Where there is none, each file is
+  a program of its own, unless the editor names folders in `initialize`'s
+  `initializationOptions`, `{"programs": ["/path/to/folder"]}`: every Beef file
+  under one of those is one program, as `newbf run FOLDER` takes it.
 - **Names that it does not know**: those in text that `#if` leaves out, members
   that a `[Comptime]` method writes, and in generic code the members of a type that
   no constraint tells. It says nothing of them.
