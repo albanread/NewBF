@@ -680,6 +680,7 @@ impl<'a> Checker<'a, '_> {
         self.hide_roots(id, part);
         self.declared_twice(id, part);
         self.methods_twice(part);
+        self.overrides_nothing(id, part);
         self.pointers_apart(part);
         self.type_twice(id, part);
         let was = self.place.decl;
@@ -769,6 +770,51 @@ impl<'a> Checker<'a, '_> {
             }
             seen.push((n, tys, name));
         }
+    }
+
+    /// An `override` in a class that no class it derives from has a member of
+    /// that name for: upstream refuses it. (Before, it was taken as a new
+    /// method, so a slip in its name, or an event renamed in a drawn window,
+    /// left a method nothing called.) Only where every base is known, and by
+    /// name alone, so that no good program is refused.
+    fn overrides_nothing(&mut self, id: usize, part: Part<'a>) {
+        if part.td.kind != TypeKind::Class {
+            return;
+        }
+        let chain = self.ix.bases_deep(id);
+        if chain.iter().any(|&b| self.ix.bases(b).iter().any(Option::is_none)) {
+            return;
+        }
+        // (Each class derives from Object, which is not written.)
+        let Some(object) = self.ix.corlib("Object").filter(|&o| !self.ix.decls[o].parts.is_empty()) else { return };
+        let above: Vec<usize> = chain[1..].iter().copied().chain([object]).collect();
+        let mut names: crate::fxmap::HashSet<&'a str> = Default::default();
+        for &b in &above {
+            for p in &self.ix.decls[b].parts {
+                if self.ix.files[p.file].name == "<generated>" || p.td.members.iter().any(|m| self.text_in(m, *p).contains("Comptime")) {
+                    return;             // (what a type writes for itself is not known here)
+                }
+                let src = self.ix.files[p.file].src;
+                for m in &p.td.members {
+                    if let Member::Method { name, .. } | Member::Property { name, .. } = m {
+                        names.insert(name.text(src));
+                    }
+                }
+            }
+        }
+        for m in &part.td.members {
+            if let Member::Method { name, modifiers: mods, explicit_iface: None, .. } = m
+                && let Some((_, at)) = mods.iter().find(|(k, _)| *k == Modifier::Override)
+                && !names.contains(self.text(*name))
+            {
+                let message = format!("`{}` is `override`, but no class that `{}` derives from has a `{}` to override", self.text(*name), self.ix.decls[id].name, self.text(*name));
+                self.refuse(*at, message);
+            }
+        }
+    }
+
+    fn text_in(&self, m: &'a Member, p: Part<'a>) -> &'a str {
+        m.span().text(self.ix.files[p.file].src)
     }
 
     /// N43: two methods of one name in one body that take the same: lowering
