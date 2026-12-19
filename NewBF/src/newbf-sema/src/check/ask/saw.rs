@@ -804,6 +804,121 @@ impl<'a> Index<'a> {
 }
 
 impl<'a> Checker<'a, '_> {
+    /// Where a name that is not there is asked about: what `e`, which is it
+    /// or is made of it, wants it to be.
+    pub(in crate::check) fn wanting(&mut self, e: &'a Expr, want: &Ty) {
+        let Some(log) = &self.ix.log else { return };
+        let Some((file, at)) = log.aim else { return };
+        if file as usize != self.place.file || log.wanted.borrow().is_some() {
+            return;
+        }
+        use newbf_parser::PrefixKw;
+        let aimed = |e: &Expr| matches!(e, Expr::Ident(s) | Expr::Member { name: s, .. } | Expr::DotIdent { name: s, .. } if s.lo == at);
+        // (`new T(…)` and `scope T(…)`: a constructor of `T`; `n + 1`: what
+        // the other is.)
+        let (named, args, value, made) = match e {
+            Expr::Binary { lhs, rhs, .. } if aimed(lhs) => (lhs.as_ref(), None, Some(rhs.as_ref()), false),
+            Expr::Binary { lhs, rhs, .. } if aimed(rhs) => (rhs.as_ref(), None, Some(lhs.as_ref()), false),
+            Expr::Prefix { kw: PrefixKw::New | PrefixKw::Scope, operand, .. } => match operand.as_ref() {
+                Expr::Call { callee, args, .. } => (callee.as_ref(), Some(args), None, true),
+                _ => return,
+            },
+            Expr::Call { callee, args, .. } => (callee.as_ref(), Some(args), None, false),
+            Expr::Assign { target, value, .. } => (target.as_ref(), None, Some(value.as_ref()), false),
+            _ => (e, None, None, false),
+        };
+        let (base, name) = match named {
+            Expr::Ident(s) => (None, *s),
+            Expr::Member { base, name, .. } => (Some(base.as_ref()), *name),
+            Expr::DotIdent { name, .. } => (None, *name),
+            _ => return,
+        };
+        if name.lo != at {
+            return;
+        }
+        let n = self.text(name);
+        let shown = |c: &mut Self, t: Ty| match t {
+            Ty::Unknown | Ty::Null | Ty::Void => None,
+            t => Some(c.ix.show(&t)),
+        };
+        let (owner, is_static) = if made {
+            match self.type_expr(named) {
+                Some(Ty::Named(i, _)) => (i, false),
+                _ => return,
+            }
+        } else if let Some(b) = base {
+            match self.quietly(|c| c.expr(b, &Ty::Unknown)).ty {
+                Ty::Meta(t) => match *t {
+                    Ty::Named(i, _) => (i, true),
+                    _ => return,
+                },
+                t @ Ty::Named(i, _) => {
+                    if !self.ix.members(&t, n).0.is_empty() || !self.ix.methods(&t, n).is_empty() {
+                        return;
+                    }
+                    (i, false)
+                }
+                _ => return,
+            }
+        } else if matches!(named, Expr::DotIdent { .. }) {
+            match want {
+                Ty::Named(i, _) => (*i, true),
+                _ => return,
+            }
+        } else {
+            if self.find_local(n).is_some() || self.bare_members(n).is_some_and(|m| !m.0.is_empty()) {
+                return;
+            }
+            match self.place.decl {
+                Some(i) => (i, self.method.is_static),
+                None => return,
+            }
+        };
+        let d = &self.ix.decls[owner];
+        if !self.ix.files[d.file].user {
+            return;
+        }
+        let of = self.ix.what_of(d);
+        let Some(part) = d.parts.iter().find(|p| self.ix.files[p.file].user && self.ix.src(p.file)[p.td.span.hi.saturating_sub(1) as usize..].starts_with('}')) else { return };
+        let Some(owner_at) = self.ix.at_of(part.file, part.td.name.text(self.ix.src(part.file))) else { return };
+        let kind = match () {
+            _ if made => super::Want::Constructor,
+            _ if of == What::Enum => super::Want::Case,
+            _ if args.is_some() => super::Want::Method,
+            _ => super::Want::Value,
+        };
+        let ty = match value {
+            Some(v) => {
+                let t = self.quietly(|c| c.expr(v, &Ty::Unknown)).ty;
+                shown(self, t)
+            }
+            None if kind == super::Want::Case => None,
+            None => shown(self, want.clone()),
+        };
+        let mut all = Vec::new();
+        for (k, a) in args.into_iter().flatten().enumerate() {
+            let (a, called) = match a {
+                Expr::Named { name, value, .. } => (value.as_ref(), Some(self.text(*name).to_string())),
+                a => (a, None),
+            };
+            let t = self.quietly(|c| c.expr(a, &Ty::Unknown)).ty;
+            let called = called.or_else(|| match a {
+                Expr::Ident(s) => Some(self.text(*s).to_string()),
+                Expr::Member { name, .. } => Some(self.text(*name).to_string()),
+                _ => None,
+            });
+            let mut called = called.unwrap_or_else(|| format!("p{}", k + 1));
+            while all.iter().any(|(_, c): &(Option<String>, String)| *c == called) {
+                called += "2";
+            }
+            all.push((shown(self, t), called));
+        }
+        let wanted = super::Wanted { name: n.to_string(), kind, owner: owner_at, end: part.td.span.hi - 1, of, ty, args: all, is_static };
+        if let Some(log) = &self.ix.log {
+            log.wanted.replace(Some(wanted));
+        }
+    }
+
     /// Ends what takes too long: whoever asked catches it.
     pub(in crate::check) fn in_time(&self) {
         if let Some(log) = &self.ix.log

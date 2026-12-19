@@ -175,7 +175,7 @@ pub(crate) struct Server {
     pub offered: (u32, Vec<String>),
     faults: HashMap<Key, faults::Faults>,
     /// What the editor was told of each file, and for which program.
-    published: HashMap<String, (Key, Json)>,
+    pub(crate) published: HashMap<String, (Key, Json)>,
     due: HashMap<Key, Due>,
     /// How long it took to look at each program.
     took: HashMap<Key, Duration>,

@@ -5,6 +5,8 @@ use std::time::Duration;
 
 use newbf_sema::ask::{At, Calls, Change, Offer, Reading, Ref, Sig, Symbol, Told, What, changed, corlib, is_type, outline};
 
+mod fixes;
+
 use crate::edit;
 use crate::json::{Json, map};
 use crate::lines::Lines;
@@ -384,16 +386,32 @@ impl Server {
         Some(map([("title", title.into()), ("kind", "quickfix".into()), ("edit", map([("changes", edits)]))]))
     }
 
-    /// What can be put right: what is left out, and
+    /// What can be put right: what is left out; what is used and not there;
+    /// which of two types is meant; a `using` that nothing needs; and
     /// `using X;` for a type that is there and is not seen.
     fn actions(&mut self, params: &Json) -> Json {
         let here = map([("textDocument", params.at("textDocument").clone()), ("position", params.at("range").at("start").clone())]);
         let Some(h) = self.own(&here) else { return Json::Null };
         let f = h.file();
         let src = &f.text.src;
+        // (A constructor that is not there is said at its arguments.)
+        if let Some((a, b)) = fixes::made_at(src, h.at) {
+            let made = self.made(&h, a, b);
+            if !made.is_empty() {
+                return made.into();
+            }
+        }
         let Some((lo, hi)) = newbf_sema::ask::word_at(src, h.at) else { return Json::List(Vec::new()) };
         let word = &src[lo as usize..hi as usize];
         if let Some(a) = self.left_out(&h) {
+            return vec![a].into();
+        }
+        for found in [self.made(&h, lo, hi), self.which(&h, lo, hi)] {
+            if !found.is_empty() {
+                return found.into();
+            }
+        }
+        if let Some(a) = self.unneeded(&h) {
             return vec![a].into();
         }
         let (read, me) = (h.snap.reading(), h.snap.ask(|p| p.number(h.file)));

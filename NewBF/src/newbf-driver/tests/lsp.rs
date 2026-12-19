@@ -1074,6 +1074,119 @@ class Program
     assert_eq!(c.faults_of(1), Vec::<String>::new(), "{three}");
 }
 
+// ── 11. fixes: what is used and is not there, which is meant, what is not needed ──
+
+/// The fixes at `at`, each its title and the text it makes, once the editor
+/// was told of a mistake with `fault` in it.
+fn fixes_at(src: &str, fault: &str, at: &str) -> Vec<(String, String)> {
+    let mut c = Client::with(src);
+    if fault.is_empty() {
+        c.faults_of(1);
+    } else {
+        c.faults(URI, |f, _| f.iter().any(|x| x.contains(fault)));
+    }
+    let p = position(src, src.find(at).unwrap_or_else(|| panic!("no `{at}`")));
+    let q = map([("textDocument", doc(URI)), ("range", map([("start", p.clone()), ("end", p)])), ("context", map([("diagnostics", Json::List(Vec::new()))]))]);
+    let a = c.ask("textDocument/codeAction", q).unwrap();
+    a.list().iter().map(|f| (f.at("title").str().unwrap().to_string(), edited(src, f.at("edit").at("changes").at(URI)))).collect()
+}
+
+/// The text that the fix at `at` whose title has `title` makes.
+#[track_caller]
+fn fixed_at(src: &str, fault: &str, at: &str, title: &str) -> String {
+    let all = fixes_at(src, fault, at);
+    let titles: Vec<&String> = all.iter().map(|f| &f.0).collect();
+    all.iter().find(|f| f.0.contains(title)).unwrap_or_else(|| panic!("no `{title}` in {titles:?}")).1.clone()
+}
+
+/// `newbf check` finds nothing wrong with it.
+#[track_caller]
+fn compiles(src: &str) {
+    static N: AtomicU32 = AtomicU32::new(0);
+    let path = std::env::temp_dir().join(format!("newbf-fixed-{}-{}.bf", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+    std::fs::write(&path, src).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_newbf-driver")).arg("check").arg(&path).output().unwrap();
+    let _ = std::fs::remove_file(&path);
+    let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success() && !said.contains("error"), "{said}\n{src}");
+}
+
+#[test]
+fn a_field_a_property_and_a_method_that_are_used_and_not_there() {
+    let src = main_of("class A\n{\n\tpublic int mX;\n}", "let a = scope A(); a.Count = 3; int n = a.Size + a.mX; a.Go(n, \"s\"); A.Make();");
+    let one = fixed_at(&src, "`Count`", "Count", "Make a field `Count` in `A`");
+    assert!(one.contains("\tpublic int mX;\n\tpublic int Count;\n}"), "{one}");
+    let two = fixed_at(&one, "`Size`", "Size", "Make a property `Size` in `A`");
+    assert!(two.contains("\tpublic int Count;\n\tpublic int Size { get; set; }\n}"), "{two}");
+    let three = fixed_at(&two, "`Go`", "Go(", "Make a method `Go` in `A`");
+    assert!(three.contains("\tpublic void Go(int n, String p2) { }\n}"), "{three}");
+    let four = fixed_at(&three, "`Make`", "Make", "Make a method `Make` in `A`");
+    assert!(four.contains("\tpublic static void Make() { }\n}"), "{four}");
+    compiles(&four);
+    // (Nothing is made of what is there.)
+    assert!(fixes_at(&four, "", "mX;").is_empty());
+}
+
+#[test]
+fn a_name_in_a_method_that_is_not_there() {
+    let decls = "class B\n{\n\tint mK;\n\tpublic void M()\n\t{\n\t\tmK = Total + 1;\n\t\tShow(mK);\n\t}\n}";
+    let src = main_of(decls, "scope B().M();");
+    let one = fixed_at(&src, "`Total`", "Total", "Make a field `Total` in `B`");
+    assert!(one.contains("\t}\n\tpublic int Total;\n}"), "{one}");
+    let two = fixed_at(&one, "`Show`", "Show", "Make a method `Show` in `B`");
+    assert!(two.contains("\tpublic int Total;\n\tpublic void Show(int mK) { }\n}"), "{two}");
+    compiles(&two);
+}
+
+#[test]
+fn a_constructor_that_is_not_there() {
+    let src = main_of("class A\n{\n\tpublic int mX;\n}", "let a = scope A(4, \"s\"); a.mX++;");
+    let one = fixed_at(&src, "constructor", "A(4", "Make a constructor `A(int p1, String p2)`");
+    assert!(one.contains("\tpublic int mX;\n\tpublic this(int p1, String p2) { }\n}"), "{one}");
+    compiles(&one);
+    // (Where the mistake is said, at the arguments, as an editor asks there.)
+    assert_eq!(fixed_at(&src, "constructor", "4, \"s\"", "Make a constructor"), one);
+    // (Nor of another mistake in its arguments.)
+    let other = main_of("class A\n{\n\tpublic int mX;\n\tpublic this(int x) { mX = x; }\n}", "let a = scope A(Total); a.mX++;");
+    assert!(!fixes_at(&other, "`Total`", "Total").iter().any(|f| f.0.contains("constructor")));
+}
+
+#[test]
+fn a_case_that_is_not_there() {
+    let src = main_of("enum Col { Red, Green }\nenum E\n{\n\tcase A;\n\tcase B(int n);\n}", "Col c = .Blue; Col d = Col.Pink; E e = .C; e = .A; if (c == d) { }");
+    let one = fixed_at(&src, "`Blue`", "Blue", "Make a case `Blue` in `Col`");
+    assert!(one.contains("enum Col { Red, Green, Blue }"), "{one}");
+    let two = fixed_at(&one, "`Pink`", "Pink", "Make a case `Pink` in `Col`");
+    assert!(two.contains("enum Col { Red, Green, Blue, Pink }"), "{two}");
+    let three = fixed_at(&two, "`C`", "C; e =", "Make a case `C` in `E`");
+    assert!(three.contains("\tcase B(int n);\n\tcase C;\n}"), "{three}");
+    compiles(&three);
+}
+
+#[test]
+fn which_of_two_types_is_meant() {
+    let src = "namespace X { class Thing { } }\nnamespace Y { class Thing { } }\nnamespace Z\n{\n\tusing X;\n\tusing Y;\n\tclass Program\n\t{\n\t\tpublic static int32 Main()\n\t\t{\n\t\t\tThing t = null;\n\t\t\treturn 0;\n\t\t}\n\t}\n}\n";
+    let all = fixes_at(src, "`Thing`", "Thing t");
+    assert_eq!(all.iter().map(|f| f.0.as_str()).collect::<Vec<_>>(), ["`X.Thing`", "`Y.Thing`"]);
+    let one = &all[1].1;
+    assert!(one.contains("\t\t\tY.Thing t = null;\n"), "{one}");
+    compiles(one);
+}
+
+#[test]
+fn a_using_that_nothing_needs() {
+    let src = "using System;\nusing System.Collections;\nusing Far;\nnamespace Far { class T { } }\nclass Program\n{\n\tpublic static int32 Main()\n\t{\n\t\tString s = scope .();\n\t\ts.Append(\"x\");\n\t\treturn 0;\n\t}\n}\n";
+    let one = fixed_at(src, "", "using Far", "Take away `using Far;`");
+    assert_eq!(one, src.replace("using Far;\n", ""));
+    compiles(&one);
+    // (What a name of the file is of, and what NewBF's corlib does not say
+    // the namespace of, are kept.)
+    assert!(fixes_at(src, "", "using System;").is_empty());
+    assert!(fixes_at(src, "", "using System.Collections").is_empty());
+    let used = src.replace("\t\treturn 0;", "\t\tlet t = scope T();\n\t\treturn 0;");
+    assert!(fixes_at(&used, "", "using Far").is_empty());
+}
+
 // ── 12. what `#if` leaves out ────────────────────────────────────────────
 
 /// A `BeefProj.toml` whose files have `names`, on every platform.

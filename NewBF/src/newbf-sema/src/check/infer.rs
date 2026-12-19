@@ -2502,6 +2502,7 @@ impl<'a, 'x> Checker<'a, 'x> {
     pub fn expr(&mut self, e: &'a Expr, want: &Ty) -> Val {
         if self.ix.log.is_some() {
             self.in_time();
+            self.wanting(e, want);
         }
         if matches!(want, Ty::Fn { .. }) && matches!(e, Expr::Ident(_) | Expr::Member { .. }) && self.quiet == 0 {
             match self.before(e.span()).strip_suffix("=>") {

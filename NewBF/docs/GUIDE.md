@@ -210,7 +210,7 @@ of it, not what the disc has.
 | `documentSymbol`, `workspace/symbol` | a tree (or a flat list), and a search by parts of names |
 | `prepareRename`, `rename` | every place, or an error that says why not |
 | `semanticTokens/full` | what each name is |
-| `codeAction` | `using X;` for a type that needs it; the members that a base or an interface asks for; the cases that a `switch` leaves out |
+| `codeAction` | `using X;` for a type that needs it; the members that a base or an interface asks for; the cases that a `switch` leaves out; a field, property, method, constructor or case that is used and is not there; which of two types of one name is meant; a `using` that nothing needs taken away |
 
 - **What an editor has to know.** Positions are in UTF-16 units. Changes may be
   ranges or the whole text. `.` asks for a completion; `(` and `,` for a
@@ -221,6 +221,16 @@ of it, not what the disc has.
   the making of the program shows comes from a second process a little later (names
   in a method that nothing has are of these). The `[Comptime]` methods of a program are run only when a file
   is opened or saved, in that process, for 10 s at most.
+- **Fixes** are asked for at the caret, or at a mistake's range. Where something
+  is used that is not there, its type is what it is used as: `a.N = 3` makes an
+  `int` field (or a property, the second fix), `int n = a.N + x` the type of `x`,
+  `a.F(n, "s")` a method `F(int n, String p2)` giving what is wanted of it, or
+  `void`; on a type that it was used on as a type (`A.F()`), `static`; `new T(…)` a
+  constructor; `.C` or `E.C` a case. It goes before the type's `}`, in whatever
+  file has it, and only where the editor was told of a mistake there. A `using` is
+  taken away only where no name of the file is of its namespace and the program,
+  made without it, has no more mistakes; and never a `using System…` in a file
+  that names a type of the corlib, whose namespace NewBF does not keep.
 - **The corlib** is in the compiler. The file that a definition is in is written,
   read-only, when it is asked for: to `newbf/corlib-…` in `$XDG_CACHE_HOME`, or in
   `~/.cache`. `NEWBF_CORLIB_DIR` names a folder that has the files already.

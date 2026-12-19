@@ -195,6 +195,36 @@ pub(super) struct Log {
     left: RefCell<Vec<Left>>,
     /// Where each namespace is declared first.
     spaces: RefCell<HashMap<String, At>>,
+    /// The name that is not there, of which what is wanted is asked.
+    aim: Option<(u32, u32)>,
+    wanted: RefCell<Option<Wanted>>,
+}
+
+/// What a name that is not there would have to be.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Wanted {
+    pub name: String,
+    pub kind: Want,
+    /// The type whose it would be, and the `}` of it that it goes before.
+    pub owner: At,
+    pub end: u32,
+    /// `class`, `struct`, `enum`...: what the owner is.
+    pub of: What,
+    /// The type of its value, or what a method gives; `None` where it is not
+    /// known.
+    pub ty: Option<String>,
+    /// A method's or a constructor's: the type of each argument, and a name.
+    pub args: Vec<(Option<String>, String)>,
+    pub is_static: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Want {
+    /// A field or a property.
+    Value,
+    Method,
+    Constructor,
+    Case,
 }
 
 /// The program that is asked about.
@@ -417,6 +447,17 @@ impl<'t> Program<'t> {
             }
         })?;
         Some(Told { lo: word.0, hi: word.1, ..found })
+    }
+}
+
+impl<'t> Program<'t> {
+    /// What the name at the byte `at` of the file `n`, which is not there,
+    /// is wanted as.
+    pub fn wanted(&self, n: u32, at: u32) -> Option<Wanted> {
+        let text = self.file(n)?;
+        let word = word_at(&text.src, at)?;
+        let log = Log { aim: Some((n, word.0)), ..Log::default() };
+        self.around(n, word.0, log, |c| c.ix.log.as_ref().and_then(|l| l.wanted.take()))
     }
 }
 
